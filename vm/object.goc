@@ -1,0 +1,719 @@
+package vm
+
+import "slices"
+
+// Obj is an object cell:
+//
+//	0  header: the shape's id, kind, flags OF…, aux = number of fields
+//	8  KVals of the named properties that have no inline slot, or 0
+//	16 KVals (or KSparse with OFSparse) of the elements
+//	24 fields: a plain object's inline slots, else what its kind keeps
+type Obj uintptr
+
+const (
+	objSlots  = 8
+	objElems  = 16
+	objFields = 24
+	valsHdr   = 16 // KVals: 8 u32 len, u32 cap; values
+	envHdr    = 16 // KEnv: header's shape field = count; 8 parent; values
+)
+
+// Object flags.
+const (
+	OFNoExt    uint8 = 1 << iota // not extensible
+	OFFrozen                     // dense elements are read-only and not configurable
+	OFSealed                     // dense elements are not configurable
+	OFSparse                     // elements are a KSparse
+	OFExotic                     // keys need the kind's own code
+	OFCallable
+	OFCtor
+	OFProto // some shape has it as its prototype
+)
+
+func (o Obj) v() Value         { return Value(o) }
+func (o Obj) kind() uint8      { return kindOf(uintptr(o)) }
+func (o Obj) flags() uint8     { return flagsOf(uintptr(o)) }
+func (o Obj) has(f uint8) bool { return flagsOf(uintptr(o))&f != 0 }
+func (o Obj) shapeID() uint32  { return ld32(uintptr(o)) }
+func (o Obj) shape(vm VM) Shape { return Shape(vm.shapeAt(ld32(uintptr(o)))) }
+func (o Obj) slots() uintptr   { return ldp(uintptr(o) + objSlots) }
+func (o Obj) elems() uintptr   { return ldp(uintptr(o) + objElems) }
+
+func (o Obj) setShape(vm VM, s Shape) {
+	st32(uintptr(o), s.id())
+	vm.barrier(uintptr(o))
+}
+
+// f is a field of the object's kind.
+func (o Obj) f(i int) Value { return ldv(uintptr(o) + objFields + uintptr(i)*8) }
+
+func (o Obj) setF(vm VM, i int, v Value) {
+	stv(uintptr(o)+objFields+uintptr(i)*8, v)
+	if v.isCell() {
+		vm.barrier(uintptr(o))
+	}
+}
+
+// --- arrays of values ---
+
+func (vm VM) newVals(n, capacity int, fill Value) uintptr {
+	fl := uint8(0)
+	if n > 0 && fill == Empty {
+		fl = vfHoley
+	}
+	c := vm.alloc(valsHdr+capacity*8, header(0, KVals, fl, 0))
+	st32(c+8, uint32(n))
+	st32(c+12, uint32(capacity))
+	for i := uintptr(0); i < uintptr(n); i++ {
+		stv(c+valsHdr+i*8, fill)
+	}
+	return c
+}
+
+// rawVals is newVals without the filling: the caller stores all n values before
+// it allocates again.
+func (vm VM) rawVals(n int) uintptr {
+	c := vm.alloc(valsHdr+n*8, header(0, KVals, 0, 0))
+	st32(c+8, uint32(n))
+	st32(c+12, uint32(n))
+	return c
+}
+
+func valsLen(c uintptr) int             { return int(ld32(c + 8)) }
+func valsCap(c uintptr) int             { return int(ld32(c + 12)) }
+func valsAt(c uintptr, i int) Value     { return ldv(c + valsHdr + uintptr(i)*8) }
+
+func (vm VM) valsSet(c uintptr, i int, v Value) {
+	stv(c+valsHdr+uintptr(i)*8, v)
+	if v.isCell() {
+		vm.barrier(c)
+	}
+}
+
+// newRec makes a small internal record.
+func (vm VM) newRec(vals ...Value) uintptr {
+	n := len(vals)
+	c := vm.alloc(8+n*8, header(0, KCell, 0, uint8(n)))
+	for i := 0; i < n; i++ {
+		stv(c+8+uintptr(i)*8, vals[i])
+	}
+	return c
+}
+
+func recAt(c uintptr, i int) Value { return ldv(c + 8 + uintptr(i)*8) }
+
+func (vm VM) recSet(c uintptr, i int, v Value) {
+	stv(c+8+uintptr(i)*8, v)
+	if v.isCell() {
+		vm.barrier(c)
+	}
+}
+
+// --- making objects ---
+
+// newObjShape makes an object of a kind with n fields, all undefined.
+func (vm VM) newObjShape(kind uint8, s Shape, n int, flags uint8) Obj {
+	if s.flags()&SExotic != 0 {
+		flags |= OFExotic
+	}
+	c := vm.alloc(objFields+n*8, header(0, kind, flags, uint8(n)))
+	// Not before: only s itself, not its number, keeps the shape alive.
+	st32(c, s.id())
+	stp(c+objSlots, 0)
+	stp(c+objElems, vm.s().noElems)
+	for i := uintptr(0); i < uintptr(n); i++ {
+		stv(c+objFields+i*8, Undefined)
+	}
+	return Obj(c)
+}
+
+// newObj makes an object of a kind other than KObject.
+func (vm VM) newObj(kind uint8, proto Value, n int) Obj {
+	return vm.newObjShape(kind, vm.rootShape(proto, 0, clsOther), n, 0)
+}
+
+func (vm VM) newExotic(kind uint8, proto Value, n int) Obj {
+	return vm.newObjShape(kind, vm.rootShape(proto, 0, clsOther|clsExotic), n, 0)
+}
+
+const defaultInline = 4
+
+func (vm VM) newPlain() Obj {
+	return vm.newObjShape(KObject, Shape(vm.in(rObjectShape)), defaultInline, 0)
+}
+
+func (vm VM) newPlainProto(proto Value) Obj {
+	return vm.newObjShape(KObject, vm.rootShape(proto, defaultInline, clsPlain), defaultInline, 0)
+}
+
+// Arrays have one field, the length.
+func (vm VM) newArray(n int) Obj {
+	o := vm.newObjShape(KArray, Shape(vm.in(rArrayShape)), 1, 0)
+	stv(uintptr(o)+objFields, intV(0))
+	if n > 0 {
+		e := vm.newVals(n, n, Empty)
+		stp(uintptr(o)+objElems, e)
+		stv(uintptr(o)+objFields, u32V(uint32(n)))
+		vm.barrier(uintptr(o))
+	}
+	return o
+}
+
+func (vm VM) arrayOf(vals ...Value) Obj {
+	o := vm.newArray(0)
+	if len(vals) > 0 {
+		e := vm.rawVals(len(vals))
+		for i := 0; i < len(vals); i++ {
+			stv(e+valsHdr+uintptr(i)*8, vals[i])
+			if vals[i] == Empty {
+				addFlags(e, vfHoley)
+			}
+		}
+		stp(uintptr(o)+objElems, e)
+		stv(uintptr(o)+objFields, u32V(uint32(len(vals))))
+		vm.barrier(uintptr(o))
+	}
+	return o
+}
+
+func (o Obj) arrLen() uint32 {
+	v := o.f(0)
+	if v.isInt() {
+		return uint32(v.int())
+	}
+	return uint32(v.dbl())
+}
+
+func (o Obj) setArrLen(n uint32) { stv(uintptr(o)+objFields, u32V(n)) }
+
+// push appends to a dense array the engine made itself.
+func (vm VM) push(o Obj, v Value) {
+	n := o.arrLen()
+	vm.setElemRaw(o, n, v)
+	o.setArrLen(n + 1)
+}
+
+// setElemRaw stores a dense element, growing the array as needed.
+// roomFor is how much room elements get when index i is stored past their n.
+func roomFor(i, n int) int {
+	more := min(i, n)
+	if more > 128 {
+		more /= 2
+	}
+	return max(4, i+1+more)
+}
+
+func (vm VM) setElemRaw(o Obj, i uint32, v Value) {
+	e := o.elems()
+	n := uint32(valsLen(e))
+	if i >= n {
+		if i >= uint32(valsCap(e)) {
+			c := vm.rawVals(roomFor(int(i), int(n)))
+			if flagsOf(e)&vfHoley != 0 {
+				addFlags(c, vfHoley)
+			}
+			st32(c+8, n)
+			copyMem(c+valsHdr, e+valsHdr, int(n)*8)
+			stp(uintptr(o)+objElems, c)
+			vm.barrier(uintptr(o))
+			e = c
+		}
+		if i > n {
+			addFlags(e, vfHoley)
+			for j := n; j < i; j++ {
+				stv(e+valsHdr+uintptr(j)*8, Empty)
+			}
+		}
+		st32(e+8, i+1)
+	}
+	if v == Empty {
+		addFlags(e, vfHoley)
+	}
+	stv(e+valsHdr+uintptr(i)*8, v)
+	if v.isCell() {
+		vm.barrier(e)
+	}
+}
+
+// --- slots ---
+
+func (o Obj) slot(s Shape, i int) Value {
+	ic := s.inlineCap()
+	if i < ic {
+		return ldv(uintptr(o) + objFields + uintptr(i)*8)
+	}
+	return ldv(o.slots() + valsHdr + uintptr(i-ic)*8)
+}
+
+// replace is setSlot for a property that is there already.
+func (vm VM) replace(o Obj, s Shape, i int, v Value) {
+	if o.has(OFProto) {
+		if old := o.slot(s, i); old != v && old.isKind(KFunc) {
+			vm.s().epoch++ // see holdFuncs
+		}
+	}
+	vm.setSlot(o, s, i, v)
+}
+
+func (vm VM) setSlot(o Obj, s Shape, i int, v Value) {
+	ic := s.inlineCap()
+	c := uintptr(o)
+	a := c + objFields + uintptr(i)*8
+	if i >= ic {
+		c = o.slots()
+		a = c + valsHdr + uintptr(i-ic)*8
+	}
+	stv(a, v)
+	if v.isCell() {
+		vm.barrier(c)
+	}
+}
+
+// staysDense decides whether elements stay an array when index i is added.
+func (vm VM) staysDense(e uintptr, i uint32) bool {
+	n := valsLen(e)
+	if int(i) < max(1024, valsCap(e)) || int(i) < n+n/2+16 {
+		return true
+	}
+	if int(i) >= n*2+4096 {
+		return false
+	}
+	live := 0
+	for j := 0; j < n; j++ {
+		if valsAt(e, j) != Empty {
+			live++
+		}
+	}
+	return live*8 >= int(i)
+}
+
+// ensureSlot makes room for slot i.
+func (vm VM) ensureSlot(o Obj, inlineCap, i int) {
+	if i < inlineCap {
+		return
+	}
+	i -= inlineCap
+	t := o.slots()
+	n := 0
+	if t != 0 {
+		n = valsLen(t)
+	}
+	if i < n {
+		return
+	}
+	m := max(4, i+1+i/2)
+	c := vm.newVals(m, m, Undefined)
+	if n > 0 {
+		copyMem(c+valsHdr, t+valsHdr, n*8)
+	}
+	stp(uintptr(o)+objSlots, c)
+	vm.barrier(uintptr(o))
+}
+
+// addProp adds a named property the object does not have.
+func (vm VM) addProp(o Obj, k Key, v Value, attrs Attr) {
+	vm.addNamed(o, k, v, attrs, maxFastProps)
+}
+
+// addNamed is addProp, with a number of properties up to which the object keeps a
+// shape that others can have too: many when the code names the property, and the
+// object is not a map.
+func (vm VM) addNamed(o Obj, k Key, v Value, attrs Attr, most int) {
+	s := o.shape(vm)
+	if s.flags()&SLazy != 0 {
+		vm.fillFunc(o)
+		s = o.shape(vm)
+	}
+	if o.has(OFProto) {
+		vm.s().epoch++
+	}
+	if !s.isDict() {
+		if s.count() < most || o.kind() != KObject && s.count() < 512 {
+			slot := s.slotsUsed()
+			vm.ensureSlot(o, s.inlineCap(), slot)
+			n := vm.addKey(s, k, attrs)
+			vm.setSlot(o, s, slot, v)
+			o.setShape(vm, n)
+			return
+		}
+		s = vm.ownShape(o)
+	}
+	p := uintptr(s)
+	t := s.props()
+	if ld32(t+prLen) == ld32(t+prCap) {
+		n := vm.copyProps(t, int(ld32(t+prLen)), growCap(int(ld32(t+prLen)-ld32(t+prDeleted))+1))
+		stp(p+shProps, n)
+		st32(p+shCount, ld32(n+prLen))
+		vm.barrier(p)
+		t = n
+	}
+	slot := s.slotsUsed()
+	vm.ensureSlot(o, s.inlineCap(), slot)
+	vm.prAppend(t, k, slot, attrs)
+	if attrs&(AW|AA) != AW {
+		addFlags(p, SAccess)
+	}
+	st32(p+shCount, ld32(t+prLen))
+	st32(p+shSlots, uint32(slot+1))
+	vm.setSlot(o, s, slot, v)
+	if s.flags()&SMissed != 0 {
+		vm.renew(o, s)
+	}
+}
+
+// setAttrs changes the attributes (and value) of an existing property.
+func (vm VM) setAttrs(o Obj, i int, v Value, attrs Attr) {
+	s := o.shape(vm)
+	t := s.props()
+	slot := prSlot(t, i)
+	if prAttrs(t, i) != attrs {
+		if !s.isDict() {
+			// Share the result: the key with a mark in the attributes names
+			// the transition.
+			k := prKey(t, i)
+			mark := attrs | 0x100
+			c := vm.findTrans(s, k, mark)
+			if c == 0 {
+				n := s.count()
+				nt := vm.copyProps(t, n, growCap(n))
+				st32(prEntry(nt, i)+12, attrs)
+				c = vm.newShape(s.proto(), s, s.inlineCap(), s.flags()&(SExotic|SAccess)|SAccess, s.class())
+				p := uintptr(c)
+				stp(p+shProps, nt)
+				st32(p+shCount, uint32(n))
+				st32(p+shSlots, uint32(s.slotsUsed()))
+				st64(p+shKey, uint64(k))
+				st32(p+shAttrs, mark)
+				vm.addTrans(s, c)
+			}
+			o.setShape(vm, c)
+		} else {
+			st32(prEntry(t, i)+12, attrs)
+			addFlags(uintptr(s), SAccess)
+			vm.renew(o, s)
+		}
+		if o.has(OFProto) {
+			vm.s().epoch++
+		}
+	} else if attrs&AA != 0 {
+		// Caches keep getters and setters that were found in a prototype; those of the object itself they look up each
+		// time. Of other kinds than these something else may be known, as of a constructor's Symbol.species.
+		if s.isDict() {
+			vm.renew(o, s)
+		}
+		if o.has(OFProto) || o.kind() != KObject && o.kind() != KError {
+			vm.s().epoch++
+		}
+	}
+	vm.replace(o, s, slot, v)
+}
+
+func (vm VM) removeProp(o Obj, i int) {
+	s := o.shape(vm)
+	if !s.isDict() && i == s.count()-1 && s.count() > 0 {
+		// Deleting the last one: back to the parent, if that is how it came.
+		if p := Shape(ldp(uintptr(s) + shParent)); p != 0 && p.count() == i && !p.isDict() {
+			vm.setSlot(o, s, prSlot(s.props(), i), Undefined)
+			o.setShape(vm, p)
+			if o.has(OFProto) {
+				vm.s().epoch++
+			}
+			return
+		}
+	}
+	s = vm.ownShape(o)
+	t := s.props()
+	// Rebuild without it. Slots stay where they are.
+	vm.setSlot(o, s, prSlot(t, i), Undefined)
+	st64(prEntry(t, i), 0)
+	n := int(ld32(t + prLen))
+	st32(t+prDeleted, ld32(t+prDeleted)+1)
+	if hs := ld32(t + prHash); hs != 0 {
+		vm.rehash(t)
+	}
+	if int(ld32(t+prDeleted))*2 > n && n > 8 {
+		vm.compact(o, s)
+	}
+	vm.renew(o, s)
+}
+
+func (vm VM) rehash(t uintptr) {
+	hs := ld32(t + prHash)
+	h := prEntry(t, int(ld32(t+prCap)))
+	zeroMem(h, int(hs)*4)
+	n := int(ld32(t + prLen))
+	for j := 0; j < n; j++ {
+		k := prKey(t, j)
+		if k == 0 {
+			continue
+		}
+		i := k.hash() & (hs - 1)
+		for ld32(h+uintptr(i)*4) != 0 {
+			i = (i + 1) & (hs - 1)
+		}
+		st32(h+uintptr(i)*4, uint32(j+1))
+	}
+}
+
+// compact renumbers the slots of a dictionary with many holes.
+func (vm VM) compact(o Obj, s Shape) {
+	t := s.props()
+	n := int(ld32(t + prLen))
+	live := n - int(ld32(t+prDeleted))
+	nt := vm.newProps(growCap(live))
+	ic := s.inlineCap()
+	vals := vm.newVals(live, live, Undefined)
+	j := 0
+	for i := 0; i < n; i++ {
+		k := prKey(t, i)
+		if k == 0 {
+			continue
+		}
+		vm.valsSet(vals, j, o.slot(s, prSlot(t, i)))
+		vm.prAppend(nt, k, j, prAttrs(t, i))
+		j++
+	}
+	p := uintptr(s)
+	stp(p+shProps, nt)
+	st32(p+shCount, uint32(live))
+	st32(p+shSlots, uint32(live))
+	vm.barrier(p)
+	stp(uintptr(o)+objSlots, 0)
+	if live > ic {
+		vm.ensureSlot(o, ic, live-1)
+	}
+	for i := 0; i < live; i++ {
+		vm.setSlot(o, s, i, valsAt(vals, i))
+	}
+	for i := live; i < ic; i++ {
+		stv(uintptr(o)+objFields+uintptr(i)*8, Undefined)
+	}
+}
+
+func (vm VM) markAsProto(o Obj) {
+	if !o.has(OFProto) {
+		addFlags(uintptr(o), OFProto)
+		if o.elems() != vm.s().noElems {
+			vm.s().protoElems = 1
+		}
+	}
+}
+
+// changeProto gives the object another prototype.
+func (vm VM) changeProto(o Obj, proto Value) {
+	s := o.shape(vm)
+	if s.flags()&SLazy != 0 {
+		vm.fillFunc(o)
+		s = o.shape(vm)
+	}
+	if proto.isCell() {
+		vm.markAsProto(Obj(proto))
+	}
+	if o.has(OFProto) {
+		vm.s().epoch++
+	}
+	if s.isDict() {
+		stv(uintptr(s)+shProto, proto)
+		vm.barrier(uintptr(s))
+		vm.renew(o, s)
+		return
+	}
+	n := vm.rootShape(proto, s.inlineCap(), s.class())
+	t := s.props()
+	regular := true
+	c := s.count()
+	for i := 0; i < c; i++ {
+		if prSlot(t, i) != i {
+			regular = false
+		}
+	}
+	if !regular {
+		d := vm.ownShape(o)
+		stv(uintptr(d)+shProto, proto)
+		vm.barrier(uintptr(d))
+		return
+	}
+	for i := 0; i < c; i++ {
+		n = vm.addKey(n, prKey(t, i), prAttrs(t, i))
+	}
+	o.setShape(vm, n)
+}
+
+// --- accessors ---
+
+func (vm VM) newAccessor(get, set Value) Value {
+	c := vm.alloc(24, header(0, KAccessor, 0, 0))
+	stv(c+8, get)
+	stv(c+16, set)
+	return Value(c)
+}
+
+func accGet(v Value) Value { return ldv(uintptr(v) + 8) }
+func accSet(v Value) Value { return ldv(uintptr(v) + 16) }
+
+// --- sparse elements ---
+
+// KSparse: 8 u32 entries, u32 cap (power of two); 16 u32 deleted, u32 0;
+// then slots of {u32 index+1, u32 attrs, value}. An index+1 of 0 is unused,
+// a deleted entry has the value Empty.
+
+const spHdr = 24
+
+func (vm VM) newSparse(capacity uint32) uintptr {
+	c := vm.alloc(spHdr+int(capacity)*16, header(0, KSparse, 0, 0))
+	st32(c+8, 0)
+	st32(c+12, capacity)
+	st64(c+16, 0)
+	zeroMem(c+spHdr, int(capacity)*16)
+	return c
+}
+
+func spFind(c uintptr, i uint32) uintptr {
+	m := ld32(c+12) - 1
+	h := i * 0x9E3779B1
+	h ^= h >> 15
+	j := h & m
+	for {
+		e := c + spHdr + uintptr(j)*16
+		x := ld32(e)
+		if x == 0 {
+			return 0
+		}
+		if x == i+1 {
+			return e
+		}
+		j = (j + 1) & m
+	}
+}
+
+func spInsert(c uintptr, i uint32, v Value, attrs Attr) {
+	m := ld32(c+12) - 1
+	h := i * 0x9E3779B1
+	h ^= h >> 15
+	j := h & m
+	for ld32(c+spHdr+uintptr(j)*16) != 0 {
+		j = (j + 1) & m
+	}
+	e := c + spHdr + uintptr(j)*16
+	st32(e, i+1)
+	st32(e+4, attrs)
+	stv(e+8, v)
+	st32(c+8, ld32(c+8)+1)
+}
+
+func (vm VM) spPut(o Obj, i uint32, v Value, attrs Attr) {
+	c := o.elems()
+	if e := spFind(c, i); e != 0 {
+		st32(e+4, attrs)
+		stv(e+8, v)
+		vm.barrier(c)
+		return
+	}
+	if ld32(c+8)*2 >= ld32(c+12) {
+		live := uint32(0)
+		n := ld32(c + 12)
+		top := i
+		plain := attrs == AttrAll && o.kind() == KArray && !o.has(OFNoExt) && !vm.arrLenRO(o)
+		for j := uint32(0); j < n; j++ {
+			e := c + spHdr + uintptr(j)*16
+			if ld32(e) != 0 && ldv(e+8) != Empty {
+				live++
+				top = max(top, ld32(e)-1)
+				plain = plain && ld32(e+4) == AttrAll
+			}
+		}
+		if plain && live >= 1024 && top/2 < live {
+			// Filled in some other order: an array after all.
+			vals := vm.newVals(int(top)+1, int(top)+1, Empty)
+			for j := uint32(0); j < n; j++ {
+				e := c + spHdr + uintptr(j)*16
+				if ld32(e) != 0 {
+					stv(vals+valsHdr+uintptr(ld32(e)-1)*8, ldv(e+8))
+				}
+			}
+			stv(vals+valsHdr+uintptr(i)*8, v)
+			stp(uintptr(o)+objElems, vals)
+			clearFlags(uintptr(o), OFSparse)
+			vm.barrier(uintptr(o))
+			return
+		}
+		size := uint32(16)
+		for size < live*4 {
+			size *= 2
+		}
+		nc := vm.newSparse(size)
+		for j := uint32(0); j < n; j++ {
+			e := c + spHdr + uintptr(j)*16
+			if ld32(e) != 0 && ldv(e+8) != Empty {
+				spInsert(nc, ld32(e)-1, ldv(e+8), ld32(e+4))
+			}
+		}
+		stp(uintptr(o)+objElems, nc)
+		vm.barrier(uintptr(o))
+		c = nc
+	}
+	spInsert(c, i, v, attrs)
+	vm.barrier(c)
+}
+
+func (vm VM) traceSparse(c uintptr) {
+	n := ld32(c + 12)
+	for j := uint32(0); j < n; j++ {
+		e := c + spHdr + uintptr(j)*16
+		if ld32(e) != 0 {
+			vm.markV(ldv(e + 8))
+		}
+	}
+}
+
+// makeSparse turns dense elements into a dictionary.
+func (vm VM) makeSparse(o Obj) {
+	if o.has(OFSparse) {
+		return
+	}
+	attrs := AttrAll
+	if o.has(OFFrozen) {
+		attrs = AE
+	} else if o.has(OFSealed) {
+		attrs = AW | AE
+	}
+	e := o.elems()
+	n := valsLen(e)
+	live := 0
+	for i := 0; i < n; i++ {
+		if valsAt(e, i) != Empty {
+			live++
+		}
+	}
+	size := uint32(16)
+	for int(size) < live*3 {
+		size *= 2
+	}
+	c := vm.newSparse(size)
+	for i := 0; i < n; i++ {
+		if v := valsAt(e, i); v != Empty {
+			spInsert(c, uint32(i), v, attrs)
+		}
+	}
+	stp(uintptr(o)+objElems, c)
+	clearFlags(uintptr(o), OFFrozen|OFSealed)
+	addFlags(uintptr(o), OFSparse)
+	vm.barrier(uintptr(o))
+	if o.has(OFProto) {
+		vm.s().epoch++
+	}
+}
+
+// sparseKeys are the live indexes, ascending.
+func sparseKeys(c uintptr) Vec[uint32] {
+	var out Vec[uint32]
+	n := ld32(c + 12)
+	for j := uint32(0); j < n; j++ {
+		e := c + spHdr + uintptr(j)*16
+		if ld32(e) != 0 && ldv(e+8) != Empty {
+			out = append(out, ld32(e)-1)
+		}
+	}
+	slices.Sort(out[:])
+	return out
+}

@@ -1,0 +1,1852 @@
+package syntax
+
+// statements pushes a list of statements up to end, which stays the token.
+func (p *parser) statements(end Op) {
+	for p.t.kind != end && p.t.kind != TEOF {
+		item := p.statementListItem()
+		p.push(item)
+	}
+}
+
+// semi ends a statement: a semicolon, or where one is inserted.
+func (p *parser) semi() {
+	if p.t.kind == TSemi {
+		p.next()
+		return
+	}
+	if p.t.kind == TRBrace || p.t.nl || p.t.kind == TEOF {
+		return
+	}
+	if e := p.t.prevEnd; e >= 5 && hasPrefixAt(p.src, e-5, "await") && !p.c.isAsync && (e == 5 || identPart[p.src[e-6]] == 0) {
+		p.failAt("await is only valid in async functions and the top level bodies of modules", e-5, e)
+		return
+	}
+	p.unexpected()
+}
+
+// statementListItem parses a statement or declaration.
+func (p *parser) statementListItem() NodeID {
+	if p.tooDeep() {
+		return 0
+	}
+	switch p.t.kind {
+	case TIdent:
+		if p.t.esc {
+			break
+		}
+		switch p.t.str {
+		case sLet:
+			if p.letDeclares() {
+				return p.lexical(TLet, 0, p.t.pos)
+			}
+		case sUsing:
+			if p.usingAllowed() {
+				if a := p.peek(); a.kind == TIdent && !a.nl {
+					return p.lexical(TUsing, 0, p.t.pos)
+				}
+			}
+		case sAwait:
+			if p.c.isAsync && p.usingAllowed() && p.awaitUsing(false) {
+				pos := p.t.pos
+				p.noteAwait()
+				p.next()
+				return p.lexical(TUsing, FAwait, pos)
+			}
+		case sAsync:
+			if a := p.peek(); a.kind == TFunction && !a.nl {
+				pos := p.t.pos
+				p.next()
+				return p.functionDecl(pos, FnAsync, 0)
+			}
+		}
+	case TConst:
+		return p.lexical(TConst, 0, p.t.pos)
+	case TFunction:
+		return p.functionDecl(p.t.pos, 0, 0)
+	case TClass:
+		return p.class(true, false)
+	case TImport:
+		if k := p.peek().kind; k == TLParen || k == TDot {
+			break
+		}
+		if !p.cx.module {
+			p.failTok("Cannot use import statement outside a module")
+			return 0
+		}
+		if p.scope != p.tree.Funcs[1].Scope || p.c.fn != 1 {
+			p.unexpected()
+			return 0
+		}
+		return p.importDecl()
+	case TExport:
+		if !p.cx.module || p.scope != p.tree.Funcs[1].Scope || p.c.fn != 1 {
+			p.unexpected()
+			return 0
+		}
+		return p.exportDecl()
+	}
+	return p.statement()
+}
+
+// noteAwait records an await in the head of a for or a using.
+func (p *parser) noteAwait() {
+	if p.c.fn == 1 && p.tree.Funcs[1].Flags&FnProgram != 0 {
+		p.tree.Funcs[1].Flags |= FnHasAwait
+	}
+}
+
+// letDeclares: the token is let; does it begin a declaration?
+func (p *parser) letDeclares() bool {
+	if p.c.strict {
+		return true
+	}
+	switch p.peek().kind {
+	case TIdent, TLBracket, TLBrace, TEscKeyword:
+		return true
+	}
+	return false
+}
+
+// usingAllowed: not at the top of a script, nor directly in a case.
+func (p *const parser) usingAllowed() bool {
+	switch p.tree.Scopes[p.scope].Kind {
+	case ScopeScript, ScopeEval, ScopeSwitch:
+		return false
+	}
+	return true
+}
+
+// awaitUsing: the token is await; does using and a name follow? In the head of
+// a for, of is a name here too.
+func (p *parser) awaitUsing(inFor bool) bool {
+	saved := p.t
+	p.next()
+	ok := false
+	if p.isName(sUsing) && !p.t.nl {
+		p.next()
+		ok = p.t.kind == TIdent && !p.t.nl
+	}
+	if !p.failed {
+		p.t = saved
+	}
+	return ok
+}
+
+// lexical parses let, const and using declarations; the token is the keyword.
+func (p *parser) lexical(op Op, flags uint16, pos uint32) NodeID {
+	n := p.declaration(op, flags, pos, false)
+	p.semi()
+	p.tree.Nodes[n].End = p.t.prevEnd
+	return n
+}
+
+func varKindOf(op Op) VarKind {
+	switch op {
+	case TLet:
+		return VarLet
+	case TConst:
+		return VarConst
+	case TUsing:
+		return VarUsing
+	}
+	return VarVar
+}
+
+// declaration parses the keyword and the declarators. In the head of a for it
+// stops before in and of, where initializers may be missing.
+func (p *parser) declaration(op Op, flags uint16, pos uint32, inFor bool) NodeID {
+	p.next()
+	kind := varKindOf(op)
+	base := len(p.stack)
+	for {
+		dpos := p.t.pos
+		first := len(p.tree.Vars)
+		if op == TUsing && p.t.kind != TIdent {
+			p.unexpected()
+			return 0
+		}
+		target := p.bindingTarget(kind)
+		vars := len(p.tree.Vars)
+		init := NodeID(0)
+		if p.t.kind == TAssign {
+			p.next()
+			init = p.assign()
+			p.nameFor(target, init)
+			if kind == VarVar && p.kind(target) == KIdent {
+				p.tree.Nodes[target].Flags |= FStore
+			}
+		} else if !(inFor && len(p.stack) == base && (p.t.kind == TIn || p.isName(sOf))) {
+			if p.kind(target) != KIdent {
+				p.failTok("Missing initializer in destructuring declaration")
+			} else if op == TConst {
+				p.failTok("Missing initializer in const declaration")
+			} else if op == TUsing {
+				p.failTok("Missing initializer in using declaration")
+			}
+		}
+		if kind != VarVar {
+			at := p.t.prevEnd
+			if p.kind(init) == KFunction {
+				// Making a function does not run it.
+				at = dpos
+			}
+			for v := first; v < vars; v++ {
+				if p.tree.Vars[v].Scope == p.scope {
+					p.varX[v].init = at
+				}
+			}
+		}
+		item := p.add(KDeclarator, 0, 0, dpos, target, init)
+		p.push(item)
+		if p.t.kind != TComma {
+			break
+		}
+		p.next()
+	}
+	return p.addList(KVar, op, flags, pos, 0, base)
+}
+
+// bindingTarget parses a name or pattern and declares its names.
+func (p *parser) bindingTarget(kind VarKind) NodeID {
+	pos := p.t.pos
+	switch p.t.kind {
+	case TIdent:
+		s, end := p.t.str, p.t.end
+		if s <= lastSpecial {
+			p.checkName(s, pos, end, true)
+			if s == sLet && kind != VarVar && kind != VarParam && kind != VarCatch {
+				p.failTok("let is disallowed as a lexically bound name")
+			}
+		}
+		p.next()
+		if p.failed {
+			return 0
+		}
+		p.declare(s, kind, pos)
+		return p.ident(s, pos, end, FBinding)
+	case TLBracket, TLBrace:
+		if p.tooDeep() {
+			return 0
+		}
+		if p.t.kind == TLBracket {
+			return p.arrayPattern(kind)
+		}
+		return p.objectPattern(kind)
+	}
+	p.unexpected()
+	return 0
+}
+
+// patternTarget is bindingTarget inside of a pattern, where every name gets a
+// value.
+func (p *parser) patternTarget(kind VarKind) NodeID {
+	switch p.t.kind {
+	case TNumber, TString, TBigInt, TTemplate, TLParen:
+		p.failTok(nested)
+		return 0
+	}
+	n := p.bindingTarget(kind)
+	switch p.t.kind {
+	case TDot, TLBracket:
+		p.failTok(notProperty)
+	case TLParen, TQuestDot, TTemplate, TQuest:
+		p.failTok(nested)
+	default:
+		if binPrec[p.t.kind] != 0 {
+			p.failTok(nested)
+		}
+	}
+	if kind == VarVar && p.kind(n) == KIdent {
+		p.tree.Nodes[n].Flags |= FStore
+	}
+	return n
+}
+
+func (p *parser) patternElement(kind VarKind) NodeID {
+	pos := p.t.pos
+	n := p.patternTarget(kind)
+	if p.t.kind == TAssign {
+		n = p.defaultValue(n, pos)
+		if kind == VarParam {
+			p.tree.Funcs[p.c.fn].Flags |= FnParamExprs
+		}
+	}
+	return n
+}
+
+func (p *parser) arrayPattern(kind VarKind) NodeID {
+	pos := p.t.pos
+	base := len(p.stack)
+	p.next()
+	for p.t.kind != TRBracket {
+		if p.t.kind == TComma {
+			p.next()
+			p.push(0)
+			continue
+		}
+		if p.t.kind == TEllipsis {
+			rest := p.t.pos
+			p.next()
+			t := p.patternTarget(kind)
+			item := p.add(KRest, 0, 0, rest, t, 0)
+			p.push(item)
+			if p.t.kind == TAssign {
+				p.failAt(nested, rest, p.t.pos)
+			}
+			if p.t.kind == TComma {
+				p.failAt("Rest element must be last element", rest, p.t.prevEnd)
+			}
+			break
+		}
+		item := p.patternElement(kind)
+		p.push(item)
+		if p.t.kind != TComma {
+			break
+		}
+		p.next()
+	}
+	p.expect(TRBracket)
+	return p.addList(KArrayPattern, 0, 0, pos, 0, base)
+}
+
+func (p *parser) objectPattern(kind VarKind) NodeID {
+	pos := p.t.pos
+	base := len(p.stack)
+	p.next()
+	for p.t.kind != TRBrace {
+		at := p.t.pos
+		if p.t.kind == TEllipsis {
+			p.next()
+			if k := p.t.kind; k == TLBrace || k == TLBracket {
+				p.failTok("`...` must be followed by an identifier in declaration contexts")
+			}
+			t := p.patternTarget(kind)
+			item := p.add(KRest, 0, 0, at, t, 0)
+			p.push(item)
+			if p.t.kind == TAssign {
+				p.failAt("`...` must be followed by an identifier in declaration contexts", at, p.t.prevEnd)
+			}
+			if p.t.kind == TComma {
+				p.failAt("Rest element must be last element", at, p.t.prevEnd)
+			}
+			break
+		}
+		if p.t.kind == TIdent {
+			after := p.peekShorthand()
+			if after {
+				tok := p.t
+				key := p.keyStr(tok)
+				t := p.patternElement(kind)
+				item := p.add(KPropPattern, 0, 0, at, key, t)
+				p.push(item)
+				if p.t.kind != TComma {
+					break
+				}
+				p.next()
+				continue
+			}
+		} else if p.t.kind == TPrivate {
+			p.unexpected()
+			return 0
+		}
+		tok := p.t
+		key, computed := p.propertyKey()
+		if p.t.kind != TColon {
+			if (tok.kind != TIdent || p.t.kind == TRBrace || p.t.kind == TComma) && !p.failed {
+				p.t = tok
+			}
+			p.unexpected()
+			return 0
+		}
+		fl := uint16(0)
+		if computed {
+			fl = FComputed
+			if kind == VarParam {
+				p.tree.Funcs[p.c.fn].Flags |= FnParamExprs
+			}
+		}
+		p.next()
+		t := p.patternElement(kind)
+		item := p.add(KPropPattern, 0, fl, at, key, t)
+		p.push(item)
+		if p.t.kind != TComma {
+			break
+		}
+		p.next()
+	}
+	p.expect(TRBrace)
+	return p.addList(KObjectPattern, 0, 0, pos, 0, base)
+}
+
+// peekShorthand: the token is a name in an object pattern; is it a property of
+// its own?
+func (p *parser) peekShorthand() bool {
+	switch p.at(p.t.end) {
+	case ',', '}', '=':
+		return true
+	case ':':
+		return false
+	}
+	switch p.peek().kind {
+	case TComma, TRBrace, TAssign:
+		return true
+	}
+	return false
+}
+
+// statement parses a statement that is not a declaration.
+func (p *parser) statement() NodeID {
+	pos := p.t.pos
+	switch p.t.kind {
+	case TLBrace:
+		return p.block()
+	case TSemi:
+		p.next()
+		return p.add(KEmpty, 0, 0, pos, 0, 0)
+	case TVar:
+		n := p.declaration(TVar, 0, pos, false)
+		p.semi()
+		p.tree.Nodes[n].End = p.t.prevEnd
+		return n
+	case TIf:
+		return p.ifStmt()
+	case TFor:
+		return p.forStmt()
+	case TWhile:
+		p.next()
+		p.expect(TLParen)
+		test := p.expr()
+		p.expect(TRParen)
+		body := p.loopBody()
+		n := p.add(KWhile, 0, 0, pos, test, 0)
+		p.tree.Nodes[n].D = body
+		return n
+	case TDo:
+		p.next()
+		body := p.loopBody()
+		p.expect(TWhile)
+		p.expect(TLParen)
+		test := p.expr()
+		p.expect(TRParen)
+		p.eat(TSemi)
+		n := p.add(KDoWhile, 0, 0, pos, test, 0)
+		p.tree.Nodes[n].D = body
+		return n
+	case TReturn:
+		if !p.c.ret {
+			p.failTok("Illegal return statement")
+			return 0
+		}
+		p.next()
+		e := NodeID(0)
+		if p.t.kind != TSemi && p.t.kind != TRBrace && p.t.kind != TEOF && !p.t.nl {
+			e = p.expr()
+		}
+		p.semi()
+		return p.add(KReturn, 0, 0, pos, e, 0)
+	case TBreak, TContinue:
+		return p.jump()
+	case TThrow:
+		p.next()
+		if p.t.nl {
+			p.failTok("Illegal newline after throw")
+			return 0
+		}
+		e := p.expr()
+		p.semi()
+		return p.add(KThrow, 0, 0, pos, e, 0)
+	case TTry:
+		return p.tryStmt()
+	case TSwitch:
+		return p.switchStmt()
+	case TWith:
+		return p.withStmt()
+	case TDebugger:
+		p.next()
+		p.semi()
+		return p.add(KDebugger, 0, 0, pos, 0, 0)
+	case TConst:
+		p.unexpected()
+		return 0
+	case TClass, TImport:
+		if p.t.kind == TImport {
+			if k := p.peek().kind; k == TLParen || k == TDot {
+				break
+			}
+			if !p.cx.module {
+				p.failTok("Cannot use import statement outside a module")
+				return 0
+			}
+		}
+		p.unexpected()
+		return 0
+	case TFunction:
+		if p.c.strict {
+			p.failTok("In strict mode code, functions can only be declared at top level or inside a block.")
+		} else {
+			p.failTok("In non-strict mode code, functions can only be declared at top level, inside a block, or as the body of an if statement.")
+		}
+		return 0
+	case TIdent:
+		if !p.t.esc {
+			if p.t.str == sLet {
+				a := p.peek()
+				if a.kind == TLBracket || !a.nl && (a.kind == TIdent || a.kind == TLBrace) {
+					p.failTok("Lexical declaration cannot appear in a single-statement context")
+					return 0
+				}
+			} else if p.t.str == sAsync {
+				if a := p.peek(); a.kind == TFunction && !a.nl {
+					p.failTok("Async functions can only be declared at the top level or inside a block.")
+					return 0
+				}
+			}
+		}
+		e := p.expr()
+		if p.t.kind == TColon && p.kind(e) == KIdent && !p.paren(e) {
+			return p.labeled(e, pos)
+		}
+		p.semi()
+		return p.add(KExprStmt, 0, 0, pos, e, 0)
+	}
+	e := p.expr()
+	p.semi()
+	return p.add(KExprStmt, 0, 0, pos, e, 0)
+}
+
+// substatement is the body of an if, a loop, a with.
+func (p *parser) substatement() NodeID {
+	if p.tooDeep() {
+		return 0
+	}
+	return p.statement()
+}
+
+// notFunction: a labeled function may not be the body of an if, a loop or a
+// with.
+func (p *parser) notFunction(n NodeID) {
+	if p.kind(n) != KLabeled {
+		return
+	}
+	for p.kind(n) == KLabeled {
+		n = p.tree.Nodes[n].A
+	}
+	if p.kind(n) == KFuncDecl {
+		p.failNode("In non-strict mode code, functions can only be declared at top level, inside a block, or as the body of an if statement.", n)
+	}
+}
+
+func (p *parser) loopBody() NodeID {
+	p.c.loops++
+	b := p.substatement()
+	p.notFunction(b)
+	p.c.loops--
+	return b
+}
+
+func (p *parser) block() NodeID {
+	pos := p.t.pos
+	base := len(p.stack)
+	p.openScope(ScopeBlock, pos)
+	if !p.expect(TLBrace) {
+		p.closeScope()
+		return 0
+	}
+	p.statements(TRBrace)
+	s := p.closeScope()
+	p.expect(TRBrace)
+	n := p.addList(KBlock, 0, 0, pos, 0, base)
+	p.tree.Nodes[n].Scope = s
+	return n
+}
+
+func (p *parser) ifStmt() NodeID {
+	pos := p.t.pos
+	p.next()
+	p.expect(TLParen)
+	test := p.expr()
+	p.expect(TRParen)
+	a := p.ifBody()
+	b := NodeID(0)
+	if p.t.kind == TElse {
+		p.next()
+		b = p.ifBody()
+	}
+	n := p.add(KIf, 0, 0, pos, test, a)
+	p.tree.Nodes[n].C = b
+	return n
+}
+
+// ifBody: sloppy code may have a function declaration there (Annex B.3.4),
+// which is in a block of its own.
+func (p *parser) ifBody() NodeID {
+	if p.t.kind == TFunction && !p.c.strict {
+		pos := p.t.pos
+		p.openScope(ScopeBlock, pos)
+		base := len(p.stack)
+		item := p.plainFunction(pos)
+		p.push(item)
+		s := p.closeScope()
+		n := p.addList(KBlock, 0, 0, pos, 0, base)
+		p.tree.Nodes[n].Scope = s
+		return n
+	}
+	n := p.substatement()
+	p.notFunction(n)
+	return n
+}
+
+// plainFunction parses a declaration that may not be a generator.
+func (p *parser) plainFunction(pos uint32) NodeID {
+	if p.peek().kind == TStar {
+		p.failTok("Generators can only be declared at the top level or inside a block.")
+		return 0
+	}
+	return p.functionDecl(pos, 0, 0)
+}
+
+// loopLabels marks the labels right before the loop at the token.
+func (p *parser) loopLabels() {
+	for i := len(p.labels) - 1; i >= int(p.c.labels) && p.labels[i].body == p.t.pos; i-- {
+		p.labels[i].loop = true
+	}
+}
+
+func (p *parser) labeled(name NodeID, pos uint32) NodeID {
+	s := p.tree.Nodes[name].Str
+	// It was no reference.
+	p.events.Truncate(len(p.events) - 1)
+	for i := int(p.c.labels); i < len(p.labels); i++ {
+		if p.labels[i].name == s {
+			p.failNode("Label '"+p.name(s)+"' has already been declared", name)
+			return 0
+		}
+	}
+	p.next()
+	body := p.t.pos
+	for i := len(p.labels) - 1; i >= int(p.c.labels) && p.labels[i].body == pos; i-- {
+		p.labels[i].body = body
+	}
+	p.labels = append(p.labels, label{name: s, body: body})
+	switch p.t.kind {
+	case TFor, TWhile, TDo:
+		p.loopLabels()
+	}
+	var st NodeID
+	if p.t.kind == TFunction && !p.c.strict {
+		st = p.plainFunction(body)
+	} else {
+		st = p.substatement()
+	}
+	if len(p.labels) > 0 {
+		p.labels.Truncate(len(p.labels) - 1)
+	}
+	n := p.add(KLabeled, 0, 0, pos, st, 0)
+	p.tree.Nodes[n].Str = s
+	return n
+}
+
+func (p *parser) jump() NodeID {
+	pos := p.t.pos
+	isBreak := p.t.kind == TBreak
+	kw := p.t
+	p.next()
+	s := StrID(0)
+	if p.t.kind == TIdent && !p.t.nl {
+		s = p.t.str
+		found, loop := false, false
+		for i := int(p.c.labels); i < len(p.labels); i++ {
+			if p.labels[i].name == s {
+				found = true
+				loop = p.labels[i].loop
+			}
+		}
+		if !found {
+			p.checkName(s, p.t.pos, p.t.end, false)
+			p.failTok("Undefined label '" + p.name(s) + "'")
+			return 0
+		}
+		if !isBreak && !loop {
+			p.failTok("Illegal continue statement: '" + p.name(s) + "' does not denote an iteration statement")
+			return 0
+		}
+		p.next()
+	} else if isBreak && p.c.loops == 0 && p.c.switches == 0 {
+		p.failAt("Illegal break statement", kw.pos, kw.end)
+		return 0
+	} else if !isBreak && p.c.loops == 0 {
+		p.failAt("Illegal continue statement: no surrounding iteration statement", kw.pos, kw.end)
+		return 0
+	}
+	p.semi()
+	k := KContinue
+	if isBreak {
+		k = KBreak
+	}
+	return p.addStr(k, pos, s)
+}
+
+func (p *parser) tryStmt() NodeID {
+	pos := p.t.pos
+	p.tree.Funcs[p.c.fn].Flags |= FnHasTry
+	p.next()
+	a := p.block()
+	h, f := NodeID(0), NodeID(0)
+	if p.t.kind == TCatch {
+		cpos := p.t.pos
+		p.next()
+		param := NodeID(0)
+		s := ScopeID(0)
+		var body NodeID
+		if p.t.kind == TLParen {
+			p.next()
+			p.openScope(ScopeCatch, cpos)
+			first := len(p.tree.Vars)
+			if p.t.kind == TIdent {
+				param = p.bindingTarget(VarCatch)
+			} else {
+				param = p.bindingTarget(VarLet)
+				p.initVars(first, p.t.prevEnd)
+			}
+			p.expect(TRParen)
+			body = p.block()
+			s = p.closeScope()
+		} else {
+			body = p.block()
+		}
+		h = p.add(KCatch, 0, 0, cpos, param, body)
+		p.tree.Nodes[h].Scope = s
+	}
+	if p.t.kind == TFinally {
+		p.next()
+		f = p.block()
+	} else if h == 0 {
+		p.failTok("Missing catch or finally after try")
+		return 0
+	}
+	n := p.add(KTry, 0, 0, pos, a, h)
+	p.tree.Nodes[n].C = f
+	return n
+}
+
+func (p *parser) switchStmt() NodeID {
+	pos := p.t.pos
+	p.next()
+	p.expect(TLParen)
+	on := p.expr()
+	p.expect(TRParen)
+	base := len(p.stack)
+	sc := p.openScope(ScopeSwitch, p.t.pos)
+	if !p.expect(TLBrace) {
+		p.closeScope()
+		return 0
+	}
+	p.c.switches++
+	hasDefault := false
+	done := VarID(0) // the last variable whose limit is known
+	for p.t.kind != TRBrace && p.t.kind != TEOF {
+		cpos := p.t.pos
+		test := NodeID(0)
+		if p.t.kind == TCase {
+			p.next()
+			test = p.expr()
+		} else if p.t.kind == TDefault {
+			if hasDefault {
+				p.failTok("More than one default clause in switch statement")
+			}
+			hasDefault = true
+			p.next()
+		} else {
+			p.unexpected()
+			break
+		}
+		p.expect(TColon)
+		cbase := len(p.stack)
+		for p.t.kind != TCase && p.t.kind != TDefault && p.t.kind != TRBrace && p.t.kind != TEOF {
+			item := p.statementListItem()
+			p.push(item)
+		}
+		item := p.addList(KCase, 0, 0, cpos, test, cbase)
+		p.push(item)
+		// Another case may be entered without going through this one.
+		v := p.scopeX[sc].first
+		if done != 0 {
+			v = p.varX[done].next
+		}
+		for v != 0 {
+			p.varX[v].limit = p.t.prevEnd
+			done = v
+			v = p.varX[v].next
+		}
+	}
+	p.c.switches--
+	s := p.closeScope()
+	p.expect(TRBrace)
+	n := p.addList(KSwitch, 0, 0, pos, on, base)
+	p.tree.Nodes[n].Scope = s
+	return n
+}
+
+func (p *parser) withStmt() NodeID {
+	pos := p.t.pos
+	if p.c.strict {
+		p.failTok("Strict mode code may not include a with statement")
+		return 0
+	}
+	p.next()
+	p.expect(TLParen)
+	object := p.expr()
+	p.expect(TRParen)
+	s := p.openScope(ScopeWith, p.t.pos)
+	body := p.substatement()
+	p.notFunction(body)
+	p.closeScope()
+	n := p.add(KWith, 0, 0, pos, object, 0)
+	p.tree.Nodes[n].D = body
+	p.tree.Nodes[n].Scope = s
+	return n
+}
+
+func (p *parser) forStmt() NodeID {
+	pos := p.t.pos
+	p.next()
+	isAwait := false
+	if p.t.kind == TIdent && p.t.str == sAwait {
+		if !p.c.isAsync || p.t.esc {
+			p.failTok("Unexpected reserved word")
+			return 0
+		}
+		p.noteAwait()
+		p.c.awaitPos = p.t.pos
+		isAwait = true
+		p.next()
+	}
+	p.expect(TLParen)
+	p.openScope(ScopeFor, pos)
+	init := NodeID(0)
+	ipos := p.t.pos
+	first := len(p.tree.Vars)
+	op := TEOF // of a declaration
+	flags := uint16(0)
+	first1 := p.t // to see how an expression starts
+	switch p.t.kind {
+	case TSemi:
+	case TVar:
+		op = TVar
+	case TConst:
+		op = TConst
+	case TIdent:
+		if p.t.esc {
+			break
+		}
+		switch p.t.str {
+		case sLet:
+			if p.letDeclares() {
+				op = TLet
+			}
+		case sUsing:
+			a := p.peek()
+			if a.kind == TIdent && !a.nl && (a.str != sOf || a.esc || p.usingOf()) {
+				op = TUsing
+			}
+		case sAwait:
+			if p.c.isAsync && p.awaitUsing(true) {
+				p.noteAwait()
+				p.next()
+				op = TUsing
+				flags = FAwait
+			}
+		}
+	}
+	noIn := p.c.noIn
+	p.c.noIn = true
+	if op != TEOF {
+		init = p.declaration(op, flags, ipos, true)
+	} else if p.t.kind != TSemi {
+		saved := p.coverPos
+		p.coverPos = 0
+		init = p.assignCover()
+		if p.t.kind == TIn && !isAwait || p.isName(sOf) {
+			p.coverPos = 0
+			msg := "Invalid left-hand side in for-loop"
+			if k := p.kind(init); p.paren(init) && (k == KArray || k == KObject) {
+				msg = nested
+			}
+			p.toTarget(init, msg)
+			if p.t.kind != TIn && first1.kind == TIdent && !first1.esc {
+				if first1.str == sLet {
+					p.failAt("The left-hand side of a for-of loop may not be 'let'.", first1.pos, first1.end)
+				} else if first1.str == sAsync && !isAwait && p.kind(init) == KIdent && !p.paren(init) {
+					p.failAt("The left-hand side of a for-of loop may not be 'async'.", first1.pos, first1.end)
+				}
+			}
+		} else {
+			p.checkCover()
+			if p.t.kind == TComma {
+				init = p.commaRest(init, ipos)
+				if p.t.kind == TIn && !isAwait || p.isName(sOf) {
+					p.failNode("Invalid left-hand side in for-loop", init)
+					return 0
+				}
+			}
+		}
+		p.coverPos = saved
+	}
+	p.c.noIn = noIn
+	in := p.t.kind == TIn
+	if in && !isAwait || p.isName(sOf) {
+		return p.forInOf(pos, init, op, first, isAwait)
+	}
+	if isAwait {
+		p.unexpected()
+	}
+	p.expect(TSemi)
+	test, update := NodeID(0), NodeID(0)
+	if p.t.kind != TSemi {
+		test = p.expr()
+	}
+	p.expect(TSemi)
+	if p.t.kind != TRParen {
+		update = p.expr()
+	}
+	p.expect(TRParen)
+	body := p.loopBody()
+	s := p.closeScope()
+	n := p.add(KFor, 0, 0, pos, init, test)
+	p.tree.Nodes[n].C = update
+	p.tree.Nodes[n].D = body
+	p.tree.Nodes[n].Scope = s
+	return n
+}
+
+// usingOf: "for (using of" declares of only if = follows.
+func (p *parser) usingOf() bool {
+	saved := p.t
+	p.next()
+	k := p.peek().kind
+	if !p.failed {
+		p.t = saved
+	}
+	return k == TAssign
+}
+
+// forInOf parses from the in or of on.
+func (p *parser) forInOf(pos uint32, init NodeID, op Op, first int, isAwait bool) NodeID {
+	in := p.t.kind == TIn
+	vars := len(p.tree.Vars)
+	if op != TEOF {
+		word := "for-of"
+		if in {
+			word = "for-in"
+		} else if isAwait {
+			word = "for-await-of"
+		}
+		if p.tree.Nodes[init].N != 1 {
+			p.failNode("Invalid left-hand side in "+word+" loop: Must have a single binding.", init)
+			return 0
+		}
+		d := p.tree.Lists[p.tree.Nodes[init].L]
+		target := p.tree.Nodes[d].A
+		if p.tree.Nodes[d].B != 0 && !(in && op == TVar && !p.c.strict && p.kind(target) == KIdent) {
+			p.failNode(word+" loop variable declaration may not have an initializer.", init)
+			return 0
+		}
+		if op == TUsing && in {
+			p.failNode("Invalid left-hand side in for-in loop", init)
+			return 0
+		}
+		if op == TVar {
+			if p.kind(target) == KIdent {
+				p.tree.Nodes[target].Flags |= FStore
+			}
+		}
+	}
+	p.next()
+	var object NodeID
+	if in {
+		object = p.expr()
+	} else {
+		object = p.assign()
+	}
+	p.expect(TRParen)
+	if op != TEOF && op != TVar {
+		for v := first; v < vars; v++ {
+			if p.tree.Vars[v].Scope == p.scope {
+				p.varX[v].init = p.t.prevEnd
+			}
+		}
+	}
+	body := p.loopBody()
+	s := p.closeScope()
+	k := KForOf
+	if in {
+		k = KForIn
+	}
+	flags := uint16(0)
+	if isAwait {
+		flags = FAwait
+	}
+	n := p.add(k, 0, flags, pos, init, object)
+	p.tree.Nodes[n].D = body
+	p.tree.Nodes[n].Scope = s
+	return n
+}
+
+// functionDecl parses a function declaration; the token is function. With
+// exported != 0 it is one of export default, whose name may be missing.
+func (p *parser) functionDecl(pos uint32, flags uint32, exported VarID) NodeID {
+	nodes := len(p.tree.Nodes)
+	p.next()
+	if p.t.kind == TStar {
+		flags |= FnGenerator
+		p.next()
+	}
+	namePos := p.t.pos
+	name := StrID(0)
+	v := exported
+	anon := false
+	if p.t.kind == TIdent {
+		name = p.t.str
+		p.checkName(name, namePos, p.t.end, true)
+		p.next()
+		if p.failed {
+			return 0
+		}
+		v = p.declareFunction(name, namePos, flags&(FnAsync|FnGenerator) == 0)
+	} else if exported == 0 || p.t.kind != TLParen {
+		if p.t.kind == TLParen {
+			p.failTok("Function statements require a function name")
+		}
+		p.unexpected()
+		return 0
+	} else {
+		anon = true
+	}
+	f := p.newFunc(FnDecl|flags, pos, p.t.pos)
+	p.tree.Funcs[f].Name = name
+	if anon {
+		p.tree.Funcs[f].Name = sDefault
+	}
+	p.functionRest(f, nodes, name, namePos, false)
+	n := p.add(KFuncDecl, 0, 0, pos, f, v)
+	if !p.c.strict && flags == 0 && p.tree.Vars[v].Kind == VarFunc && !p.failed {
+		p.annexB = append(p.annexB, hoist{node: n, name: name, scope: p.scope, pos: namePos})
+	}
+	return n
+}
+
+func (p *parser) declareFunction(name StrID, pos uint32, plain bool) VarID {
+	k := p.tree.Scopes[p.scope].Kind
+	if p.scope == p.c.varScope && k != ScopeModule {
+		v := p.declareVar(name, pos)
+		if p.tree.Vars[v].Kind == VarVar {
+			p.tree.Vars[v].Flags |= VIsFunc
+		}
+		return v
+	}
+	return p.declareLexical(name, VarFunc, pos, plain)
+}
+
+// --- classes ---
+
+// class parses a declaration or an expression. unnamed: export default, whose
+// name may be missing.
+func (p *parser) class(decl, unnamed bool) NodeID {
+	if p.tooDeep() {
+		return 0
+	}
+	pos := p.t.pos
+	nodes := len(p.tree.Nodes)
+	wasStrict := p.c.strict
+	p.c.strict = true
+	p.next()
+	name := StrID(0)
+	outer := VarID(0)
+	namePos := p.t.pos
+	if p.t.kind == TIdent {
+		name = p.t.str
+		p.checkName(name, namePos, p.t.end, true)
+		if name == sLet {
+			p.failTok("let is disallowed as a lexically bound name")
+		}
+		p.next()
+		if p.failed {
+			return 0
+		}
+		if decl {
+			outer = p.declare(name, VarClass, namePos)
+		}
+	} else if decl && !unnamed {
+		p.unexpected()
+		return 0
+	}
+	scope := p.openScope(ScopeClass, pos)
+	inner := VarID(0)
+	if name != 0 {
+		inner = p.addVar(name, VarClassName, scope, namePos)
+	}
+	heritage := NodeID(0)
+	if p.t.kind == TExtends {
+		p.next()
+		hpos := p.t.pos
+		saved := p.coverPos
+		p.coverPos = 0
+		p.arrowAt = noPos
+		parent := p.primary()
+		heritage = p.postfix(parent, hpos, true)
+		p.checkCover()
+		p.coverPos = saved
+	}
+	if p.t.kind != TLBrace {
+		p.unexpected()
+		return 0
+	}
+	p.scopeX[scope].body = p.t.pos
+	p.next()
+	noIn := p.c.noIn
+	p.c.noIn = false
+	base := len(p.stack)
+	ctor := FuncID(0)
+	for p.t.kind != TRBrace && p.t.kind != TEOF {
+		if p.t.kind == TSemi {
+			p.next()
+			continue
+		}
+		m, c := p.classMember(scope, heritage != 0)
+		if c != 0 {
+			if ctor != 0 {
+				p.failNode("A class may only have one constructor", m)
+				return 0
+			}
+			ctor = c
+			continue
+		}
+		p.push(m)
+	}
+	p.c.noIn = noIn
+	p.c.strict = wasStrict
+	s := p.closeScope()
+	p.expect(TRBrace)
+	n := p.addList(KClass, 0, 0, pos, outer, base)
+	{
+		x := &p.tree.Nodes[n]
+		x.Str = name
+		x.B = heritage
+		x.C = ctor
+		x.D = inner
+		x.Scope = s
+	}
+	l, c := p.tree.Nodes[n].L, p.tree.Nodes[n].N
+	if ctor != 0 {
+		p.tree.Funcs[ctor].Pos = pos
+		p.tree.Funcs[ctor].End = p.t.prevEnd
+		p.tree.Funcs[ctor].Name = name
+		p.tree.Funcs[ctor].Class = n
+	}
+	for i := l; i < l+c; i++ {
+		m := p.tree.Nodes[p.tree.Lists[i]]
+		if m.B != 0 && (m.Op == PropField || m.Op == PropBlock) {
+			p.tree.Funcs[p.tree.Nodes[m.B].A].Class = n
+		}
+	}
+	if outer != 0 {
+		p.varX[outer].init = p.t.prevEnd
+	}
+	return n
+}
+
+// classMember parses a member. For the constructor it returns its function.
+func (p *parser) classMember(scope ScopeID, derived bool) (NodeID, FuncID) {
+	start := p.t.pos
+	pos := start
+	static := false
+	key := NodeID(0)
+	computed := false
+	have := false // the key is there already
+	flags := uint32(FnMethod)
+	op := PropMethod
+	special := false // async, get, set or *: it must be a method
+	if p.isName(sStatic) {
+		tok := p.t
+		p.next()
+		if p.endsKey() {
+			key = p.keyStr(tok)
+			have = true
+		} else {
+			static = true
+			pos = p.t.pos
+			if p.t.kind == TLBrace {
+				return p.staticMember(scope, start), 0
+			}
+		}
+	}
+	if !have && p.t.kind == TIdent && !p.t.esc && (p.t.str == sAsync || p.t.str == sGet || p.t.str == sSet) {
+		tok := p.t
+		p.next()
+		if p.endsKey() || tok.str == sAsync && p.t.nl || tok.str != sAsync && p.t.kind == TStar {
+			key = p.keyStr(tok)
+			have = true
+		} else {
+			special = true
+			switch tok.str {
+			case sAsync:
+				flags |= FnAsync
+			case sGet:
+				flags = FnGetter
+				op = PropGet
+			case sSet:
+				flags = FnSetter
+				op = PropSet
+			}
+		}
+	}
+	if !have && op == PropMethod && p.t.kind == TStar {
+		flags |= FnGenerator
+		special = true
+		p.next()
+	}
+	keyPos, keyEnd := p.t.pos, p.t.end
+	private := false
+	if have {
+		keyPos, keyEnd = p.tree.Nodes[key].Pos, p.tree.Nodes[key].End
+	} else if p.t.kind == TPrivate {
+		private = true
+		if p.t.str2 == sHashConstructor {
+			if p.peek().kind == TLParen {
+				p.failTok("Class constructor may not be a private method")
+			} else {
+				p.failTok("Classes may not have a field named 'constructor'")
+			}
+			return 0, 0
+		}
+		s, s2 := p.t.str, p.t.str2
+		p.next()
+		key = p.addStr(KPrivateName, keyPos, s)
+		p.tree.Nodes[key].B = s2
+	} else {
+		key, computed = p.propertyKey()
+	}
+	if p.failed {
+		return 0, 0
+	}
+	name := StrID(-1)
+	if !computed && p.kind(key) == KString {
+		name = p.tree.Nodes[key].Str
+	}
+	fl := uint16(0)
+	if computed {
+		fl |= FComputed
+	}
+	if static {
+		fl |= FStatic
+	}
+	if p.t.kind == TLParen {
+		isCtor := false
+		if name == sConstructor && !static {
+			switch {
+			case op != PropMethod:
+				p.failAt("Class constructor may not be an accessor", keyPos, keyEnd)
+			case flags&FnGenerator != 0:
+				p.failAt("Class constructor may not be a generator", keyPos, keyEnd)
+			case flags&FnAsync != 0:
+				p.failAt("Class constructor may not be an async method", keyPos, keyEnd)
+			}
+			isCtor = true
+			flags = FnCtor
+			if derived {
+				flags |= FnDerived
+			}
+		}
+		if static && name == sPrototype {
+			p.failAt("Classes may not have a static property named 'prototype'", keyPos, keyEnd)
+		}
+		if private {
+			p.declarePrivate(key, op, static)
+		}
+		funcs := len(p.tree.Funcs)
+		fn := p.method(key, computed, pos, flags)
+		if p.failed {
+			return 0, 0
+		}
+		f := p.tree.Nodes[fn].A
+		if funcs < len(p.tree.Funcs) {
+			p.funcX[f].class = scope
+		}
+		if isCtor {
+			return fn, f
+		}
+		return p.add(KClassMember, op, fl, start, key, fn), 0
+	}
+	if special {
+		p.unexpected()
+		return 0, 0
+	}
+	if name == sConstructor {
+		p.failAt("Classes may not have a field named 'constructor'", keyPos, keyEnd)
+	}
+	if static && name == sPrototype {
+		p.failAt("Classes may not have a static property named 'prototype'", keyPos, keyEnd)
+	}
+	if private {
+		p.declarePrivate(key, PropField, static)
+	}
+	init := NodeID(0)
+	if p.t.kind == TAssign {
+		p.next()
+		init = p.fieldInit(scope)
+		v := p.tree.Nodes[p.tree.Lists[p.tree.Funcs[p.tree.Nodes[init].A].Body]].A
+		switch {
+		case name >= 0:
+			p.nameValue(v, name)
+		case private:
+			p.nameValue(v, p.tree.Nodes[key].B)
+		default:
+			p.nameValue(v, 0)
+		}
+	}
+	p.semi()
+	return p.add(KClassMember, PropField, fl, start, key, init), 0
+}
+
+// endsKey: what was read as a modifier is the name of a member after all.
+func (p *const parser) endsKey() bool {
+	switch p.t.kind {
+	case TLParen, TAssign, TSemi, TRBrace, TEOF:
+		return true
+	}
+	return false
+}
+
+// fieldInit parses the initializer of a field as a function.
+func (p *parser) fieldInit(class ScopeID) NodeID {
+	pos := p.t.pos
+	nodes := len(p.tree.Nodes)
+	f := p.newFunc(FnFieldInit|FnSimpleParams, pos, pos)
+	p.funcX[f].class = class
+	outer := p.scope
+	saved := p.enter(f)
+	s := p.openScope(ScopeFunc, pos)
+	p.tree.Funcs[f].Scope = s
+	p.c.varScope = s
+	p.exprBody(f, false)
+	p.endFunc(f, nodes, outer)
+	p.leave(saved)
+	return p.add(KFunction, 0, 0, pos, f, 0)
+}
+
+func (p *parser) staticMember(class ScopeID, start uint32) NodeID {
+	fn := p.staticBlock(class)
+	return p.add(KClassMember, PropBlock, FStatic, start, 0, fn)
+}
+
+// staticBlock parses the { … } of a static block as a function.
+func (p *parser) staticBlock(class ScopeID) NodeID {
+	pos := p.t.pos
+	nodes := len(p.tree.Nodes)
+	f := p.newFunc(FnStaticBlock|FnSimpleParams, pos, pos)
+	p.funcX[f].class = class
+	outer := p.scope
+	saved := p.enter(f)
+	s := p.openScope(ScopeFunc, pos)
+	p.tree.Funcs[f].Scope = s
+	p.c.varScope = s
+	if p.expect(TLBrace) {
+		base := len(p.stack)
+		p.statements(TRBrace)
+		l, n := p.popList(base)
+		p.tree.Funcs[f].Body = l
+		p.tree.Funcs[f].NBody = n
+		p.tree.Funcs[f].End = p.t.end
+		if p.t.kind != TRBrace {
+			p.unexpected()
+		}
+	}
+	p.endFunc(f, nodes, outer)
+	p.leave(saved)
+	p.next()
+	return p.add(KFunction, 0, 0, pos, f, 0)
+}
+
+// declarePrivate declares the private name of a member; a getter and a setter
+// share one.
+func (p *parser) declarePrivate(key NodeID, op Op, static bool) {
+	name := p.tree.Nodes[key].B
+	fl := uint16(0)
+	switch op {
+	case PropGet:
+		fl = VPrivGet
+	case PropSet:
+		fl = VPrivSet
+	case PropMethod:
+		fl = VPrivMethod
+	}
+	if static {
+		fl |= VPrivStatic
+	}
+	if t := p.top[name]; t != 0 && p.tree.Vars[t].Scope == p.scope {
+		const accessors = VPrivGet | VPrivSet
+		have := p.tree.Vars[t].Flags & (accessors | VPrivMethod | VPrivStatic)
+		if (have|fl)&accessors != accessors || have&fl&accessors != 0 || (have^fl)&VPrivStatic != 0 {
+			p.redeclared(name, p.tree.Nodes[key].Pos)
+			return
+		}
+		p.tree.Vars[t].Flags |= fl
+		p.tree.Nodes[key].A = t
+		return
+	}
+	v := p.addVar(name, VarPrivate, p.scope, p.tree.Nodes[key].Pos)
+	p.varX[v].init = p.scopeX[p.scope].body
+	p.tree.Vars[v].Flags |= fl
+	p.tree.Nodes[key].A = v
+}
+
+// --- modules ---
+
+// moduleName parses the name of an import or export, which may be a string.
+func (p *parser) moduleName() StrID {
+	s := p.t.str
+	if p.t.kind == TString {
+		p.checkWellFormed()
+	} else if !isWord(p.t.kind) {
+		p.unexpected()
+		return 0
+	}
+	p.next()
+	return s
+}
+
+func (p *parser) checkWellFormed() {
+	s := p.name(p.t.str)
+	for i := 0; i+1 < len(s); i++ {
+		if s[i] == 0xED && s[i+1] >= 0xA0 {
+			p.failTok("Invalid module export name: contains unpaired surrogate character")
+			return
+		}
+	}
+}
+
+// fromClause parses a module specifier and its attributes.
+func (p *parser) fromClause(phase Op) int32 {
+	if p.t.kind != TString {
+		p.unexpected()
+		return 0
+	}
+	pos := p.t.pos
+	spec := p.t.str
+	p.next()
+	m := &p.tree.Module
+	l := int32(len(m.Attrs))
+	if p.t.kind == TWith {
+		p.next()
+		p.expect(TLBrace)
+		for p.t.kind != TRBrace {
+			key := p.t.str
+			if p.t.kind != TString && !isWord(p.t.kind) {
+				p.unexpected()
+				return 0
+			}
+			for i := int(l); i < len(p.tree.Module.Attrs); i += 2 {
+				if p.tree.Module.Attrs[i] == key {
+					p.failTok("Import attributes has a duplicate key '" + p.name(key) + "'")
+				}
+			}
+			p.next()
+			p.expect(TColon)
+			if p.t.kind != TString {
+				p.unexpected()
+				return 0
+			}
+			p.tree.Module.Attrs = append(p.tree.Module.Attrs, key, p.t.str)
+			p.next()
+			if p.t.kind != TComma {
+				break
+			}
+			p.next()
+		}
+		p.expect(TRBrace)
+	}
+	n := int32(len(p.tree.Module.Attrs)) - l
+	for i, r := range p.tree.Module.Requests {
+		if r.Specifier == spec && r.Phase == phase && p.sameAttrs(r, l, n) {
+			p.tree.Module.Attrs.Truncate(int(l))
+			return int32(i)
+		}
+	}
+	p.tree.Module.Requests = append(p.tree.Module.Requests, Request{Specifier: spec, L: l, N: n, Phase: phase, Pos: pos})
+	return int32(len(p.tree.Module.Requests) - 1)
+}
+
+// sameAttrs compares attributes, in any order; keys are unique.
+func (p *const parser) sameAttrs(r Request, l, n int32) bool {
+	if r.N != n {
+		return false
+	}
+	a := &p.tree.Module.Attrs
+	for i := l; i < l+n; i += 2 {
+		found := false
+		for k := r.L; k < r.L+n; k += 2 {
+			if a[k] == a[i] && a[k+1] == a[i+1] {
+				found = true
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+// importName parses the local name of an import and declares it.
+func (p *parser) importName() (VarID, uint32) {
+	pos := p.t.pos
+	if p.t.kind != TIdent {
+		p.unexpected()
+		return 0, pos
+	}
+	s := p.t.str
+	p.checkName(s, pos, p.t.end, true)
+	if p.failed {
+		return 0, pos
+	}
+	p.next()
+	return p.declare(s, VarImport, pos), pos
+}
+
+func (p *parser) addImport(name StrID, v VarID, pos uint32) {
+	if name != sStar {
+		p.tree.Vars[v].Flags |= VNeedsTDZ
+	}
+	p.tree.Module.Imports = append(p.tree.Module.Imports, Import{Request: -1, Name: name, Var: v, Pos: pos})
+}
+
+func (p *parser) importDecl() NodeID {
+	pos := p.t.pos
+	p.next()
+	first := len(p.tree.Module.Imports)
+	phase := Op(0)
+	if p.t.kind != TString {
+		more := true
+		if p.isName(sDefer) && p.peek().kind == TStar {
+			phase = ImportDefer
+			p.next()
+		} else if p.isName(sSource) {
+			// import source x from; but "source" and "source from" may be the
+			// name of a default import.
+			saved := p.t
+			p.next()
+			if p.t.kind == TIdent {
+				if p.t.str != sFrom || p.peek().kind == TIdent {
+					phase = ImportSource
+				}
+			}
+			if phase == 0 && !p.failed {
+				p.t = saved
+			}
+		}
+		if p.t.kind == TIdent {
+			v, at := p.importName()
+			if phase == ImportSource {
+				p.addImport(0, v, at)
+			} else {
+				p.addImport(sDefault, v, at)
+			}
+			more = false
+			if p.t.kind == TComma && phase == 0 {
+				p.next()
+				more = true
+			}
+		}
+		if more {
+			if p.t.kind == TStar {
+				p.next()
+				if !p.isName(sAs) {
+					p.unexpected()
+				}
+				p.next()
+				v, at := p.importName()
+				p.addImport(sStar, v, at)
+			} else {
+				p.expect(TLBrace)
+				for p.t.kind != TRBrace {
+					p.importSpecifier()
+					if p.t.kind != TComma {
+						break
+					}
+					p.next()
+				}
+				p.expect(TRBrace)
+			}
+		}
+		if !p.isName(sFrom) {
+			p.unexpected()
+			return 0
+		}
+		p.next()
+	}
+	r := p.fromClause(phase)
+	for i := first; i < len(p.tree.Module.Imports); i++ {
+		p.tree.Module.Imports[i].Request = r
+	}
+	p.semi()
+	return p.add(KEmpty, 0, 0, pos, 0, 0)
+}
+
+func (p *parser) importSpecifier() {
+	tok := p.t
+	name := p.moduleName()
+	if p.isName(sAs) {
+		p.next()
+		v, at := p.importName()
+		p.addImport(name, v, at)
+		return
+	}
+	if tok.kind != TIdent {
+		if !p.failed {
+			p.t = tok
+		}
+		p.unexpected()
+		return
+	}
+	p.checkName(name, tok.pos, tok.end, true)
+	if p.failed {
+		return
+	}
+	v := p.declare(name, VarImport, tok.pos)
+	p.addImport(name, v, tok.pos)
+}
+
+func (p *parser) addExport(name StrID, v VarID, req int32, from StrID, pos, end uint32) {
+	if name != 0 {
+		if p.exports[name] {
+			p.failAt("Duplicate export of '"+p.name(name)+"'", pos, end)
+			return
+		}
+		p.exports[name] = true
+	}
+	p.tree.Module.Exports = append(p.tree.Module.Exports, Export{Name: name, Var: v, Request: req, From: from, Pos: pos})
+}
+
+func (p *parser) exportVar(name StrID, v VarID, pos uint32) {
+	p.markExported(v)
+	p.addExport(name, v, -1, 0, pos, pos+uint32(len(p.name(name))))
+}
+
+func (p *parser) markExported(v VarID) {
+	p.tree.Vars[v].Flags |= VExported
+	switch p.tree.Vars[v].Kind {
+	case VarLet, VarConst, VarClass, VarUsing, VarDefault:
+		p.tree.Vars[v].Flags |= VNeedsTDZ
+	}
+}
+
+func (p *parser) exportDecl() NodeID {
+	pos := p.t.pos
+	p.next()
+	switch p.t.kind {
+	case TStar:
+		p.next()
+		name := StrID(0)
+		npos, nend := p.t.pos, p.t.end
+		if p.isName(sAs) {
+			p.next()
+			npos, nend = p.t.pos, p.t.end
+			name = p.moduleName()
+		}
+		if !p.isName(sFrom) {
+			p.unexpected()
+			return 0
+		}
+		p.next()
+		r := p.fromClause(0)
+		p.addExport(name, 0, r, sStar, npos, nend)
+		p.semi()
+		return p.add(KEmpty, 0, 0, pos, 0, 0)
+	case TLBrace:
+		return p.exportList(pos)
+	case TDefault:
+		return p.exportDefault(pos)
+	case TVar:
+		return p.exportVars(TVar)
+	case TConst:
+		return p.exportVars(TConst)
+	case TFunction, TClass:
+		n := p.statementListItem()
+		return p.exportNamed(n)
+	case TIdent:
+		if p.isName(sLet) {
+			return p.exportVars(TLet)
+		}
+		if p.isName(sAsync) {
+			if a := p.peek(); a.kind == TFunction && !a.nl {
+				n := p.statementListItem()
+				return p.exportNamed(n)
+			}
+		}
+	}
+	p.unexpected()
+	return 0
+}
+
+// exportNamed exports the function or class declared by n.
+func (p *parser) exportNamed(n NodeID) NodeID {
+	if p.failed {
+		return 0
+	}
+	v := p.tree.Nodes[n].B
+	if p.kind(n) == KClass {
+		v = p.tree.Nodes[n].A
+	}
+	p.exportVar(p.tree.Vars[v].Name, v, p.tree.Vars[v].Pos)
+	return n
+}
+
+func (p *parser) exportVars(op Op) NodeID {
+	ev := len(p.events)
+	n := p.lexical(op, 0, p.t.pos)
+	if p.failed {
+		return 0
+	}
+	// The names declared are the bindings among the events that are not in an
+	// inner scope.
+	depth := 0
+	for i := ev; i < len(p.events); i++ {
+		e := p.events[i]
+		if e < 0 {
+			if e&1 == 0 {
+				depth++
+			} else {
+				depth--
+			}
+		} else if e > 0 && depth == 0 && p.kind(e) == KIdent && p.tree.Nodes[e].Flags&FBinding != 0 {
+			x := &p.tree.Nodes[e]
+			s, at := x.Str, x.Pos
+			p.exportVar(s, p.top[s], at)
+		}
+	}
+	return n
+}
+
+func (p *parser) exportList(pos uint32) NodeID {
+	p.next()
+	first := len(p.exported)
+	bad := token{}
+	for p.t.kind != TRBrace {
+		tok := p.t
+		name := p.moduleName()
+		if bad.kind == TEOF && (tok.kind != TIdent || tok.str <= lastReserved || tok.str == sAwait) {
+			bad = tok
+		}
+		as := name
+		at := tok
+		if p.isName(sAs) {
+			p.next()
+			at = p.t
+			as = p.moduleName()
+		}
+		p.exported = append(p.exported, localExport{name: name, as: as, pos: at.pos, end: at.end, npos: tok.pos, nend: tok.end})
+		if p.t.kind != TComma {
+			break
+		}
+		p.next()
+	}
+	p.expect(TRBrace)
+	if p.isName(sFrom) {
+		p.next()
+		r := p.fromClause(0)
+		for i := first; i < len(p.exported); i++ {
+			x := p.exported[i]
+			p.addExport(x.as, 0, r, x.name, x.pos, x.end)
+		}
+		p.exported.Truncate(first)
+	} else {
+		if bad.kind != TEOF && !p.failed {
+			p.t = bad
+			p.unexpected()
+		}
+		for i := first; i < len(p.exported); i++ {
+			// Its place in the list; the variable comes later.
+			p.exported[i].entry = len(p.tree.Module.Exports)
+			x := p.exported[i]
+			p.addExport(x.as, 0, -1, 0, x.pos, x.end)
+		}
+	}
+	p.semi()
+	return p.add(KEmpty, 0, 0, pos, 0, 0)
+}
+
+func (p *parser) exportDefault(pos uint32) NodeID {
+	dpos, dend := p.t.pos, p.t.end
+	p.next()
+	p.addExport(sDefault, 0, -1, 0, dpos, dend)
+	if p.failed {
+		return 0
+	}
+	entry := len(p.tree.Module.Exports) - 1
+	isFunc := p.t.kind == TFunction
+	flags := uint32(0)
+	start := p.t.pos
+	if p.isName(sAsync) {
+		if a := p.peek(); a.kind == TFunction && !a.nl {
+			isFunc = true
+			flags = FnAsync
+			p.next()
+		}
+	}
+	d := p.newVar(sDefaultVar, VarDefault, p.scope, dpos)
+	v := d
+	var n NodeID
+	switch {
+	case isFunc:
+		n = p.functionDecl(start, flags, d)
+		v = p.tree.Nodes[n].B
+	case p.t.kind == TClass:
+		n = p.class(true, true)
+		if a := p.tree.Nodes[n].A; a != 0 {
+			v = a
+		} else {
+			p.nameValue(n, sDefault)
+		}
+	default:
+		n = p.assign()
+		p.nameValue(n, sDefault)
+		p.semi()
+	}
+	if p.failed {
+		return 0
+	}
+	p.tree.Module.Exports[entry].Var = v
+	p.markExported(v)
+	if v != d {
+		d = 0
+	}
+	return p.add(KExportDefault, 0, 0, pos, n, d)
+}
+
+// finishModule looks up the names of export { … }.
+func (p *parser) finishModule() {
+	if p.failed {
+		return
+	}
+	for i := range p.exported {
+		x := p.exported[i]
+		v := p.top[x.name]
+		if v == 0 {
+			p.failAt("Export '"+p.name(x.name)+"' is not defined in module", x.npos, x.nend)
+			return
+		}
+		if p.tree.Vars[v].Kind == VarImport {
+			for _, im := range p.tree.Module.Imports {
+				if im.Var == v && im.Name != sStar && im.Name != 0 {
+					p.tree.Module.Exports[x.entry].Request = im.Request
+					p.tree.Module.Exports[x.entry].From = im.Name
+					v = 0
+					break
+				}
+			}
+		}
+		if v != 0 {
+			p.tree.Module.Exports[x.entry].Var = v
+			p.markExported(v)
+		}
+	}
+}

@@ -1,0 +1,524 @@
+package vm
+
+import "strconv"
+
+// What the second tier needs to know about the bytecode: the registers each
+// instruction reads and writes, basic blocks, live registers.
+
+// bcUse is what one instruction does with registers.
+type bcUse struct {
+	uses [6]int32 // single registers
+	nu   int32
+	from int32 // and the range [from, to)
+	to   int32
+	defs [3]int32 // written if it does not throw
+	nd   int32
+	mut  int32 // a register it changes in place, even if it throws; -1: none
+	size int32
+	jump int32 // offset from the next instruction, valid if kind says so
+	kind uint8
+}
+
+const (
+	bkNext uint8 = iota // goes on
+	bkJump
+	bkCond // jumps or goes on
+	bkEnd  // return, throw
+	bkStop // the function is left, and gone on with behind it later
+	bkBad  // the second tier leaves functions with it alone
+	bkSwitch // jumps: to jump or to one of the places in the table behind it
+)
+
+func (u *bcUse) use(r int) {
+	if r != noReg {
+		u.uses[int(u.nu)] = int32(r)
+		u.nu++
+	}
+}
+
+func (u *bcUse) def(r int) {
+	u.defs[int(u.nd)] = int32(r)
+	u.nd++
+}
+
+// bcOperands decodes the instruction w; x is the word behind it.
+func bcOperands(u *bcUse, w, x uint64) {
+	*u = bcUse{size: 1, mut: -1}
+	A, B, C := iA(w), iB(w), iC(w)
+	switch op := iop(w); op {
+	case opNop, opExt, opThrowConst, opDeclGlobals, opLoop, opDebugger:
+		if op == opThrowConst {
+			u.kind = bkEnd
+		}
+	case opConst, opInt, opUndef, opNull, opTrue, opFalse, opEmpty, opThis, opSloppyThis, opFunc, opNewTarget,
+		opNewRef, opGetGlobal, opTypeofGlobal, opNewVarObj, opNewPriv, opDelName, opGetUp, opNewObject, opNewArray,
+		opArrayLit, opTemplate, opRegExp, opRegExpOnce, opRest, opImportMeta:
+		u.def(A)
+	case opMove, opGetEnv, opGetRef, opWithHas, opVarHas, opGetProp, opGetLen, opSuperBase, opToKey, opAddI, opSubI, opAndI,
+		opOrI, opShlI, opSarI, opShrI, opInc, opDec, opNeg, opPlus, opToNumeric, opBitNot, opNot, opTypeof, opToStr,
+		opCheckSuper, opGetMethod, opForIn, opFieldsOf:
+		u.use(B)
+		u.def(A)
+	case opNewEnv:
+		u.use(B)
+		u.def(A)
+	case opCopyEnv:
+		u.use(A)
+		u.def(A)
+	case opSetEnv:
+		u.use(A)
+		u.use(C)
+	case opSetUp:
+		u.use(C)
+	case opTDZ, opSetGlobal, opSetGlobalS, opDeclFunc, opInitGlobalLex, opCheckObj, opCheckThis, opBindThis, opArrHole:
+		u.use(A)
+	case opSetRef, opSetProp, opDefField, opArrPush, opArrSpread, opSetHome, opSetName, opSetFields, opInitField:
+		u.use(A)
+		u.use(B)
+	case opInitFields:
+		u.use(A)
+		u.use(C)
+	case opCopyData:
+		u.use(A)
+		u.use(B)
+		u.use(C)
+	case opGetElem, opDelElem, opDelElemS, opIn, opInstanceOf, opHasPriv, opAdd, opSub, opMul, opDiv, opMod, opExp, opAnd, opOr, opXor,
+		opShl, opSar, opShr, opEq, opNe, opSEq, opSNe, opLt, opLe, opGt, opGe:
+		u.use(B)
+		u.use(C)
+		u.def(A)
+	case opSetElem, opSetElemS, opDefElem:
+		u.use(A)
+		u.use(B)
+		u.use(C)
+	case opGetPriv:
+		u.use(B)
+		u.use(C)
+		u.def(A)
+		u.size = 2
+	case opDef, opDefPriv, opSetPriv, opInitElem:
+		u.use(A)
+		u.use(B)
+		u.use(C)
+		u.size = 2
+	case opGetSuper:
+		u.use(B)
+		u.use(C)
+		u.use(iA(x))
+		u.def(A)
+		u.size = 2
+	case opRegExpArg:
+		u.use(iA(x))
+		u.use(iA(x) + 1)
+		u.def(A)
+		u.size = 2
+	case opSetSuper:
+		u.use(A)
+		u.use(B)
+		u.use(C)
+		u.use(iA(x))
+		u.size = 2
+	case opConcat:
+		u.from, u.to = int32(B), int32(B+C)
+		u.def(A)
+	case opJmp:
+		u.kind, u.jump = bkJump, iBC(w)
+	case opJT, opJF, opJNullish, opJNotNullish, opJUndef, opJNotUndef:
+		u.use(A)
+		u.kind, u.jump = bkCond, iBC(w)
+	case opJLt, opJLe, opJGt, opJGe, opJNLt, opJNLe, opJNGt, opJNGe, opJEq, opJNe, opJSEq, opJSNe:
+		u.use(A)
+		u.use(B)
+		u.kind, u.jump = bkCond, int32(int16(C))
+	case opSwitchVals:
+		// The comparisons that follow do the same.
+		u.size = 2
+	case opSwitchInt:
+		u.use(A)
+		u.size = 2 + int32(iA(x))
+		u.kind, u.jump = bkSwitch, iBC(x)-int32(iA(x))
+	case opCall, opNew:
+		u.from, u.to = int32(A), int32(A+2+B)
+		u.def(C)
+		u.size = 2
+	case opCallSpread, opNewSpread, opSuperSpread:
+		u.from, u.to = int32(A), int32(A+3)
+		u.def(C)
+	case opSuperCall:
+		u.from, u.to = int32(A), int32(A+2+B)
+		u.def(C)
+	case opRet, opThrow:
+		u.use(A)
+		u.kind = bkEnd
+	case opRetUndef, opThrowMsg:
+		u.kind = bkEnd
+	case opCtorRet:
+		u.use(A)
+		u.use(B)
+		u.kind = bkEnd
+	case opClosure:
+		u.use(iA(x))
+		u.def(A)
+		u.size = 2
+	case opClass:
+		u.use(iA(x))
+		u.use(B)
+		u.def(A)
+		u.def(A + 1)
+		u.size = 2
+	case opArgs:
+		if B != 0 {
+			u.use(C)
+			u.size = 2
+		}
+		u.def(A)
+	case opGenStart:
+		u.kind = bkStop
+	case opYield:
+		u.use(A)
+		u.def(A)
+		u.def(B)
+		u.kind = bkStop
+	case opAwait:
+		u.use(A)
+		u.def(A)
+		u.kind = bkStop
+	case opIterStep:
+		u.from, u.to = int32(B), int32(B+3)
+		if C != noReg {
+			u.use(C)
+		}
+		u.def(A)
+	case opIterReturn:
+		if C == 2 {
+			u.use(A)
+			break
+		}
+		u.from, u.to = int32(B), int32(B+3)
+		u.def(A)
+	case opGetIter, opGetAsyncIter:
+		u.use(B)
+		u.def(A)
+		u.def(A + 1)
+		u.def(A + 2)
+	case opIterNext:
+		u.from, u.to = int32(B), int32(B+3)
+		u.def(A)
+		u.mut = int32(B + 2)
+		u.size = 2
+		u.kind, u.jump = bkCond, iBC(x)
+	case opIterResult:
+		u.use(B)
+		u.def(A)
+		u.size = 2
+		u.kind, u.jump = bkCond, iBC(x)
+	case opIterClose, opIterCloseThrow:
+		u.from, u.to = int32(A), int32(A+3)
+	case opForInNext:
+		u.use(B)
+		u.def(A)
+		u.size = 2
+		u.kind, u.jump = bkCond, iBC(x)
+	default:
+		u.kind = bkBad
+	}
+}
+
+type bcBlock struct {
+	from, to int32 // instructions
+	s0, s1   int32 // where it goes on, where it jumps; -1: nowhere
+	later    int32 // where it goes on in other code, or -1
+	sw       int32 // the opSwitchInt it ends with, or -1
+	order    int32 // in reverse postorder, -1: not reached
+	back     bool  // some edge goes back to it
+}
+
+type bcFlow struct {
+	code  uintptr
+	n     int32
+	words int32
+	at    Vec[int32] // block that starts at the instruction, or -1
+	b     Vec[bcBlock]
+	live  Vec[uint64] // at the start of each block
+	rpo   Vec[int32]
+	loops Vec[int32] // pairs: from, to
+	bad   string
+}
+
+func (c *const bcFlow) w(i int32) uint64 {
+	return ld64(unsafe(unsafe.FromAddr[Code](c.code).Raw()).ins + uintptr(i)*8)
+}
+
+// written tells which registers may change in the loop that is entered at head:
+// the smallest one around it, since the test is often at the end.
+func (c *const bcFlow) written(head int32, nregs int) Vec[bool] {
+	w := make(Vec[bool], nregs)
+	from, to := int32(0), c.n
+	for k := 0; k < len(c.loops); k += 2 {
+		if x, y := c.loops[k], c.loops[k+1]; x <= head && head < y && y-x < to-from {
+			from, to = x, y
+		}
+	}
+	var u bcUse
+	for i := from; i < to; i += u.size {
+		bcOperands(&u, c.w(i), c.next(i))
+		for q := 0; q < int(u.nd); q++ {
+			w[int(u.defs[q])] = true
+		}
+		if u.mut >= 0 {
+			w[int(u.mut)] = true
+		}
+	}
+	return w
+}
+
+// caseAt is where label k of the opSwitchInt at i jumps to.
+func (c *const bcFlow) caseAt(i, k int32) int32 {
+	at := i + 2 + k
+	return at + 1 + iBC(c.w(at))
+}
+
+// succs lists the blocks that block k goes on to.
+func (c *const bcFlow) succs(k int, out *Vec[int32]) {
+	out.Clear()
+	b := &c.b[k]
+	if b.s0 >= 0 {
+		*out = append(*out, b.s0)
+	}
+	if b.s1 >= 0 {
+		*out = append(*out, b.s1)
+	}
+	if b.sw >= 0 {
+		n := int32(iA(c.w(b.sw + 1)))
+		for j := int32(0); j < n; j++ {
+			*out = append(*out, c.at[int(c.caseAt(b.sw, j))])
+		}
+	}
+}
+
+func (c *const bcFlow) next(i int32) uint64 {
+	if i+1 < c.n {
+		return c.w(i + 1)
+	}
+	return 0
+}
+
+// analyze finds the blocks that can be reached from entry.
+func analyze(code *const Code, entry int32) bcFlow {
+	c := bcFlow{code: unsafe.Of(code).Addr(), n: int32(code.nins), words: int32(code.nregs+63) / 64}
+	for i := int32(0); i <= c.n; i++ {
+		c.at = append(c.at, -1)
+	}
+	var u bcUse
+	c.at[int(entry)] = 0
+	for i := int32(0); i < c.n; {
+		bcOperands(&u, c.w(i), c.next(i))
+		if u.kind == bkBad {
+			c.bad = "instruction " + itoa(iop(c.w(i)))
+			return move c
+		}
+		nx := i + u.size
+		if u.kind == bkJump || u.kind == bkCond || u.kind == bkSwitch {
+			c.at[int(nx+u.jump)] = 0
+			if u.jump < 0 {
+				c.loops = append(c.loops, nx+u.jump)
+				c.loops = append(c.loops, nx)
+			}
+		}
+		if u.kind == bkSwitch {
+			for k := int32(0); k < u.size-2; k++ {
+				c.at[int(c.caseAt(i, k))] = 0
+			}
+		}
+		if u.kind != bkNext {
+			c.at[int(nx)] = 0
+		}
+		if iop(c.w(i)) == opLoop {
+			c.at[int(i)] = 0
+		}
+		i = nx
+	}
+	c.at[0] = 0
+	{
+		d := code.dataRef()
+		for k := 0; k < len(d.handlers); k++ {
+			c.at[int(d.handlers[k].target)] = 0
+		}
+	}
+	for i := int32(0); i < c.n; i++ {
+		if c.at[int(i)] == 0 {
+			c.at[int(i)] = int32(len(c.b))
+			c.b = append(c.b, bcBlock{from: i, to: c.n, s0: -1, s1: -1, later: -1, sw: -1, order: -1})
+			if k := len(c.b); k > 1 {
+				c.b[k-2].to = i
+			}
+		}
+	}
+	stops := Vec[int32]{}
+	for k := 0; k < len(c.b); k++ {
+		i := c.b[k].from
+		to := c.b[k].to
+		kind := bkNext
+		jump := int32(0)
+		for i < to {
+			bcOperands(&u, c.w(i), c.next(i))
+			if u.kind == bkSwitch {
+				c.b[k].sw = i
+			}
+			i += u.size
+			kind = u.kind
+			jump = u.jump
+		}
+		if (kind == bkNext || kind == bkCond || kind == bkStop) && i < c.n {
+			c.b[k].s0 = c.at[int(i)]
+			if kind == bkStop {
+				stops = append(stops, int32(k))
+			}
+		}
+		if kind == bkJump || kind == bkCond || kind == bkSwitch {
+			c.b[k].s1 = c.at[int(i+jump)]
+		}
+	}
+	// What comes behind a yield counts for what is live before it, but is not
+	// part of this code.
+	c.liveness(code)
+	for i := 0; i < len(stops); i++ {
+		b := &c.b[int(stops[i])]
+		b.later, b.s0 = b.s0, -1
+	}
+	c.sort(entry)
+	return move c
+}
+
+// sort puts the blocks that can be reached into an order.
+func (c *bcFlow) sort(entry int32) {
+	// Postorder, the way out of a loop first so that it ends up behind it.
+	stack := Vec[int32]{c.at[int(entry)]}
+	state := make(Vec[uint8], len(c.b))
+	var post, to Vec[int32]
+	for len(stack) > 0 {
+		k := int(stack[len(stack)-1])
+		if state[k] == 0 {
+			state[k] = 1
+			// Pushed last is done first, and so comes later.
+			c.succs(k, &to)
+			for _, s := range to {
+				if state[int(s)] == 0 {
+					stack = append(stack, s)
+				}
+			}
+			continue
+		}
+		_ = stack.Pop()
+		if state[k] == 1 {
+			state[k] = 2
+			post = append(post, int32(k))
+		}
+	}
+	for i := len(post) - 1; i >= 0; i-- {
+		c.b[int(post[i])].order = int32(len(c.rpo))
+		c.rpo = append(c.rpo, post[i])
+	}
+	for i := 0; i < len(c.rpo); i++ {
+		k := int(c.rpo[i])
+		c.succs(k, &to)
+		for _, s := range to {
+			if c.b[int(s)].order <= int32(i) {
+				c.b[int(s)].back = true
+			}
+		}
+	}
+}
+
+func itoa(n int) string { return strconv.Itoa(n) }
+
+func bsHas(b []const uint64, i int32) bool { return b[int(i>>6)]>>uint(i&63)&1 != 0 }
+func bsSet(b []uint64, i int32)            { b[int(i>>6)] |= 1 << uint(i&63) }
+func bsDel(b []uint64, i int32)            { b[int(i>>6)] &^= 1 << uint(i&63) }
+
+// step changes set from what is live behind the instruction to what is live
+// before it.
+func (c *const bcFlow) step(code *const Code, set []uint64, i int32) {
+	var u bcUse
+	bcOperands(&u, c.w(i), c.next(i))
+	for k := 0; k < int(u.nd); k++ {
+		bsDel(set, u.defs[k])
+	}
+	// What the handlers need must be there where an exception may leave.
+	c.catchLive(code, set, i+u.size-1)
+	for k := 0; k < int(u.nu); k++ {
+		bsSet(set, u.uses[k])
+	}
+	for r := u.from; r < u.to; r++ {
+		bsSet(set, r)
+	}
+}
+
+func (c *bcFlow) liveness(code *const Code) {
+	w := int(c.words)
+	c.live = make(Vec[uint64], len(c.b)*w)
+	set := make(Vec[uint64], w)
+	starts := Vec[int32]{}
+	var to Vec[int32]
+	for changed := true; changed; {
+		changed = false
+		for k := len(c.b) - 1; k >= 0; k-- {
+			for q := 0; q < w; q++ {
+				set[q] = 0
+			}
+			c.succs(k, &to)
+			for _, s := range to {
+				for q := 0; q < w; q++ {
+					set[q] |= c.live[int(s)*w+q]
+				}
+			}
+			var u bcUse
+			starts.Clear()
+			for i := c.b[k].from; i < c.b[k].to; {
+				starts = append(starts, i)
+				bcOperands(&u, c.w(i), c.next(i))
+				i += u.size
+			}
+			for q := len(starts) - 1; q >= 0; q-- {
+				c.step(code, set[:], starts[q])
+			}
+			for q := 0; q < w; q++ {
+				if c.live[k*w+q] != set[q] {
+					c.live[k*w+q] = set[q]
+					changed = true
+				}
+			}
+		}
+	}
+}
+
+// stepMid is step without the operands: what is still needed while the
+// instruction runs.
+func (c *const bcFlow) stepMid(code *const Code, set []uint64, i int32) {
+	var u bcUse
+	bcOperands(&u, c.w(i), c.next(i))
+	for k := 0; k < int(u.nd); k++ {
+		bsDel(set, u.defs[k])
+	}
+	c.catchLive(code, set, i+u.size-1)
+}
+
+// catchLive adds what the handler of the instruction at needs.
+func (c *const bcFlow) catchLive(code *const Code, set []uint64, at int32) {
+	d := code.dataRef()
+	for k := 0; k < len(d.handlers); k++ {
+		h := d.handlers[k]
+		if uint32(at) >= h.start && uint32(at) < h.end {
+			if t := c.at[int(h.target)]; t >= 0 && len(c.live) > 0 {
+				for q := 0; q < int(c.words); q++ {
+					l := c.live[int(t)*int(c.words)+q]
+					if int(h.reg)>>6 == q {
+						l &^= 1 << uint(h.reg&63)
+					}
+					set[q] |= l
+				}
+			}
+			break
+		}
+	}
+}

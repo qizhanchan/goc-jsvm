@@ -1,0 +1,151 @@
+package vm
+
+import (
+	"bytes"
+	"shared"
+
+	"github.com/qizhanchan/goc-jsvm/syntax"
+)
+
+// What eval and new Function compiled, by text: programs often run the same one
+// again. As in V8 the place of the call belongs to the key, since stack traces
+// name it.
+
+type evalKey struct {
+	realm uintptr
+	from  int // the script that called
+	pos   uint32
+	kind  uint32 // 0 eval, else the flags of the function and evalFn
+	params int   // new Function: the bytes of text that are parameters
+	host  uint64
+}
+
+type evalEntry struct {
+	key  evalKey
+	info uintptr // 0: free
+	sc   ?shared.Ptr[Script]
+	text Vec[byte] // new Function: parameters and body; else the script's text counts
+	size int
+	used uint64
+	age  int // full collections since it was used
+}
+
+type evalCache struct {
+	e    Vec[evalEntry]
+	size int
+	tick uint64
+}
+
+const (
+	evalFn       = 1 << 31
+	maxEvals     = 64
+	maxEvalBytes = 64 << 20
+	maxEvalAge   = 4
+)
+
+// evalKeyOf is the key of a text that src describes; false if it is not to be kept.
+func (vm VM) evalKeyOf(src *const Source, kind uint32, params int) (evalKey, bool) {
+	d := vm.dbg()
+	if d.on || d.following {
+		return evalKey{}, false
+	}
+	k := evalKey{realm: vm.s().realm, pos: src.evalPos, kind: kind, params: params, host: src.Host}
+	if src.evalFrom != nil {
+		k.from = src.evalFrom.id
+	}
+	return k, true
+}
+
+// cachedEval is the KInfo of a text compiled before, or 0.
+func (vm VM) cachedEval(k *const evalKey, text []const byte) uintptr {
+	c := &vm.x().evals
+	for i := 0; i < len(c.e); i++ {
+		e := &c.e[i]
+		if e.info == 0 || e.key != *k {
+			continue
+		}
+		same := false
+		if k.kind&evalFn != 0 {
+			same = sameText(e.text[:], text)
+		} else if e.sc != nil {
+			same = sameText(e.sc.src[:], text)
+		}
+		if same {
+			c.tick++
+			e.used, e.age = c.tick, 0
+			return e.info
+		}
+	}
+	return 0
+}
+
+// sameText looks at the end first: texts made in a loop often differ only there.
+func sameText(a, b []const byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	n := max(0, len(a)-64)
+	return bytes.Equal(a[n:], b[n:]) && (n == 0 || unsafe(cMemcmp(unsafe.Of(&a[0]).Addr(), unsafe.Of(&b[0]).Addr(), uint64(n))) == 0)
+}
+
+// keepEval remembers what a text compiled to. text is empty for eval.
+func (vm VM) keepEval(k *const evalKey, move text Vec[byte], sc *const shared.Ptr[Script], t *const syntax.Tree, info uintptr) {
+	size := len(sc.src)
+	if size > maxEvalBytes/4 {
+		return
+	}
+	if t.Tagged {
+		return // each evaluation has its own template objects
+	}
+	c := &vm.x().evals
+	at := -1
+	for {
+		old, n := -1, 0
+		for i := 0; i < len(c.e); i++ {
+			if c.e[i].info == 0 {
+				at = i
+				continue
+			}
+			n++
+			if old < 0 || c.e[i].used < c.e[old].used {
+				old = i
+			}
+		}
+		if old < 0 || n < maxEvals && c.size+size <= maxEvalBytes {
+			break
+		}
+		c.drop(old)
+	}
+	c.tick++
+	e := evalEntry{key: *k, info: info, sc: *sc, text: move text, size: size, used: c.tick}
+	c.size += size
+	if at >= 0 {
+		c.e[at] = move e
+	} else {
+		c.e = append(c.e, move e)
+	}
+}
+
+func (c *evalCache) drop(i int) {
+	c.size -= c.e[i].size
+	c.e[i] = evalEntry{}
+}
+
+// markEvals keeps the entries alive; what was not used for long goes.
+func (vm VM) markEvals(full bool) {
+	c := &vm.x().evals
+	for i := 0; i < len(c.e); i++ {
+		if c.e[i].info == 0 {
+			continue
+		}
+		if full {
+			c.e[i].age++
+			if c.e[i].age > maxEvalAge {
+				c.drop(i)
+				continue
+			}
+		}
+		vm.mark(c.e[i].info)
+		vm.mark(c.e[i].key.realm)
+	}
+}

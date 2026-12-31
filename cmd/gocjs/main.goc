@@ -1,0 +1,75 @@
+// Command gocjs runs JavaScript files.
+package main
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+
+	"github.com/qizhanchan/goc-jsvm/shell"
+	"github.com/qizhanchan/goc-jsvm/vm"
+)
+
+func main() {
+	opts := vm.Options{}
+	if s := os.Getenv("GOCJS_STRESS"); s != "" {
+		n, _ := strconv.Atoi(s)
+		opts.Stress = n
+	}
+	opts.Verify = os.Getenv("GOCJS_VERIFY") != ""
+	opts.NoJIT = os.Getenv("GOCJS_JIT") == "0"
+	opts.Eager = os.Getenv("GOCJS_JIT") == "eager" || os.Getenv("GOCJS_JIT") == "opt"
+	opts.BgOpt = os.Getenv("GOCJS_JIT") == "bg"
+	opts.EagerOpt = os.Getenv("GOCJS_JIT") == "opt" || opts.BgOpt
+	opts.NoOpt = os.Getenv("GOCJS_JIT") == "base"
+	m := vm.New(opts)
+	_ = m.NewRealm()
+	shell.Install(m)
+	var host Box[vm.Host] = Box(shell.Files{})
+	m.SetHost(move host)
+	code := 0
+	stderr := os.Stderr()
+	args := os.Args()
+	for i := 1; i < len(args); i++ {
+		var text Vec[byte]
+		url := args[i]
+		if url == "-e" && i+1 < len(args) {
+			i++
+			text = Vec[byte](args[i])
+			url = "-e"
+		} else {
+			b, err := os.ReadFile(url)
+			if err != nil {
+				fmt.Fprintln(&stderr, err)
+				os.Exit(1)
+			}
+			text = move b
+		}
+		r := vm.Undefined
+		if len(url) > 4 && url[len(url)-4:] == ".mjs" {
+			r = shell.Load(m, url, "")
+			if r != vm.Exc {
+				if !m.Link(r) {
+					r = vm.Exc
+				} else {
+					p := m.Keep(m.Evaluate(r))
+					m.RunJobs()
+					if st, v := m.PromiseState(m.Kept(p)); st == 2 {
+						r = m.Throw(v)
+					}
+				}
+			}
+		} else {
+			r = m.Run(vm.Source{Text: move text, URL: url})
+		}
+		if r != vm.Exc {
+			shell.FinishJobs(m, -1)
+		} else {
+			fmt.Fprintln(&stderr, "Uncaught "+m.Describe(m.TakeException()))
+			code = 1
+			break
+		}
+	}
+	m.Close()
+	os.Exit(code)
+}

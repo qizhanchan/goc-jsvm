@@ -1,0 +1,271 @@
+package vm
+
+import "github.com/qizhanchan/goc-jsvm/wasm"
+
+// The compile options of the WebAssembly API: the js-string functions and string
+// constants that a module can import without being given them.
+
+// wasmOptions reads the options object; false if that threw.
+func (vm VM) wasmOptions(v Value) (o wasm.Options, ok bool) {
+	if !v.isObj() {
+		return o, true
+	}
+	b := vm.getN(Obj(v), nBuiltins)
+	if b == Exc {
+		return o, false
+	}
+	if b.isObj() {
+		n, good := vm.lenOf(Obj(b))
+		if !good {
+			return o, false
+		}
+		for i := int64(0); i < n; i++ {
+			k := vm.keyOfInt(i)
+			f, fine := vm.has(Obj(b), k)
+			if !fine {
+				return o, false
+			}
+			if !f {
+				continue
+			}
+			x := vm.getK(Obj(b), k)
+			if x == Exc {
+				return o, false
+			}
+			if x.isStr() && vm.goStr(Str(x)) == "js-string" {
+				o.JSString = true
+			}
+		}
+	}
+	k := vm.nm(nImportedStringConstants)
+	f, fine := vm.has(Obj(v), k)
+	if !fine {
+		return o, false
+	}
+	if f {
+		c := vm.getK(Obj(v), k)
+		if c == Exc {
+			return o, false
+		}
+		if c.isStr() {
+			o.Constants = true
+			o.Name = vm.goStr(Str(c))
+		}
+	}
+	return o, true
+}
+
+var wasmStrNames = [13]string{"cast", "test", "fromCharCode", "fromCodePoint", "charCodeAt", "codePointAt", "length", "concat", "substring", "equals", "compare", "fromCharCodeArray", "intoCharCodeArray"}
+
+func (vm VM) wasmStrFn(i int, n string, k int32) Obj {
+	switch i {
+	case 0:
+		return vm.native(n, k, wsCast)
+	case 1:
+		return vm.native(n, k, wsTest)
+	case 2:
+		return vm.native(n, k, wsFromCharCode)
+	case 3:
+		return vm.native(n, k, wsFromCodePoint)
+	case 4:
+		return vm.native(n, k, wsCharCodeAt)
+	case 5:
+		return vm.native(n, k, wsCodePointAt)
+	case 6:
+		return vm.native(n, k, wsLength)
+	case 7:
+		return vm.native(n, k, wsConcat)
+	case 8:
+		return vm.native(n, k, wsSubstring)
+	case 9:
+		return vm.native(n, k, wsEquals)
+	case 10:
+		return vm.native(n, k, wsCompare)
+	case 11:
+		return vm.native(n, k, wsFromArray)
+	}
+	return vm.native(n, k, wsIntoArray)
+}
+
+// wasmBuiltin is the value of an import that the options provide.
+func (vm VM) wasmBuiltin(d *const wasm.ImportDesc, m *const wasm.Module) Value {
+	if d.Kind == wasm.KindGlobal {
+		return vm.str(d.Name).v()
+	}
+	l := vm.in(rWasmStrings)
+	if l == Undefined {
+		l = vm.newArray(len(wasmStrNames)).v()
+		vm.setIn(rWasmStrings, l)
+	}
+	for i, n := range wasmStrNames {
+		if n != d.Name {
+			continue
+		}
+		e := Obj(l).elems()
+		if f := valsAt(e, i); f != Empty {
+			return f
+		}
+		f := vm.wasmStrFn(i, n, int32(len(d.Type.Sig.Params))).v()
+		vm.valsSet(e, i, f)
+		return f
+	}
+	return Undefined
+}
+
+func (vm VM) wasmBadCast() Value { return vm.wasmTrap(rWasmRuntimeErrorProto, "illegal cast") }
+
+func (vm VM) wsStr(a Args, i int) Value {
+	if v := a.at(i); v.isStr() {
+		return v
+	}
+	return vm.wasmBadCast()
+}
+
+// wsU32 is an i32 argument, unsigned.
+func (vm VM) wsU32(a Args, i int) uint32 {
+	if v := a.at(i); v.isInt() {
+		return uint32(v.int())
+	}
+	u, ok := vm.toUint32(a.at(i))
+	if !ok {
+		_ = vm.takeExc()
+	}
+	return u
+}
+
+func wsCast(vm VM, a Args) Value { return vm.wsStr(a, 0) }
+func wsTest(vm VM, a Args) Value { return intV(b2i32(a.at(0).isStr())) }
+
+func wsFromCharCode(vm VM, a Args) Value { return vm.charStr(uint16(vm.wsU32(a, 0))).v() }
+
+func wsFromCodePoint(vm VM, a Args) Value {
+	c := vm.wsU32(a, 0)
+	if c < 0x10000 {
+		return vm.charStr(uint16(c)).v()
+	}
+	if c > 0x10ffff {
+		return vm.wasmTrap(rWasmRuntimeErrorProto, "Invalid code point "+vm.goStr(Str(vm.primStr(u32V(c)))))
+	}
+	c -= 0x10000
+	u := [2]uint16{uint16(0xd800 | c>>10), uint16(0xdc00 | c&0x3ff)}
+	return vm.strFrom16(u[:]).v()
+}
+
+func wsLength(vm VM, a Args) Value {
+	s := vm.wsStr(a, 0)
+	if s == Exc {
+		return Exc
+	}
+	return intV(int32(Str(s).len()))
+}
+
+func (vm VM) wsCharAt(a Args, whole bool) Value {
+	s := vm.wsStr(a, 0)
+	if s == Exc {
+		return Exc
+	}
+	i := vm.wsU32(a, 1)
+	if int(i) >= Str(s).len() {
+		return vm.wasmTrap(rWasmRuntimeErrorProto, "string offset out of bounds")
+	}
+	t := vm.textOf(Str(s))
+	if !whole {
+		return intV(int32(t.at(int(i))))
+	}
+	r, _ := t.codePoint(int(i))
+	return intV(int32(r))
+}
+
+func wsCharCodeAt(vm VM, a Args) Value  { return vm.wsCharAt(a, false) }
+func wsCodePointAt(vm VM, a Args) Value { return vm.wsCharAt(a, true) }
+
+func wsConcat(vm VM, a Args) Value {
+	s, t := vm.wsStr(a, 0), vm.wsStr(a, 1)
+	if s == Exc || t == Exc {
+		return Exc
+	}
+	return vm.concat(Str(s), Str(t))
+}
+
+func wsSubstring(vm VM, a Args) Value {
+	s := vm.wsStr(a, 0)
+	if s == Exc {
+		return Exc
+	}
+	n := uint32(Str(s).len())
+	i, j := vm.wsU32(a, 1), min(vm.wsU32(a, 2), n)
+	if i >= j {
+		return vm.s().empty.v()
+	}
+	return vm.substr(Str(s), int(i), int(j)).v()
+}
+
+func wsEquals(vm VM, a Args) Value {
+	s, t := a.at(0), a.at(1)
+	if s != Null && !s.isStr() || t != Null && !t.isStr() {
+		return vm.wasmBadCast()
+	}
+	if s == Null || t == Null {
+		return intV(b2i32(s == t))
+	}
+	return intV(b2i32(vm.strEq(Str(s), Str(t))))
+}
+
+func wsCompare(vm VM, a Args) Value {
+	s, t := vm.wsStr(a, 0), vm.wsStr(a, 1)
+	if s == Exc || t == Exc {
+		return Exc
+	}
+	c := vm.strCmp(Str(s), Str(t))
+	return intV(b2i32(c > 0) - b2i32(c < 0))
+}
+
+// wsArray is the length and the place of the elements of the array argument i,
+// -1 if it is null.
+func (vm VM) wsArray(a Args, i int) (int, uintptr) {
+	v := a.at(i)
+	if !v.isKind(KWObj) {
+		_ = vm.wasmBadCast()
+		return -1, 0
+	}
+	return wasm.ArrayI16(uintptr(v))
+}
+
+func (vm VM) wsArrayBounds() Value {
+	return vm.wasmTrap(rWasmRuntimeErrorProto, "array element access out of bounds")
+}
+
+func wsFromArray(vm VM, a Args) Value {
+	n, p := vm.wsArray(a, 0)
+	if n < 0 {
+		return Exc
+	}
+	i, j := vm.wsU32(a, 1), vm.wsU32(a, 2)
+	if i > j || int(j) > n {
+		return vm.wsArrayBounds()
+	}
+	if i == j {
+		return vm.s().empty.v()
+	}
+	return vm.strFrom16(unsafe(unsafe.FromAddr[[1 << 30]uint16](p + uintptr(i)*2).Raw())[:int(j-i)]).v()
+}
+
+func wsIntoArray(vm VM, a Args) Value {
+	s := vm.wsStr(a, 0)
+	if s == Exc {
+		return Exc
+	}
+	n, p := vm.wsArray(a, 1)
+	if n < 0 {
+		return Exc
+	}
+	i, k := vm.wsU32(a, 2), Str(s).len()
+	if int(i) > n || k > n-int(i) {
+		return vm.wsArrayBounds()
+	}
+	t := vm.textOf(Str(s))
+	for x := range k {
+		st16(p+uintptr(int(i)+x)*2, t.at(x))
+	}
+	return intV(int32(k))
+}

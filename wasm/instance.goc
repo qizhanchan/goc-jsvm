@@ -1,0 +1,690 @@
+package wasm
+
+import (
+	"errors"
+	"mem"
+	"strconv"
+)
+
+// Instance is a WebAssembly.Instance.
+type Instance uintptr
+
+// instInfo is the part of an instance that only this package looks at.
+type instInfo struct {
+	module ModuleRef
+}
+
+func (i Instance) module() *const Module {
+	return unsafe(unsafe.FromAddr[Module](ldp(uintptr(i) + iModule)).Raw())
+}
+
+// Module returns the module of the instance.
+func (i Instance) Module() ModuleRef {
+	return unsafe(unsafe.FromAddr[instInfo](ldp(uintptr(i) + iInfo)).Raw()).module
+}
+
+func freeInstance(o uintptr) {
+	release(ldp(o + iRefs))
+	mem.Drop(unsafe(unsafe.Adopt(unsafe.FromAddr[instInfo](ldp(o + iInfo)))))
+}
+
+// LinkError is why a module cannot be instantiated. Kind tells which error
+// object the JS API makes of it; the text is V8's.
+type LinkError struct {
+	Msg    string
+	Memory bool // out of memory: a RangeError, not a LinkError
+}
+
+func (e *const LinkError) Error() string { return e.Msg }
+
+func linkError(msg string) error { return Box(LinkError{Msg: msg}) }
+
+func (m *const Module) importName(i int) string {
+	d := &m.imports[i]
+	return "Import #" + itoa(i) + " \"" + d.module + "\" \"" + d.name + "\""
+}
+
+func u64s(v uint64) string { return strconv.FormatUint(v, 10) }
+
+// checkImport compares an object with what the module declares.
+func (m *const Module) checkImport(i int, o uintptr) error {
+	d := &m.imports[i]
+	name := m.importName(i)
+	want := [5]uint32{0, koTable, koMemory, koGlobal, koTag}[int(d.kind)]
+	kind := uint32(0)
+	if o != 0 {
+		kind = ld32(o + oKind)
+	}
+	if d.kind == KindFunc && (kind == koFunc || kind == koHost) {
+		want = kind
+	}
+	if kind != want || kind == 0 {
+		switch d.kind {
+		case KindFunc:
+			return linkError(name + ": function import requires a callable")
+		case KindTable:
+			return linkError(name + ": table import requires a WebAssembly.Table")
+		case KindMemory:
+			return linkError(name + ": memory import must be a WebAssembly.Memory object")
+		case KindTag:
+			return linkError(name + ": tag import requires a WebAssembly.Tag")
+		}
+		return linkError(name + ": global import must be a number, valid Wasm reference, or WebAssembly.Global object")
+	}
+	switch d.kind {
+	case KindFunc:
+		if !canonIsSub(ld32(o+fSig), m.canonOf(m.funcs[int(d.index)].typ)) {
+			return linkError(name + ": imported function does not match the expected type")
+		}
+	case KindTag:
+		if ld32(o+tgSig) != m.canonOf(m.tags[int(d.index)]) {
+			return linkError(name + ": imported tag does not match the expected type")
+		}
+	case KindGlobal:
+		g := &m.globals[int(d.index)]
+		if g.mut != (ld32(o+gMut) != 0) {
+			return linkError(name + ": imported global does not match the expected mutability")
+		}
+		a, b := ValType(ld32(o+gType)), canonizeType(m.types[:], g.t)
+		if a != b && (g.mut || !canonSub(a, b)) {
+			return linkError(name + ": imported global does not match the expected type")
+		}
+	case KindTable:
+		t := &m.tables[int(d.index)]
+		have := Table(o).Type()
+		if have.Is64 != t.lim.is64 {
+			return linkError("cannot import " + addrName(have.Is64) + " table as " + addrName(t.lim.is64))
+		}
+		if have.Min < t.lim.min {
+			return linkError("table import " + itoa(i) + " is smaller than initial " + u64s(t.lim.min) + ", got " + u64s(have.Min))
+		}
+		if t.lim.hasMax {
+			if !have.HasMax {
+				return linkError("table import " + itoa(i) + " has no maximum length; required: " + u64s(t.lim.max))
+			}
+			if have.Max > t.lim.max {
+				return linkError("table import " + itoa(i) + " has a larger maximum size " + strconv.FormatUint(have.Max, 16) + " than the module's declared maximum " + u64s(t.lim.max))
+			}
+		}
+		if have.Val != canonizeType(m.types[:], t.elem) {
+			return linkError(name + ": imported table does not match the expected type")
+		}
+	case KindMemory:
+		l := &m.mems[int(d.index)].lim
+		have := Memory(o).Type()
+		if have.Is64 != l.is64 {
+			return linkError("cannot import " + addrName(have.Is64) + " memory as " + addrName(l.is64))
+		}
+		if have.Min < l.min {
+			return linkError(name + ": memory import has " + u64s(have.Min) + " pages which is smaller than the declared initial of " + u64s(l.min))
+		}
+		if l.hasMax {
+			if !have.HasMax {
+				return linkError(name + ": memory import has no maximum limit, expected at most " + u64s(l.max))
+			}
+			if have.Max > l.max {
+				return linkError(name + ": memory import has a larger maximum size " + u64s(have.Max) + " than the module's declared maximum " + u64s(l.max))
+			}
+		}
+		if have.Shared != l.shared {
+			return linkError(name + ": mismatch in shared state of memory, declared = " + bit(l.shared) + ", imported = " + bit(have.Shared))
+		}
+	}
+	return nil
+}
+
+func addrName(is64 bool) string {
+	if is64 {
+		return "i64"
+	}
+	return "i32"
+}
+
+func bit(b bool) string {
+	if b {
+		return "1"
+	}
+	return "0"
+}
+
+// Instantiate links a module with its imports, given in their order: Func,
+// Table, Memory, Global and Tag objects of this store. The instance is not
+// initialized before Start. The error is a *LinkError.
+func (s Store) Instantiate(mr *const ModuleRef, imports []const Object) (Instance, error) {
+	m := mr.Get()
+	if len(imports) != len(m.imports) {
+		return 0, errors.New("wasm: wrong number of imports")
+	}
+	for i, o := range imports {
+		if err := m.checkImport(i, uintptr(o)); err != nil {
+			return 0, err
+		}
+	}
+	info := Box(instInfo{module: *mr})
+	l := m.layout
+	o := s.newObject(koInstance, l.size)
+	st32(o+oMark, 0)
+	d := s.data()
+	d.insts = append(d.insts, o)
+	stp(o+iModule, unsafe.Of(m).Addr())
+	stp(o+iInfo, unsafe.Leak(move info).Addr())
+	stp(o+iFlag, ldp(uintptr(s)+sFlag))
+	stp(o+iLimit, ldp(uintptr(s)+sLimit))
+	stp(o+iRefs, alloc(m.refCount*fSize))
+	m.code.attach(m, o)
+
+	nf, nt, nm, ng, ntag := 0, 0, 0, 0, 0
+	for i, d := range m.imports {
+		x := uintptr(imports[i])
+		switch d.kind {
+		case KindFunc:
+			stp(o+uintptr(l.imports+8*nf), x)
+			nf++
+		case KindTable:
+			stp(o+uintptr(l.tables+8*nt), x)
+			nt++
+		case KindMemory:
+			setMemory(o, l.mems+imSize*nm, x)
+			nm++
+		case KindGlobal:
+			stp(o+uintptr(m.globals[ng].off), x+gCell)
+			ng++
+		case KindTag:
+			stp(o+uintptr(l.tags+8*ntag), x)
+			ntag++
+		}
+	}
+	for i := m.impFuncs; i < len(m.funcs); i++ {
+		if r := m.refs[i]; r >= 0 {
+			f := ldp(o+iRefs) + uintptr(int(r)*fSize)
+			stp(f+oStore, uintptr(s))
+			st32(f+oKind, koFunc)
+			stp(f+fCtx, o)
+			st32(f+fSig, m.canonOf(m.funcs[i].typ))
+			st32(f+fIndex, uint32(i))
+			stp(f+fEntry, m.code.entry(m, i))
+		}
+	}
+	for i := nm; i < len(m.mems); i++ {
+		mm, ok := s.newMemory(m.mems[i].lim)
+		if !ok {
+			return 0, Box(LinkError{Msg: "Out of memory: Cannot allocate Wasm memory for new instance", Memory: true})
+		}
+		setMemory(o, l.mems+imSize*i, uintptr(mm))
+	}
+	for i := ntag; i < len(m.tags); i++ {
+		stp(o+uintptr(l.tags+8*i), uintptr(s.newTag(m.canonOf(m.tags[i]))))
+	}
+	for i := ng; i < len(m.globals); i++ {
+		g := m.globals[i]
+		lo, hi := Instance(o).eval(m, g.init)
+		at := o + uintptr(g.off)
+		if g.boxed {
+			x := s.NewGlobal(canonizeType(m.types[:], g.t), g.mut, lo, hi)
+			stp(at, uintptr(x)+gCell)
+			continue
+		}
+		st64(at, lo)
+		if g.t == V128 {
+			st64(at+8, hi)
+		}
+	}
+	for i := nt; i < len(m.tables); i++ {
+		t := &m.tables[i]
+		init := uint64(0)
+		if t.init.end != 0 {
+			init, _ = Instance(o).eval(m, t.init)
+		}
+		x, ok := s.newTable(canonizeType(m.types[:], t.elem), t.lim, init)
+		if !ok {
+			return 0, Box(LinkError{Msg: "Out of memory: Cannot allocate Wasm table for new instance", Memory: true})
+		}
+		stp(o+uintptr(l.tables+8*i), uintptr(x))
+	}
+	return Instance(o), nil
+}
+
+func setMemory(o uintptr, off int, mem uintptr) {
+	at := o + uintptr(off)
+	b := ldp(mem + mData)
+	stp(at+imBase, ldp(b+bBase))
+	stp(at+imData, b)
+	stp(at+imObj, mem)
+	if off == iDyn {
+		stp(o+iMem0, ldp(b+bBase))
+	}
+}
+
+// eval computes a constant expression.
+func (i Instance) eval(m *const Module, e constExpr) (uint64, uint64) {
+	// Nobody looks for references in lo.
+	d := storeOf(uintptr(i)).data()
+	d.keep++
+	lo, hi := i.evalKept(m, e)
+	d.keep--
+	return lo, hi
+}
+
+func (i Instance) evalKept(m *const Module, e constExpr) (uint64, uint64) {
+	r := reader{base: addrOf(m.bytes[:]), pos: int(e.start), end: int(e.end)}
+	var lo, hi Vec[uint64]
+	for r.more() {
+		op := int(r.u8())
+		a, b := uint64(0), uint64(0)
+		if op == 0xfb {
+			op = baseGC + int(r.u32(""))
+			x := i.constGC(m, op, &r, &lo, &hi)
+			lo = append(lo, x)
+			hi = append(hi, 0)
+			continue
+		}
+		switch op {
+		case opEnd:
+			return lo[len(lo)-1], hi[len(hi)-1]
+		case opI32Const:
+			a = uint64(uint32(r.i32("")))
+		case opI64Const:
+			a = uint64(r.i64(""))
+		case opF32Const:
+			a = uint64(r.fixed32())
+		case opF64Const:
+			a = r.fixed64()
+		case 0xfd:
+			_ = r.u32("")
+			a = r.fixed64()
+			b = r.fixed64()
+		case opRefNull:
+			_ = r.heapType(len(m.types))
+		case opRefFunc:
+			a = uint64(i.funcRef(m, int(r.u32(""))))
+		case opGlobalGet:
+			g := m.globals[int(r.u32(""))]
+			at := uintptr(i) + uintptr(g.off)
+			if g.boxed {
+				at = ldp(at)
+			}
+			a = ld64(at)
+			if g.t == V128 {
+				b = ld64(at + 8)
+			}
+		default:
+			y := lo.Pop() ?? 0
+			x := lo.Pop() ?? 0
+			hi.Truncate(len(hi) - 2)
+			switch op {
+			case opI32Add:
+				a = uint64(uint32(x) + uint32(y))
+			case opI32Sub:
+				a = uint64(uint32(x) - uint32(y))
+			case opI32Mul:
+				a = uint64(uint32(x) * uint32(y))
+			case opI64Add:
+				a = x + y
+			case opI64Sub:
+				a = x - y
+			case opI64Mul:
+				a = x * y
+			}
+		}
+		lo = append(lo, a)
+		hi = append(hi, b)
+	}
+	return 0, 0
+}
+
+// constGC does an instruction that makes or converts an object in a constant
+// expression, with its operands on the stacks.
+func (i Instance) constGC(m *const Module, op int, r *reader, lo, hi *Vec[uint64]) uint64 {
+	x, y := r.gcImm(m, op)
+	var ts Vec[ValType]
+	switch op {
+	case opStructNew:
+		for _, f := range m.types[int(x)].fields {
+			ts = append(ts, f.t)
+		}
+	case opStructNewDefault:
+	case opArrayNew:
+		ts = append(ts, m.types[int(x)].fields[0].t, I32)
+	case opArrayNewFixed:
+		for range y {
+			ts = append(ts, m.types[int(x)].fields[0].t)
+		}
+	default:
+		ts = append(ts, I32) // any single word
+	}
+	var w Vec[uint64]
+	at := len(lo) - len(ts)
+	for k, t := range ts {
+		w = append(w, (*lo)[at+k])
+		if t == V128 {
+			w = append(w, (*hi)[at+k])
+		}
+	}
+	lo.Truncate(at)
+	hi.Truncate(at)
+	n := len(w)
+	w = append(w, 0) // the result may need a place
+	s := storeOf(uintptr(i))
+	p := unsafe.Of(&w[0]).Addr()
+	if trap := gcOp(s, uintptr(i), op, p+uintptr(n)*8, n, x, y); trap != TrapNone {
+		s.data().constTrap = trap
+		return 0
+	}
+	return ld64(p)
+}
+
+// elemValues evaluates the element segments whose entries are values of the
+// embedder: they may be objects, and are the same ones each time.
+func (i Instance) elemValues(m *const Module) {
+	s := storeOf(uintptr(i))
+	for n := range len(m.elems) {
+		e := m.elems[n]
+		t := canonizeType(m.types[:], e.t)
+		if !e.exprs || !t.IsHeap() || e.mode == segDeclarative {
+			continue
+		}
+		x, ok := s.newTable(t, limits{min: uint64(e.count), max: ^uint64(0)}, 0)
+		if !ok {
+			panic("wasm: out of memory")
+		}
+		stp(uintptr(i)+uintptr(m.layout.segs+8*n), uintptr(x))
+		i.elemInit(m, n, ldp(uintptr(x)+tBase), 0, uint64(e.count))
+	}
+}
+
+func (i Instance) elemCount(m *const Module, seg int) uint64 {
+	if ld8(uintptr(i)+uintptr(m.layout.dropped+seg)) != 0 {
+		return 0
+	}
+	return uint64(m.elems[seg].count)
+}
+
+// elemInit writes n entries of an element segment from src on to p.
+func (i Instance) elemInit(m *const Module, seg int, p uintptr, src, n uint64) {
+	if n == 0 {
+		return
+	}
+	e := m.elems[seg]
+	if t := ldp(uintptr(i) + uintptr(m.layout.segs+8*seg)); t != 0 && p != ldp(t+tBase) {
+		copyMem(p, ldp(t+tBase)+uintptr(src)*8, n*8)
+		return
+	}
+	r := reader{base: addrOf(m.bytes[:]), pos: int(e.pos), end: len(m.bytes)}
+	for k := range src + n {
+		if !e.exprs {
+			f := int(r.u32(""))
+			if k >= src {
+				st64(p+uintptr(k-src)*8, uint64(i.funcRef(m, f)))
+			}
+			continue
+		}
+		start := r.pos
+		skipConst(&r, len(m.types))
+		if k >= src {
+			v, _ := i.eval(m, constExpr{start: uint32(start), end: uint32(r.pos)})
+			st64(p+uintptr(k-src)*8, v)
+		}
+	}
+}
+
+// funcRef returns the reference of a function that the module refers to.
+func (i Instance) funcRef(m *const Module, f int) uintptr {
+	if f < m.impFuncs {
+		return ldp(uintptr(i) + uintptr(m.layout.imports+8*f))
+	}
+	return ldp(uintptr(i)+iRefs) + uintptr(int(m.refs[f])*fSize)
+}
+
+// Export returns the object behind an export, by its place in
+// Module.Exports.
+func (i Instance) Export(n int) Object {
+	m := i.module()
+	e := m.exports[n]
+	x := int(e.index)
+	o := uintptr(i)
+	switch e.kind {
+	case KindFunc:
+		return Object(i.funcRef(m, x))
+	case KindTable:
+		return Object(ldp(o + uintptr(m.layout.tables+8*x)))
+	case KindMemory:
+		return Object(ldp(o + uintptr(m.layout.mems+imSize*x+imObj)))
+	case KindGlobal:
+		return Object(ldp(o+uintptr(m.globals[x].off)) - gCell)
+	}
+	return Object(ldp(o + uintptr(m.layout.tags+8*x)))
+}
+
+// Lookup returns the export of a name, 0 if there is none.
+func (i Instance) Lookup(name string) Object {
+	for n, e := range i.module().exports {
+		if e.name == name {
+			return i.Export(n)
+		}
+	}
+	return 0
+}
+
+// Start is Initialize and RunStart. It is called once, right after Instantiate.
+func (i Instance) Start() Status {
+	if st := i.Initialize(); st != OK {
+		return st
+	}
+	return i.RunStart()
+}
+
+// Initialize fills tables and memories from the active segments. If one is out
+// of bounds the status is Trapped, the message V8's.
+func (i Instance) Initialize() Status {
+	m := i.module()
+	s := storeOf(uintptr(i))
+	i.elemValues(m)
+	if trap := s.data().constTrap; trap != TrapNone {
+		s.data().constTrap = TrapNone
+		st := s.trap(trap)
+		s.data().trace.Clear()
+		return st
+	}
+	for n := range len(m.elems) {
+		e := m.elems[n]
+		if e.mode == segActive {
+			at, _ := i.eval(m, e.offset)
+			t := ldp(uintptr(i) + uintptr(m.layout.tables+8*int(e.table)))
+			if !i.tableInit(m, n, t, at, 0, uint64(e.count)) {
+				st := s.trap(TrapTable)
+				s.data().trace.Clear()
+				return st
+			}
+		}
+		if e.mode != segPassive {
+			st8(uintptr(i)+uintptr(m.layout.dropped+n), 1)
+		}
+	}
+	for n := range len(m.datas) {
+		d := m.datas[n]
+		if d.mode != segActive {
+			continue
+		}
+		at, _ := i.eval(m, d.offset)
+		b := ldp(uintptr(i) + uintptr(m.layout.mems+imSize*int(d.mem)+imData))
+		size := backingLen(b)
+		if at > size || uint64(d.size) > size-at {
+			st := s.trap(TrapDataSegment)
+			s.data().trapText = "data segment " + itoa(n) + " is out of bounds (offset " + u64s(at) + ", length " + itoa(int(d.size)) + ", memory size " + u64s(size) + ")"
+			s.data().trace.Clear()
+			return st
+		}
+		copyMem(ldp(b+bBase)+uintptr(at), addrOf(m.bytes[:])+uintptr(d.pos), uint64(d.size))
+		st8(uintptr(i)+uintptr(m.layout.dropped+len(m.elems)+n), 1)
+	}
+	return OK
+}
+
+// RunStart runs the start function, if there is one.
+func (i Instance) RunStart() Status {
+	m := i.module()
+	if m.start < 0 {
+		return OK
+	}
+	return i.callIndex(m.start, 0, 0)
+}
+
+// tableInit copies entries of an element segment into a table.
+func (i Instance) tableInit(m *const Module, seg int, t uintptr, dst, src, n uint64) bool {
+	count := i.elemCount(m, seg)
+	size := ld64(t + tLen)
+	if src > count || n > count-src || dst > size || n > size-dst {
+		return false
+	}
+	i.elemInit(m, seg, ldp(t+tBase)+uintptr(dst)*8, src, n)
+	return true
+}
+
+func skipConst(r *reader, types int) {
+	for r.more() {
+		op := int(r.u8())
+		if op == opEnd {
+			return
+		}
+		if op == 0xfd {
+			_ = r.u32("")
+			r.skip(16)
+			continue
+		}
+		if op == 0xfb {
+			op = baseGC + int(r.u32(""))
+		}
+		r.skipImm(op, types)
+	}
+}
+
+// Functions.
+
+// Func is a function object: an export or element of an instance, or a
+// function of the embedder.
+type Func uintptr
+
+// HostFunc is a function of the embedder. args and results are arrays with
+// one word per value, two for a v128: i32 and f32 are in the low half of the
+// word (the upper half of an argument is undefined), references as they are.
+// It returns OK, or what Store.Throw, ThrowValue or Abort returned. The two
+// arrays may be the same: read the arguments first.
+type HostFunc = unsafe.Ptr[func(ctx uintptr, id uint64, args, results unsafe.Ptr[uint64]) uint32]
+
+// NewFunc makes a function object that calls f with ctx and id. sig must use
+// abstract types only, unless it is the type of an import: then use
+// NewImportFunc.
+func (s Store) NewFunc(sig *const FuncType, f HostFunc, ctx uintptr, id uint64) Func {
+	return s.newHost(canonFuncType(sig), f, ctx, id)
+}
+
+// NewImportFunc makes a function object with the type that import n of the
+// module declares.
+func (s Store) NewImportFunc(m *const Module, n int, f HostFunc, ctx uintptr, id uint64) Func {
+	return s.newHost(m.canonOf(m.funcs[int(m.imports[n].index)].typ), f, ctx, id)
+}
+
+func (s Store) newHost(sig uint32, f HostFunc, ctx uintptr, id uint64) Func {
+	o := s.newObject(koHost, fHostSize)
+	stp(o+fCtx, o)
+	st32(o+fSig, sig)
+	stp(o+fCallback, f.Addr())
+	stp(o+fHostCtx, ctx)
+	st64(o+fHostID, id)
+	stp(o+fEntry, hostEntry(sig))
+	t := canonFuncSig(sig)
+	st32(o+fParams, uint32(t.ParamWords()))
+	st32(o+fResults, uint32(t.ResultWords()))
+	return Func(o)
+}
+
+// ExtraSize is how much room a function of the embedder has for the embedder's
+// own data.
+const ExtraSize = 64
+
+// Extra is the address of that room, zeroed at first. It lives as long as the
+// function.
+func (f Func) Extra() uintptr {
+	if ld32(uintptr(f)+oKind) != koHost {
+		return 0
+	}
+	return uintptr(f) + fExtra
+}
+
+// SetHost changes what the function of the embedder is called with.
+func (f Func) SetHost(ctx uintptr, id uint64) {
+	stp(uintptr(f)+fHostCtx, ctx)
+	st64(uintptr(f)+fHostID, id)
+}
+
+// SetEntry gives a function of the embedder machine code of its own, which
+// compiled code calls instead of the callback: x28 is f, the rest is the calling
+// convention in base.goc. See HostStub for what it has to do. SetIndex sets what
+// Index returns.
+func (f Func) SetEntry(code uintptr) { stp(uintptr(f)+fEntry, code) }
+
+func (f Func) SetIndex(i int) { st32(uintptr(f)+fIndex, uint32(i)) }
+
+// Type returns the signature, with canonical types: an index in one is a
+// number that is equal for equal types of all modules.
+func (f Func) Type() FuncType { return canonFuncSig(ld32(uintptr(f) + fSig)) }
+
+// SigID is a number that is the same for two functions exactly if their types
+// are the same.
+func (f Func) SigID() uint32 { return ld32(uintptr(f) + fSig) }
+
+// Host reports whether the function is the embedder's, and its id.
+func (f Func) Host() (uint64, bool) {
+	if ld32(uintptr(f)+oKind) != koHost {
+		return 0, false
+	}
+	return ld64(uintptr(f) + fHostID), true
+}
+
+// Instance and Index tell which function of which instance it is; for one of
+// the embedder the instance is 0.
+func (f Func) Instance() Instance {
+	if ld32(uintptr(f)+oKind) != koFunc {
+		return 0
+	}
+	return Instance(ldp(uintptr(f) + fCtx))
+}
+
+func (f Func) Index() int { return int(ld32(uintptr(f) + fIndex)) }
+
+// Call calls the function. args and results are as for HostFunc, except that
+// the upper half of an i32 or f32 argument does not matter and that of a
+// result is zero; they may be the same array.
+func (f Func) Call(args, results uintptr) Status {
+	o := uintptr(f)
+	if ld32(o+oKind) == koHost {
+		return callHost(o, args, results)
+	}
+	return Instance(ldp(o+fCtx)).callIndex(int(ld32(o+fIndex)), args, results)
+}
+
+// EntryPoint is for code that calls a function without Func.Call. enter is a C
+// function (ctx, code, args, results) uint32 for the signature, args and
+// results as for Call; it returns the Status. A caller that has x28 and the
+// frames of this package may call code directly with x28 = ctx, by the calling
+// convention in base.goc; it must be below an entry stub, as traps return from
+// the innermost of these. All three are 0 if functions are interpreted. They stay
+// valid as long as the function; a function not compiled yet is when called.
+func (f Func) EntryPoint() (uintptr, uintptr, uintptr) {
+	o := uintptr(f)
+	if !compiles() {
+		return 0, 0, 0
+	}
+	return ldp(o + fCtx), ldp(o + fEntry), sigStub(ld32(o+fSig), false)
+}
+
+func callHost(o, args, results uintptr) Status {
+	h := unsafe(unsafe.Cast[func(ctx uintptr, id uint64, args, results unsafe.Ptr[uint64]) uint32](unsafe.FromAddr[byte](ldp(o + fCallback))))
+	return Status(unsafe(h(ldp(o+fHostCtx), ld64(o+fHostID), unsafe.FromAddr[uint64](args), unsafe.FromAddr[uint64](results))))
+}
+
+// Matches reports whether a function can be an element of a table or the value
+// of a global with this type.
+func (f Func) Matches(t ValType) bool {
+	return canonSub(refType(ld32(uintptr(f)+fSig), false), t)
+}

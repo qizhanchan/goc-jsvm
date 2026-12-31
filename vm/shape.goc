@@ -1,0 +1,522 @@
+package vm
+
+import "mem"
+
+// Shape is the layout of an object: its prototype and its named properties.
+//
+//	0  header: shape field = its own id, flags S…, aux = inline slots
+//	8  prototype (object or null)
+//	16 parent shape
+//	24 KProps table, shared with the shapes before and after it
+//	32 u32 properties, u32 slots used
+//	40 a child shape, or a KTrans table of them; weak
+//	48 the key that was added last
+//	56 u32 its attributes, u32 class of objects
+type Shape uintptr
+
+const (
+	SDict   uint8 = 1 << iota // owned by one object, changed in place
+	SLazy                     // functions: length, name, prototype are not made yet
+	SExotic                   // named properties need the object's kind (OFExotic)
+	SMissed                   // an inline cache relies on a key not being here
+	SKTrans                   // field 40 is a table
+	SAccess                   // some property is an accessor or read-only
+	SStored                   // a dictionary: inline caches store into it
+)
+
+// Attr are a property's attributes.
+type Attr = uint32
+
+const (
+	AW      Attr = 1 // writable
+	AE      Attr = 2 // enumerable
+	AC      Attr = 4 // configurable
+	AA      Attr = 8 // an accessor: the slot has a KAccessor
+	AttrAll      = AW | AE | AC
+	AWC          = AW | AC
+)
+
+// Shape ids of cells that are not objects, for the inline caches.
+const (
+	shpStr uint32 = 1
+	shpSym uint32 = 2
+	shpBig uint32 = 3
+	shpNum uint32 = 4 // numbers, which are no cells
+)
+
+const (
+	shProto  = 8
+	shParent = 16
+	shProps  = 24
+	shCount  = 32
+	shSlots  = 36
+	shTrans  = 40
+	shKey    = 48
+	shAttrs  = 56
+	shClass  = 60
+
+	// KProps: 8 u32 len, u32 cap; 16 u32 hash size, u32 deleted; entries.
+	prLen     = 8
+	prCap     = 12
+	prHash    = 16
+	prDeleted = 20
+	prEntries = 24
+
+	maxFastProps  = 128
+	maxNamedProps = 1024
+	hashFrom     = 8
+)
+
+func (s Shape) id() uint32       { return ld32(uintptr(s)) }
+func (s Shape) flags() uint8     { return flagsOf(uintptr(s)) }
+func (s Shape) isDict() bool     { return flagsOf(uintptr(s))&SDict != 0 }
+func (s Shape) inlineCap() int   { return int(auxOf(uintptr(s))) }
+func (s Shape) proto() Value     { return ldv(uintptr(s) + shProto) }
+func (s Shape) count() int       { return int(ld32(uintptr(s) + shCount)) }
+func (s Shape) slotsUsed() int   { return int(ld32(uintptr(s) + shSlots)) }
+func (s Shape) props() uintptr   { return ldp(uintptr(s) + shProps) }
+func (s Shape) class() uint32    { return ld32(uintptr(s) + shClass) }
+
+func (vm VM) shapeAt(id uint32) uintptr { return ldp(vm.s().shapeTab + uintptr(id)*8) }
+
+type shapeTable struct {
+	n     uint32 // ids given out, including freed ones
+	cap   uint32
+	free  Vec[uint32]
+	young Vec[uint32]
+	roots map[uint64]uintptr
+}
+
+func (vm VM) shapeInit() {
+	x := vm.x()
+	x.shapes.cap = 4096
+	x.shapes.n = 8 // the first are reserved
+	vm.s().shapeTab = unsafe(cCalloc(4096, 8))
+}
+
+// newShapeID also serves dictionaries, which take a new id when what inline
+// caches know of them stops being true.
+func (vm VM) newShapeID(p uintptr) uint32 {
+	t := &vm.x().shapes
+	id := uint32(0)
+	if f := t.free.Pop(); f != nil {
+		id = f
+	} else {
+		if t.n == t.cap {
+			s := vm.s()
+			s.shapeTab = unsafe(cRealloc(s.shapeTab, uint64(t.cap)*16))
+			zeroMem(s.shapeTab+uintptr(t.cap)*8, int(t.cap)*8)
+			t.cap *= 2
+		}
+		id = t.n
+		t.n++
+	}
+	stp(vm.s().shapeTab+uintptr(id)*8, p)
+	t.young = append(t.young, id)
+	return id
+}
+
+func (vm VM) newShape(proto Value, parent Shape, inlineCap int, flags uint8, class uint32) Shape {
+	c := vm.alloc(64, header(0, KShape, flags, uint8(inlineCap)))
+	stv(c+shProto, proto)
+	stp(c+shParent, uintptr(parent))
+	stp(c+shProps, 0)
+	st64(c+shCount, 0)
+	stp(c+shTrans, 0)
+	stv(c+shKey, Empty)
+	st32(c+shAttrs, 0)
+	st32(c+shClass, class)
+	st32(c, vm.newShapeID(c))
+	return Shape(c)
+}
+
+// rootShape is the empty shape for objects with this prototype. The class
+// keeps kinds apart whose objects the inline caches must not mix up.
+func (vm VM) rootShape(proto Value, inlineCap int, class uint32) Shape {
+	k := uint64(proto) | uint64(class)<<56 | uint64(inlineCap)<<48
+	if class > 255 || inlineCap > 255 {
+		panic("goc-jsvm: rootShape")
+	}
+	// The map is slow beside what making an object costs.
+	m := &vm.x().rootMemo[int(k*0x9E3779B97F4A7C15>>60)]
+	if m.k == k && m.s != 0 {
+		return Shape(m.s)
+	}
+	if p := vm.x().shapes.roots[k]; p != 0 {
+		m.k = k
+		m.s = p
+		return Shape(p)
+	}
+	f := uint8(0)
+	if class&clsExotic != 0 {
+		f |= SExotic
+	}
+	s := vm.newShape(proto, 0, inlineCap, f, class)
+	if proto.isCell() {
+		vm.markAsProto(Obj(proto))
+	}
+	vm.x().shapes.roots[k] = uintptr(s)
+	return s
+}
+
+// rootMemo is an entry of the cache before shapes.roots; a collection empties
+// it.
+type rootMemo struct {
+	k uint64
+	s uintptr
+}
+
+// Object classes for shapes.
+const (
+	clsPlain  uint32 = 0
+	clsArray  uint32 = 1
+	clsFunc   uint32 = 2
+	clsLazyFn uint32 = 3
+	clsVarObj uint32 = 5 // the variables sloppy evals add
+	clsOther  uint32 = 4 // class fields where a plain object has inline slots
+	clsExotic uint32 = 0x80
+)
+
+func (vm VM) newProps(capacity int) uintptr {
+	hs := 0
+	if capacity > hashFrom {
+		hs = 16
+		for hs < capacity*2 {
+			hs *= 2
+		}
+	}
+	size := prEntries + capacity*16 + hs*4
+	c := vm.alloc(size, header(0, KProps, 0, 0))
+	st32(c+prLen, 0)
+	st32(c+prCap, uint32(capacity))
+	st32(c+prHash, uint32(hs))
+	st32(c+prDeleted, 0)
+	if hs > 0 {
+		zeroMem(c+prEntries+uintptr(capacity)*16, hs*4)
+	}
+	return c
+}
+
+func prEntry(t uintptr, i int) uintptr { return t + prEntries + uintptr(i)*16 }
+func prKey(t uintptr, i int) Key       { return Key(ld64(prEntry(t, i))) }
+func prSlot(t uintptr, i int) int      { return int(ld32(prEntry(t, i) + 8)) }
+func prAttrs(t uintptr, i int) Attr    { return ld32(prEntry(t, i) + 12) }
+
+// prAppend adds an entry; there must be room.
+func (vm VM) prAppend(t uintptr, k Key, slot int, attrs Attr) {
+	n := int(ld32(t + prLen))
+	e := prEntry(t, n)
+	st64(e, uint64(k))
+	st32(e+8, uint32(slot))
+	st32(e+12, attrs)
+	st32(t+prLen, uint32(n+1))
+	if hs := ld32(t + prHash); hs != 0 {
+		h := prEntry(t, int(ld32(t+prCap)))
+		i := k.hash() & (hs - 1)
+		for ld32(h+uintptr(i)*4) != 0 {
+			i = (i + 1) & (hs - 1)
+		}
+		st32(h+uintptr(i)*4, uint32(n+1))
+	}
+	vm.barrier(t)
+}
+
+// find returns the entry of a key among the first count, -1 if absent.
+func (s Shape) find(k Key) int {
+	t := s.props()
+	if t == 0 {
+		return -1
+	}
+	n := s.count()
+	hs := ld32(t + prHash)
+	if hs == 0 {
+		e := t + prEntries
+		for i := 0; i < n; i++ {
+			if ld64(e) == uint64(k) {
+				return i
+			}
+			e += 16
+		}
+		return -1
+	}
+	h := prEntry(t, int(ld32(t+prCap)))
+	i := k.hash() & (hs - 1)
+	for {
+		x := ld32(h + uintptr(i)*4)
+		if x == 0 {
+			return -1
+		}
+		if ld64(prEntry(t, int(x-1))) == uint64(k) {
+			if int(x-1) < n {
+				return int(x - 1)
+			}
+			return -1
+		}
+		i = (i + 1) & (hs - 1)
+	}
+}
+
+// copyProps copies the first n entries, leaving out deleted ones.
+func (vm VM) copyProps(t uintptr, n, capacity int) uintptr {
+	c := vm.newProps(capacity)
+	for i := 0; i < n; i++ {
+		if k := prKey(t, i); k != 0 {
+			vm.prAppend(c, k, prSlot(t, i), prAttrs(t, i))
+		}
+	}
+	return c
+}
+
+func growCap(n int) int {
+	if n < 4 {
+		return 4
+	}
+	if n < 8 {
+		return 8
+	}
+	return n + n/2 + 4
+}
+
+// --- transitions ---
+
+// KTrans: 8 u32 entries, u32 cap; 16… shapes, by hash of key and attributes.
+
+func transHash(k Key, attrs Attr) uint32 { return k.hash() ^ attrs*0x9E3779B1>>16 }
+
+func (vm VM) findTrans(s Shape, k Key, attrs Attr) Shape {
+	t := ldp(uintptr(s) + shTrans)
+	if t == 0 {
+		return 0
+	}
+	if s.flags()&SKTrans == 0 {
+		if ld64(t+shKey) == uint64(k) && ld32(t+shAttrs) == attrs {
+			return Shape(t)
+		}
+		return 0
+	}
+	m := ld32(t+12) - 1
+	i := transHash(k, attrs) & m
+	for {
+		c := ldp(t + 16 + uintptr(i)*8)
+		if c == 0 {
+			return 0
+		}
+		if ld64(c+shKey) == uint64(k) && ld32(c+shAttrs) == attrs {
+			return Shape(c)
+		}
+		i = (i + 1) & m
+	}
+}
+
+func transPut(t uintptr, c uintptr) {
+	m := ld32(t+12) - 1
+	i := transHash(Key(ld64(c+shKey)), ld32(c+shAttrs)) & m
+	for ldp(t+16+uintptr(i)*8) != 0 {
+		i = (i + 1) & m
+	}
+	stp(t+16+uintptr(i)*8, c)
+	st32(t+8, ld32(t+8)+1)
+}
+
+func (vm VM) newTrans(capacity uint32) uintptr {
+	t := vm.alloc(16+int(capacity)*8, header(0, KTrans, 0, 0))
+	st32(t+8, 0)
+	st32(t+12, capacity)
+	zeroMem(t+16, int(capacity)*8)
+	return t
+}
+
+func (vm VM) addTrans(s, child Shape) {
+	p := uintptr(s)
+	t := ldp(p + shTrans)
+	if t == 0 {
+		stp(p+shTrans, uintptr(child))
+		return
+	}
+	if s.flags()&SKTrans == 0 {
+		n := vm.newTrans(8)
+		transPut(n, t)
+		transPut(n, uintptr(child))
+		stp(p+shTrans, n)
+		addFlags(p, SKTrans)
+		vm.barrier(p)
+		return
+	}
+	if ld32(t+8)*2 >= ld32(t+12) {
+		n := vm.newTrans(ld32(t+12) * 2)
+		for i := uint32(0); i < ld32(t+12); i++ {
+			if c := ldp(t + 16 + uintptr(i)*8); c != 0 {
+				transPut(n, c)
+			}
+		}
+		stp(p+shTrans, n)
+		vm.barrier(p)
+		t = n
+	}
+	transPut(t, uintptr(child))
+}
+
+// sweepTrans drops the dead children of a live shape.
+func (vm VM) sweepTrans(s Shape) {
+	p := uintptr(s)
+	t := ldp(p + shTrans)
+	if t == 0 {
+		return
+	}
+	color := vm.s().color
+	if s.flags()&SKTrans == 0 {
+		if gcOf(t) != color {
+			stp(p+shTrans, 0)
+		}
+		return
+	}
+	live := make(Vec[uintptr], 0, int(ld32(t+8)))
+	for i := uint32(0); i < ld32(t+12); i++ {
+		if c := ldp(t + 16 + uintptr(i)*8); c != 0 && gcOf(c) == color {
+			live = append(live, c)
+		}
+	}
+	zeroMem(t+16, int(ld32(t+12))*8)
+	st32(t+8, 0)
+	for _, c := range live {
+		transPut(t, c)
+	}
+}
+
+// addKey is the shape after adding a property to s, which must not have it.
+func (vm VM) addKey(s Shape, k Key, attrs Attr) Shape {
+	if c := vm.findTrans(s, k, attrs); c != 0 {
+		return c
+	}
+	n := s.count()
+	t := s.props()
+	slot := s.slotsUsed()
+	if t == 0 {
+		t = vm.newProps(4)
+	} else if int(ld32(t+prLen)) != n || n == int(ld32(t+prCap)) {
+		t = vm.copyProps(t, n, growCap(n+1))
+	}
+	vm.prAppend(t, k, slot, attrs)
+	c := vm.newShape(s.proto(), s, s.inlineCap(), s.flags()&(SExotic|SAccess), s.class())
+	if attrs&(AW|AA) != AW {
+		addFlags(uintptr(c), SAccess)
+	}
+	p := uintptr(c)
+	stp(p+shProps, t)
+	st32(p+shCount, uint32(n+1))
+	st32(p+shSlots, uint32(slot+1))
+	st64(p+shKey, uint64(k))
+	st32(p+shAttrs, attrs)
+	vm.addTrans(s, c)
+	return c
+}
+
+// ownShape gives an object a shape of its own (a dictionary).
+func (vm VM) ownShape(o Obj) Shape {
+	s := o.shape(vm)
+	if s.isDict() {
+		return s
+	}
+	n := s.count()
+	d := vm.newShape(s.proto(), 0, s.inlineCap(), s.flags()&(SExotic|SAccess)|SDict, s.class())
+	p := uintptr(d)
+	if t := s.props(); t != 0 {
+		stp(p+shProps, vm.copyProps(t, n, growCap(n+1)))
+	} else {
+		stp(p+shProps, vm.newProps(8))
+	}
+	vm.barrier(p)
+	st32(p+shCount, uint32(n))
+	st32(p+shSlots, uint32(s.slotsUsed()))
+	o.setShape(vm, d)
+	return d
+}
+
+// holdFuncs sees to it that a function in a slot of o, a prototype, can only be
+// replaced by replace, which then changes State.epoch: no inline cache stores there.
+func (vm VM) holdFuncs(o Obj) {
+	s := o.shape(vm)
+	if !s.isDict() {
+		_ = vm.ownShape(o)
+	} else if p := uintptr(s); s.flags()&SStored != 0 {
+		clearFlags(p, SStored)
+		vm.renumber(o, s)
+	}
+}
+
+// renew makes what inline caches know about a dictionary void.
+func (vm VM) renew(o Obj, s Shape) {
+	vm.renumber(o, s)
+	if flagsOf(uintptr(o))&OFProto != 0 {
+		vm.s().epoch++
+	}
+}
+
+func (vm VM) renumber(o Obj, s Shape) {
+	p := uintptr(s)
+	old := s.id()
+	id := vm.newShapeID(p)
+	st32(p, id)
+	clearFlags(p, SMissed)
+	st32(uintptr(o), id)
+	stp(vm.s().shapeTab+uintptr(old)*8, 0)
+	// The old number is given out again only after a full collection has
+	// cleaned the caches.
+	x := vm.x()
+	x.retired = append(x.retired, old)
+}
+
+func (vm VM) traceShape(c uintptr) {
+	vm.markV(ldv(c + shProto))
+	if p := ldp(c + shParent); p != 0 {
+		vm.mark(p)
+	}
+	if p := ldp(c + shProps); p != 0 {
+		vm.mark(p)
+	}
+	if flagsOf(c)&SKTrans != 0 {
+		vm.mark(ldp(c + shTrans))
+	}
+	vm.markV(ldv(c + shKey))
+}
+
+func (vm VM) traceProps(c uintptr) {
+	n := int(ld32(c + prLen))
+	for i := 0; i < n; i++ {
+		if k := prKey(c, i); k != 0 {
+			vm.markV(Value(k))
+		}
+	}
+}
+
+// sweepShapes runs after a full collection's marking.
+func (vm VM) sweepShapes() {
+	x := vm.x()
+	s := vm.s()
+	color := s.color
+	for id := uint32(8); id < x.shapes.n; id++ {
+		p := ldp(s.shapeTab + uintptr(id)*8)
+		if p == 0 {
+			continue
+		}
+		if gcOf(p) != color {
+			stp(s.shapeTab+uintptr(id)*8, 0)
+			x.shapes.free = append(x.shapes.free, id)
+			continue
+		}
+		vm.sweepTrans(Shape(p))
+	}
+	retired := mem.Take(&x.retired)
+	for _, id := range retired {
+		x.shapes.free = append(x.shapes.free, id)
+	}
+	var dead Vec[uint64]
+	for k, p := range x.shapes.roots {
+		if gcOf(p) != color {
+			dead = append(dead, k)
+		}
+	}
+	for _, k := range dead {
+		delete(x.shapes.roots, k)
+	}
+}

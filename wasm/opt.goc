@@ -1,0 +1,340 @@
+package wasm
+
+import "github.com/qizhanchan/goc-jsvm/asm"
+
+// The optimizing compiler. A function becomes a graph in SSA form
+// (opt_build.goc), with small callees inlined; opt_select.goc orders it, moves
+// what does not change out of loops and decides what one instruction can do
+// together; opt_alloc.goc gives values registers by a linear scan; opt_emit.goc
+// makes the code. The code follows the conventions of the baseline compiler, so
+// functions of either call each other, and it is emitted with that compiler's
+// means: rare instructions are compiled by it as they are.
+//
+// A call inside of a try ends its block, with edges to the handlers: all values
+// are in memory after a call, so a handler finds them there.
+//
+// Functions with a delegate, and very large ones, stay with the baseline
+// compiler.
+
+// Nodes that are no instruction of wasm. Others have its opcode.
+const (
+	nConst    int16 = -1 - iota // imm
+	nParam                      // imm: which
+	nSlot                       // imm: offset from x29 of what a loop starts with
+	nPhi                        // imm: which of its block
+	nProj                       // imm: which result of the call a
+	nCall                       // imm: function or type; a, b: arguments in list; c: callKind | tail<<8
+	nTable                      // a: index; b, c: edges in list
+	nBr                         // a: condition; b, c: edges if it holds and if not
+	nJump                       // b: edge
+	nRet                        // a, b: values in list
+	nDead                       // unreachable
+	nNull                       // trap imm if a is null
+	nPoll                       // at the start of a loop; a: nFlag
+	nFlag                       // the address of the interrupt word
+	nAddr                       // memory 0's base plus a
+	nIndirect                   // the function for a call: a index, imm table<<32 | type
+	nUmulh
+	nBulk // imm: position; a, b: operands in list; c: opcode
+	nThrow    // imm: tag; a, b: values in list
+	nThrowRef // a: the exception
+	nMayThrow // ends a block whose last call is in a try: b: edge if it returns, -1: never; a, c: catches in list
+	nCaught   // the exception where a handler starts
+	// Objects, see opt_gc.goc.
+	nField    // a: struct, imm: packField; traps for null
+	nSetField // a: struct, b: value
+	nLen      // a: array; traps for null
+	nBounds   // a: index, b: length
+	nElem     // a: array, b: index, imm: packField
+	nSetElem  // a: array, b: index, c: value
+	nIsA      // is a of the canonical type imm
+	nCast     // trap if it is not
+	nBox31    // ref.i31
+	nIntern   // any.convert_extern
+	nNew      // a, b: values in list; c: instruction; imm: its immediates
+	nIs       // is the function a one of this instance with index imm
+	nPayload  // imm: offset of a value in the exception a
+)
+
+const (
+	fPure    uint16 = 1 << iota // may be shared, moved up and dropped
+	fRaw                        // compiled by the baseline compiler; imm is where its immediates are, 0: it has none
+	fAddrMod                    // a memory access whose a is an nAddr
+	fImmB                       // b is a constant that goes into the instruction
+	fFolded                     // part of the instruction of its only user
+	fLive
+	fNeedReg // a constant some instruction wants in a register
+	fObject  // null, or a struct or array, by its static type
+	fNonNull // known non-null reference
+)
+
+type node struct {
+	imm     uint64
+	a, b, c int32
+	uses    int32
+	pos     int32 // of the instruction, for traps
+	inl     int32
+	block   int32
+	op      int16
+	flag    uint16
+	kind    uint8
+}
+
+type gblock struct {
+	first, last int32 // nodes, then their places in order
+	nphi        int32
+	idom, depth int32
+	loop        int32 // the innermost, -1: none
+	mem         int32 // what is known at the end, see opt_mem.goc
+	preds       Vec[int32]
+}
+
+type gedge struct {
+	from, to int32
+	vals     int32 // for the phis, in list
+}
+
+type gloop struct {
+	parent    int32
+	pre       int32 // the block before
+	head, end int32 // blocks: first, and after the last
+	calls     bool
+	hoisted   int32
+}
+
+// inlineAt is a call that was replaced by the body of the callee.
+type inlineAt struct {
+	parent int32 // -1: in the function itself
+	fn     int32 // the callee's index
+	pos    int32 // of the call
+}
+
+type gctl struct {
+	kind  uint8
+	bt    blockType
+	base  int32 // height of the stack below the parameters
+	edges Vec[int32]
+	other int32 // of an if: the edge for the else
+	saved Vec[int32]
+	vars  Vec[int32] // of a loop: the locals with phis
+	loop  int32
+	// A loop that is unrolled: how many more times its body is read, and where
+	// that starts. Until the last time a branch to it goes to the next copy.
+	unrolled bool
+	hidden bool // not in the code
+	exn    int32 // of a catch: the exception
+	caught int32 // of a catch: clauses seen
+	copies int32
+	body   int
+	// Of a try: what it catches, and the one around it.
+	catches Vec[gcatch]
+	outer   int32
+}
+
+// More bits of a call's c. A cold one is not expected to run: it saves the
+// registers that are in use itself, and the code around it is made as if there
+// were no call. A note asks to compile the function again for a callee that has
+// not been seen before; behind the arguments in list is the place in notes.
+const (
+	callTail int32 = 256
+	callCold int32 = 512
+	callNote int32 = 1024
+)
+
+// gcatch is a clause of a try: the edges that lead to it.
+type gcatch struct {
+	tag   int32 // -1: any
+	ref   bool  // of a try_table: the label gets the exception too
+	label int32 // of a try_table
+	edges Vec[int32]
+}
+
+// graph is a function being compiled; it is reused for the next one.
+type graph struct {
+	nodes  Vec[node]
+	list   Vec[int32]
+	snaps  Vec[int32]
+	blocks Vec[gblock]
+	edges  Vec[gedge]
+	loops  Vec[gloop]
+	inls   Vec[inlineAt]
+	order  Vec[int32]
+	at     Vec[int32] // node: its place in order
+	work   Vec[int32]
+
+	cur    int32 // block, -1: dead code
+	loop   int32
+	locals Vec[int32]
+	stack  Vec[int32]
+	ctl    Vec[gctl]
+	r      reader
+	sets   Vec[loopSet]
+	setAt  int
+	root   int // the function to compile
+	fn     int // the one whose code is read, which may be inlined
+	level  int
+	try    int32 // place in ctl of the innermost try, -1: none
+	caught int32
+	handlers int
+	inl    int32
+	pos    int32
+	bad    bool
+	guard  bool
+	budget int
+	table  Vec[int32] // of value numbers
+	mems   Vec[gmem]
+	mem    int32
+	temps  bool       // some instruction needs scratch registers
+	tails  bool       // it has a tail call
+
+	ra allocator
+	b  baseline
+	labels Vec[asm.Label] // of the blocks
+	self   asm.Label
+	bare   bool // there is no frame
+	notes  Vec[uintptr] // see callNote
+	loopOnly bool // it is entered at a loop
+	k      int32 // place in the order of what is being emitted
+	mv     Vec[locMove]
+}
+
+// loopSet lists the locals that a loop assigns.
+type loopSet struct {
+	pos  int
+	end  int  // of its body
+	flat bool // there is no loop or call in it
+	vars Vec[int32]
+}
+
+const (
+	optMaxBody  = 200000 // bytes
+	optMaxNodes = 150000
+	optMaxSnaps = 20 << 20
+)
+
+func (g *graph) reset() {
+	g.nodes.Clear()
+	g.list.Clear()
+	g.snaps.Clear()
+	g.blocks.Clear()
+	g.edges.Clear()
+	g.loops.Clear()
+	g.inls.Clear()
+	g.order.Clear()
+	g.locals.Clear()
+	g.stack.Clear()
+	g.ctl.Clear()
+	g.table.Clear()
+	g.mems.Clear()
+	g.mem = -1
+	for range 4096 {
+		g.table = append(g.table, -1)
+	}
+	g.try, g.caught = -1, -1
+	g.cur, g.loop, g.level, g.inl = -1, -1, 0, -1
+	g.bad, g.temps, g.tails = false, false, false
+	g.handlers = 0
+	g.notes.Clear()
+	g.budget = 3200
+}
+
+func (g *const graph) op(i int32) int16 { return g.nodes[int(i)].op }
+
+func (g *const graph) isConst(i int32) bool { return g.nodes[int(i)].op == nConst }
+
+// add appends a node to the current block.
+func (g *graph) add(n node) int32 {
+	n.pos = g.pos
+	n.inl = g.inl
+	n.block = g.cur
+	g.nodes = append(g.nodes, n)
+	return int32(len(g.nodes) - 1)
+}
+
+// dominates reports whether block x is on every way to y; false may also mean
+// that the answer is far away.
+func (g *const graph) dominates(x, y int32) bool {
+	d := g.blocks[int(x)].depth
+	for range 100 {
+		if x == y {
+			return true
+		}
+		if g.blocks[int(y)].depth <= d {
+			return false
+		}
+		y = g.blocks[int(y)].idom
+	}
+	return false
+}
+
+// pure adds a node without effects, or finds one that is the same.
+func (g *graph) pure(op int16, kind uint8, a, b, c int32, imm uint64, flag uint16) int32 {
+	h := imm*0x9e3779b97f4a7c15 ^ uint64(uint32(a))*0xff51afd7ed558ccd ^ uint64(uint32(b))*0xc4ceb9fe1a85ec53 ^ uint64(uint32(c))*0x2545f4914f6cdd1d ^ uint64(uint16(op))<<7 ^ uint64(kind)
+	h ^= h >> 29
+	h *= 0xbf58476d1ce4e5b9
+	k := int(h >> 52)
+	if o := g.table[k]; o >= 0 {
+		x := g.nodes[int(o)]
+		if x.op == op && x.kind == kind && x.a == a && x.b == b && x.c == c && x.imm == imm && g.dominates(x.block, g.cur) {
+			return o
+		}
+	}
+	n := g.add(node{imm: imm, a: a, b: b, c: c, op: op, kind: kind, flag: flag | fPure})
+	g.table[k] = n
+	return n
+}
+
+func (g *graph) constant(kind uint8, v uint64) int32 {
+	if kind == tI32 || kind == tF32 {
+		v = uint64(uint32(v))
+	}
+	return g.pure(nConst, kind, -1, -1, -1, v, 0)
+}
+
+// newBlock starts a block; idom is set from its first way in.
+func (g *graph) newBlock(idom int32) int32 {
+	b := gblock{first: int32(len(g.nodes)), last: 0, idom: idom, loop: g.loop}
+	if idom >= 0 {
+		b.depth = g.blocks[int(idom)].depth + 1
+		g.mem = g.blocks[int(idom)].mem // if there are other ways in, see meet
+	}
+	g.blocks = append(g.blocks, move b)
+	g.cur = int32(len(g.blocks) - 1)
+	return g.cur
+}
+
+// end closes the current block with a terminator.
+func (g *graph) end(n node) {
+	_ = g.add(n)
+	g.blocks[int(g.cur)].last = int32(len(g.nodes))
+	g.blocks[int(g.cur)].mem = g.mem
+	g.cur = -1
+}
+
+func (g *graph) newEdge(vals int32) int32 {
+	g.edges = append(g.edges, gedge{from: g.cur, to: -1, vals: vals})
+	return int32(len(g.edges) - 1)
+}
+
+func (g *graph) enterBlock(e, b int32) {
+	g.edges[int(e)].to = b
+	p := &g.blocks[int(b)].preds
+	*p = append(*p, e)
+}
+
+func (g *const graph) common(x, y int32) int32 {
+	for x != y {
+		if g.blocks[int(x)].depth >= g.blocks[int(y)].depth {
+			x = g.blocks[int(x)].idom
+		} else {
+			y = g.blocks[int(y)].idom
+		}
+	}
+	return x
+}
+
+func (g *graph) push(v int32) { g.stack = append(g.stack, v) }
+
+func (g *graph) pop() int32 { return g.stack.Pop() ?? panic("wasm: empty stack") }
+
+func (g *const graph) kindOf(v int32) uint8 { return g.nodes[int(v)].kind }

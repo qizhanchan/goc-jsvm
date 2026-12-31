@@ -1,0 +1,734 @@
+package asm
+
+import (
+	"math"
+	"mem"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+// run installs code in a space of its own, calls f with its address and
+// throws it away. It skips the call where there is no executable memory.
+func run(t *testing.T, a *Asm, f func(t *testing.T, p uintptr)) {
+	if !Available() {
+		t.Log("no executable memory here")
+		return
+	}
+	s := NewCodeSpace(max(a.Size()*2, 1<<20)) ?? panic("no space")
+	p := s.Install(a)
+	if p == 0 {
+		t.Fatal("no room")
+	}
+	f(t, p)
+	s.Free(p)
+	if s.Used() != 0 {
+		t.Errorf("%d bytes still used", s.Used())
+	}
+}
+
+func TestLoop(t *testing.T) {
+	var a Asm
+	loop, done := a.NewLabel(), a.NewLabel()
+	a.Mov(X1, X0)
+	a.MovImm(X0, 0)
+	a.Bind(loop)
+	a.Cbz(X1, done)
+	a.Add(X0, X0, X1)
+	a.SubI(X1, X1, 1)
+	a.B(loop)
+	a.Bind(done)
+	a.Ret()
+	run(t, &a, func(t *testing.T, p uintptr) {
+		if r := unsafe(Call1(p, 1000)); r != 500500 {
+			t.Errorf("sum is %d", r)
+		}
+	})
+	want := "0: aa0003e1  mov x1, x0\n4: d2800000  mov x0, #0\n8: b4000081  cbz x1, 0x18\nc: 8b010000  add x0, x0, x1\n10: d1000421  sub x1, x1, #1\n14: 17fffffd  b 0x8\n18: d65f03c0  ret\n"
+	if s := Disasm(a.Code(), 0); s != want {
+		t.Errorf("listing:\n%s", s)
+	}
+}
+
+func TestFib(t *testing.T) {
+	var a Asm
+	fib, base := a.Here(), a.NewLabel()
+	a.CmpI(X0, 2)
+	a.Bcond(LO, base)
+	f := a.Prologue(Frame{GP: 2, FP: 1, Locals: 24})
+	a.Str(XZR, Ptr(SP, 16))
+	a.Mov(X19, X0)
+	a.SubI(X0, X19, 1)
+	a.Bl(fib)
+	a.Mov(X20, X0)
+	a.SubI(X0, X19, 2)
+	a.Bl(fib)
+	a.Add(X0, X0, X20)
+	a.Epilogue(f)
+	a.Bind(base)
+	a.Ret()
+	run(t, &a, func(t *testing.T, p uintptr) {
+		if r := unsafe(Call1(p, 20)); r != 6765 {
+			t.Errorf("fib is %d", r)
+		}
+	})
+}
+
+// Frames of every shape give back the callee-saved registers and SP.
+func TestFrames(t *testing.T) {
+	for gp := range 11 {
+		for fp := range 9 {
+			var a Asm
+			f := a.Prologue(Frame{GP: gp, FP: fp, Locals: gp*1000 + fp*8})
+			if f.Locals%16 != 0 {
+				t.Fatal("locals not rounded")
+			}
+			for i := range gp {
+				a.MovImm(XReg(19+i), 0xdead)
+			}
+			for i := range fp {
+				a.LoadFloat(DReg(8+i), 1.1)
+			}
+			a.SubI(SP, SP, 64) // Leave does not depend on SP
+			a.Epilogue(f)
+			body := mem.Take(&a)
+			// The caller sets the registers, calls and sums what differs.
+			g := a.Prologue(Frame{GP: 10, FP: 8})
+			for i := range 10 {
+				a.MovImm(XReg(19+i), uint64(100+i))
+			}
+			for i := range 8 {
+				a.LoadFloat(DReg(8+i), 200.3+float64(i))
+			}
+			a.Mov(X9, SP)
+			a.Str(X9, Ptr(FP, 16)) // x19's slot: it is dead here
+			in := a.NewLabel()
+			a.Bl(in)
+			a.MovImm(X0, 0)
+			a.Ldr(X9, Ptr(FP, 16))
+			a.Mov(X10, SP)
+			a.Eor(X9, X9, X10)
+			a.Orr(X0, X0, X9)
+			for i := range 10 {
+				a.EorI(X9, XReg(19+i), uint64(100+i))
+				a.Orr(X0, X0, X9)
+			}
+			for i := range 8 {
+				a.LoadConst(X10, math.Float64bits(200.3+float64(i)))
+				a.FmovToGP(X9, DReg(8+i))
+				a.Eor(X9, X9, X10)
+				a.Orr(X0, X0, X9)
+			}
+			a.Epilogue(g)
+			a.FlushPool()
+			a.Align(16)
+			a.Bind(in)
+			body.Finish()
+			for _, w := range body.Code() {
+				a.Emit(w)
+			}
+			run(t, &a, func(t *testing.T, p uintptr) {
+				// x19 itself was sacrificed: keep it across the call.
+				if r := unsafe(callKeep19(p)); r != 0 {
+					t.Errorf("frame %d,%d: registers differ by %x", gp, fp, r)
+				}
+			})
+		}
+	}
+}
+
+// callKeep19 calls code that does not preserve x19, through a thunk that does.
+unsafe func callKeep19(p uintptr) uint64 {
+	var a Asm
+	f := a.Prologue(Frame{GP: 1})
+	a.Blr(X0)
+	a.Epilogue(f)
+	s := NewCodeSpace(1 << 16) ?? panic("no space")
+	return unsafe(Call1(s.Install(&a), uint64(p)))
+}
+
+func TestImmediates(t *testing.T) {
+	g := gen{seed: 77}
+	var a Asm
+	var want Vec[uint64]
+	// Every constant three ways, added up in a checksum.
+	f := a.Prologue(Frame{GP: 2})
+	a.MovImm(X19, 0)
+	sum := uint64(0)
+	fold := func(a *Asm, r Reg) {
+		a.RorI(X19, X19, 7)
+		a.Add(X19, X19, r)
+	}
+	lens := [5]int{}
+	for i := range 4000 {
+		v := g.rnd64()
+		switch i % 8 {
+		case 0:
+			v = 0xffff << (uint(g.rnd(4)) * 16) & v
+		case 1:
+			v = ^(0xffff << (uint(g.rnd(4)) * 16) & v)
+		case 2:
+			v = uint64(int64(int32(v)))
+		case 3:
+			v = uint64(g.rnd(1 << 20))
+		case 4:
+			v = -uint64(g.rnd(1 << 20))
+		case 5:
+			v = ones(uint32(1+g.rnd(63))) << uint(g.rnd(64))
+		case 6:
+			v &= 0xffff0000ffff
+		}
+		want = append(want, v)
+		n := len(a.code)
+		a.MovImm(X9, v)
+		lens[len(a.code)-n]++
+		fold(&a, X9)
+		sum = (sum>>7 | sum<<57) + v
+		a.MovImm(W9, v)
+		fold(&a, X9)
+		sum = (sum>>7 | sum<<57) + v&0xffffffff
+		a.LoadConst(X9, v)
+		fold(&a, X9)
+		sum = (sum>>7 | sum<<57) + v
+		a.LoadFloatBits(D3, v)
+		a.FmovToGP(X9, D3)
+		fold(&a, X9)
+		sum = (sum>>7 | sum<<57) + v
+		a.LoadFloatBits(S3, v)
+		a.FmovToGP(W9, S3)
+		fold(&a, X9)
+		sum = (sum>>7 | sum<<57) + v&0xffffffff
+		a.LoadVec(Q3, ^v, v)
+		a.FmovHiToGP(X9, Q3)
+		fold(&a, X9)
+		sum = (sum>>7 | sum<<57) + v
+		// Arithmetic with any immediate.
+		a.MovImm(X9, 5)
+		a.AddI(X10, X9, int64(v))
+		fold(&a, X10)
+		sum = (sum>>7 | sum<<57) + v + 5
+		a.SubI(W10, W9, int64(v))
+		fold(&a, X10)
+		sum = (sum>>7 | sum<<57) + (5-v)&0xffffffff
+		a.EorI(X10, X9, v)
+		fold(&a, X10)
+		sum = (sum>>7 | sum<<57) + (v ^ 5)
+	}
+	a.Mov(X0, X19)
+	a.Epilogue(f)
+	if lens[0] != 0 || lens[1] < 500 || lens[2] < 500 {
+		t.Errorf("sequence lengths %v", lens)
+	}
+	run(t, &a, func(t *testing.T, p uintptr) {
+		if r := unsafe(Call0(p)); r != sum {
+			t.Errorf("checksum %x, want %x", r, sum)
+		}
+	})
+}
+
+func (g *gen) rnd64() uint64 { return uint64(g.rnd(1<<32))<<32 | uint64(g.rnd(1<<32)) }
+
+// The encoder accepts exactly the 5334 bitmask immediates of 64 bits, and the
+// 1302 of 32, and the decoder gives them back.
+func TestLogicalImm(t *testing.T) {
+	for _, x := range []const bool{false, true} {
+		seen := map[uint64]bool{}
+		for size := 2; size <= bits(x); size *= 2 {
+			for n := 1; n < size; n++ {
+				for r := range size {
+					v := ones(uint32(n))
+					v = (v>>uint(r) | v<<uint(size-r)) & ones(uint32(size))
+					for s := size; s < bits(x); s *= 2 {
+						v |= v << uint(s)
+					}
+					enc, ok := logicalImm(v, x)
+					back, ok2 := logicalImmValue(enc, x)
+					if !ok || !ok2 || back != v {
+						t.Fatalf("%x: %v %v %x", v, ok, ok2, back)
+					}
+					seen[v] = true
+				}
+			}
+		}
+		want := 1302
+		if x {
+			want = 5334
+		}
+		if len(seen) != want {
+			t.Errorf("%d immediates, want %d", len(seen), want)
+		}
+		g := gen{seed: 3}
+		hits := 0
+		for range 100000 {
+			v := g.rnd64() & g.rnd64()
+			if !x {
+				v &= 0xffffffff
+			}
+			_, in := seen[v]
+			if IsLogicalImm(v, x) != in {
+				t.Fatalf("%x: wrong answer", v)
+			}
+			if in {
+				hits++
+			}
+		}
+	}
+}
+
+func TestFloatImm(t *testing.T) {
+	for i := range 256 {
+		v := floatImmValue(uint32(i))
+		k, ok := floatImm(v)
+		if !ok || k != uint32(i) {
+			t.Errorf("%g: %d %v", v, k, ok)
+		}
+	}
+	for _, v := range []const float64{0, 0.1, 32, 0.0625, math.Inf(1), math.NaN(), 1.03125} {
+		if IsFloatImm(v) {
+			t.Errorf("%g is no immediate", v)
+		}
+	}
+}
+
+// step is what one block of the program in TestFarBranches does.
+type step struct {
+	k      uint64
+	kind   int
+	bit    uint
+	to     int
+	other  int
+	filler int
+}
+
+// A random program whose branches of every kind go near and far, in both
+// directions, between constants from the pool, against a simulation.
+func TestFarBranches(t *testing.T) {
+	for round := range 12 {
+		g := gen{seed: uint64(round + 1)}
+		blocks := 40 + g.rnd(400)
+		fill := [4]int{4, 200, 3000, 20000}[round%4]
+		if fill == 20000 {
+			blocks = 150
+		}
+		prog := make(Vec[step], blocks)
+		for i := range blocks {
+			prog[i] = step{k: g.rnd64(), kind: g.rnd(9), bit: uint(g.rnd(64)), to: g.rnd(blocks), other: g.rnd(blocks), filler: g.rnd(fill)}
+		}
+		var a Asm
+		var ls Vec[Label]
+		for range blocks {
+			ls = append(ls, a.NewLabel())
+		}
+		exit := a.NewLabel()
+		for i := range blocks {
+			s := prog[i]
+			a.Bind(ls[i])
+			a.LoadConst(X9, s.k)
+			a.RorI(X0, X0, 13)
+			a.Eor(X0, X0, X9)
+			a.AddI(X0, X0, 0x123)
+			a.SubI(X1, X1, 1)
+			a.Cbz(X1, exit)
+			to := ls[s.to]
+			switch s.kind {
+			case 0:
+				a.Tbz(X0, s.bit, to)
+			case 1:
+				a.Tbnz(X0, s.bit, to)
+			case 2:
+				a.UbfxTest(X0, s.bit)
+				a.Bcond(EQ, to)
+			case 3:
+				a.UbfxTest(X0, s.bit)
+				a.Bcond(NE, to)
+			case 4:
+				a.Ubfx(X10, X0, s.bit, 1)
+				a.Cbz(W10, to)
+			case 5:
+				a.Ubfx(X10, X0, s.bit, 1)
+				a.Cbnz(X10, to)
+			case 6:
+				// Through the address, or a load of the first word there.
+				a.Adr(X11, to)
+				a.LdrLabel(W12, to)
+				a.LdrLabelF(S5, to)
+				a.Ldr(W13, Ptr(X11, 0))
+				a.FmovToGP(W14, S5)
+				a.Cmp(W12, W13)
+				a.Ccmp(W12, W14, 0, EQ)
+				bad := a.NewLabel()
+				a.Bcond(NE, bad)
+				a.Br(X11)
+				a.Bind(bad)
+				a.Brk(1)
+			case 7:
+				a.Ubfx(X10, X0, s.bit, 1)
+				a.Switch(W10, X11, []const Label{to, ls[s.other], to})
+			case 8:
+				a.LoadConst(X12, s.k^1)
+				a.Eor(X12, X12, X9)
+				a.Cmp(X12, X12)
+				a.Bcond(AL, to)
+			}
+			a.B(ls[s.other])
+			for range s.filler {
+				a.Nop()
+			}
+		}
+		a.Bind(exit)
+		a.Ret()
+		a.Finish()
+		steps := 200000
+		x := uint64(42)
+		at := 0
+		for range steps {
+			s := prog[at]
+			x = (x>>13 | x<<51) ^ s.k + 0x123
+			x = simStep(x, s, &at)
+		}
+		words := len(a.code)
+		run(t, &a, func(t *testing.T, p uintptr) {
+			if r := unsafe(Call2(p, 42, uint64(steps))); r != x {
+				t.Errorf("round %d, %d blocks, %d words: got %x, want %x", round, blocks, words, r, x)
+			}
+		})
+	}
+}
+
+func simStep(x uint64, s step, at *int) uint64 {
+	one := x>>s.bit&1 != 0
+	take := true
+	switch s.kind {
+	case 0, 2, 4, 7:
+		take = !one
+	case 1, 3, 5:
+		take = one
+	}
+	*at = s.other
+	if take {
+		*at = s.to
+	}
+	return x
+}
+
+// UbfxTest sets Z if the bit is clear.
+func (a *Asm) UbfxTest(r Reg, bit uint) { a.TstI(r, 1<<bit) }
+
+// Nothing may get into a Contig run, however close the limits are.
+func TestContig(t *testing.T) {
+	g := gen{seed: 5}
+	var a Asm
+	var open Vec[Label]
+	var branches Vec[int]
+	runs := 0
+	for range 30000 {
+		switch g.rnd(6) {
+		case 0, 1:
+			l := a.NewLabel()
+			a.Tbz(X0, 1, l)
+			branches = append(branches, a.Pos()-1)
+			open = append(open, l)
+		case 2:
+			l := a.NewLabel()
+			a.Bcond(EQ, l)
+			open = append(open, l)
+		case 3:
+			a.LoadConst(X1, g.rnd64())
+		case 4:
+			if n := len(open); n > 6000 {
+				k := g.rnd(n)
+				a.Bind(open[k])
+				open[k] = open[n-1]
+				open.Truncate(n - 1)
+			}
+		case 5:
+			n := 1 + g.rnd(300)
+			a.Contig(n)
+			at := a.Pos()
+			for i := range n {
+				if i%7 == 3 {
+					l := a.NewLabel()
+					a.Tbnz(X0, 1, l)
+					branches = append(branches, a.Pos()-1)
+					open = append(open, l)
+				} else {
+					a.Nop()
+				}
+			}
+			if a.Pos() != at+n {
+				t.Fatalf("%d words took %d", n, a.Pos()-at)
+			}
+			at = a.MovPatchable(X3, 5)
+			if a.Pos() != at+4 {
+				t.Fatal("a patchable move was split")
+			}
+			runs++
+		}
+	}
+	for _, l := range open {
+		a.Bind(l)
+	}
+	a.Ret()
+	a.Finish()
+	// Every conditional branch now leads, by way of veneers, to code.
+	for _, i := range branches {
+		w := a.code[i]
+		d := int(int32(w<<13)>>18) + i
+		if w&0x7e000000 != 0x36000000 || d <= i || d >= len(a.code) {
+			t.Fatalf("branch at %d to %d", i, d)
+		}
+	}
+	t.Logf("%d runs, %d words", runs, len(a.code))
+}
+
+func triple(x int64) int64 { return 3 * x }
+
+func addAll(a, b, c, d, e, f, g, h int64) int64 {
+	return a + 2*b + 3*c + 4*d + 5*e + 6*f + 7*g + 8*h
+}
+
+func TestCalls(t *testing.T) {
+	if !Available() {
+		return
+	}
+	s := NewCodeSpace(DefaultSpace) ?? panic("no space")
+	var a Asm
+	f := a.Prologue(Frame{GP: 1})
+	a.Mov(X19, X0)
+	a.CallAbs(FuncAddr(unsafe.FuncOf(triple)))
+	a.Add(X0, X0, X19)
+	a.Leave(f)
+	a.JumpAbs(FuncAddr(unsafe.FuncOf(triple))) // tail call: 3 * 4x
+	first := s.Install(&a)
+	if r := unsafe(Call1(first, 5)); r != 60 {
+		t.Errorf("got %d", r)
+	}
+	// Another object calls the first with one BL, and later something else.
+	a.Reset()
+	f = a.Prologue(Frame{})
+	call := a.CallCode(first)
+	a.AddI(X0, X0, 1)
+	a.Epilogue(f)
+	second := s.Install(&a)
+	if r := unsafe(Call1(second, 5)); r != 61 {
+		t.Errorf("got %d", r)
+	}
+	a.Reset()
+	a.MovImm(X0, 7)
+	a.Ret()
+	third := s.InstallAt(&a, 4096)
+	if third%4096 != 0 {
+		t.Errorf("not aligned: %x", third)
+	}
+	if !s.PatchBranch(second+uintptr(call)*4, third, true) {
+		t.Error("out of reach")
+	}
+	if r := unsafe(Call1(second, 5)); r != 8 {
+		t.Errorf("after the patch: %d", r)
+	}
+	if s.PatchBranch(second, second+1<<30, false) {
+		t.Error("a branch over 1 GB")
+	}
+	// CallAbs becomes BL when the target is near.
+	a.Reset()
+	f = a.Prologue(Frame{})
+	at := a.CallAbs(third)
+	a.Epilogue(f)
+	p := s.Install(&a)
+	if w := s.ReadWord(p + uintptr(at)*4); w>>26 != 0x25 {
+		t.Errorf("not a direct call: %s", disasmOne(w))
+	}
+	if r := unsafe(Call0(p)); r != 7 {
+		t.Errorf("direct call: %d", r)
+	}
+	// A typed function pointer, eight arguments passed on.
+	a.Reset()
+	a.JumpAbs(FuncAddr(unsafe.FuncOf(addAll)))
+	p = s.Install(&a)
+	fn := unsafe(unsafe.Cast[func(int64, int64, int64, int64, int64, int64, int64, int64) int64](Code(p)))
+	if r := unsafe(fn(1, 2, 3, 4, 5, 6, 7, 8)); r != 204 {
+		t.Errorf("eight arguments: %d", r)
+	}
+}
+
+func TestPatchable(t *testing.T) {
+	if !Available() {
+		return
+	}
+	s := NewCodeSpace(1 << 20) ?? panic("no space")
+	var a Asm
+	x := a.MovPatchable(X0, 1)
+	l := a.LoadPatchable(X1, 1000)
+	same := a.LoadPatchable(X2, 1000)
+	a.Add(X0, X0, X1)
+	a.Add(X0, X0, X2)
+	a.Ret()
+	a.SetMov(x, 2)
+	p := s.Install(&a)
+	if r := unsafe(Call0(p)); r != 2002 {
+		t.Errorf("got %d", r)
+	}
+	s.PatchMov(p+uintptr(x)*4, 0x123456789abcdef0)
+	s.Patch64(p+uintptr(a.LitOffset(l)), 1<<63)
+	s.Patch64(p+uintptr(a.LitOffset(same)), 5)
+	if r := unsafe(Call0(p)); r != 0x923456789abcdef5 {
+		t.Errorf("got %x", r)
+	}
+	// Labels as data.
+	a.Reset()
+	data, code := a.NewLabel(), a.NewLabel()
+	a.Adr(X1, data)
+	a.Ldr(X1, Ptr(X1, 0))
+	a.Br(X1)
+	a.Brk(0)
+	a.Align(8)
+	a.Bind(data)
+	a.DataLabel(code)
+	a.Bind(code)
+	a.MovImm(X0, 99)
+	a.Ret()
+	if r := unsafe(Call0(s.Install(&a))); r != 99 {
+		t.Errorf("through a label's address: %d", r)
+	}
+}
+
+func TestMemoryForms(t *testing.T) {
+	// Offsets of all sizes, against the same access through a pointer.
+	var a Asm
+	buf := make(Vec[byte], 1<<20)
+	for i := range len(buf) {
+		buf[i] = byte(i*7 + i>>8)
+	}
+	g := gen{seed: 9}
+	f := a.Prologue(Frame{GP: 1})
+	a.AddI(X19, X0, 1<<19)
+	a.MovImm(X0, 0)
+	sum := uint64(0)
+	for range 2000 {
+		size := uint(g.rnd(4))
+		up, down := 1<<uint(g.rnd(20)), 1<<uint(g.rnd(19))
+		off := g.rnd(up) - g.rnd(down)
+		m := Ptr(X19, int64(off))
+		if g.rnd(3) == 0 {
+			a.MovImm(X10, uint64(int64(off)))
+			m = IdxExt(X19, W10, SXTW, 0)
+		}
+		at := 1<<19 + off
+		if at < 0 || at > len(buf)-8 {
+			continue
+		}
+		v := uint64(0)
+		for k := range 1 << size {
+			v |= uint64(buf[at+k]) << (8 * uint(k))
+		}
+		switch size {
+		case 0:
+			a.Ldrsb(X9, m)
+			v = uint64(int64(int8(v)))
+		case 1:
+			a.Ldrh(X9, m)
+		case 2:
+			a.Ldrsw(X9, m)
+			v = uint64(int64(int32(v)))
+		case 3:
+			a.Ldr(X9, m)
+		}
+		a.AddSh(X0, X9, X0, LSR, 1)
+		sum = sum>>1 + v
+	}
+	a.Epilogue(f)
+	run(t, &a, func(t *testing.T, p uintptr) {
+		if r := unsafe(Call1(p, uint64(unsafe.Of(&buf[0]).Addr()))); r != sum {
+			t.Errorf("checksum %x, want %x", r, sum)
+		}
+	})
+}
+
+func toInt32(x float64) int32 {
+	if x != x || math.IsInf(x, 0) {
+		return 0
+	}
+	m := math.Mod(math.Trunc(x), 4294967296)
+	if m < 0 {
+		m += 4294967296
+	}
+	return int32(uint32(uint64(m)))
+}
+
+func TestFloat(t *testing.T) {
+	if !Available() {
+		return
+	}
+	s := NewCodeSpace(1 << 20) ?? panic("no space")
+	var a Asm
+	if HasJSCVT() {
+		a.Fjcvtzs(W0, D0)
+		a.Ret()
+		p := s.Install(&a)
+		f := unsafe(unsafe.Cast[func(float64) int32](Code(p)))
+		for _, x := range []const float64{0, -0.5, 1.9, -1.9, 4294967297, -4294967297.5, 1e20, -1e300, 2147483648, math.NaN(), math.Inf(-1)} {
+			if r := unsafe(f(x)); r != toInt32(x) {
+				t.Errorf("ToInt32(%g) = %d, want %d", x, r, toInt32(x))
+			}
+		}
+	}
+	// x*y + 0.1 rounded down, minus y.
+	a.Reset()
+	a.LoadFloat(D2, 0.1)
+	a.Fmadd(D0, D0, D1, D2)
+	a.Frintm(D0, D0)
+	a.Fsub(D0, D0, D1)
+	a.Ret()
+	p := s.Install(&a)
+	if r := unsafe(CallF2(p, 3.5, 2.5)); r != 5.5 {
+		t.Errorf("got %g", r)
+	}
+	// The sum of abs over 16 signed bytes, by vectors.
+	a.Reset()
+	a.LdrF(Q0, Ptr(X0, 0))
+	a.VAbs(T16B, V0, V0)
+	a.VUaddlv(T16B, V0, V0)
+	a.FmovToGP(W0, S0)
+	a.Ret()
+	p = s.Install(&a)
+	b := [16]int8{1, -2, 3, -4, 5, -6, 7, -8, 9, -10, 11, -12, 13, -14, 15, -128}
+	if r := unsafe(Call1(p, uint64(unsafe.Of(&b).Addr()))); r != 120+128 {
+		t.Errorf("got %d", r)
+	}
+}
+
+// panics reports the message f panics with.
+func panics(f func()) string {
+	if err := runtime.Catch(f); err != nil {
+		return err.Error()
+	}
+	return ""
+}
+
+func TestMistakes(t *testing.T) {
+	check := func(t *testing.T, want string, f func(a *Asm)) {
+		got := panics(func() {
+			var a Asm
+			f(&a)
+		})
+		if !strings.Contains(got, want) {
+			t.Errorf("panic %q, want %q", got, want)
+		}
+	}
+	check(t, "wrong kind of register", func(a *Asm) { a.Add(X0, W1, X2) })
+	check(t, "wrong kind of register", func(a *Asm) { a.And(X0, SP, X2) })
+	check(t, "wrong kind of register", func(a *Asm) { a.AddI(X0, XZR, 1) })
+	check(t, "wrong kind of register", func(a *Asm) { a.Ldr(X0, Ptr(XZR, 0)) })
+	check(t, "wrong kind of register", func(a *Asm) { a.Fadd(D0, S1, D2) })
+	check(t, "wrong kind of register", func(a *Asm) { a.Br(W3) })
+	check(t, "shift out of range", func(a *Asm) { a.LslI(W0, W0, 32) })
+	check(t, "scratch", func(a *Asm) { a.AddI(X0, X16, 0x12345678) })
+	check(t, "scratch", func(a *Asm) { a.Str(X16, Ptr(X1, 1<<30)) })
+	check(t, "not bound", func(a *Asm) { l := a.NewLabel(); a.B(l); a.Finish() })
+	check(t, "bound twice", func(a *Asm) { l := a.Here(); a.Bind(l) })
+	check(t, "finished", func(a *Asm) { a.Finish(); a.Nop() })
+	check(t, "no such arrangement", func(a *Asm) { a.VMul(T2D, V0, V0, V0) })
+	check(t, "lane index", func(a *Asm) { a.VUmov(Word, W0, V0, 4) })
+	check(t, "bit field", func(a *Asm) { a.Ubfx(W0, W1, 20, 13) })
+	check(t, "even", func(a *Asm) { a.Casp(Relaxed, X1, X2, X3) })
+}

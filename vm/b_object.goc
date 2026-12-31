@@ -1,0 +1,1758 @@
+package vm
+
+import (
+	"strconv"
+	"strings"
+)
+
+// Object, Function, Symbol, Boolean, Error, Proxy, Reflect.
+
+func (vm VM) setupAll() {
+	vm.setupObject()
+	vm.setupFunction()
+	vm.setupError()
+	vm.setupSymbol()
+	vm.setupIterator()
+	vm.setupPromise()
+	vm.setupReflect()
+	vm.setupCollections()
+	vm.setupGlobal()
+	vm.setupMore()
+	vm.setupWasm()
+}
+
+func (vm VM) setupObject() {
+	p := Obj(vm.in(rObjectProto))
+	c := vm.ctorG("Object", 1, objectCtor, p.v())
+	vm.setIn(rObject, c.v())
+	_ = vm.fn(p, "__defineGetter__", 2, objDefineGetter)
+	_ = vm.fn(p, "__defineSetter__", 2, objDefineSetter)
+	_ = vm.fn(p, "hasOwnProperty", 1, objHasOwn)
+	_ = vm.fn(p, "__lookupGetter__", 1, objLookupGetter)
+	_ = vm.fn(p, "__lookupSetter__", 1, objLookupSetter)
+	_ = vm.fn(p, "isPrototypeOf", 1, objIsProtoOf)
+	_ = vm.fn(p, "propertyIsEnumerable", 1, objIsEnumerable)
+	vm.setIn(rObjectToString, vm.fn(p, "toString", 0, objToString).v())
+	_ = vm.fn(p, "valueOf", 0, objValueOf)
+	_ = vm.fn(p, "toLocaleString", 0, objToLocale)
+	vm.accessor(p, vm.atomKey("__proto__"), vm.native("get __proto__", 0, objGetProto).v(), vm.native("set __proto__", 1, objSetProto).v())
+	_ = vm.fn(c, "assign", 2, objectAssign)
+	_ = vm.fn(c, "getOwnPropertyDescriptor", 2, objectGetOwnDesc)
+	_ = vm.fn(c, "getOwnPropertyDescriptors", 1, objectGetOwnDescs)
+	_ = vm.fn(c, "getOwnPropertyNames", 1, objectGetNames)
+	_ = vm.fn(c, "getOwnPropertySymbols", 1, objectGetSymbols)
+	_ = vm.fn(c, "hasOwn", 2, objectHasOwn)
+	_ = vm.fn(c, "is", 2, objectIs)
+	_ = vm.fn(c, "preventExtensions", 1, objectPreventExt)
+	_ = vm.fn(c, "seal", 1, objectSeal)
+	_ = vm.fn(c, "create", 2, objectCreate)
+	_ = vm.fn(c, "defineProperties", 2, objectDefineProps)
+	_ = vm.fn(c, "defineProperty", 3, objectDefineProp)
+	_ = vm.fn(c, "freeze", 1, objectFreeze)
+	_ = vm.fn(c, "getPrototypeOf", 1, objectGetProtoOf)
+	_ = vm.fn(c, "setPrototypeOf", 2, objectSetProtoOf)
+	_ = vm.fn(c, "isExtensible", 1, objectIsExtensible)
+	_ = vm.fn(c, "isFrozen", 1, objectIsFrozen)
+	_ = vm.fn(c, "isSealed", 1, objectIsSealed)
+	_ = vm.fn(c, "keys", 1, objectKeys)
+	_ = vm.fn(c, "entries", 1, objectEntries)
+	_ = vm.fn(c, "fromEntries", 1, objectFromEntries)
+	_ = vm.fn(c, "values", 1, objectValues)
+	_ = vm.fn(c, "groupBy", 2, objectGroupBy)
+	// {value, done} of iterator results.
+	s := vm.rootShape(p.v(), 2, clsPlain)
+	s = vm.addKey(s, vm.nm(nValue), AttrAll)
+	s = vm.addKey(s, vm.nm(nDone), AttrAll)
+	vm.setIn(rIterResultShape, Value(s))
+}
+
+func objectCtor(vm VM, a Args) Value {
+	nt := a.newTarget()
+	if nt != Undefined && nt != a.fn().v() {
+		p := vm.protoFrom(nt, rObjectProto)
+		if p == Exc {
+			return Exc
+		}
+		return vm.newPlainProto(p).v()
+	}
+	v := a.at(0)
+	if v.isNullish() {
+		return vm.newPlain().v()
+	}
+	return vm.toObj(v)
+}
+
+func objDefineGetter(vm VM, a Args) Value { return vm.defineAcc(a, DGet) }
+func objDefineSetter(vm VM, a Args) Value { return vm.defineAcc(a, DSet) }
+
+func (vm VM) defineAcc(a Args, what uint32) Value {
+	o := vm.toObj(a.this())
+	if o == Exc {
+		return Exc
+	}
+	f := a.at(1)
+	if !isCallable(f) {
+		return vm.throwType("Object.prototype.__defineGetter__: Expecting function")
+	}
+	k, ok := vm.toKey(a.at(0))
+	if !ok {
+		return Exc
+	}
+	d := Desc{Undefined, f, f, what | AE | AC, AE | AC}
+	if !vm.defineOrThrow(Obj(o), k, &d) {
+		return Exc
+	}
+	return Undefined
+}
+
+func objLookupGetter(vm VM, a Args) Value { return vm.lookupAcc(a, false) }
+func objLookupSetter(vm VM, a Args) Value { return vm.lookupAcc(a, true) }
+
+func (vm VM) lookupAcc(a Args, set bool) Value {
+	o := vm.toObj(a.this())
+	if o == Exc {
+		return Exc
+	}
+	k, ok := vm.toKey(a.at(0))
+	if !ok {
+		return Exc
+	}
+	var d Desc
+	for o != Null {
+		f, ok := vm.getOwn(Obj(o), k, &d)
+		if !ok {
+			return Exc
+		}
+		if f {
+			if !d.isAccessor() {
+				return Undefined
+			}
+			if set {
+				return d.set
+			}
+			return d.get
+		}
+		o = vm.getProto(Obj(o))
+		if o == Exc {
+			return Exc
+		}
+	}
+	return Undefined
+}
+
+func (vm VM) hasOwnV(v, key Value) Value {
+	k, ok := vm.toKey(key)
+	if !ok {
+		return Exc
+	}
+	o := vm.toObj(v)
+	if o == Exc {
+		return Exc
+	}
+	if Obj(o).kind() == KObject && !Obj(o).has(OFExotic) && !k.isIdx() {
+		return boolV(Obj(o).shape(vm).find(k) >= 0)
+	}
+	var d Desc
+	f, ok := vm.getOwn(Obj(o), k, &d)
+	if !ok {
+		return Exc
+	}
+	return boolV(f)
+}
+
+func objHasOwn(vm VM, a Args) Value { return vm.hasOwnV(a.this(), a.at(0)) }
+
+func objectHasOwn(vm VM, a Args) Value {
+	o := vm.toObj(a.at(0))
+	if o == Exc {
+		return Exc
+	}
+	return vm.hasOwnV(o, a.at(1))
+}
+
+func objIsProtoOf(vm VM, a Args) Value {
+	v := a.at(0)
+	if !v.isObj() {
+		return False
+	}
+	o := vm.toObj(a.this())
+	if o == Exc {
+		return Exc
+	}
+	for n := 0; ; {
+		if v.isKind(KProxy) {
+			n++
+			if n > maxProxies {
+				return vm.throwOverflow()
+			}
+		}
+		v = vm.getProto(Obj(v))
+		if v == Exc {
+			return Exc
+		}
+		if v == Null {
+			return False
+		}
+		if v == o {
+			return True
+		}
+	}
+}
+
+func objIsEnumerable(vm VM, a Args) Value {
+	k, ok := vm.toKey(a.at(0))
+	if !ok {
+		return Exc
+	}
+	o := vm.toObj(a.this())
+	if o == Exc {
+		return Exc
+	}
+	var d Desc
+	f, ok := vm.getOwn(Obj(o), k, &d)
+	if !ok {
+		return Exc
+	}
+	return boolV(f && d.attrs&AE != 0)
+}
+
+// isArray is IsArray; -1 if it threw.
+func (vm VM) isArray(v Value) int {
+	for n := 0; v.isKind(KProxy); n++ {
+		if n > maxProxies {
+			_ = vm.throwOverflow()
+			return -1
+		}
+		if Obj(v).f(prxHandler) == Null {
+			_ = vm.throwType("Cannot perform 'IsArray' on a proxy that has been revoked")
+			return -1
+		}
+		v = Obj(v).f(prxTarget)
+	}
+	return b2i(v.isKind(KArray))
+}
+
+func objToString(vm VM, a Args) Value {
+	t := a.this()
+	if t == Undefined {
+		return vm.atomValue("[object Undefined]")
+	}
+	if t == Null {
+		return vm.atomValue("[object Null]")
+	}
+	ov := vm.toObj(t)
+	o := Obj(ov)
+	if o.kind() == KProxy && o.f(prxHandler) == Null {
+		return vm.throwType("Cannot perform 'Object.prototype.toString' on a proxy that has been revoked")
+	}
+	arr := vm.isArray(ov)
+	if arr < 0 {
+		return Exc
+	}
+	name := "Object"
+	if arr > 0 {
+		name = "Array"
+	} else if o.has(OFCallable) {
+		name = "Function"
+	} else {
+		switch o.kind() {
+		case KArguments:
+			name = "Arguments"
+		case KError:
+			name = "Error"
+		case KBooleanObj:
+			name = "Boolean"
+		case KNumberObj:
+			name = "Number"
+		case KStringObj:
+			name = "String"
+		case KDate:
+			name = "Date"
+		case KRegExp:
+			name = "RegExp"
+		default:
+		}
+	}
+	g := vm.get(o, vm.sy(syToStringTag), ov)
+	if g == Exc {
+		return Exc
+	}
+	if g.isStr() {
+		r := vm.concat(vm.str("[object "), Str(g))
+		if r == Exc {
+			return Exc
+		}
+		return vm.concat(Str(r), vm.str("]"))
+	}
+	return vm.atomValue("[object " + name + "]")
+}
+
+func objValueOf(vm VM, a Args) Value { return vm.toObj(a.this()) }
+
+func objToLocale(vm VM, a Args) Value {
+	if a.this().isNullish() {
+		return vm.throwType("Object.prototype.toLocaleString called on null or undefined")
+	}
+	f := vm.getV(a.this(), vm.nm(nToString))
+	if f == Exc {
+		return Exc
+	}
+	return vm.call(f, a.this())
+}
+
+func objGetProto(vm VM, a Args) Value {
+	o := vm.toObj(a.this())
+	if o == Exc {
+		return Exc
+	}
+	return vm.getProto(Obj(o))
+}
+
+func objSetProto(vm VM, a Args) Value {
+	t := a.this()
+	if t.isNullish() {
+		return vm.throwType("set Object.prototype.__proto__ called on null or undefined")
+	}
+	p := a.at(0)
+	if !p.isObj() && p != Null || !t.isObj() {
+		return Undefined
+	}
+	if !vm.setProtoOrThrow(Obj(t), p) {
+		return Exc
+	}
+	return Undefined
+}
+
+func (vm VM) setProtoOrThrow(o Obj, p Value) bool {
+	done, ok := vm.setProto(o, p)
+	if ok && !done {
+		if e, _ := vm.isExtensible(o); !e {
+			_ = vm.throwTypeK("%v is not extensible", 0, o.v())
+		} else if vm.immutableProto(o) {
+			_ = vm.throwType("Immutable prototype object '" + vm.className(o) + ".prototype' cannot have their prototype set")
+		} else {
+			_ = vm.throwType("Cyclic __proto__ value")
+		}
+		return false
+	}
+	return ok
+}
+
+func objectAssign(vm VM, a Args) Value {
+	to := vm.toObj(a.at(0))
+	if to == Exc {
+		return Exc
+	}
+	for i := 1; i < a.len(); i++ {
+		src := a.at(i)
+		if src.isNullish() {
+			continue
+		}
+		sv := vm.toObj(src)
+		o := Obj(sv)
+		if vm.plainProps(o) && !o.shape(vm).isDict() {
+			r := vm.assignPlain(Obj(to), o)
+			if r == 0 {
+				return Exc
+			}
+			if r == 1 {
+				continue
+			}
+		}
+		keys := vm.newArray(0)
+		if !vm.ownKeys(o, keys, kStrings|kSymbols) {
+			return Exc
+		}
+		n := int(keys.arrLen())
+		var d Desc
+		for j := 0; j < n; j++ {
+			k, _ := vm.toKey(valsAt(keys.elems(), j))
+			f, ok := vm.getOwn(o, k, &d)
+			if !ok {
+				return Exc
+			}
+			if !f || d.attrs&AE == 0 {
+				continue
+			}
+			v := d.value
+			if d.isAccessor() || o.has(OFExotic) {
+				v = vm.get(o, k, sv)
+				if v == Exc {
+					return Exc
+				}
+			}
+			if !vm.setOrThrow(Obj(to), k, v) {
+				return Exc
+			}
+		}
+	}
+	return to
+}
+
+// assignPlain is Object.assign for a source that has plainProps and a shape
+// of its own kind. 0: it threw, 1: done, 2: not done, nothing has happened.
+func (vm VM) assignPlain(to, o Obj) int {
+	s := o.shape(vm)
+	t := s.props()
+	n := s.count()
+	ts := to.shape(vm)
+	if ts.count() == 0 && ts != s && to.kind() == KObject && to.flags()&ofSlowWrite == 0 && !ts.isDict() && ts.flags()&(SLazy|SExotic) == 0 &&
+		ts.inlineCap() == s.inlineCap() && ts.proto() == s.proto() && ts.class() == s.class() && to.elems() == vm.s().noElems && vm.noSetters(s) {
+		// An empty object of the same layout: it takes the values and the shape.
+		ic := s.inlineCap()
+		used := s.slotsUsed()
+		if used > ic {
+			vm.ensureSlot(to, ic, used-1)
+		}
+		for i := 0; i < n; i++ {
+			vm.setSlot(to, s, prSlot(t, i), o.slot(s, prSlot(t, i)))
+		}
+		to.setShape(vm, s)
+		return 1
+	}
+	for i := 0; i < n; i++ {
+		// Strings come before symbols, so with a symbol the order is another.
+		if k := prKey(t, i); k == 0 || k.isSym() {
+			return 2
+		}
+	}
+	// The keys are those of now; a setter of to may change o on the way.
+	sid := o.shapeID()
+	plain := true
+	var d Desc
+	for i := 0; i < n; i++ {
+		k := prKey(t, i)
+		v := Undefined
+		if plain {
+			if prAttrs(t, i)&AE == 0 {
+				continue
+			}
+			v = o.slot(s, prSlot(t, i))
+		} else {
+			f, ok := vm.getOwn(o, k, &d)
+			if !ok {
+				return 0
+			}
+			if !f || d.attrs&AE == 0 {
+				continue
+			}
+			v = d.value
+			if d.isAccessor() || o.has(OFExotic) {
+				v = vm.get(o, k, o.v())
+				if v == Exc {
+					return 0
+				}
+			}
+		}
+		if !vm.setOrThrow(to, k, v) {
+			return 0
+		}
+		plain = plain && o.shapeID() == sid
+	}
+	return 1
+}
+
+// noSetters: an assignment of any key of s to an object whose prototype is
+// that of s makes an own property: the prototype is Object.prototype and has
+// none of the keys. The answer is kept until the next collection.
+func (vm VM) noSetters(s Shape) bool {
+	x := vm.x()
+	p := vm.in(rObjectProto)
+	if s.proto() != p || !s.allPlainMemo(vm) {
+		return false
+	}
+	ps := Obj(p).shape(vm)
+	if x.assignShape == s.id() && x.assignProto == ps.id() {
+		return true
+	}
+	if ps.proto() != Null || Obj(p).flags()&(OFExotic|OFSparse) != 0 || ps.flags()&(SLazy|SExotic) != 0 {
+		return false
+	}
+	t := s.props()
+	n := s.count()
+	for i := 0; i < n; i++ {
+		if ps.find(prKey(t, i)) >= 0 {
+			return false
+		}
+	}
+	// A dictionary takes a new number when a key is added, if it is told to.
+	if ps.isDict() {
+		addFlags(uintptr(ps), SMissed)
+	}
+	x.assignShape = s.id()
+	x.assignProto = ps.id()
+	return true
+}
+
+func (s Shape) allPlainMemo(vm VM) bool {
+	x := vm.x()
+	if x.plainShape == s.id() {
+		return true
+	}
+	if s.isDict() || !allPlain(s) {
+		return false
+	}
+	x.plainShape = s.id()
+	return true
+}
+
+func objectGetOwnDesc(vm VM, a Args) Value {
+	o := vm.toObj(a.at(0))
+	if o == Exc {
+		return Exc
+	}
+	k, ok := vm.toKey(a.at(1))
+	if !ok {
+		return Exc
+	}
+	return vm.ownDescV(Obj(o), k)
+}
+
+func (vm VM) ownDescV(o Obj, k Key) Value {
+	var d Desc
+	f, ok := vm.getOwn(o, k, &d)
+	if !ok {
+		return Exc
+	}
+	if !f {
+		return Undefined
+	}
+	return vm.fromDesc(&d)
+}
+
+func objectGetOwnDescs(vm VM, a Args) Value {
+	o := vm.toObj(a.at(0))
+	if o == Exc {
+		return Exc
+	}
+	keys := vm.newArray(0)
+	if !vm.ownKeys(Obj(o), keys, kStrings|kSymbols) {
+		return Exc
+	}
+	r := vm.newPlain()
+	n := int(keys.arrLen())
+	for i := 0; i < n; i++ {
+		k, _ := vm.toKey(valsAt(keys.elems(), i))
+		d := vm.ownDescV(Obj(o), k)
+		if d == Exc {
+			return Exc
+		}
+		if d != Undefined {
+			_ = vm.createDataProp(r, k, d)
+		}
+	}
+	return r.v()
+}
+
+func (vm VM) keysOf(v Value, what uint8) Value {
+	o := vm.toObj(v)
+	if o == Exc {
+		return Exc
+	}
+	keys := vm.newArray(0)
+	if !vm.ownKeys(Obj(o), keys, what) {
+		return Exc
+	}
+	return keys.v()
+}
+
+func objectGetNames(vm VM, a Args) Value   { return vm.keysOf(a.at(0), kStrings) }
+func objectGetSymbols(vm VM, a Args) Value { return vm.keysOf(a.at(0), kSymbols) }
+
+func objectIs(vm VM, a Args) Value { return boolV(sameValue(a.at(0), a.at(1))) }
+
+func objectPreventExt(vm VM, a Args) Value {
+	v := a.at(0)
+	if !v.isObj() {
+		return v
+	}
+	done, ok := vm.preventExt(Obj(v))
+	if !ok {
+		return Exc
+	}
+	if !done {
+		return vm.throwType("Cannot prevent extensions")
+	}
+	return v
+}
+
+// freeze is SetIntegrityLevel.
+func (vm VM) freeze(o Obj, frozen bool) bool {
+	done, ok := vm.preventExt(o)
+	if !ok {
+		return false
+	}
+	if !done {
+		_ = vm.throwType("Cannot prevent extensions")
+		return false
+	}
+	if o.kind() == KTyped && vm.typedLen(o) > 0 {
+		word := "seal"
+		if frozen {
+			word = "freeze"
+		}
+		_ = vm.throwType("Cannot "+word+" array buffer views with elements")
+		return false
+	}
+	dense := !o.has(OFExotic) && !o.has(OFSparse)
+	if dense {
+		// The elements at once.
+		f := OFSealed
+		if frozen {
+			f |= OFFrozen
+		}
+		addFlags(uintptr(o), f)
+	}
+	keys := vm.newArray(0)
+	if !vm.ownKeys(o, keys, kStrings|kSymbols) {
+		return false
+	}
+	n := int(keys.arrLen())
+	for i := 0; i < n; i++ {
+		k, _ := vm.toKey(valsAt(keys.elems(), i))
+		if dense && k.isIdx() {
+			continue
+		}
+		d := Desc{Undefined, Undefined, Undefined, AC, 0}
+		if frozen {
+			var cur Desc
+			f, ok := vm.getOwn(o, k, &cur)
+			if !ok {
+				return false
+			}
+			if !f {
+				continue
+			}
+			if !cur.isAccessor() {
+				d.has |= AW
+			}
+		}
+		if !vm.defineOrThrow(o, k, &d) {
+			return false
+		}
+	}
+	return true
+}
+
+func objectSeal(vm VM, a Args) Value {
+	v := a.at(0)
+	if v.isObj() && !vm.freeze(Obj(v), false) {
+		return Exc
+	}
+	return v
+}
+
+func objectFreeze(vm VM, a Args) Value {
+	v := a.at(0)
+	if v.isObj() && !vm.freeze(Obj(v), true) {
+		return Exc
+	}
+	return v
+}
+
+// integrity is TestIntegrityLevel.
+func (vm VM) integrity(v Value, frozen bool) Value {
+	if !v.isObj() {
+		return True
+	}
+	o := Obj(v)
+	e, ok := vm.isExtensible(o)
+	if !ok {
+		return Exc
+	}
+	if e {
+		return False
+	}
+	keys := vm.newArray(0)
+	if !vm.ownKeys(o, keys, kStrings|kSymbols) {
+		return Exc
+	}
+	n := int(keys.arrLen())
+	var d Desc
+	for i := 0; i < n; i++ {
+		k, _ := vm.toKey(valsAt(keys.elems(), i))
+		f, ok := vm.getOwn(o, k, &d)
+		if !ok {
+			return Exc
+		}
+		if f && (d.attrs&AC != 0 || frozen && !d.isAccessor() && d.attrs&AW != 0) {
+			return False
+		}
+	}
+	return True
+}
+
+func objectIsFrozen(vm VM, a Args) Value { return vm.integrity(a.at(0), true) }
+func objectIsSealed(vm VM, a Args) Value { return vm.integrity(a.at(0), false) }
+
+func objectIsExtensible(vm VM, a Args) Value {
+	if !a.at(0).isObj() {
+		return False
+	}
+	e, ok := vm.isExtensible(Obj(a.at(0)))
+	if !ok {
+		return Exc
+	}
+	return boolV(e)
+}
+
+func objectCreate(vm VM, a Args) Value {
+	p := a.at(0)
+	if !p.isObj() && p != Null {
+		return vm.throwTypeK("Object prototype may only be an Object or null: %v", 0, p)
+	}
+	o := vm.newPlainProto(p)
+	if a.at(1) != Undefined && !vm.defineProps(o, a.at(1)) {
+		return Exc
+	}
+	return o.v()
+}
+
+func (vm VM) defineProps(o Obj, props Value) bool {
+	pv := vm.toObj(props)
+	if pv == Exc {
+		return false
+	}
+	p := Obj(pv)
+	keys := vm.newArray(0)
+	if !vm.ownKeys(p, keys, kStrings|kSymbols) {
+		return false
+	}
+	n := int(keys.arrLen())
+	descs := vm.newList()
+	defer descs.drop()
+	var list Vec[Desc]
+	var ks Vec[Key]
+	var d Desc
+	for i := 0; i < n; i++ {
+		k, _ := vm.toKey(valsAt(keys.elems(), i))
+		f, ok := vm.getOwn(p, k, &d)
+		if !ok {
+			return false
+		}
+		if !f || d.attrs&AE == 0 {
+			continue
+		}
+		v := vm.getK(p, k)
+		if v == Exc || !vm.toDesc(v, &d) {
+			return false
+		}
+		descs.add(d.value)
+		descs.add(d.get)
+		descs.add(d.set)
+		list = append(list, d)
+		ks = append(ks, k)
+	}
+	for i := 0; i < len(list); i++ {
+		if !vm.defineOrThrow(o, ks[i], &list[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func objectDefineProps(vm VM, a Args) Value {
+	if !a.at(0).isObj() {
+		return vm.throwType("Object.defineProperties called on non-object")
+	}
+	if !vm.defineProps(Obj(a.at(0)), a.at(1)) {
+		return Exc
+	}
+	return a.at(0)
+}
+
+func objectDefineProp(vm VM, a Args) Value {
+	if !a.at(0).isObj() {
+		return vm.throwType("Object.defineProperty called on non-object")
+	}
+	k, ok := vm.toKey(a.at(1))
+	if !ok {
+		return Exc
+	}
+	var d Desc
+	if !vm.toDesc(a.at(2), &d) || !vm.defineOrThrow(Obj(a.at(0)), k, &d) {
+		return Exc
+	}
+	return a.at(0)
+}
+
+func objectGetProtoOf(vm VM, a Args) Value {
+	o := vm.toObj(a.at(0))
+	if o == Exc {
+		return Exc
+	}
+	return vm.getProto(Obj(o))
+}
+
+func objectSetProtoOf(vm VM, a Args) Value {
+	o, p := a.at(0), a.at(1)
+	if o.isNullish() {
+		return vm.throwType("Object.setPrototypeOf called on null or undefined")
+	}
+	if !p.isObj() && p != Null {
+		return vm.throwTypeK("Object prototype may only be an Object or null: %v", 0, p)
+	}
+	if o.isObj() && !vm.setProtoOrThrow(Obj(o), p) {
+		return Exc
+	}
+	return o
+}
+
+// plainProps: the own properties of o are the entries of its shape, all data,
+// and it has no elements; nothing that reads them runs script.
+func (vm VM) plainProps(o Obj) bool {
+	return o.kind() == KObject && o.flags()&(OFExotic|OFSparse) == 0 && valsLen(o.elems()) == 0 &&
+		o.shape(vm).flags()&(SLazy|SAccess|SExotic) == 0
+}
+
+// allPlain: every property of the shape is as an assignment makes it, and none
+// has a private name; so an empty object may take the shape for a copy.
+func allPlain(s Shape) bool {
+	t := s.props()
+	n := s.count()
+	for i := 0; i < n; i++ {
+		k := prKey(t, i)
+		if k == 0 || prAttrs(t, i) != AttrAll || isPrivateKey(k) {
+			return false
+		}
+	}
+	return true
+}
+
+// enumPlain is enumOwn for plainProps: the result is made at its size.
+func (vm VM) enumPlain(o Obj, what int) Value {
+	s := o.shape(vm)
+	t := s.props()
+	cnt := s.count()
+	n := 0
+	for i := 0; i < cnt; i++ {
+		if k := prKey(t, i); k != 0 && prAttrs(t, i)&AE != 0 && !k.isSym() {
+			n++
+		}
+	}
+	out := vm.newArray(n)
+	e := out.elems()
+	j := 0
+	for i := 0; i < cnt; i++ {
+		k := prKey(t, i)
+		if k == 0 || prAttrs(t, i)&AE == 0 || k.isSym() {
+			continue
+		}
+		switch what {
+		case 0:
+			stv(e+valsHdr+uintptr(j)*8, Value(k))
+		case 1:
+			stv(e+valsHdr+uintptr(j)*8, o.slot(s, prSlot(t, i)))
+		default:
+			vm.valsSet(e, j, vm.arrayOf(Value(k), o.slot(s, prSlot(t, i))).v())
+		}
+		j++
+	}
+	return out.v()
+}
+
+// enumOwn is EnumerableOwnProperties: 0 keys, 1 values, 2 entries.
+func (vm VM) enumOwn(v Value, what int) Value {
+	ov := vm.toObj(v)
+	if ov == Exc {
+		return Exc
+	}
+	o := Obj(ov)
+	if vm.plainProps(o) {
+		return vm.enumPlain(o, what)
+	}
+	keys := vm.newArray(0)
+	if !vm.ownKeys(o, keys, kStrings) {
+		return Exc
+	}
+	n := int(keys.arrLen())
+	out := vm.newArray(0)
+	plain := !o.has(OFExotic)
+	if plain && what == 0 && o.shape(vm).flags()&SAccess == 0 && o.kind() == KObject && !o.has(OFSparse) {
+		// Everything may be enumerable: look in the shape.
+		s := o.shape(vm)
+		t := s.props()
+		all := true
+		for i := 0; i < s.count(); i++ {
+			if prKey(t, i) != 0 && prAttrs(t, i)&AE == 0 {
+				all = false
+				break
+			}
+		}
+		if all {
+			return keys.v()
+		}
+	}
+	var d Desc
+	for i := 0; i < n; i++ {
+		kv := valsAt(keys.elems(), i)
+		k, _ := vm.toKey(kv)
+		f, ok := vm.getOwn(o, k, &d)
+		if !ok {
+			return Exc
+		}
+		if !f || d.attrs&AE == 0 {
+			continue
+		}
+		if what == 0 {
+			vm.push(out, kv)
+			continue
+		}
+		x := d.value
+		if d.isAccessor() || !plain {
+			x = vm.get(o, k, ov)
+			if x == Exc {
+				return Exc
+			}
+		}
+		if what == 2 {
+			x = vm.arrayOf(kv, x).v()
+		}
+		vm.push(out, x)
+	}
+	return out.v()
+}
+
+func objectKeys(vm VM, a Args) Value    { return vm.enumOwn(a.at(0), 0) }
+func objectValues(vm VM, a Args) Value  { return vm.enumOwn(a.at(0), 1) }
+func objectEntries(vm VM, a Args) Value { return vm.enumOwn(a.at(0), 2) }
+
+// entries walks an iterable of [key, value] pairs.
+func (vm VM) entries(v Value, f func(k, x Value) bool) bool {
+	return vm.iterate(v, func(e Value) bool {
+		if !e.isObj() {
+			_ = vm.throwTypeK("Iterator value %v is not an entry object", 0, e)
+			return false
+		}
+		k := vm.getIdx(Obj(e), 0)
+		if k == Exc {
+			return false
+		}
+		x := vm.getIdx(Obj(e), 1)
+		if x == Exc {
+			return false
+		}
+		return f(k, x)
+	})
+}
+
+func objectFromEntries(vm VM, a Args) Value {
+	v := a.at(0)
+	if v.isNullish() {
+		return vm.throwNotIterable(v)
+	}
+	o := vm.newPlain()
+	if !vm.entries(v, func(k, x Value) bool {
+		key, ok := vm.toKey(k)
+		return ok && vm.createDataProp(o, key, x)
+	}) {
+		return Exc
+	}
+	return o.v()
+}
+
+func objectGroupBy(vm VM, a Args) Value {
+	v, f := a.at(0), a.at(1)
+	if v.isNullish() {
+		return vm.throwNotIterable(v)
+	}
+	if !isCallable(f) {
+		return vm.throwNotFunction(f)
+	}
+	o := vm.newPlainProto(Null)
+	i := int64(0)
+	if !vm.iterate(v, func(x Value) bool {
+		r := vm.call(f, Undefined, x, numV(float64(i)))
+		if r == Exc {
+			return false
+		}
+		k, ok := vm.toKey(r)
+		if !ok {
+			return false
+		}
+		i++
+		g := vm.getK(o, k)
+		if g == Undefined {
+			g = vm.newArray(0).v()
+			vm.put(o, k, g)
+		}
+		vm.push(Obj(g), x)
+		return true
+	}) {
+		return Exc
+	}
+	return o.v()
+}
+
+// --- Function ---
+
+func (vm VM) setupFunction() {
+	fp := Obj(vm.in(rFunctionProto))
+	c := vm.ctorG("Function", 1, functionCtor, fp.v())
+	vm.setIn(rFunction, c.v())
+	_ = vm.fn(fp, "apply", 2, fnApply)
+	_ = vm.fn(fp, "bind", 1, fnBind)
+	_ = vm.fn(fp, "call", 1, fnCall)
+	_ = vm.fn(fp, "toString", 0, fnToString)
+	hi := vm.native("[Symbol.hasInstance]", 1, fnHasInstance)
+	vm.putA(fp, vm.sy(syHasInstance), hi.v(), 0)
+	vm.setIn(rFuncHasInstance, hi.v())
+	thr := vm.native("", 0, throwerFn)
+	_ = vm.freeze(thr, true)
+	vm.setIn(rThrower, thr.v())
+	vm.accessor(fp, vm.atomKey("arguments"), thr.v(), thr.v())
+	vm.accessor(fp, vm.atomKey("caller"), thr.v(), thr.v())
+	vm.setIn(rThrowerAccessor, vm.newAccessor(thr.v(), thr.v()))
+	vm.setIn(rFuncArgsGet, vm.native("arguments", 0, funcArgsGet).v())
+	vm.setIn(rFuncCallerGet, vm.native("caller", 0, funcCallerGet).v())
+	vm.setIn(rFuncArgsAcc, vm.newAccessor(vm.in(rFuncArgsGet), Undefined))
+	vm.setIn(rFuncCallerAcc, vm.newAccessor(vm.in(rFuncCallerGet), Undefined))
+	mk := func(name string, slot, shape int, f NativeFn) Obj {
+		p := vm.protoObj(slot, fp.v())
+		vm.setIn(shape, Value(vm.lazyShape(p.v())))
+		g := vm.ctor(name, 1, f, Undefined)
+		vm.changeProto(g, c.v())
+		vm.putA(g, vm.nm(nPrototype), p.v(), 0)
+		vm.putA(p, vm.nm(nConstructor), g.v(), AC)
+		vm.tag(p, name)
+		return p
+	}
+	_ = mk("AsyncFunction", rAsyncFuncProto, rAsyncFuncShape, asyncFunctionCtor)
+	_ = mk("GeneratorFunction", rGenFuncProto, rGenFuncShape, genFunctionCtor)
+	_ = mk("AsyncGeneratorFunction", rAsyncGenFuncProto, rAsyncGenFuncShape, asyncGenFunctionCtor)
+	// Arguments objects: length, @@iterator, callee.
+	op := vm.in(rObjectProto)
+	s := vm.rootShape(op, 0, clsOther)
+	s = vm.addKey(s, vm.nm(nLength), AWC)
+	s = vm.addKey(s, vm.sy(syIterator), AWC)
+	vm.setIn(rArgsShape, Value(vm.addKey(s, vm.atomKey("callee"), AWC)))
+	vm.setIn(rStrictArgsShape, Value(vm.addKey(s, vm.atomKey("callee"), AA)))
+}
+
+func functionCtor(vm VM, a Args) Value      { return vm.dynamicFunction(a, 0, rFunctionProto) }
+func asyncFunctionCtor(vm VM, a Args) Value { return vm.dynamicFunction(a, fnAsyncFlag, rAsyncFuncProto) }
+func genFunctionCtor(vm VM, a Args) Value   { return vm.dynamicFunction(a, fnGenFlag, rGenFuncProto) }
+func asyncGenFunctionCtor(vm VM, a Args) Value {
+	return vm.dynamicFunction(a, fnAsyncFlag|fnGenFlag, rAsyncGenFuncProto)
+}
+
+func throwerFn(vm VM, a Args) Value {
+	return vm.throwType("'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them")
+}
+
+// listFrom is CreateListFromArrayLike as an engine array; Exc if it threw.
+func (vm VM) listFrom(v Value) Value {
+	if !v.isObj() {
+		return vm.throwType("CreateListFromArrayLike called on non-object")
+	}
+	o := Obj(v)
+	if o.kind() == KArray && !o.has(OFSparse) && valsLen(o.elems()) == int(o.arrLen()) {
+		n := int(o.arrLen())
+		r := vm.newArray(n)
+		e := r.elems()
+		hole := false
+		for i := 0; i < n; i++ {
+			x := valsAt(o.elems(), i)
+			if x == Empty {
+				hole = true
+				x = Undefined
+			}
+			stv(e+valsHdr+uintptr(i)*8, x)
+		}
+		if !hole || vm.s().protoElems == 0 {
+			return r.v()
+		}
+	}
+	n, ok := vm.lenOf(o)
+	if !ok {
+		return Exc
+	}
+	if n > maxDense {
+		return vm.throwRange("Invalid array length")
+	}
+	if n > 1<<20 {
+		return vm.throwOverflow()
+	}
+	if o.kind() == KTyped && !isBigKind(o.f(tyKind).int()) {
+		r := vm.newArray(int(n))
+		e := r.elems()
+		have := min(int(n), vm.typedLen(o))
+		kind, data := o.f(tyKind).int(), o.f(tyData)&^numTag
+		for i := 0; i < int(n); i++ {
+			x := Undefined
+			if i < have {
+				x = vm.loadElem(kind, data, i)
+			}
+			stv(e+valsHdr+uintptr(i)*8, x)
+		}
+		return r.v()
+	}
+	r := vm.newArray(0)
+	for i := int64(0); i < n; i++ {
+		x := vm.getAt(o, i)
+		if x == Exc {
+			return Exc
+		}
+		vm.push(r, x)
+	}
+	return r.v()
+}
+
+func fnApply(vm VM, a Args) Value { return vm.applyTo(a.this(), a.at(0), a.at(1)) }
+
+func (vm VM) applyTo(f, this, args Value) Value {
+	if !isCallable(f) {
+		return vm.throwType("Function.prototype.apply was called on " + vm.describe(f) + ", which is " + vm.kindText(f) + " and not a function")
+	}
+	if args.isNullish() {
+		return vm.call(f, this)
+	}
+	l := vm.listFrom(args)
+	if l == Exc {
+		return Exc
+	}
+	return vm.callList(f, this, Obj(l), Undefined)
+}
+
+func fnCall(vm VM, a Args) Value {
+	// Everything moves down by one: f.call(t, x) becomes f(x) with this = t.
+	fr := a.f()
+	base := fr.args - 8
+	f := ldv(base)
+	if !isCallable(f) {
+		return vm.throwType("Function.prototype.call was called on " + vm.describe(f) + ", which is " + vm.kindText(f) + " and not a function")
+	}
+	n := int(fr.argc)
+	if n == 0 {
+		stv(base+8, Undefined)
+		n = 1
+	}
+	return vm.invoke(base, n-1, Undefined)
+}
+
+func fnBind(vm VM, a Args) Value {
+	f := a.this()
+	if !isCallable(f) {
+		return vm.throwType("Bind must be called on a function")
+	}
+	t := Obj(f)
+	p := vm.getProto(t)
+	if p == Exc {
+		return Exc
+	}
+	o := vm.newObj(KBound, p, boundCount)
+	addFlags(uintptr(o), t.flags()&(OFCallable|OFCtor))
+	o.setF(vm, boundTarget, f)
+	o.setF(vm, boundThis, a.at(0))
+	if a.len() > 65526 {
+		return vm.throwRange("Too many arguments in function call (only 65525 allowed)")
+	}
+	args := vm.newArray(0)
+	for i := 1; i < a.len(); i++ {
+		vm.push(args, a.at(i))
+	}
+	o.setF(vm, boundArgs, args.v())
+	n := 0.0
+	var d Desc
+	has, ok := vm.getOwn(t, vm.nm(nLength), &d)
+	if !ok {
+		return Exc
+	}
+	if has {
+		l := vm.getN(t, nLength)
+		if l == Exc {
+			return Exc
+		}
+		if l.isNum() {
+			x := l.num()
+			if x == x {
+				x = truncInt(x)
+				n = max(0, x-float64(max(0, a.len()-1)))
+			}
+		}
+	}
+	vm.addProp(o, vm.nm(nLength), numV(n), AC)
+	name := vm.getN(t, nName)
+	if name == Exc {
+		return Exc
+	}
+	if !name.isStr() {
+		name = vm.s().empty.v()
+	}
+	vm.addProp(o, vm.nm(nName), vm.concat(vm.str("bound "), Str(name)), AC)
+	return o.v()
+}
+
+func fnToString(vm VM, a Args) Value {
+	if !isCallable(a.this()) {
+		return vm.throwType("Function.prototype.toString requires that 'this' be a Function")
+	}
+	return vm.funcText(Obj(a.this()))
+}
+
+// funcText is the source of a function.
+func (vm VM) funcText(o Obj) Value {
+	if o.kind() == KFunc {
+		info := o.info()
+		if infoFlags(info)&(ifNative|ifHost) == 0 {
+			d := vm.infoData(info)
+			return vm.strUTF8(d.script.src[int(d.pos):int(d.end)]).v()
+		}
+		n := ldv(info + inName)
+		if n.isStr() {
+			name := vm.goStr(Str(n))
+			if name != "" && strings.IndexAny(name, "&`'+") >= 0 {
+				name = "" // RegExp.$& and the like are not property names
+			}
+			return vm.str("function " + name + "() { [native code] }").v()
+		}
+	}
+	return vm.str("function () { [native code] }").v()
+}
+
+func fnHasInstance(vm VM, a Args) Value {
+	r := vm.ordinaryInstanceOf(a.at(0), a.this())
+	if r < 0 {
+		return Exc
+	}
+	return boolV(r != 0)
+}
+
+// --- Symbol and Boolean ---
+
+func (vm VM) setupSymbol() {
+	p := vm.protoObj(rSymbolProto, vm.in(rObjectProto))
+	c := vm.ctorG("Symbol", 0, symbolCtor, p.v())
+	for i := 0; i < symCount; i++ {
+		vm.putA(c, vm.keyOfText(symTexts[i][7:]), Value(vm.sy(i)), 0)
+	}
+	_ = vm.fn(c, "for", 1, symbolFor)
+	_ = vm.fn(c, "keyFor", 1, symbolKeyFor)
+	_ = vm.fn(p, "toString", 0, symToString)
+	_ = vm.fn(p, "valueOf", 0, symValueOf)
+	_ = vm.getter(p, "description", symDescription)
+	x := vm.native("[Symbol.toPrimitive]", 1, symValueOf)
+	vm.putA(p, vm.sy(syToPrimitive), x.v(), AC)
+	vm.tag(p, "Symbol")
+
+	bp := vm.newObj(KBooleanObj, vm.in(rObjectProto), 1)
+	bp.setF(vm, 0, False)
+	vm.setIn(rBooleanProto, bp.v())
+	_ = vm.ctorG("Boolean", 1, booleanCtor, bp.v())
+	_ = vm.fn(bp, "toString", 0, boolToString)
+	_ = vm.fn(bp, "valueOf", 0, boolValueOf)
+}
+
+func symbolCtor(vm VM, a Args) Value {
+	if a.isNew() {
+		return vm.throwType("Symbol is not a constructor")
+	}
+	d := a.at(0)
+	if d != Undefined {
+		d = vm.toStr(d)
+		if d == Exc {
+			return Exc
+		}
+	}
+	return Value(vm.newSymbol(d, symPlain))
+}
+
+func symbolFor(vm VM, a Args) Value {
+	s := vm.toStr(a.at(0))
+	if s == Exc {
+		return Exc
+	}
+	k := string(vm.wtf8(Str(s), false))
+	x := vm.x()
+	if v, ok := x.registry[k]; ok {
+		return v
+	}
+	y := Value(vm.newSymbol(s, symRegistered))
+	x.registry[k] = y
+	return y
+}
+
+func symbolKeyFor(vm VM, a Args) Value {
+	if !a.at(0).isSym() {
+		return vm.throwTypeK("%v is not a symbol", 0, a.at(0))
+	}
+	if Sym(a.at(0)).flags()&symRegistered != 0 {
+		return Sym(a.at(0)).desc()
+	}
+	return Undefined
+}
+
+func (vm VM) thisSym(v Value) Value {
+	if v.isSym() {
+		return v
+	}
+	if v.isKind(KSymbolObj) {
+		return Obj(v).f(0)
+	}
+	n := vm.selfName()
+	switch n {
+	case "get description":
+		n = ".description"
+	case "[Symbol.toPrimitive]":
+		n = " [ @@toPrimitive ]"
+	default:
+		n = "." + n
+	}
+	return vm.throwType("Symbol.prototype" + n + " requires that 'this' be a Symbol")
+}
+
+func symToString(vm VM, a Args) Value {
+	s := vm.thisSym(a.this())
+	if s == Exc {
+		return Exc
+	}
+	d := Sym(s).desc()
+	if !d.isStr() {
+		return vm.atomValue("Symbol()")
+	}
+	r := vm.concat(vm.str("Symbol("), Str(d))
+	if r == Exc {
+		return Exc
+	}
+	return vm.concat(Str(r), vm.str(")"))
+}
+
+func symValueOf(vm VM, a Args) Value { return vm.thisSym(a.this()) }
+
+func symDescription(vm VM, a Args) Value {
+	s := vm.thisSym(a.this())
+	if s == Exc {
+		return Exc
+	}
+	return Sym(s).desc()
+}
+
+func booleanCtor(vm VM, a Args) Value {
+	b := boolV(vm.truthy(a.at(0)))
+	if !a.isNew() {
+		return b
+	}
+	p := vm.protoFrom(a.newTarget(), rBooleanProto)
+	if p == Exc {
+		return Exc
+	}
+	o := vm.newObj(KBooleanObj, p, 1)
+	o.setF(vm, 0, b)
+	return o.v()
+}
+
+func (vm VM) thisBool(v Value) Value {
+	if v.isBool() {
+		return v
+	}
+	if v.isKind(KBooleanObj) {
+		return Obj(v).f(0)
+	}
+	return vm.throwType("Boolean.prototype." + vm.selfName() + " requires that 'this' be a Boolean")
+}
+
+func boolValueOf(vm VM, a Args) Value { return vm.thisBool(a.this()) }
+
+func boolToString(vm VM, a Args) Value {
+	b := vm.thisBool(a.this())
+	if b == Exc {
+		return Exc
+	}
+	return vm.primStr(b)
+}
+
+// --- Error ---
+
+func (vm VM) setupError() {
+	op := vm.in(rObjectProto)
+	p := vm.protoObj(rErrorProto, op)
+	c := vm.ctorG("Error", 1, errorCtor, p.v())
+	vm.setIn(rError, c.v())
+	vm.putA(p, vm.nm(nName), vm.atomValue("Error"), AWC)
+	vm.putA(p, vm.nm(nMessage), vm.s().empty.v(), AWC)
+	_ = vm.fn(p, "toString", 0, errToString)
+	_ = vm.fn(c, "captureStackTrace", 2, errorCapture)
+	_ = vm.fn(c, "isError", 1, errorIsError)
+	vm.putA(c, vm.nm(nStackTraceLimit), intV(10), AttrAll)
+	vm.setIn(rStackGetter, vm.native("", 0, stackGet).v())
+	vm.setIn(rStackSetter, vm.native("", 1, stackSet).v())
+	mk := func(name string, slot int, length int32, f NativeFn) {
+		q := vm.protoObj(slot, p.v())
+		d := vm.ctorG(name, length, f, q.v())
+		vm.changeProto(d, c.v())
+		vm.putA(q, vm.nm(nName), vm.atomValue(name), AWC)
+		vm.putA(q, vm.nm(nMessage), vm.s().empty.v(), AWC)
+	}
+	mk("AggregateError", rAggregateErrorProto, 2, aggregateErrorCtor)
+	mk("EvalError", rEvalErrorProto, 1, evalErrorCtor)
+	mk("RangeError", rRangeErrorProto, 1, rangeErrorCtor)
+	mk("ReferenceError", rReferenceErrorProto, 1, referenceErrorCtor)
+	mk("SyntaxError", rSyntaxErrorProto, 1, syntaxErrorCtor)
+	mk("TypeError", rTypeErrorProto, 1, typeErrorCtor)
+	mk("URIError", rURIErrorProto, 1, uriErrorCtor)
+	mk("SuppressedError", rSuppressedErrorProto, 3, suppressedErrorCtor)
+}
+
+func errorCtor(vm VM, a Args) Value          { return vm.errorNew(a, rErrorProto, 0) }
+func evalErrorCtor(vm VM, a Args) Value      { return vm.errorNew(a, rEvalErrorProto, 0) }
+func rangeErrorCtor(vm VM, a Args) Value     { return vm.errorNew(a, rRangeErrorProto, 0) }
+func referenceErrorCtor(vm VM, a Args) Value { return vm.errorNew(a, rReferenceErrorProto, 0) }
+func syntaxErrorCtor(vm VM, a Args) Value    { return vm.errorNew(a, rSyntaxErrorProto, 0) }
+func typeErrorCtor(vm VM, a Args) Value      { return vm.errorNew(a, rTypeErrorProto, 0) }
+func uriErrorCtor(vm VM, a Args) Value       { return vm.errorNew(a, rURIErrorProto, 0) }
+
+// errorNew makes the error; msg is the index of the message argument.
+func (vm VM) errorNew(a Args, proto, msg int) Value {
+	nt := a.newTarget()
+	if nt == Undefined {
+		nt = a.fn().v()
+	}
+	p := vm.protoFrom(nt, proto)
+	if p == Exc {
+		return Exc
+	}
+	o := vm.newObj(KError, p, errCount)
+	vm.putStack(o)
+	if m := a.at(msg); m != Undefined {
+		s := vm.toStr(m)
+		if s == Exc {
+			return Exc
+		}
+		vm.putA(o, vm.nm(nMessage), s, AWC)
+		o.setF(vm, errMessage, s)
+	}
+	if msg < 2 && a.at(msg+1).isObj() {
+		opt := Obj(a.at(msg + 1))
+		f, ok := vm.has(opt, vm.nm(nCause))
+		if !ok {
+			return Exc
+		}
+		if f {
+			c := vm.getN(opt, nCause)
+			if c == Exc {
+				return Exc
+			}
+			vm.putA(o, vm.nm(nCause), c, AWC)
+		}
+	}
+	if !nt.isKind(KFunc) {
+		nt = skipFirst
+	}
+	vm.setTrace(o, nt)
+	return o.v()
+}
+
+func aggregateErrorCtor(vm VM, a Args) Value {
+	o := vm.errorNew(a, rAggregateErrorProto, 1)
+	if o == Exc {
+		return Exc
+	}
+	l := vm.newArray(0)
+	if !vm.iterate(a.at(0), func(v Value) bool {
+		vm.push(l, v)
+		return true
+	}) {
+		return Exc
+	}
+	vm.putA(Obj(o), vm.nm(nErrors), l.v(), AWC)
+	return o
+}
+
+func suppressedErrorCtor(vm VM, a Args) Value {
+	o := vm.errorNew(a, rSuppressedErrorProto, 2)
+	if o == Exc {
+		return Exc
+	}
+	vm.putA(Obj(o), vm.nm(nError), a.at(0), AWC)
+	vm.putA(Obj(o), vm.nm(nSuppressed), a.at(1), AWC)
+	return o
+}
+
+// suppressed makes the SuppressedError of disposing resources.
+func (vm VM) suppressed(err, old Value) Value {
+	o := vm.newError(rSuppressedErrorProto, "An error was suppressed during disposal.")
+	vm.putA(o, vm.nm(nError), err, AWC)
+	vm.putA(o, vm.nm(nSuppressed), old, AWC)
+	return o.v()
+}
+
+func errToString(vm VM, a Args) Value {
+	t := a.this()
+	if !t.isObj() {
+		return vm.throwReceiver("Error.prototype.toString", a.this())
+	}
+	return vm.errorString(Obj(t))
+}
+
+func (vm VM) errorString(o Obj) Value { return vm.errorStringOf(o, false) }
+
+// errorStringOf is ErrorUtils::ToString; first: with the message the error was
+// made with, if it had one.
+func (vm VM) errorStringOf(o Obj, first bool) Value {
+	n := vm.getN(o, nName)
+	if n == Exc {
+		return Exc
+	}
+	if n == Undefined {
+		n = vm.atomValue("Error")
+	} else {
+		n = vm.toStr(n)
+		if n == Exc {
+			return Exc
+		}
+	}
+	m := Undefined
+	if first {
+		m = o.f(errMessage)
+	}
+	if m == Undefined {
+		m = vm.getN(o, nMessage)
+	}
+	if m == Exc {
+		return Exc
+	}
+	if m == Undefined {
+		m = vm.s().empty.v()
+	} else {
+		m = vm.toStr(m)
+		if m == Exc {
+			return Exc
+		}
+	}
+	if Str(n).len() == 0 {
+		return m
+	}
+	if Str(m).len() == 0 {
+		return n
+	}
+	r := vm.concat(Str(n), vm.str(": "))
+	if r == Exc {
+		return Exc
+	}
+	return vm.concat(Str(r), Str(m))
+}
+
+func errorIsError(vm VM, a Args) Value { return boolV(a.at(0).isKind(KError)) }
+
+// --- Proxy and Reflect ---
+
+func (vm VM) setupReflect() {
+	c := vm.ctorG("Proxy", 2, proxyCtor, Undefined)
+	_ = vm.fn(c, "revocable", 2, proxyRevocable)
+	r := vm.newObj(KObject, vm.in(rObjectProto), 0)
+	vm.global("Reflect", r.v())
+	_ = vm.fn(r, "defineProperty", 3, reflectDefine)
+	_ = vm.fn(r, "deleteProperty", 2, reflectDelete)
+	_ = vm.fn(r, "apply", 3, reflectApply)
+	_ = vm.fn(r, "construct", 2, reflectConstruct)
+	_ = vm.fn(r, "get", 2, reflectGet)
+	_ = vm.fn(r, "getOwnPropertyDescriptor", 2, reflectGetOwn)
+	_ = vm.fn(r, "getPrototypeOf", 1, reflectGetProto)
+	_ = vm.fn(r, "has", 2, reflectHas)
+	_ = vm.fn(r, "isExtensible", 1, reflectIsExt)
+	_ = vm.fn(r, "ownKeys", 1, reflectOwnKeys)
+	_ = vm.fn(r, "preventExtensions", 1, reflectPreventExt)
+	_ = vm.fn(r, "set", 3, reflectSet)
+	_ = vm.fn(r, "setPrototypeOf", 2, reflectSetProto)
+	vm.tag(r, "Reflect")
+}
+
+func proxyCtor(vm VM, a Args) Value {
+	if !a.isNew() {
+		return vm.throwType("Constructor Proxy requires 'new'")
+	}
+	return vm.newProxy(a.at(0), a.at(1))
+}
+
+func proxyRevocable(vm VM, a Args) Value {
+	p := vm.newProxy(a.at(0), a.at(1))
+	if p == Exc {
+		return Exc
+	}
+	f := vm.native("", 0, revokeFn)
+	f.setF(vm, fnFields, p)
+	r := vm.newPlain()
+	vm.put(r, vm.atomKey("proxy"), p)
+	vm.put(r, vm.atomKey("revoke"), f.v())
+	return r.v()
+}
+
+func revokeFn(vm VM, a Args) Value {
+	p := a.fn().f(fnFields)
+	if p != Undefined {
+		a.fn().setF(vm, fnFields, Undefined)
+		Obj(p).setF(vm, prxTarget, Null)
+		Obj(p).setF(vm, prxHandler, Null)
+	}
+	return Undefined
+}
+
+// reflectTarget is the first argument, 0 after throwing.
+func (vm VM) reflectTarget(a Args, name string) Obj {
+	if !a.at(0).isObj() {
+		_ = vm.throwType("Reflect." + name + " called on non-object")
+		return 0
+	}
+	return Obj(a.at(0))
+}
+
+func boolOrExc(done, ok bool) Value {
+	if !ok {
+		return Exc
+	}
+	return boolV(done)
+}
+
+func reflectDefine(vm VM, a Args) Value {
+	o := vm.reflectTarget(a, "defineProperty")
+	if o == 0 {
+		return Exc
+	}
+	k, ok := vm.toKey(a.at(1))
+	var d Desc
+	if !ok || !vm.toDesc(a.at(2), &d) {
+		return Exc
+	}
+	return boolOrExc(vm.defineOwn(o, k, &d))
+}
+
+func reflectDelete(vm VM, a Args) Value {
+	o := vm.reflectTarget(a, "deleteProperty")
+	if o == 0 {
+		return Exc
+	}
+	k, ok := vm.toKey(a.at(1))
+	if !ok {
+		return Exc
+	}
+	return boolOrExc(vm.del(o, k))
+}
+
+func reflectApply(vm VM, a Args) Value {
+	if !isCallable(a.at(0)) {
+		return vm.throwType("Function.prototype.apply was called on " + vm.describe(a.at(0)) + ", which is " + vm.kindText(a.at(0)) + " and not a function")
+	}
+	l := vm.listFrom(a.at(2))
+	if l == Exc {
+		return Exc
+	}
+	return vm.callList(a.at(0), a.at(1), Obj(l), Undefined)
+}
+
+func reflectConstruct(vm VM, a Args) Value {
+	f := a.at(0)
+	if !isCtor(f) {
+		return vm.throwTypeK("%v is not a constructor", 0, f)
+	}
+	nt := f
+	if a.len() > 2 {
+		nt = a.at(2)
+		if !isCtor(nt) {
+			return vm.throwTypeK("%v is not a constructor", 0, nt)
+		}
+	}
+	l := vm.listFrom(a.at(1))
+	if l == Exc {
+		return Exc
+	}
+	return vm.callList(f, Undefined, Obj(l), nt)
+}
+
+func reflectGet(vm VM, a Args) Value {
+	o := vm.reflectTarget(a, "get")
+	if o == 0 {
+		return Exc
+	}
+	k, ok := vm.toKey(a.at(1))
+	if !ok {
+		return Exc
+	}
+	if a.len() > 2 {
+		return vm.get(o, k, a.at(2))
+	}
+	return vm.getK(o, k)
+}
+
+func reflectGetOwn(vm VM, a Args) Value {
+	o := vm.reflectTarget(a, "getOwnPropertyDescriptor")
+	if o == 0 {
+		return Exc
+	}
+	k, ok := vm.toKey(a.at(1))
+	if !ok {
+		return Exc
+	}
+	return vm.ownDescV(o, k)
+}
+
+func reflectGetProto(vm VM, a Args) Value {
+	o := vm.reflectTarget(a, "getPrototypeOf")
+	if o == 0 {
+		return Exc
+	}
+	return vm.getProto(o)
+}
+
+func reflectHas(vm VM, a Args) Value {
+	o := vm.reflectTarget(a, "has")
+	if o == 0 {
+		return Exc
+	}
+	k, ok := vm.toKey(a.at(1))
+	if !ok {
+		return Exc
+	}
+	return boolOrExc(vm.has(o, k))
+}
+
+func reflectIsExt(vm VM, a Args) Value {
+	o := vm.reflectTarget(a, "isExtensible")
+	if o == 0 {
+		return Exc
+	}
+	return boolOrExc(vm.isExtensible(o))
+}
+
+func reflectOwnKeys(vm VM, a Args) Value {
+	o := vm.reflectTarget(a, "ownKeys")
+	if o == 0 {
+		return Exc
+	}
+	return vm.keysOf(o.v(), kStrings|kSymbols)
+}
+
+func reflectPreventExt(vm VM, a Args) Value {
+	o := vm.reflectTarget(a, "preventExtensions")
+	if o == 0 {
+		return Exc
+	}
+	return boolOrExc(vm.preventExt(o))
+}
+
+func reflectSet(vm VM, a Args) Value {
+	o := vm.reflectTarget(a, "set")
+	if o == 0 {
+		return Exc
+	}
+	k, ok := vm.toKey(a.at(1))
+	if !ok {
+		return Exc
+	}
+	r := o.v()
+	if a.len() > 3 {
+		r = a.at(3)
+	}
+	return boolOrExc(vm.set(o, k, a.at(2), r))
+}
+
+func reflectSetProto(vm VM, a Args) Value {
+	o := vm.reflectTarget(a, "setPrototypeOf")
+	if o == 0 {
+		return Exc
+	}
+	p := a.at(1)
+	if !p.isObj() && p != Null {
+		return vm.throwTypeK("Object prototype may only be an Object or null: %v", 0, p)
+	}
+	return boolOrExc(vm.setProto(o, p))
+}

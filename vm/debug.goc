@@ -1,0 +1,1300 @@
+package vm
+
+import (
+	"mem"
+	"shared"
+	"slices"
+
+	"github.com/qizhanchan/goc-jsvm/syntax"
+)
+
+// The debugger (docs/design.md §9).
+//
+// While it is on, State.jitOn is negative: functions run in the interpreter,
+// and every call goes through debugCall. Without it nothing here runs: there
+// is no check in the hot paths.
+//
+// To stop at an instruction, its op is replaced by opBreak (patch). When the
+// interpreter gets there it asks debugBreak, which puts the instruction back
+// (lift) and lets it run; the next call or loop head, one of which comes
+// before the place can be reached again, replaces it once more (relift).
+// Breakpoints are such patches, and steps are patches at every place of the
+// functions concerned (flood).
+
+// DebugHost is told when script stops.
+type DebugHost interface {
+	// Paused returns when the script may go on. The VM may be asked to step
+	// meanwhile (Step).
+	Paused(vm VM, p *const Pause)
+	// Parsed: there are new scripts, and none of them has run.
+	Parsed(vm VM)
+}
+
+type Pause struct {
+	Reason    PauseReason
+	Hits      Vec[int] // the breakpoints
+	Exception Value
+	Uncaught  bool
+}
+
+type PauseReason uint8
+
+const (
+	PauseBreakpoint PauseReason = iota // Hits may be empty: a one-time one
+	PauseStep
+	PauseStatement // debugger
+	PauseAsked     // RequestPause, PauseNext
+	PauseNow       // DebugBreak
+	PauseThrow
+	PauseReject // of a promise
+)
+
+type StepKind uint8
+
+const (
+	StepNone StepKind = iota
+	StepOver
+	StepInto
+	StepOut
+)
+
+// When exceptions stop script.
+const (
+	CatchNone = iota
+	CatchUncaught
+	CatchAll
+	CatchCaught
+)
+
+type patch struct {
+	ins  uint64  // what was there
+	code uintptr // *Code
+	bp   bool    // a breakpoint
+	once bool    // for a step
+}
+
+type breakpoint struct {
+	id, script int
+	pos        uint32
+	cond       string
+	once       bool
+}
+
+type debugState struct {
+	on       bool
+	stale    bool // machine code from before may be on the stack
+	fresh    bool // scripts the host has not heard of
+	inactive bool // breakpoints are off
+	busy     int  // the debugger itself runs script: it does not stop
+	skip     bool // see SkipPauses
+	host     ?Box[DebugHost]
+	jitWas   int32
+	catch    int
+	breaks   Vec[breakpoint]
+	lastID   int
+	patches  map[uintptr]patch
+	lifted   Vec[uintptr]
+	paused   bool
+	ret      Value // at a return: the value, Empty elsewhere
+	retReg   uintptr
+	pausePos uint32 // where the top frame is
+	want     StepKind
+	next     bool // stop at the next statement of a function that is called
+	// The step under way.
+	step      StepKind
+	depth     int // of the frame it may not stop below; any for StepInto
+	lastDepth int
+	lastPos   uint32
+	lastPC    uintptr
+	suspend   bool // the coroutine about to be saved is the one to go on in
+	gen       Value
+	muted     uintptr // a debugger statement that was just stopped at
+	lastThrow Value
+	boxed     map[int]Vec[uint32] // by script: where it alternates, from boxed on
+	job       Value // the promise the running reaction is for
+	root      Value // the KInfo of the script asked for last
+	rootOf    int
+	asyncState
+	heapSampler
+}
+
+func (vm VM) dbg() *debugState { return &vm.x().extra.dbg }
+
+func (vm VM) markDebug() {
+	d := vm.dbg()
+	if !d.on && !d.following {
+		return
+	}
+	vm.markV(d.ret)
+	vm.markV(d.gen)
+	vm.markV(d.lastThrow)
+	vm.markV(d.job)
+	vm.markV(d.root)
+	vm.markAsync()
+}
+
+// DebugOn attaches a debugger, or detaches it with nil.
+func (vm VM) DebugOn(move h ?Box[DebugHost]) {
+	d := vm.dbg()
+	s := vm.s()
+	if h == nil {
+		if !d.on {
+			return
+		}
+		vm.unpatchAll()
+		d.on = false
+		d.host = nil
+		d.breaks.Clear()
+		d.boxed.Clear()
+		d.step = StepNone
+		d.next = false
+		d.catch = CatchNone
+		d.gen = Empty
+		d.root = Empty
+		d.lastThrow = Empty
+		atomicAnd32(uintptr(vm)+interruptOffset, ^(intPause | intStep))
+		s.jitOn = d.jitWas
+		for _, i := range vm.x().codes {
+			c := codeOf(i)
+			c.entry = c.base
+			c.heat = min(c.heat, heatStart)
+		}
+		return
+	}
+	d.host = move h
+	if d.on {
+		return
+	}
+	d.on = true
+	d.ret, d.gen, d.lastThrow, d.job, d.root = Empty, Empty, Empty, Empty, Empty
+	d.jitWas = s.jitOn
+	s.jitOn = -1
+	for _, i := range vm.x().codes {
+		codeOf(i).entry = 0
+	}
+	for p := s.frame; p > s.frames; p -= frameSize {
+		if frameAt(p).code != 0 {
+			d.stale = true
+		}
+	}
+	if d.stale {
+		vm.requestInterrupt(intStep)
+	}
+}
+
+func (d *const debugState) quiet() bool { return d.busy > 0 || d.skip }
+
+func (vm VM) Debugging() bool { return vm.dbg().on }
+
+// --- places ---
+
+type placeKind uint8
+
+const (
+	plStmt placeKind = iota
+	plCall
+	plReturn
+	plDebugger
+	plSuspend
+	plStart // the initial suspension of a generator
+)
+
+type stopPlace struct {
+	pc, pos uint32
+	kind    placeKind
+}
+
+// places are where script can stop in a function, in the order of its code.
+func (vm VM) places(c *const Code) Vec[stopPlace] {
+	var out Vec[stopPlace]
+	d := c.dataRef()
+	k := 0
+	for i := uint32(0); i < c.nins; i++ {
+		at := c.ins + uintptr(i)*8
+		w := ld64(at)
+		op := vm.realOp(at, w)
+		for k < len(d.stmts) && d.stmts[k].pc < i {
+			k++
+		}
+		stmt := k < len(d.stmts) && d.stmts[k].pc == i
+		if op == opExt {
+			continue
+		}
+		p := stopPlace{pc: i}
+		switch op {
+		case opRet, opRetUndef, opCtorRet:
+			p.kind = plReturn
+		case opCall, opNew, opCallSpread, opNewSpread, opSuperCall, opSuperSpread, opEvalCall:
+			p.kind = plCall
+		case opDebugger:
+			p.kind = plDebugger
+		case opYield, opAwait:
+			p.kind = plSuspend
+		case opGenStart:
+			p.kind = plStart
+		default:
+			if !stmt {
+				continue
+			}
+		}
+		if stmt {
+			p.pos = d.stmts[k].pos
+		} else {
+			p.pos = d.posOf(i)
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// realOp is the op of the instruction at pc, whose word is w.
+func (vm VM) realOp(pc uintptr, w uint64) int {
+	if iop(w) != opBreak {
+		return iop(w)
+	}
+	if p := &vm.dbg().patches[pc]; p != nil {
+		return iop(p.ins)
+	}
+	return opBreak
+}
+
+func (d *const CodeData) stmtAt(pc uint32) uint32 {
+	lo, hi := 0, len(d.stmts)
+	for lo < hi {
+		m := (lo + hi) / 2
+		if d.stmts[m].pc <= pc {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	if lo == 0 {
+		return 0
+	}
+	return d.stmts[lo-1].pos
+}
+
+// --- patches ---
+
+func (vm VM) patch(c *const Code, pc uint32, bp bool) {
+	d := vm.dbg()
+	at := c.ins + uintptr(pc)*8
+	if p := &d.patches[at]; p != nil {
+		p.bp = p.bp || bp
+		p.once = p.once || !bp
+		return
+	}
+	w := ld64(at)
+	d.patches[at] = patch{w, unsafe.Of(c).Addr(), bp, !bp}
+	st64(at, w&^0xffff|uint64(opBreak))
+}
+
+func (vm VM) unpatchAll() {
+	d := vm.dbg()
+	for at, p := range &d.patches {
+		st64(at, p.ins)
+	}
+	d.patches.Clear()
+	d.lifted.Clear()
+}
+
+// unpatch takes away the patches of steps, or those of breakpoints.
+func (vm VM) unpatch(bp bool) {
+	d := vm.dbg()
+	var gone Vec[uintptr]
+	for at, p := range &d.patches {
+		if bp && p.bp || !bp && p.once {
+			gone = append(gone, at)
+		}
+	}
+	for _, at := range gone {
+		p := &d.patches[at]
+		if p == nil {
+			continue
+		}
+		if bp {
+			p.bp = false
+		} else {
+			p.once = false
+		}
+		if !p.bp && !p.once {
+			st64(at, p.ins)
+			delete(d.patches, at)
+		}
+	}
+}
+
+func (vm VM) lift(at uintptr) {
+	d := vm.dbg()
+	if p := &d.patches[at]; p != nil {
+		st64(at, p.ins)
+		d.lifted = append(d.lifted, at)
+		vm.requestInterrupt(intStep)
+	}
+}
+
+func (vm VM) relift() {
+	d := vm.dbg()
+	if len(d.lifted) > 0 {
+		for i := range d.lifted {
+			at := d.lifted[i]
+			if p := &d.patches[at]; p != nil {
+				st64(at, p.ins&^0xffff|uint64(opBreak))
+			}
+		}
+		d.lifted.Clear()
+	}
+	if d.stale && vm.s().frame <= vm.s().frames+frameSize {
+		d.stale = false
+	}
+	if !d.stale {
+		atomicAnd32(uintptr(vm)+interruptOffset, ^intStep)
+	}
+}
+
+// debugForget: code is about to be freed.
+func (vm VM) debugForget(c *const Code) {
+	d := vm.dbg()
+	if len(d.patches) == 0 {
+		return
+	}
+	me := unsafe.Of(c).Addr()
+	for i := uintptr(0); i < uintptr(c.nins); i++ {
+		at := c.ins + i*8
+		if p := &d.patches[at]; p != nil && p.code == me {
+			delete(d.patches, at)
+		}
+	}
+}
+
+// debugCode sets the breakpoints of new code.
+func (vm VM) debugCode(c *const Code) {
+	d := vm.dbg()
+	if len(d.breaks) == 0 {
+		return
+	}
+	sc := vm.scriptOf(c.info)
+	var l Vec[stopPlace]
+	made := false
+	for i := range d.breaks {
+		b := &d.breaks[i]
+		if b.script != sc.id {
+			continue
+		}
+		if x := vm.infoData(c.info); b.pos < min(x.pos, x.paramsPos) || b.pos > x.end {
+			continue
+		}
+		if !made {
+			l = vm.places(c)
+			made = true
+		}
+		for k := range l {
+			if l[k].pos == b.pos && l[k].kind < plSuspend {
+				vm.patch(c, l[k].pc, true)
+				break
+			}
+		}
+	}
+}
+
+func (vm VM) rebreak() {
+	vm.unpatch(true)
+	d := vm.dbg()
+	if d.inactive || len(d.breaks) == 0 {
+		return
+	}
+	for _, i := range vm.x().codes {
+		vm.debugCode(codeOf(i))
+	}
+}
+
+// flood has the next place reached in a function stop.
+func (vm VM) flood(c *const Code) {
+	l := vm.places(c)
+	for i := range l {
+		vm.patch(c, l[i].pc, false)
+	}
+}
+
+// --- steps ---
+
+func (vm VM) depthOf(p uintptr) int { return int((p - vm.s().frames) / frameSize) }
+
+func (vm VM) stopStep() {
+	d := vm.dbg()
+	d.step = StepNone
+	vm.unpatch(false)
+}
+
+func codeAt(p uintptr) *Code { return unsafe(unsafe.FromAddr[Code](frameAt(p).code).Raw()) }
+
+// prepareStep starts a step from the topmost frame.
+func (vm VM) prepareStep(k StepKind, atReturn bool) {
+	d := vm.dbg()
+	s := vm.s()
+	d.gen = Empty
+	d.suspend = false
+	if k == StepNone {
+		return
+	}
+	p := s.frame
+	for p > s.frames && frameAt(p).code == 0 {
+		p -= frameSize
+	}
+	if p <= s.frames {
+		return
+	}
+	c := codeAt(p)
+	if k == StepOut || atReturn || k == StepOver && vm.boxedCode(c) {
+		vm.stepOut(p, k == StepOut)
+		return
+	}
+	d.step = k
+	d.depth = vm.depthOf(p)
+	d.lastDepth = d.depth
+	d.lastPC = frameAt(p).pc - 8
+	d.lastPos = c.dataRef().stmtAt(uint32((d.lastPC - c.ins) / 8))
+	vm.flood(c)
+}
+
+// stepOut stops in the function that called the one of frame p.
+func (vm VM) stepOut(p uintptr, asked bool) {
+	d := vm.dbg()
+	s := vm.s()
+	f := frameAt(p)
+	if f.co != Empty && codeAt(p).flags&(cfAsync|cfGenerator) == cfAsync {
+		// The one that waits for it.
+		if q := Obj(f.co).f(coPromise); q.isKind(KPromise) {
+			if g := awaiterOf(Obj(q)); g != Empty {
+				d.gen = g
+				return
+			}
+		}
+	}
+	for q := p - frameSize; q > s.frames; q -= frameSize {
+		if frameAt(q).code == 0 || vm.boxedCode(codeAt(q)) {
+			continue
+		}
+		d.step = StepInto
+		if asked {
+			d.step = StepOut
+		}
+		d.depth = vm.depthOf(q)
+		d.lastDepth = -1
+		vm.flood(codeAt(q))
+		return
+	}
+}
+
+// awaiterOf is the coroutine that alone awaits a promise, Empty if there is none.
+func awaiterOf(p Obj) Value {
+	if p.f(prState) != intV(0) {
+		return Empty
+	}
+	r := p.f(prReactions)
+	if r.isObj() {
+		if r.isKind(KPromise) {
+			return Empty
+		}
+		return r
+	}
+	if r == Undefined || recAt(uintptr(r), 0) != Undefined || recAt(uintptr(r), 1).int() != rcAwait {
+		return Empty
+	}
+	return recAt(uintptr(r), 2)
+}
+
+// debugCall runs when a function is entered or a coroutine goes on.
+func (vm VM) debugCall(c *const Code) {
+	d := vm.dbg()
+	s := vm.s()
+	vm.relift()
+	if d.quiet() {
+		return
+	}
+	if d.fresh {
+		vm.tellParsed()
+	}
+	f := frameAt(s.frame)
+	if d.gen != Empty && f.co == d.gen {
+		d.gen = Empty
+		if d.step == StepNone {
+			d.step = StepInto
+			d.lastDepth = -1
+		}
+		vm.flood(c)
+		return
+	}
+	if (d.next || d.step == StepInto) && !vm.boxedCode(c) {
+		vm.flood(c)
+	}
+}
+
+func (vm VM) tellParsed() {
+	d := vm.dbg()
+	d.fresh = false
+	d.busy++
+	if h := mem.Take(&d.host); h != nil {
+		h.Parsed(vm)
+		vm.putHost(move h)
+	}
+	d.busy--
+}
+
+// putHost puts the host back that was taken for a call: it may have been
+// replaced or detached meanwhile.
+func (vm VM) putHost(move h Box[DebugHost]) {
+	d := vm.dbg()
+	if d.on && d.host == nil {
+		d.host = move h
+	}
+}
+
+// debugSaved: a coroutine was suspended.
+func (vm VM) debugSaved(o Obj) {
+	d := vm.dbg()
+	if d.suspend {
+		d.suspend = false
+		d.gen = o.v()
+	}
+}
+
+// debugStop runs at a loop head when something is to be done.
+func (vm VM) debugStop() {
+	d := vm.dbg()
+	s := vm.s()
+	if !d.on {
+		atomicAnd32(uintptr(vm)+interruptOffset, ^(intPause | intStep))
+		return
+	}
+	vm.relift()
+	if s.interrupt&intPause != 0 {
+		atomicAnd32(uintptr(vm)+interruptOffset, ^intPause)
+		if !d.quiet() {
+			d.next = true
+			if s.frame > s.frames && frameAt(s.frame).code != 0 {
+				vm.flood(codeAt(s.frame))
+			}
+		}
+	}
+}
+
+// debugBreak runs in place of the instruction at the address at; false if the
+// script has to end.
+func (vm VM) debugBreak(f *Frame, code *const Code, at uintptr) bool {
+	vm.lift(at)
+	ok := vm.stopAt(f, code, at)
+	if iop(ld64(at)) == opBreak {
+		// Script that ran meanwhile, or the next step, put it there again.
+		vm.lift(at)
+	}
+	return ok
+}
+
+func (vm VM) stopAt(f *Frame, code *const Code, at uintptr) bool {
+	d := vm.dbg()
+	s := vm.s()
+	if !d.on || d.quiet() {
+		return true
+	}
+	pc := uint32((at - code.ins) / 8)
+	kind := plStmt
+	pos := uint32(0)
+	l := vm.places(code)
+	for i := range l {
+		if l[i].pc == pc {
+			kind = l[i].kind
+			pos = l[i].pos
+			break
+		}
+	}
+	d.ret = Empty
+	d.retReg = 0
+	if kind == plReturn {
+		w := ld64(at)
+		d.ret = Undefined
+		if iop(w) != opRetUndef {
+			d.retReg = f.regs + uintptr(iA(w))*8
+			d.ret = ldv(d.retReg)
+		}
+	}
+	d.pausePos = pos
+	x := Pause{Exception: Empty}
+	hit := false
+	if p := &d.patches[at]; p != nil && p.bp && !d.inactive {
+		sc := vm.scriptOf(code.info)
+		id := sc.id
+		for i := 0; i < len(d.breaks); i++ {
+			b := &d.breaks[i]
+			if b.script != id || b.pos != pos {
+				continue
+			}
+			cond := b.cond
+			n := b.id
+			once := b.once
+			if cond != "" && !vm.condition(cond) {
+				continue
+			}
+			hit = true
+			if !once {
+				x.Hits = append(x.Hits, n)
+			}
+		}
+	}
+	if s.interrupt&intTerminate != 0 {
+		s.exc = vm.in(rTerminated)
+		return false
+	}
+	depth := vm.depthOf(s.frame)
+	if !hit && d.next && kind < plSuspend && !vm.boxedCode(code) {
+		hit = true
+		x.Reason = PauseAsked
+	}
+	if !hit {
+		switch d.step {
+		case StepNone:
+			return true
+		case StepOut, StepOver:
+			if depth > d.depth {
+				return true
+			}
+		default:
+		}
+		switch kind {
+		case plSuspend:
+			vm.stopStep()
+			d.suspend = true
+			return true
+		case plStart:
+			vm.stopStep()
+			vm.stepOut(s.frame, false)
+			return true
+		default:
+		}
+		st := code.dataRef().stmtAt(pc)
+		if d.step != StepOut && kind != plReturn && depth == d.lastDepth && st == d.lastPos && at != d.lastPC {
+			d.lastPC = at
+			return true
+		}
+		if vm.boxedCode(code) {
+			return true
+		}
+		x.Reason = PauseStep
+	}
+	if kind == plDebugger {
+		d.muted = at
+		if x.Reason != PauseBreakpoint {
+			x.Reason = PauseStatement
+		}
+	}
+	return vm.pause(&x, kind == plReturn)
+}
+
+// pause tells the host and waits; false if the script has to end.
+func (vm VM) pause(x *const Pause, atReturn bool) bool {
+	d := vm.dbg()
+	s := vm.s()
+	vm.stopStep()
+	d.next = false
+	atomicAnd32(uintptr(vm)+interruptOffset, ^intPause)
+	d.gen = Empty
+	d.suspend = false
+	d.want = StepNone
+	n := len(d.breaks)
+	for i := 0; i < len(d.breaks); i++ {
+		if d.breaks[i].once {
+			_ = d.breaks.Remove(i)
+			i--
+		}
+	}
+	if len(d.breaks) != n {
+		vm.rebreak()
+	}
+	exc := s.exc
+	s.exc = Empty
+	d.lastThrow = exc
+	d.busy++
+	d.paused = true
+	if h := mem.Take(&d.host); h != nil {
+		h.Paused(vm, x)
+		vm.putHost(move h)
+	}
+	d.paused = false
+	d.busy--
+	d.ret = Empty
+	d.pausePos = 0
+	if s.interrupt&intTerminate != 0 {
+		s.exc = vm.in(rTerminated)
+		return false
+	}
+	s.exc = exc
+	if d.on {
+		vm.prepareStep(d.want, atReturn)
+	}
+	return true
+}
+
+// Step says how the paused script goes on.
+func (vm VM) Step(k StepKind) { vm.dbg().want = k }
+
+// debuggerStmt is a debugger statement.
+func (vm VM) debuggerStmt() {
+	d := vm.dbg()
+	if !d.on || d.quiet() || d.inactive {
+		return
+	}
+	at := frameAt(vm.s().frame).pc - 8
+	if d.muted == at {
+		d.muted = 0
+		return
+	}
+	d.muted = 0
+	if vm.boxedCode(codeAt(vm.s().frame)) {
+		return
+	}
+	x := Pause{Reason: PauseStatement, Exception: Empty}
+	_ = vm.pause(&x, false)
+}
+
+// DebugBreak stops where script is.
+func (vm VM) DebugBreak() {
+	d := vm.dbg()
+	s := vm.s()
+	if !d.on || d.quiet() {
+		return
+	}
+	for p := s.frame; p > s.frames; p -= frameSize {
+		if frameAt(p).code != 0 {
+			x := Pause{Reason: PauseNow, Exception: Empty}
+			_ = vm.pause(&x, false)
+			return
+		}
+	}
+}
+
+// PauseNext stops at the first statement of the next function that is called;
+// RequestPause, from any thread, also in a loop that runs.
+func (vm VM) PauseNext(on bool) {
+	d := vm.dbg()
+	if d.next && !on {
+		vm.unpatch(false)
+	}
+	d.next = on && d.on
+}
+
+func (vm VM) RequestPause() {
+	vm.requestInterrupt(intPause)
+	d := vm.dbg()
+	d.next = d.on
+}
+
+// SkipPauses: nothing stops until it is called with false.
+func (vm VM) SkipPauses(skip bool) {
+	vm.dbg().skip = skip
+}
+
+// PauseOnCatch says which exceptions stop script (Catch…).
+func (vm VM) PauseOnCatch(mode int) { vm.dbg().catch = mode }
+
+// --- exceptions ---
+
+// debugThrow runs when v is thrown, before anything is unwound.
+func (vm VM) debugThrow(v Value) {
+	d := vm.dbg()
+	s := vm.s()
+	if !d.on || d.quiet() {
+		return
+	}
+	d.lastThrow = v
+	if s.frame > s.frames && frameAt(s.frame).code != 0 {
+		// Not again at the end of a finally block or of an iteration.
+		f := frameAt(s.frame)
+		if w := ld64(f.pc - 8); vm.realOp(f.pc-8, w) == opThrow && iB(w) == 1 {
+			return
+		}
+	}
+	if d.catch != CatchNone {
+		vm.stopThrown(v, Undefined, PauseThrow)
+	}
+	if d.step == StepNone || s.interrupt&intTerminate != 0 {
+		return
+	}
+	// A step goes on where it is caught.
+	for p := s.frame; p > s.frames; p -= frameSize {
+		f := frameAt(p)
+		if f.code == 0 || vm.boxedCode(codeAt(p)) {
+			continue
+		}
+		if vm.handlerAt(codeAt(p), f.pc, false) {
+			d.depth = max(min(d.depth, vm.depthOf(p)), 0)
+			if d.step == StepInto {
+				d.depth = vm.depthOf(p)
+			}
+			vm.flood(codeAt(p))
+			return
+		}
+	}
+}
+
+// debugReject: script rejects promise p with v.
+func (vm VM) debugReject(p Obj, v Value) {
+	d := vm.dbg()
+	if d.on && !d.quiet() && d.catch != CatchNone && p.f(prState) == intV(0) {
+		vm.stopThrown(v, p.v(), PauseReject)
+	}
+}
+
+func (vm VM) stopThrown(v, promise Value, r PauseReason) {
+	d := vm.dbg()
+	s := vm.s()
+	p := s.frame
+	for p > s.frames && frameAt(p).code == 0 {
+		p -= frameSize
+	}
+	if p <= s.frames || vm.boxedCode(codeAt(p)) {
+		return
+	}
+	un := false
+	if promise != Undefined {
+		un = !vm.rejectionHandled(Obj(promise), 0)
+	} else {
+		un = vm.isUncaught()
+	}
+	if un && d.catch == CatchCaught || !un && d.catch == CatchUncaught {
+		return
+	}
+	x := Pause{Reason: r, Exception: v, Uncaught: un}
+	_ = vm.pause(&x, false)
+}
+
+// handlerAt: an exception at the instruction before pc is taken by a handler,
+// with catches: by a catch clause.
+func (vm VM) handlerAt(c *const Code, pc uintptr, catches bool) bool {
+	at := uint32((pc-c.ins)/8) - 1
+	d := c.dataRef()
+	for i := range d.handlers {
+		h := &d.handlers[i]
+		if at >= h.start && at < h.end && (h.catches || !catches) {
+			return true
+		}
+	}
+	return false
+}
+
+// isUncaught predicts whether nobody will catch what is thrown here.
+func (vm VM) isUncaught() bool {
+	s := vm.s()
+	for p := s.frame; p > s.frames; p -= frameSize {
+		f := frameAt(p)
+		if f.code == 0 {
+			if kindOf(f.fn) == KFunc && ldp(Obj(f.fn).info()+inNative) == rawFn(promiseCtor) {
+				return true
+			}
+			continue
+		}
+		c := codeAt(p)
+		if vm.handlerAt(c, f.pc, true) {
+			return false
+		}
+		if c.flags&cfAsync == 0 {
+			continue
+		}
+		if f.co != Empty {
+			if c.flags&cfGenerator != 0 {
+				return true
+			}
+			if q := Obj(f.co).f(coPromise); q.isKind(KPromise) {
+				return !vm.rejectionHandled(Obj(q), 0)
+			}
+			return true
+		}
+		// It has not waited yet: does its caller await it at once?
+		if q := p - frameSize; f.flags&frEntry == 0 && q > s.frames && frameAt(q).code != 0 {
+			g := frameAt(q)
+			at := g.pc
+			w := ld64(at)
+			if iop(w) == opMove || iop(w) == opBreak && vm.realOp(at, w) == opMove {
+				at += 8
+				w = ld64(at)
+			}
+			if vm.realOp(at, w) == opAwait {
+				continue
+			}
+		}
+		return true
+	}
+	if j := vm.dbg().job; j.isKind(KPromise) {
+		return !vm.rejectionHandled(Obj(j), 0)
+	}
+	return true
+}
+
+func (vm VM) rejectionHandled(p Obj, deep int) bool {
+	if deep > 50 {
+		return false
+	}
+	if p.f(prState) != intV(0) {
+		return p.f(prHandled) == True
+	}
+	for r := p.f(prReactions); r != Undefined; {
+		c := uintptr(r)
+		a, k, onErr := r, loneKind(r), Undefined
+		if r.isObj() {
+			if k == rcThen {
+				onErr = Obj(r).f(prOnErr)
+			}
+			r = Undefined
+		} else {
+			a, k, onErr = recAt(c, 2), recAt(c, 1).int(), recAt(c, 4)
+			r = recAt(c, 0)
+		}
+		switch k {
+		case rcAwait:
+			co := Obj(a)
+			k := codeOf(Obj(co.f(coFunc)).info())
+			if vm.handlerAt(k, k.ins+uintptr(co.f(coPC).int())*8, true) {
+				return true
+			}
+			if q := co.f(coPromise); q.isKind(KPromise) && vm.rejectionHandled(Obj(q), deep+1) {
+				return true
+			}
+		case rcThen:
+			if onErr != Undefined && !vm.isFinally(onErr) {
+				return true
+			}
+			if a.isKind(KPromise) && vm.rejectionHandled(Obj(a), deep+1) {
+				return true
+			}
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// --- scripts and breakpoints ---
+
+// Place is where script can stop; Kind 0 a statement, 1 a call, 2 a return,
+// 3 a debugger statement.
+type Place struct {
+	Line, Column int
+	Kind         int
+	pos          uint32
+}
+
+// offsetOf is the offset of a line and column (from 0) of the resource; -1 if
+// they are outside.
+func (s *const Script) offsetOf(line, col int) int {
+	line -= s.line
+	if line < 0 {
+		return 0
+	}
+	src := s.src[:]
+	i := 0
+	for n := line; n > 0; n-- {
+		for {
+			if i >= len(src) {
+				return -1
+			}
+			c := src[i]
+			i++
+			if c == '\n' || c == '\r' && !(i < len(src) && src[i] == '\n') {
+				break
+			}
+			if c == 0xe2 && i+1 < len(src) && src[i] == 0x80 && src[i+1]&0xfe == 0xa8 {
+				i += 2
+				break
+			}
+		}
+	}
+	if line == s.skip {
+		col -= s.col
+	}
+	for col > 0 && i < len(src) && src[i] != '\n' && src[i] != '\r' {
+		col--
+		if src[i] >= 0xf0 {
+			col--
+		}
+		i++
+		for i < len(src) && src[i]&0xc0 == 0x80 {
+			i++
+		}
+	}
+	return i
+}
+
+func (vm VM) scriptByID(id int) ?shared.Ptr[Script] {
+	h := vm.hst()
+	for i := range h.parsed {
+		if h.parsed[i].id == id {
+			return h.parsed[i].sc.Upgrade()
+		}
+	}
+	return nil
+}
+
+// rootInfo compiles a script again to look at its places: the code that runs
+// may be gone, or not have been needed yet.
+func (vm VM) rootInfo(sc *const shared.Ptr[Script]) uintptr {
+	d := vm.dbg()
+	if d.rootOf == sc.id && d.root != Empty {
+		return uintptr(d.root)
+	}
+	h := vm.hst()
+	old := vm.s().realm
+	for i := range h.parsed {
+		if h.parsed[i].id == sc.id {
+			if k := h.parsed[i].ctx; k > 0 && h.ctxs[k-1].open {
+				vm.s().realm = h.ctxs[k-1].realm
+			}
+		}
+	}
+	var t syntax.Tree
+	var err ?syntax.Error = nil
+	if sc.module {
+		t, err = syntax.ParseModule(sc.src[:])
+	} else {
+		t, err = syntax.ParseScript(sc.src[:])
+	}
+	info := uintptr(0)
+	if err == nil {
+		o := compileOpts{completion: true}
+		exc := vm.s().exc
+		info, _ = vm.compileTree(&t, sc, &o)
+		vm.s().exc = exc
+	}
+	vm.s().realm = old
+	d.root = Empty
+	if info != 0 {
+		d.root = Value(info)
+		d.rootOf = sc.id
+	}
+	return info
+}
+
+// eachInfo visits the functions of a script that reach into [from, to],
+// compiling them.
+func (vm VM) eachInfo(sc *const shared.Ptr[Script], from, to uint32, visit func(info uintptr)) {
+	s := vm.s()
+	s.gcOff++
+	exc := s.exc
+	todo := Vec[uintptr]{}
+	if r := vm.rootInfo(sc); r != 0 {
+		todo = append(todo, r)
+	} else {
+		for _, i := range vm.x().codes {
+			if vm.infoData(i).script.id == sc.id {
+				todo = append(todo, i)
+			}
+		}
+	}
+	seen := map[uintptr]bool{}
+	for len(todo) > 0 {
+		i := todo.Pop() ?? 0
+		if i == 0 || seen[i] {
+			continue
+		}
+		seen[i] = true
+		d := vm.infoData(i)
+		if min(d.pos, d.paramsPos) > to || d.end < from {
+			continue
+		}
+		if ldp(i+inCode) == 0 {
+			old := s.realm
+			s.realm = ldp(i + inRealm)
+			ok := vm.ensureCode(i)
+			s.realm = old
+			if !ok {
+				continue
+			}
+		}
+		visit(i)
+		k := codeOf(i).consts
+		for n := 0; n < valsLen(k); n++ {
+			if v := valsAt(k, n); v.isCell() && kindOf(uintptr(v)) == KInfo && infoFlags(uintptr(v))&(ifNative|ifHost) == 0 {
+				todo = append(todo, uintptr(v))
+			}
+		}
+	}
+	s.exc = exc
+	s.gcOff--
+}
+
+// placesIn lists the places of a script in [from, to), sorted, without doubles.
+func (vm VM) placesIn(sc *const shared.Ptr[Script], from, to uint32) Vec[Place] {
+	var out Vec[Place]
+	vm.eachInfo(sc, from, to, func(i uintptr) {
+		l := vm.places(codeOf(i))
+		for k := range l {
+			if l[k].kind < plSuspend && l[k].pos >= from && l[k].pos < to {
+				out = append(out, Place{Kind: int(l[k].kind), pos: l[k].pos})
+			}
+		}
+	})
+	slices.SortFunc(out[:], func(a, b Place) int {
+		if a.pos != b.pos {
+			return int(a.pos) - int(b.pos)
+		}
+		return b.Kind - a.Kind
+	})
+	n := 0
+	for i := 0; i < len(out); i++ {
+		if n > 0 && out[n-1].pos == out[i].pos {
+			continue
+		}
+		out[n] = out[i]
+		n++
+	}
+	out.Truncate(n)
+	return out
+}
+
+// Places lists where script can stop from one position to before another, at
+// most limit; endLine -1: to the end. false: there is no such script.
+func (vm VM) Places(script, line, col, endLine, endCol, limit int) (Vec[Place], bool) {
+	var none Vec[Place]
+	sc := vm.scriptByID(script)
+	if sc == nil {
+		return none, false
+	}
+	from := sc.offsetOf(line, col)
+	to := len(sc.src) + 1
+	if endLine >= 0 {
+		if k := sc.offsetOf(endLine, endCol); k >= 0 {
+			to = k
+		}
+	}
+	if from < 0 || from >= to {
+		return none, true
+	}
+	l := vm.placesIn(&sc, uint32(from), uint32(to))
+	l.Truncate(min(len(l), limit))
+	for i := range l {
+		l[i].Line, l[i].Column = sc.place(l[i].pos)
+	}
+	return l, true
+}
+
+// SetBreak sets a breakpoint at the first place from a position on. id 0: there
+// is none. once: it goes away at the next stop.
+func (vm VM) SetBreak(script, line, col int, cond string, once bool) (id, l, c int) {
+	sc := vm.scriptByID(script)
+	if sc == nil {
+		return 0, 0, 0
+	}
+	at := sc.offsetOf(line, col)
+	if at < 0 {
+		return 0, 0, 0
+	}
+	from := uint32(at)
+	eol := at
+	for eol < len(sc.src) && sc.src[eol] != '\n' {
+		eol++
+	}
+	best := ^uint32(0)
+	list := vm.placesIn(&sc, from, uint32(eol+1))
+	if len(list) > 0 {
+		best = list[0].pos
+	} else {
+		// The innermost function around it.
+		size := ^uint32(0)
+		vm.eachInfo(&sc, from, from, func(i uintptr) {
+			d := vm.infoData(i)
+			lo := min(d.pos, d.paramsPos)
+			if d.end-lo > size {
+				return
+			}
+			p := vm.places(codeOf(i))
+			b := ^uint32(0)
+			for k := range p {
+				if p[k].kind < plSuspend && p[k].pos >= from {
+					b = min(b, p[k].pos)
+				}
+			}
+			if b != ^uint32(0) {
+				best = b
+				size = d.end - lo
+			}
+		})
+	}
+	if best == ^uint32(0) {
+		return 0, 0, 0
+	}
+	d := vm.dbg()
+	d.lastID++
+	d.breaks = append(d.breaks, breakpoint{d.lastID, script, best, cond, once})
+	if !d.inactive {
+		for _, i := range vm.x().codes {
+			if vm.infoData(i).script.id == script {
+				vm.debugCode(codeOf(i))
+			}
+		}
+	}
+	x, y := sc.place(best)
+	return d.lastID, x, y
+}
+
+func (vm VM) RemoveBreak(id int) {
+	d := vm.dbg()
+	for i := range d.breaks {
+		if d.breaks[i].id == id {
+			_ = d.breaks.Remove(i)
+			vm.rebreak()
+			return
+		}
+	}
+}
+
+func (vm VM) BreaksActive(on bool) {
+	d := vm.dbg()
+	if d.inactive == !on {
+		return
+	}
+	d.inactive = !on
+	vm.rebreak()
+}
+
+// --- code the user does not want to see ---
+
+// SetBoxed: steps and exceptions do not stop in a script. at are the lines and
+// columns where that starts and ends in turn; empty: all of it.
+func (vm VM) SetBoxed(script int, on bool, at []const [2]int) {
+	d := vm.dbg()
+	if !on {
+		delete(d.boxed, script)
+		return
+	}
+	var l Vec[uint32]
+	if len(at) == 0 {
+		l = append(l, 0)
+	} else if sc := vm.scriptByID(script); sc != nil {
+		for i := range at {
+			if o := sc.offsetOf(at[i][0], at[i][1]); o >= 0 {
+				l = append(l, uint32(o))
+			}
+		}
+	}
+	d.boxed[script] = move l
+}
+
+func (vm VM) boxedCode(c *const Code) bool {
+	d := vm.dbg()
+	x := vm.infoData(c.info)
+	if x.script.hidden {
+		return true
+	}
+	if len(d.boxed) == 0 {
+		return false
+	}
+	l := &d.boxed[x.script.id]
+	if l == nil {
+		return false
+	}
+	n := 0
+	for i := range l {
+		if l[i] <= x.pos {
+			n++
+		}
+	}
+	return n&1 == 1
+}

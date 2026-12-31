@@ -1,0 +1,356 @@
+package wasm
+
+import (
+	"encoding/base64"
+	"encoding/hex"
+	"math"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// The scripts in testdata/spec are recorded by testdata/tools/pack_wast.py.
+
+type specRun struct {
+	s      Store
+	name   string
+	line   string
+	cur    Instance
+	named  map[string]Instance
+	mods   map[string]map[string]Object
+	checks int
+	bad    int
+}
+
+func hostNothing(ctx uintptr, id uint64, args, results unsafe.Ptr[uint64]) uint32 { return 0 }
+
+func (r *specRun) fail(t *testing.T, msg string) {
+	if ok := specSkip[r.name+":"+r.line]; ok {
+		return
+	}
+	r.bad++
+	if r.bad <= 10 {
+		t.Errorf("%s:%s: %s", r.name, r.line, msg)
+	}
+}
+
+func unhex(s string) string {
+	b, err := hex.DecodeString(s[1:])
+	if err != nil {
+		panic("bad name")
+	}
+	return string(b)
+}
+
+func spectest(s Store) map[string]Object {
+	m := map[string]Object{}
+	add := func(name string, move ps Vec[ValType]) {
+		f := FuncType{Params: move ps}
+		m[name] = Object(s.NewFunc(&f, unsafe.FuncOf(hostNothing), 0, 0))
+	}
+	add("print", Vec[ValType]{})
+	add("print_i32", Vec[ValType]{I32})
+	add("print_i64", Vec[ValType]{I64})
+	add("print_f32", Vec[ValType]{F32})
+	add("print_f64", Vec[ValType]{F64})
+	add("print_i32_f32", Vec[ValType]{I32, F32})
+	add("print_f64_f64", Vec[ValType]{F64, F64})
+	m["global_i32"] = Object(s.NewGlobal(I32, false, 666, 0))
+	m["global_i64"] = Object(s.NewGlobal(I64, false, 666, 0))
+	m["global_f32"] = Object(s.NewGlobal(F32, false, uint64(math.Float32bits(666.6)), 0))
+	m["global_f64"] = Object(s.NewGlobal(F64, false, math.Float64bits(666.6), 0))
+	tab, _ := s.NewTable(ExternType{Val: FuncRef, Min: 10, Max: 20, HasMax: true}, 0)
+	m["table"] = Object(tab)
+	mem, _ := s.NewMemory(ExternType{Min: 1, Max: 2, HasMax: true})
+	m["memory"] = Object(mem)
+	sh, _ := s.NewMemory(ExternType{Min: 1, Max: 2, HasMax: true, Shared: true})
+	m["shared_memory"] = Object(sh)
+	return move m
+}
+
+func unbase(s string) Vec[byte] {
+	if s == "-" {
+		return Vec[byte]{}
+	}
+	b, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		panic("bad base64")
+	}
+	return b
+}
+
+// instantiate returns "" or what went wrong, with the stage in front.
+func (r *specRun) instantiate(src string) (Instance, string) {
+	mr, err := Compile(unbase(src))
+	if err != nil {
+		return 0, "compile: " + err.Error()
+	}
+	var im Vec[Object]
+	for _, d := range mr.Get().Imports() {
+		o := Object(0)
+		if p := &r.mods[d.Module]; p != nil {
+			o = p[d.Name]
+		}
+		if d.Module == "spectest" && d.Name == "print" {
+			// Scripts use it with whatever type they like.
+			o = Object(r.s.NewFunc(&d.Type.Sig, unsafe.FuncOf(hostNothing), 0, 0))
+		}
+		if o == 0 {
+			return 0, "link: unknown import " + d.Module + "." + d.Name
+		}
+		im = append(im, o)
+	}
+	i, e2 := r.s.Instantiate(&mr, im[:])
+	if e2 != nil {
+		return 0, "link: " + e2.Error()
+	}
+	switch i.Start() {
+	case Trapped:
+		return i, "trap: " + r.s.TrapMessage()
+	case Thrown:
+		return i, "exception"
+	}
+	return i, ""
+}
+
+func parseArg(v string, out *Vec[uint64]) {
+	k := strings.IndexByte(v, ':')
+	t, x := v[:k], v[k+1:]
+	if t[0] == 'v' {
+		size := laneBits(t[1:])
+		lanes := strings.Split(x, ",")
+		var w [2]uint64
+		for i, l := range lanes {
+			n, _ := strconv.ParseUint(l, 10, 64)
+			at := i * size
+			w[at/64] |= n << uint(at%64)
+		}
+		*out = append(*out, w[0], w[1])
+		return
+	}
+	if x == "null" {
+		*out = append(*out, 0)
+		return
+	}
+	n, _ := strconv.ParseUint(x, 10, 64)
+	if t == "externref" {
+		n += 1000
+	}
+	*out = append(*out, n)
+}
+
+func laneBits(t string) int {
+	switch t {
+	case "i8":
+		return 8
+	case "i16":
+		return 16
+	case "i32", "f32":
+		return 32
+	}
+	return 64
+}
+
+func matchNum(t, want string, got uint64) bool {
+	if strings.HasPrefix(want, "nan:") {
+		arith := want == "nan:arithmetic"
+		if t == "f32" {
+			if arith {
+				return got&0x7fc00000 == 0x7fc00000
+			}
+			return got&0x7fffffff == 0x7fc00000
+		}
+		q := uint64(0x7ff8000000000000)
+		if arith {
+			return got&q == q
+		}
+		return got&^(1<<63) == q
+	}
+	n, _ := strconv.ParseUint(want, 10, 64)
+	// Which NaN an operation gives is up to the implementation.
+	if t == "f32" && n&0x7fffffff == 0x7fc00000 {
+		return got&0x7fc00000 == 0x7fc00000
+	}
+	if t == "f64" && n&^(1<<63) == 0x7ff8000000000000 {
+		return got&0x7ff8000000000000 == 0x7ff8000000000000
+	}
+	return n == got
+}
+
+// matches compares one expected value with the words at *at.
+func matches(v string, got []const uint64, at *int) bool {
+	k := strings.IndexByte(v, ':')
+	t, x := v[:k], v[k+1:]
+	if t[0] == 'v' {
+		w := [2]uint64{got[*at], got[*at+1]}
+		*at += 2
+		t = t[1:]
+		size := laneBits(t)
+		for i, l := range strings.Split(x, ",") {
+			b := i * size
+			g := w[b/64] >> uint(b%64)
+			if size < 64 {
+				g &= 1<<uint(size) - 1
+			}
+			if !matchNum(t, l, g) {
+				return false
+			}
+		}
+		return true
+	}
+	g := got[*at]
+	*at++
+	switch t {
+	case "i32", "i64", "f32", "f64":
+		return matchNum(t, x, g)
+	}
+	if x == "null" {
+		return g == 0
+	}
+	if x == "any" {
+		return true
+	}
+	if t == "externref" {
+		return matchNum("i64", x, g-1000)
+	}
+	return g != 0
+}
+
+func (r *specRun) command(t *testing.T, text string) {
+	if text == "" {
+		return // a script with nothing but text modules
+	}
+	sp := strings.IndexByte(text, ' ')
+	r.line = text[:sp]
+	text = text[sp+1:]
+	sp = strings.IndexByte(text, ' ')
+	kind := text[:sp]
+	text = text[sp+1:]
+	switch kind {
+	case "module":
+		f := strings.Fields(text)
+		i, e := r.instantiate(f[1])
+		if e != "" {
+			r.fail(t, "module: "+e)
+			return
+		}
+		r.cur = i
+		if f[0] != "-" {
+			r.named[f[0]] = i
+		}
+		return
+	case "register":
+		f := strings.Fields(text)
+		i := r.cur
+		if f[1] != "-" {
+			i = r.named[f[1]]
+		}
+		if i == 0 {
+			return
+		}
+		ex := map[string]Object{}
+		for n, d := range i.Module().Get().Exports() {
+			ex[d.Name] = i.Export(n)
+		}
+		r.mods[unhex(f[0])] = move ex
+		return
+	case "invalid", "malformed", "unlinkable", "uninstantiable":
+		r.checks++
+		sp := strings.IndexByte(text, ' ')
+		_, e := r.instantiate(text[:sp])
+		stage := map[string]string{"invalid": "compile: ", "malformed": "compile: ", "unlinkable": "link: ", "uninstantiable": "trap: "}[kind]
+		if !strings.HasPrefix(e, stage) && !(kind == "unlinkable" && strings.HasPrefix(e, "trap: ")) && !(kind == "uninstantiable" && e == "exception") {
+			r.fail(t, kind+" ("+text[sp+1:]+"): got "+e)
+		}
+		return
+	}
+	r.checks++
+	parts := strings.Split(text, "|")
+	head := strings.Fields(parts[0])
+	i := r.cur
+	if head[1] != "-" {
+		i = r.named[head[1]]
+	}
+	if i == 0 {
+		r.fail(t, "no instance")
+		return
+	}
+	o := i.Lookup(unhex(head[2]))
+	if o == 0 {
+		r.fail(t, "no export "+unhex(head[2]))
+		return
+	}
+	want := strings.Fields(parts[2])
+	var buf Vec[uint64]
+	if head[0] == "get" {
+		buf = append(buf, ld64(uintptr(o)+gCell), ld64(uintptr(o)+gCell+8))
+	} else {
+		for _, a := range strings.Fields(parts[1]) {
+			parseArg(a, &buf)
+		}
+		for len(buf) < 64 {
+			buf = append(buf, 0)
+		}
+		p := unsafe.Of(&buf[0]).Addr()
+		st := Func(uintptr(o)).Call(p, p)
+		exp := map[string]Status{"return": OK, "trap": Trapped, "exhaustion": Trapped, "exception": Thrown}
+		if kind != "action" && st != exp[kind] {
+			r.fail(t, kind+" "+unhex(head[2])+": status "+strconv.Itoa(int(st))+" "+r.s.TrapMessage())
+			return
+		}
+	}
+	if kind != "return" {
+		return
+	}
+	at := 0
+	for _, w := range want {
+		if !matches(w, buf[:], &at) {
+			r.fail(t, unhex(head[2])+"("+strings.TrimSpace(parts[1])+") want "+strings.TrimSpace(parts[2])+" got 0x"+strconv.FormatUint(buf[0], 16)+" 0x"+strconv.FormatUint(buf[1], 16))
+			return
+		}
+	}
+}
+
+// Lines where the script expects what neither V8 nor this engine does.
+var specSkip = map[string]bool{
+	"unreached-invalid.txt:539": true, // valid by the current specification
+	"call_ref_linked.txt:4":     true, // ref.func of a function not declared
+	"call_ref_linked.txt:21":    true,
+	"call_ref_linked.txt:38":    true,
+}
+
+func TestSpec(t *testing.T) { modes(t, runSpec) }
+
+func runSpec(t *testing.T) {
+	files, err := os.ReadDir("testdata/spec")
+	if err != nil {
+		t.Fatal(err)
+	}
+	only := os.Getenv("SPEC")
+	total := 0
+	for _, f := range files {
+		name := f.Name()
+		if only != "" && name != only+".txt" {
+			continue
+		}
+		b, e2 := os.ReadFile("testdata/spec/" + name)
+		if e2 != nil {
+			t.Fatal(e2)
+		}
+		r := specRun{s: NewStore(StoreConfig{}), name: name, named: map[string]Instance{}, mods: map[string]map[string]Object{}}
+		r.mods["spectest"] = spectest(r.s)
+		for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+			r.command(t, l)
+		}
+		if r.bad > 0 {
+			t.Logf("%s: %d of %d failed", name, r.bad, r.checks)
+		}
+		total += r.checks
+		r.s.Close()
+	}
+	if total < 1000 && only == "" {
+		t.Errorf("only %d checks: are the scripts there?", total)
+	}
+	t.Logf("%d checks", total)
+}

@@ -1,0 +1,74 @@
+package vm
+
+import "shared"
+
+// SScope is what stays of a scope after compilation, for the functions inside
+// it that are compiled later and for direct eval.
+type SScope struct {
+	parent ?shared.Ptr[SScope]
+	vars   Vec[SVar]
+	index  map[string]int32 // when there are many
+	kind   uint8
+	hasEnv bool
+	flags  uint32 // of the function, for ssFunc
+	name   string // of the function, for the debugger and stack traces
+}
+
+type SVar struct {
+	name  string
+	slot  int32
+	flags uint8
+}
+
+// SVar flags.
+const (
+	svConst uint8 = 1 << iota
+	svTDZ
+	svRef      // the slot holds a KRef
+	svFuncName // assignment is ignored in sloppy code
+	svPrivate
+	svLexical
+	svVar
+	svStatic
+)
+
+// SScope kinds.
+const (
+	ssBlock uint8 = iota
+	ssFunc
+	ssWith    // slot 0 is the object
+	ssEvalVars // slot 0 is an object with variables that sloppy evals added
+	ssArrow   // the boundary of an arrow function
+	ssField
+	ssBody // of a function whose parameters have a scope of their own
+)
+
+// The pseudo variables an arrow function or eval may need.
+const (
+	pvThis   = "%this"
+	pvTarget = "%new.target"
+	pvFunc   = "%func"
+)
+
+func (s *const SScope) find(name string) int {
+	if len(s.index) > 0 {
+		if i, ok := s.index[name]; ok {
+			return int(i)
+		}
+		return -1
+	}
+	for i := 0; i < len(s.vars); i++ {
+		if s.vars[i].name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+func (s *SScope) seal() {
+	if len(s.vars) > 12 {
+		for i := 0; i < len(s.vars); i++ {
+			s.index[s.vars[i].name] = int32(i)
+		}
+	}
+}

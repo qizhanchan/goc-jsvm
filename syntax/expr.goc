@@ -1,0 +1,1446 @@
+package syntax
+
+// Expressions. The functions named …Cover may return an object or array that
+// is right only as a pattern ({a = 1}); p.coverPos says so, and whoever does
+// not turn it into one must call checkCover.
+
+func (p *parser) cover(pos uint32, msg string) {
+	p.lastCover = pos
+	if p.coverPos == 0 {
+		p.coverPos = pos
+		p.coverMsg = msg
+	}
+}
+
+func (p *parser) checkCover() {
+	if p.coverPos != 0 {
+		p.failAt(p.coverMsg, p.coverPos, p.coverPos+1)
+		p.coverPos = 0
+	}
+}
+
+// expr parses an expression with commas.
+func (p *parser) expr() NodeID {
+	pos := p.t.pos
+	e := p.assign()
+	if p.t.kind != TComma {
+		return e
+	}
+	return p.commaRest(e, pos)
+}
+
+func (p *parser) commaRest(first NodeID, pos uint32) NodeID {
+	base := len(p.stack)
+	p.push(first)
+	for p.t.kind == TComma {
+		p.next()
+		item := p.assign()
+		p.push(item)
+	}
+	return p.addList(KSeq, 0, 0, pos, 0, base)
+}
+
+// assign parses an AssignmentExpression.
+func (p *parser) assign() NodeID {
+	saved := p.coverPos
+	p.coverPos = 0
+	e := p.assignCover()
+	if p.coverPos != 0 {
+		p.checkCover()
+	}
+	p.coverPos = saved
+	return e
+}
+
+func (p *parser) assignCover() NodeID {
+	if p.tooDeep() {
+		return 0
+	}
+	pos := p.t.pos
+	alt := p.alt
+	p.alt = false
+	if p.t.kind == TIdent && p.t.str == sYield && p.c.gen {
+		return p.yield()
+	}
+	outer := p.coverPos
+	p.coverPos = 0
+	p.arrowAt = pos
+	var left NodeID
+	if p.t.kind == TPrivate {
+		left = p.privateIn(0)
+	} else {
+		left = p.unary()
+	}
+	if binPrec[p.t.kind] != 0 {
+		left = p.binaryRest(left, pos, 0)
+	}
+	if p.t.kind == TQuest {
+		if alt && p.coverPos == 0 {
+			p.coverPos = outer
+			p.more = true
+			return left
+		}
+		left = p.condRest(left, pos)
+	}
+	if p.t.kind == TArrowEnd {
+		p.t = p.afterArrow
+	} else if p.t.kind == TArrow {
+		p.failNode("Malformed arrow function parameter list", left)
+	} else if p.t.kind >= TAssign && p.t.kind <= TStarStarAssign {
+		op := assignOp(p.t.kind)
+		if op == TAssign {
+			k := p.kind(left)
+			if (k == KObject || k == KArray) && !p.paren(left) {
+				p.coverPos = 0
+			} else {
+				p.checkCover()
+			}
+			p.toTarget(left, "Invalid left-hand side in assignment")
+		} else {
+			p.simpleTarget(left, "Invalid left-hand side in assignment")
+		}
+		p.next()
+		right := p.assign()
+		if op == TAssign || op <= TAndAnd {
+			p.nameFor(left, right)
+		}
+		left = p.add(KAssign, op, 0, pos, left, right)
+	}
+	if p.coverPos != 0 {
+		if k := p.kind(left); k != KObject && k != KArray || p.paren(left) {
+			p.checkCover()
+		}
+	}
+	if outer != 0 {
+		p.coverPos = outer
+	}
+	return left
+}
+
+func (p *parser) yield() NodeID {
+	pos := p.t.pos
+	if p.t.esc {
+		p.failTok("Keyword must not contain escaped characters")
+		return 0
+	}
+	p.c.yieldPos = pos
+	p.next()
+	if p.t.nl {
+		return p.add(KYield, 0, 0, pos, 0, 0)
+	}
+	switch p.t.kind {
+	case TStar:
+		p.next()
+		e := p.assign()
+		return p.add(KYield, 0, FDelegate, pos, e, 0)
+	case TRBrace, TRParen, TRBracket, TColon, TSemi, TComma, TEOF, TIn:
+		return p.add(KYield, 0, 0, pos, 0, 0)
+	}
+	e := p.assign()
+	return p.add(KYield, 0, 0, pos, e, 0)
+}
+
+func (p *parser) condRest(test NodeID, pos uint32) NodeID {
+	first, last := NodeID(0), NodeID(0)
+	for {
+		p.next()
+		noIn := p.c.noIn
+		p.c.noIn = false
+		a := p.assign()
+		p.c.noIn = noIn
+		p.expect(TColon)
+		next := p.t.pos
+		p.alt = true
+		b := p.assign()
+		p.alt = false
+		id := p.add(KCond, 0, 0, pos, test, a)
+		p.tree.Nodes[id].C = b
+		if first == 0 {
+			first = id
+		} else {
+			p.tree.Nodes[last].C = id
+		}
+		if !p.more {
+			for i := first; ; i = p.tree.Nodes[i].C {
+				p.tree.Nodes[i].End = p.t.prevEnd
+				if i == id {
+					return first
+				}
+			}
+		}
+		p.more = false
+		last, test, pos = id, b, next
+	}
+}
+
+// binaryRest parses the operators above prec that follow left.
+func (p *parser) binaryRest(left NodeID, pos uint32, prec uint8) NodeID {
+	for {
+		op := p.t.kind
+		pr := binPrec[op]
+		if pr <= prec || op == TIn && p.c.noIn {
+			return left
+		}
+		p.next()
+		rpos := p.t.pos
+		var right NodeID
+		if p.t.kind == TPrivate {
+			right = p.privateIn(pr)
+		} else {
+			right = p.unary()
+		}
+		if np := binPrec[p.t.kind]; np > pr {
+			right = p.binaryRest(right, rpos, pr)
+		} else if np == precStarStar && op == TStarStar {
+			if p.tooDeep() {
+				return 0
+			}
+			right = p.binaryRest(right, rpos, pr-1)
+		}
+		if pr <= 3 {
+			if op == TQuestQuest {
+				if p.mixes(left, false) || p.mixes(right, false) {
+					p.failMix(left, right, op)
+				}
+			} else if p.mixes(left, true) || p.mixes(right, true) {
+				p.failMix(left, right, op)
+			}
+			left = p.add(KLogical, op, 0, pos, left, right)
+		} else {
+			left = p.add(KBinary, op, 0, pos, left, right)
+		}
+	}
+}
+
+// mixes: n, an operand without parentheses, is a ?? (or not a ??) and so does
+// not go with || and && (or ??).
+func (p *const parser) mixes(n NodeID, quest bool) bool {
+	x := &p.tree.Nodes[n]
+	return x.Kind == KLogical && x.Flags&FParen == 0 && (x.Op == TQuestQuest) == quest
+}
+
+func (p *parser) failMix(left, right NodeID, op Op) {
+	if !p.mixes(left, op != TQuestQuest) {
+		op = p.tree.Nodes[right].Op
+	}
+	t := "??"
+	if op == TOrOr {
+		t = "||"
+	} else if op == TAndAnd {
+		t = "&&"
+	}
+	p.failNode("Unexpected token '"+t+"'", left)
+}
+
+func (p *parser) privateIn(prec uint8) NodeID {
+	pos := p.t.pos
+	msg := p.unexpectedMsg()
+	n := p.privateName()
+	if p.t.kind != TIn || p.c.noIn || prec >= precRel {
+		p.failNode(msg, n)
+		return 0
+	}
+	p.next()
+	rpos := p.t.pos
+	right := p.unary()
+	if binPrec[p.t.kind] > precRel {
+		right = p.binaryRest(right, rpos, precRel)
+	}
+	return p.add(KPrivateIn, 0, 0, pos, n, right)
+}
+
+func (p *parser) privateName() NodeID {
+	pos, s, s2 := p.t.pos, p.t.str, p.t.str2
+	p.next()
+	n := p.addStr(KPrivateName, pos, s)
+	p.tree.Nodes[n].B = s2
+	p.events = append(p.events, n)
+	return n
+}
+
+func (p *parser) unary() NodeID {
+	pos := p.t.pos
+	op := p.t.kind
+	switch op {
+	case TNot, TTilde, TPlus, TMinus, TTypeof, TVoid, TDelete:
+		if p.tooDeep() {
+			return 0
+		}
+		p.next()
+		e := p.unary()
+		if op == TDelete {
+			p.checkDelete(e)
+		}
+		if p.t.kind == TStarStar {
+			p.failTok("Unary operator used immediately before exponentiation expression. Parenthesis must be used to disambiguate operator precedence")
+		}
+		return p.add(KUnary, op, 0, pos, e, 0)
+	case TInc, TDec:
+		if p.tooDeep() {
+			return 0
+		}
+		p.next()
+		e := p.unary()
+		p.simpleTarget(e, "Invalid left-hand side expression in prefix operation")
+		return p.add(KUpdate, op, FPrefix, pos, e, 0)
+	case TIdent:
+		if p.t.str == sAwait && p.c.isAsync {
+			if p.t.esc {
+				p.failTok("Keyword must not contain escaped characters")
+				return 0
+			}
+			if p.tooDeep() {
+				return 0
+			}
+			p.c.awaitPos = pos
+			if p.c.fn == 1 && p.tree.Funcs[1].Flags&FnProgram != 0 {
+				p.tree.Funcs[1].Flags |= FnHasAwait
+			}
+			p.next()
+			e := p.unary()
+			if p.t.kind == TStarStar {
+				p.failTok("Unary operator used immediately before exponentiation expression. Parenthesis must be used to disambiguate operator precedence")
+			}
+			return p.add(KAwait, 0, 0, pos, e, 0)
+		}
+	}
+	first := p.primary()
+	e := p.postfix(first, pos, true)
+	if (p.t.kind == TInc || p.t.kind == TDec) && !p.t.nl {
+		op := p.t.kind
+		p.simpleTarget(e, "Invalid left-hand side expression in postfix operation")
+		p.next()
+		return p.add(KUpdate, op, 0, pos, e, 0)
+	}
+	return e
+}
+
+// checkDelete: strict code cannot delete a name, and nobody a private member.
+func (p *parser) checkDelete(e NodeID) {
+	n := &p.tree.Nodes[e]
+	if n.Kind == KIdent && p.c.strict {
+		p.failNode("Delete of an unqualified identifier in strict mode.", e)
+		return
+	}
+	if n.Kind == KOptChain {
+		e = n.A
+	}
+	if p.kind(e) == KPrivateMember {
+		p.failNode("Private fields can not be deleted", e)
+	}
+}
+
+// postfix parses what follows left: members, and calls if calls is set.
+func (p *parser) postfix(first NodeID, pos uint32, calls bool) NodeID {
+	left := first
+	chain := false
+	called := false
+	name := uint32(0) // where the last name after a dot is
+	for {
+		switch p.t.kind {
+		case TDot:
+			dot := p.t.pos
+			p.next()
+			name = p.t.pos
+			left = p.member(left, pos, 0)
+			if (called || chain) && left != 0 {
+				// V8 reports what fails here at the dot.
+				p.tree.Nodes[left].C = NodeID(dot)
+			}
+		case TLParen:
+			if !calls {
+				return left
+			}
+			flags := uint16(0)
+			direct := p.kind(left) == KIdent && p.tree.Nodes[left].Str == sEval
+			if direct {
+				flags = FEval
+			}
+			base := len(p.stack)
+			at := p.callPos(left, name)
+			called = true
+			p.args()
+			left = p.addList(KCall, 0, flags, pos, left, base)
+			p.tree.Nodes[left].C = at
+			if direct {
+				p.evals++
+				p.events = append(p.events, left)
+				if p.c.strict {
+					p.tree.Nodes[left].B = 1
+				}
+			}
+		case TLBracket:
+			left = p.index(left, pos, 0)
+		case TQuestDot:
+			if !calls {
+				p.failTok("Invalid optional chain from new expression")
+				return 0
+			}
+			if p.kind(left) == KSuper {
+				p.unexpected()
+				return 0
+			}
+			chain = true
+			p.next()
+			switch p.t.kind {
+			case TLParen:
+				base := len(p.stack)
+				at := NodeID(p.t.pos)
+				p.args()
+				left = p.addList(KCall, 0, FOptional, pos, left, base)
+				p.tree.Nodes[left].C = at
+			case TLBracket:
+				left = p.index(left, pos, FOptional)
+			case TTemplate:
+				p.failTok("Invalid tagged template on optional chain")
+				return 0
+			default:
+				left = p.member(left, pos, FOptional)
+			}
+		case TTemplate:
+			if chain {
+				p.failTok("Invalid tagged template on optional chain")
+				return 0
+			}
+			q := p.templateLit(true)
+			left = p.add(KTagged, 0, 0, pos, left, q)
+			p.tree.Tagged = true
+		default:
+			if chain {
+				left = p.add(KOptChain, 0, 0, pos, left, 0)
+			}
+			return left
+		}
+	}
+}
+
+// member parses the name after a dot.
+func (p *parser) member(object NodeID, pos uint32, flags uint16) NodeID {
+	k := p.t.kind
+	if k == TIdent || k == TEscKeyword || k >= TBreak || k == TIn || k == TInstanceof {
+		s := p.t.str
+		at := NodeID(p.t.pos)
+		p.next()
+		id := p.add(KMember, 0, flags, pos, object, 0)
+		p.tree.Nodes[id].C = at
+		p.tree.Nodes[id].Str = s
+		if s == sArguments || s == sCaller {
+			p.tree.Callers = true
+		}
+		return id
+	}
+	if k == TPrivate {
+		if p.kind(object) == KSuper {
+			p.failTok("Unexpected private field")
+			return 0
+		}
+		at := NodeID(p.t.pos)
+		n := p.privateName()
+		id := p.add(KPrivateMember, 0, flags, pos, object, n)
+		p.tree.Nodes[id].C = at
+		return id
+	}
+	p.unexpected()
+	return 0
+}
+
+func (p *parser) index(object NodeID, pos uint32, flags uint16) NodeID {
+	at := NodeID(p.t.pos)
+	p.next()
+	noIn := p.c.noIn
+	p.c.noIn = false
+	key := p.expr()
+	p.c.noIn = noIn
+	p.expect(TRBracket)
+	id := p.add(KIndex, 0, flags, pos, object, key)
+	p.tree.Nodes[id].C = at
+	return id
+}
+
+// callPos is where V8 says a call is: at the name before the parenthesis, else
+// at the parenthesis.
+func (p *parser) callPos(callee NodeID, name uint32) NodeID {
+	n := &p.tree.Nodes[callee]
+	if n.End == p.t.prevEnd {
+		switch n.Kind {
+		case KIdent, KSuper:
+			return NodeID(n.Pos)
+		case KMember:
+			return NodeID(name)
+		default:
+		}
+	}
+	return NodeID(p.t.pos)
+}
+
+// args parses ( … ) and leaves the arguments on the stack.
+func (p *parser) args() {
+	p.next()
+	noIn := p.c.noIn
+	p.c.noIn = false
+	for p.t.kind != TRParen {
+		if p.t.kind == TEllipsis {
+			pos := p.t.pos
+			p.next()
+			e := p.assign()
+			item := p.add(KSpread, 0, 0, pos, e, 0)
+			p.push(item)
+		} else {
+			item := p.assign()
+			p.push(item)
+		}
+		if p.t.kind != TComma {
+			break
+		}
+		p.next()
+	}
+	p.c.noIn = noIn
+	if p.t.kind != TRParen {
+		if p.t.kind == TEOF {
+			p.failTok("missing ) after argument list")
+		} else if k := p.t.kind; k == TEscKeyword {
+			p.unexpected()
+		} else {
+			p.failTok("missing ) after argument list")
+		}
+		return
+	}
+	p.next()
+}
+
+func (p *parser) primary() NodeID {
+	pos := p.t.pos
+	k := p.t.kind
+	switch k {
+	case TIdent:
+		s := p.t.str
+		end := p.t.end
+		if s == sAsync && !p.t.esc {
+			return p.asyncPrimary(pos)
+		}
+		if s <= lastSpecial {
+			p.checkName(s, pos, end, false)
+		}
+		p.next()
+		if p.t.kind == TArrow {
+			if p.arrowAt != pos {
+				p.unexpected()
+				return 0
+			}
+			return p.nameArrow(s, pos, pos, end, 0)
+		}
+		return p.ident(s, pos, end, 0)
+	case TNumber:
+		if p.t.bad != 0 && p.c.strict {
+			if p.t.bad == badOctalNumber {
+				p.failTok("Octal literals are not allowed in strict mode.")
+			} else {
+				p.failTok("Decimals with leading zeros are not allowed in strict mode.")
+			}
+			return 0
+		}
+		v := p.t.num
+		p.next()
+		n := p.add(KNumber, 0, 0, pos, 0, 0)
+		p.tree.Nodes[n].Num = v
+		return n
+	case TString:
+		p.checkString()
+		s := p.t.str
+		if s == sArguments || s == sCaller {
+			p.tree.Callers = true
+		}
+		p.next()
+		return p.addStr(KString, pos, s)
+	case TBigInt:
+		s := p.t.str
+		p.next()
+		return p.addStr(KBigInt, pos, s)
+	case TTemplate:
+		return p.templateLit(false)
+	case TSlash, TSlashAssign:
+		pattern, flags := p.regexp()
+		if p.failed {
+			return 0
+		}
+		p.next()
+		n := p.addStr(KRegExp, pos, pattern)
+		p.tree.Nodes[n].A = flags
+		p.tree.RegExps = append(p.tree.RegExps, n)
+		return n
+	case TThis:
+		p.next()
+		n := p.add(KThis, 0, 0, pos, 0, 0)
+		p.events = append(p.events, n)
+		return n
+	case TNull:
+		p.next()
+		return p.add(KNull, 0, 0, pos, 0, 0)
+	case TTrue:
+		p.next()
+		return p.add(KTrue, 0, 0, pos, 0, 0)
+	case TFalse:
+		p.next()
+		return p.add(KFalse, 0, 0, pos, 0, 0)
+	case TLParen:
+		return p.parenExpr()
+	case TLBracket:
+		return p.array()
+	case TLBrace:
+		return p.object()
+	case TFunction:
+		return p.functionExpr(pos, 0)
+	case TClass:
+		return p.class(false, false)
+	case TNew:
+		return p.newExpr()
+	case TSuper:
+		p.next()
+		ok := false
+		called := NodeID(0)
+		switch p.t.kind {
+		case TLParen:
+			ok = p.c.superCall
+			called = 1
+		case TDot, TLBracket:
+			ok = p.c.superProp
+		}
+		if p.t.kind == TQuestDot {
+			p.failTok("Invalid optional chain from super property")
+			return 0
+		}
+		if !ok {
+			p.failAt("'super' keyword unexpected here", pos, pos+5)
+			return 0
+		}
+		n := p.add(KSuper, 0, 0, pos, called, 0)
+		p.events = append(p.events, n)
+		return n
+	case TImport:
+		return p.importExpr(false)
+	}
+	p.unexpected()
+	return 0
+}
+
+// checkString checks a string literal, still the token, for strict code.
+func (p *parser) checkString() {
+	if p.t.bad != 0 && p.c.strict {
+		if p.t.bad == badOctalEscape {
+			p.failTok("Octal escape sequences are not allowed in strict mode.")
+		} else {
+			p.failTok("\\8 and \\9 are not allowed in strict mode.")
+		}
+	}
+}
+
+// nameArrow parses x => … ; the token is the arrow.
+func (p *parser) nameArrow(s StrID, start, pos, end uint32, flags uint32) NodeID {
+	nodes := len(p.tree.Nodes)
+	ev := len(p.events)
+	p.events = append(p.events, 0)
+	base := len(p.stack)
+	item := p.ident(s, pos, end, 0)
+	p.push(item)
+	return p.arrow(start, pos, base, ev, nodes, flags)
+}
+
+// asyncPrimary parses what starts with the name async: a function, an arrow function,
+// a call or just the name.
+func (p *parser) asyncPrimary(pos uint32) NodeID {
+	end := p.t.end
+	p.next()
+	if !p.t.nl {
+		if p.t.kind == TFunction {
+			return p.functionExpr(pos, FnAsync)
+		}
+		if p.arrowAt == pos {
+			if p.t.kind == TIdent {
+				saved := p.t
+				s, npos, nend := p.t.str, p.t.pos, p.t.end
+				p.next()
+				if p.t.kind != TArrow {
+					if !p.failed {
+						p.t = saved
+					}
+					return p.ident(sAsync, pos, end, 0)
+				}
+				if s == sAwait {
+					p.failAt("Unexpected reserved word", npos, nend)
+					return 0
+				}
+				p.checkName(s, npos, nend, true)
+				return p.nameArrow(s, pos, npos, nend, FnAsync)
+			}
+			if p.t.kind == TLParen {
+				return p.parenArrow(pos, true, end)
+			}
+		}
+	}
+	if p.t.kind == TArrow {
+		if p.arrowAt != pos {
+			p.unexpected()
+			return 0
+		}
+		return p.nameArrow(sAsync, pos, pos, end, 0)
+	}
+	return p.ident(sAsync, pos, end, 0)
+}
+
+// reparseArrow parses the arrow function that starts at the token.
+func (p *parser) reparseArrow(flags uint32) {
+	pos := p.t.pos
+	if p.t.kind == TLParen {
+		if flags&FnAsync != 0 {
+			p.parenArrow(pos, true, pos)
+		} else {
+			p.parenExpr()
+		}
+	} else {
+		s, end := p.t.str, p.t.end
+		p.next()
+		if p.t.kind != TArrow {
+			p.unexpected()
+		} else {
+			p.nameArrow(s, pos, pos, end, flags)
+		}
+	}
+	if p.rootPending && !p.failed {
+		p.unexpected()
+	}
+}
+
+func (p *parser) parenExpr() NodeID { return p.parenArrow(p.t.pos, false, 0) }
+
+// parenArrow parses ( … ) and the arrow function it may begin. With async the
+// name async, ending at nameEnd, came before, so without an arrow it is a call.
+func (p *parser) parenArrow(start uint32, isAsync bool, nameEnd uint32) NodeID {
+	pos := p.t.pos
+	canArrow := p.arrowAt == start
+	nodes := len(p.tree.Nodes)
+	callee := NodeID(0)
+	if isAsync {
+		// If it is an arrow function after all, the name was no reference.
+		callee = p.ident(sAsync, start, nameEnd, 0)
+	}
+	ev := len(p.events)
+	p.events = append(p.events, 0)
+	noIn := p.c.noIn
+	p.c.noIn = false
+	outerCover := p.coverPos
+	p.coverPos = 0
+	base := len(p.stack)
+	needArrow := uint32(0) // where something stands that only parameters may have
+	restEnd := uint32(0)
+	p.next()
+	if p.t.kind == TRParen {
+		needArrow = p.t.pos
+	}
+	for p.t.kind != TRParen {
+		if p.t.kind == TEllipsis {
+			rest := p.t.pos
+			p.next()
+			e := p.assignCover()
+			n := p.add(KSpread, 0, 0, rest, e, 0)
+			p.push(n)
+			if p.t.kind == TComma {
+				p.tree.Nodes[n].Flags |= FTrailing
+			}
+			if needArrow == 0 {
+				needArrow = rest
+				restEnd = rest + 3
+			}
+		} else {
+			item := p.assignCover()
+			p.push(item)
+		}
+		if p.t.kind != TComma {
+			break
+		}
+		p.next()
+		if p.t.kind == TRParen && needArrow == 0 {
+			needArrow = p.t.pos
+		}
+	}
+	if p.t.kind != TRParen {
+		if isAsync {
+			p.failTok("missing ) after argument list")
+		} else {
+			p.unexpected()
+		}
+		return 0
+	}
+	p.next()
+	p.c.noIn = noIn
+	if p.t.kind == TArrow && canArrow && !(isAsync && p.t.nl) {
+		p.coverPos = outerCover
+		flags := uint32(0)
+		if isAsync {
+			flags = FnAsync
+			p.events[ev-1] = 0
+		}
+		return p.arrow(start, pos, base, ev, nodes, flags)
+	}
+	p.checkCover()
+	p.coverPos = outerCover
+	if isAsync {
+		for i := base; i < len(p.stack); i++ {
+			p.tree.Nodes[p.stack[i]].Flags &^= FTrailing
+		}
+		return p.addList(KCall, 0, 0, start, callee, base)
+	}
+	if needArrow != 0 {
+		if restEnd == 0 {
+			restEnd = needArrow + 1
+			p.failAt("Unexpected token ')'", needArrow, restEnd)
+		} else {
+			p.failAt("Unexpected token '...'", needArrow, restEnd)
+		}
+		return 0
+	}
+	var e NodeID
+	if len(p.stack) == base+1 {
+		e = p.stack[base]
+		p.stack.Truncate(base)
+	} else {
+		e = p.addList(KSeq, 0, 0, pos, 0, base)
+	}
+	p.tree.Nodes[e].Flags |= FParen
+	return e
+}
+
+func (p *parser) functionExpr(pos uint32, flags uint32) NodeID {
+	nodes := len(p.tree.Nodes)
+	p.next()
+	if p.t.kind == TStar {
+		flags |= FnGenerator
+		p.next()
+	}
+	var name StrID
+	namePos := p.t.pos
+	if p.t.kind == TIdent {
+		// The name belongs to the inside of the function.
+		name = p.t.str
+		if name <= lastSpecial {
+			gen, isAsync, static := p.c.gen, p.c.isAsync, p.c.static
+			p.c.gen = flags&FnGenerator != 0
+			p.c.isAsync = flags&FnAsync != 0
+			p.c.static = false
+			awaitName := p.c.awaitName
+			p.checkName(name, namePos, p.t.end, true)
+			p.c.gen, p.c.isAsync, p.c.static = gen, isAsync, static
+			p.c.awaitName = awaitName
+		}
+		p.next()
+	} else if p.t.kind != TLParen {
+		p.unexpected()
+		return 0
+	}
+	f := p.newFunc(FnExpr|flags, pos, p.t.pos)
+	p.tree.Funcs[f].Name = name
+	p.functionRest(f, nodes, name, namePos, name != 0)
+	return p.add(KFunction, 0, 0, pos, f, 0)
+}
+
+func (p *parser) newExpr() NodeID {
+	pos := p.t.pos
+	if p.tooDeep() {
+		return 0
+	}
+	p.next()
+	if p.t.kind == TDot {
+		p.next()
+		if p.t.kind != TIdent || p.t.str != sTarget || p.t.esc {
+			p.unexpected()
+			return 0
+		}
+		p.next()
+		if !p.c.newTarget {
+			p.failAt("new.target expression is not allowed here", pos, p.t.prevEnd)
+			return 0
+		}
+		n := p.add(KNewTarget, 0, 0, pos, 0, 0)
+		p.events = append(p.events, n)
+		return n
+	}
+	cpos := p.t.pos
+	var callee NodeID
+	switch p.t.kind {
+	case TNew:
+		callee = p.newExpr()
+	case TImport:
+		callee = p.importExpr(true)
+	case TSuper:
+		if p.peek().kind == TLParen {
+			p.failTok("'super' keyword unexpected here")
+			return 0
+		}
+		callee = p.primary()
+	default:
+		callee = p.primary()
+	}
+	callee = p.postfix(callee, cpos, false)
+	base := len(p.stack)
+	if p.t.kind == TLParen {
+		p.args()
+	}
+	return p.addList(KNew, 0, 0, pos, callee, base)
+}
+
+func (p *parser) importExpr(inNew bool) NodeID {
+	pos := p.t.pos
+	p.next()
+	op := Op(0)
+	if p.t.kind == TDot {
+		p.next()
+		if p.t.kind == TIdent && !p.t.esc {
+			switch p.t.str {
+			case sMeta:
+				p.next()
+				if !p.cx.module {
+					p.failAt("Cannot use 'import.meta' outside a module", pos, p.t.prevEnd)
+					return 0
+				}
+				return p.add(KImportMeta, 0, 0, pos, 0, 0)
+			case sSource:
+				op = ImportSource
+			case sDefer:
+				op = ImportDefer
+			}
+		}
+		if op == 0 {
+			p.unexpected()
+			return 0
+		}
+		p.next()
+	}
+	if p.t.kind != TLParen {
+		if op == 0 {
+			p.failAt("Cannot use import statement outside a module", pos, pos+6)
+		} else {
+			p.unexpected()
+		}
+		return 0
+	}
+	if inNew {
+		p.failAt("Cannot use new with import", pos, pos+6)
+		return 0
+	}
+	p.next()
+	if p.t.kind == TRParen {
+		p.failTok("import() requires a specifier")
+		return 0
+	}
+	noIn := p.c.noIn
+	p.c.noIn = false
+	a := p.assign()
+	b := NodeID(0)
+	if p.t.kind == TComma {
+		p.next()
+		if p.t.kind != TRParen {
+			b = p.assign()
+			p.eat(TComma)
+		}
+	}
+	p.c.noIn = noIn
+	p.expect(TRParen)
+	return p.add(KImportCall, op, 0, pos, a, b)
+}
+
+func (p *parser) templateLit(tagged bool) NodeID {
+	pos := p.t.pos
+	base := len(p.stack)
+	noIn := p.c.noIn
+	p.c.noIn = false
+	for {
+		at := p.t.end
+		part := p.template()
+		if p.failed {
+			return 0
+		}
+		if part.badMsg != "" && !tagged {
+			p.failAt(part.badMsg, part.badPos, part.badPos+2)
+			return 0
+		}
+		end := p.t.end
+		p.next()
+		n := p.addStr(KTemplateStr, at, part.cooked)
+		p.tree.Nodes[n].A = part.raw
+		p.tree.Nodes[n].End = end
+		p.push(n)
+		if part.tail {
+			break
+		}
+		item := p.expr()
+		p.push(item)
+		if p.t.kind != TRBrace {
+			p.failTok("Missing } in template expression")
+			return 0
+		}
+	}
+	p.c.noIn = noIn
+	return p.addList(KTemplate, 0, 0, pos, 0, base)
+}
+
+func (p *parser) array() NodeID {
+	pos := p.t.pos
+	noIn := p.c.noIn
+	p.c.noIn = false
+	base := len(p.stack)
+	p.next()
+	for p.t.kind != TRBracket {
+		if p.t.kind == TComma {
+			p.next()
+			p.push(0)
+			continue
+		}
+		if p.t.kind == TEllipsis {
+			rest := p.t.pos
+			p.next()
+			e := p.assignCover()
+			n := p.add(KSpread, 0, 0, rest, e, 0)
+			if p.t.kind == TComma {
+				p.tree.Nodes[n].Flags |= FTrailing
+			}
+			p.push(n)
+		} else {
+			item := p.assignCover()
+			p.push(item)
+		}
+		if p.t.kind != TComma {
+			break
+		}
+		p.next()
+	}
+	p.c.noIn = noIn
+	p.expect(TRBracket)
+	return p.addList(KArray, 0, 0, pos, 0, base)
+}
+
+// --- object literals ---
+
+func (p *parser) object() NodeID {
+	pos := p.t.pos
+	noIn := p.c.noIn
+	p.c.noIn = false
+	base := len(p.stack)
+	protos := 0
+	p.next()
+	for p.t.kind != TRBrace {
+		if p.t.kind == TEllipsis {
+			rest := p.t.pos
+			p.next()
+			e := p.assignCover()
+			n := p.add(KSpread, 0, 0, rest, e, 0)
+			if p.t.kind == TComma {
+				p.tree.Nodes[n].Flags |= FTrailing
+			}
+			p.push(n)
+		} else {
+			start := p.t.pos
+			n := p.property()
+			p.push(n)
+			if p.tree.Nodes[n].Op == PropProto {
+				protos++
+				if protos == 2 {
+					p.cover(start, "Duplicate __proto__ fields are not allowed in object literals")
+				}
+			}
+		}
+		if p.t.kind != TComma {
+			break
+		}
+		p.next()
+	}
+	p.c.noIn = noIn
+	p.expect(TRBrace)
+	return p.addList(KObject, 0, 0, pos, 0, base)
+}
+
+func isWord(k Op) bool {
+	return k == TIdent || k >= TBreak || k == TEscKeyword || k == TIn || k == TInstanceof
+}
+
+func (p *parser) property() NodeID {
+	pos := p.t.pos
+	k := p.t.kind
+	flags := uint32(FnMethod)
+	op := PropMethod
+	if isWord(k) {
+		tok := p.t
+		p.next()
+		switch p.t.kind {
+		case TColon:
+			key := p.keyStr(tok)
+			p.next()
+			v := p.assignCover()
+			prop := PropInit
+			if tok.str == sProto {
+				prop = PropProto
+			} else {
+				p.nameValue(v, tok.str)
+			}
+			return p.add(KProperty, prop, 0, pos, key, v)
+		case TComma, TRBrace, TAssign:
+			if k != TIdent {
+				p.t = tok
+				p.unexpected()
+				return 0
+			}
+			p.checkName(tok.str, tok.pos, tok.end, false)
+			key := p.keyStr(tok)
+			v := p.ident(tok.str, tok.pos, tok.end, 0)
+			if p.t.kind == TAssign {
+				p.cover(p.t.pos, "Invalid shorthand property initializer")
+				p.next()
+				d := p.assign()
+				p.simpleTarget(v, "Invalid shorthand property initializer")
+				p.nameFor(v, d)
+				v = p.add(KAssign, TAssign, 0, pos, v, d)
+			}
+			return p.add(KProperty, PropShorthand, 0, pos, key, v)
+		case TLParen:
+			key := p.keyStr(tok)
+			return p.methodRest(key, false, pos, op, flags)
+		}
+		if k != TIdent || tok.esc || p.t.kind == TEOF {
+			p.unexpected()
+			return 0
+		}
+		switch tok.str {
+		case sAsync:
+			if p.t.nl {
+				p.unexpected()
+				return 0
+			}
+			flags |= FnAsync
+			if p.t.kind == TStar {
+				p.next()
+				flags |= FnGenerator
+			}
+		case sGet:
+			flags = FnGetter
+			op = PropGet
+		case sSet:
+			flags = FnSetter
+			op = PropSet
+		default:
+			p.unexpected()
+			return 0
+		}
+	} else if k == TStar {
+		p.next()
+		flags |= FnGenerator
+	} else {
+		tok := p.t
+		key, computed := p.propertyKey()
+		if p.t.kind == TLParen {
+			return p.methodRest(key, computed, pos, op, flags)
+		}
+		if p.t.kind != TColon {
+			if !computed && !p.failed {
+				p.t = tok
+			}
+			p.unexpected()
+			return 0
+		}
+		p.next()
+		v := p.assignCover()
+		prop := PropInit
+		fl := uint16(0)
+		if computed {
+			fl = FComputed
+			p.nameValue(v, 0)
+		} else if p.kind(key) == KString {
+			s := p.tree.Nodes[key].Str
+			if s == sProto {
+				prop = PropProto
+			} else {
+				p.nameValue(v, s)
+			}
+		} else {
+			p.nameValue(v, 0)
+		}
+		return p.add(KProperty, prop, fl, pos, key, v)
+	}
+	if p.t.kind == TPrivate {
+		p.unexpected()
+		return 0
+	}
+	key, computed := p.propertyKey()
+	if p.t.kind != TLParen {
+		p.unexpected()
+		return 0
+	}
+	return p.methodRest(key, computed, pos, op, flags)
+}
+
+func (p *parser) keyStr(tok token) NodeID {
+	id := NodeID(len(p.tree.Nodes))
+	p.tree.Nodes = append(p.tree.Nodes, Node{Kind: KString, Pos: tok.pos, End: tok.end, Str: tok.str})
+	return id
+}
+
+// propertyKey parses a key that is not a private name.
+func (p *parser) propertyKey() (key NodeID, computed bool) {
+	switch k := p.t.kind; k {
+	case TString, TNumber, TBigInt:
+		return p.primary(), false
+	case TLBracket:
+		p.next()
+		noIn := p.c.noIn
+		p.c.noIn = false
+		e := p.assign()
+		p.c.noIn = noIn
+		p.expect(TRBracket)
+		return e, true
+	default:
+		if isWord(k) {
+			tok := p.t
+			p.next()
+			return p.keyStr(tok), false
+		}
+	}
+	p.unexpected()
+	return 0, false
+}
+
+// methodRest parses a method of an object literal from its parameters on.
+func (p *parser) methodRest(key NodeID, computed bool, pos uint32, op Op, flags uint32) NodeID {
+	fn := p.method(key, computed, pos, flags)
+	fl := uint16(0)
+	if computed {
+		fl = FComputed
+	}
+	return p.add(KProperty, op, fl, pos, key, fn)
+}
+
+// method parses parameters and body, and returns the KFunction.
+func (p *parser) method(key NodeID, computed bool, pos uint32, flags uint32) NodeID {
+	nodes := len(p.tree.Nodes)
+	f := p.newFunc(flags, pos, p.t.pos)
+	if !computed {
+		switch k := &p.tree.Nodes[key]; k.Kind {
+		case KString:
+			p.tree.Funcs[f].Name = k.Str
+		case KPrivateName:
+			p.tree.Funcs[f].Name = k.B
+		}
+	}
+	p.functionRest(f, nodes, 0, 0, false)
+	return p.add(KFunction, 0, 0, pos, f, 0)
+}
+
+// --- targets ---
+
+const (
+	nested      = "Invalid destructuring assignment target"
+	notProperty = "Illegal property in declaration context"
+	restTarget  = "`...` must be followed by an assignable reference in assignment contexts"
+	restName    = "`...` must be followed by an identifier in declaration contexts"
+)
+
+// failRest: the rest of an object pattern is no target.
+func (p *parser) failRest(n NodeID, msg string) {
+	x := &p.tree.Nodes[n]
+	if x.Pos < p.lastCover && p.lastCover < x.End {
+		// What is wrong with the literal as such comes first.
+		p.failAt("Invalid shorthand property initializer", p.lastCover, p.lastCover+1)
+		return
+	}
+	p.failNode(msg, n)
+}
+
+// simpleTarget checks the target of a compound assignment, ++ or --.
+func (p *parser) simpleTarget(n NodeID, msg string) {
+	x := &p.tree.Nodes[n]
+	if x.Kind == KCall && !p.c.strict && msg != nested && !(p.t.kind >= TQuestQuestAssign && p.t.kind <= TAndAndAssign) {
+		// The web needs f() = 1 to be an error only when it runs.
+		return
+	}
+	switch x.Kind {
+	case KIdent:
+		x.Flags |= FStore
+		if s := x.Str; p.c.strict && (s == sEval || s == sArguments) {
+			p.failNode("Unexpected eval or arguments in strict mode", n)
+		}
+	case KMember, KIndex, KPrivateMember:
+	default:
+		p.failNode(msg, n)
+	}
+}
+
+// toTarget turns an expression into the target of an assignment.
+func (p *parser) toTarget(n NodeID, msg string) {
+	if p.tooDeep() {
+		return
+	}
+	if p.paren(n) {
+		p.simpleTarget(n, msg)
+		return
+	}
+	switch p.kind(n) {
+	case KArrayPattern, KObjectPattern, KNone:
+	case KArray:
+		p.tree.Nodes[n].Kind = KArrayPattern
+		l, c := p.tree.Nodes[n].L, p.tree.Nodes[n].N
+		for i := l; i < l+c; i++ {
+			e := p.tree.Lists[i]
+			if e != 0 {
+				p.elementTarget(e, i == l+c-1)
+			}
+		}
+	case KObject:
+		p.tree.Nodes[n].Kind = KObjectPattern
+		l, c := p.tree.Nodes[n].L, p.tree.Nodes[n].N
+		for i := l; i < l+c; i++ {
+			e := p.tree.Lists[i]
+			if p.kind(e) == KSpread {
+				switch a := p.tree.Nodes[e].A; p.kind(a) {
+				case KIdent, KMember, KIndex, KPrivateMember:
+				default:
+					if i == l+c-1 && p.tree.Nodes[e].Flags&FTrailing == 0 {
+						p.failRest(a, restTarget)
+						return
+					}
+				}
+				p.elementTarget(e, i == l+c-1)
+				continue
+			}
+			switch p.tree.Nodes[e].Op {
+			case PropInit, PropShorthand, PropProto:
+				p.tree.Nodes[e].Kind = KPropPattern
+				p.tree.Nodes[e].Op = 0
+				p.elementTarget(p.tree.Nodes[e].B, false)
+			default:
+				p.failNode(nested, e)
+			}
+		}
+	default:
+		p.simpleTarget(n, msg)
+	}
+}
+
+// elementTarget turns an element of a literal into one of a pattern.
+func (p *parser) elementTarget(n NodeID, last bool) {
+	x := &p.tree.Nodes[n]
+	if x.Kind == KSpread {
+		x.Kind = KRest
+		if !last || x.Flags&FTrailing != 0 {
+			p.failNode("Rest element must be last element", n)
+			return
+		}
+		a := x.A
+		if p.kind(a) == KAssign {
+			p.failNode(nested, a)
+			return
+		}
+		p.toTarget(a, nested)
+		return
+	}
+	if x.Kind == KAssign && x.Op == TAssign && x.Flags&FParen == 0 {
+		// Its left side is a target already.
+		x.Kind = KDefault
+		x.Op = 0
+		return
+	}
+	p.toTarget(n, nested)
+}
+
+// toInner is toBinding inside of a pattern.
+func (p *parser) toInner(n NodeID) {
+	a := n
+	if k := p.kind(n); (k == KAssign || k == KDefault) && !p.paren(n) {
+		a = p.tree.Nodes[n].A
+	}
+	if k := p.kind(a); (k == KMember || k == KIndex || k == KPrivateMember) && !p.paren(a) {
+		p.failNode(notProperty, a)
+		return
+	}
+	p.toBinding(n)
+}
+
+// toBinding turns an expression, or an assignment pattern, into a parameter.
+func (p *parser) toBinding(n NodeID) {
+	if p.tooDeep() {
+		return
+	}
+	x := &p.tree.Nodes[n]
+	if x.Flags&FParen != 0 {
+		p.failNode("Invalid destructuring assignment target", n)
+		return
+	}
+	switch x.Kind {
+	case KIdent:
+		x.Flags = x.Flags&^FStore | FBinding
+		s, pos, end := x.Str, x.Pos, x.End
+		if p.c.strict && (s == sEval || s == sArguments) {
+			p.failAt("Unexpected eval or arguments in strict mode", pos, end)
+		}
+		p.declare(s, VarParam, pos)
+	case KAssign, KDefault:
+		if x.Kind == KAssign && x.Op != TAssign {
+			p.failNode("Malformed arrow function parameter list", n)
+			return
+		}
+		x.Kind = KDefault
+		x.Op = 0
+		p.tree.Funcs[p.c.fn].Flags |= FnParamExprs
+		p.toBinding(p.tree.Nodes[n].A)
+	case KSpread, KRest:
+		if x.Flags&FTrailing != 0 {
+			p.failNode("Rest parameter must be last formal parameter", n)
+			return
+		}
+		x.Kind = KRest
+		a := x.A
+		if k := p.kind(a); k == KAssign || k == KDefault {
+			p.failNode("Rest parameter may not have a default initializer", a)
+			return
+		}
+		p.toBinding(a)
+	case KArray, KArrayPattern:
+		x.Kind = KArrayPattern
+		l, c := x.L, x.N
+		for i := l; i < l+c; i++ {
+			if e := p.tree.Lists[i]; e != 0 {
+				if p.kind(e) == KSpread && i != l+c-1 {
+					p.failNode("Rest element must be last element", e)
+				}
+				p.toInner(e)
+			}
+		}
+	case KObject, KObjectPattern:
+		x.Kind = KObjectPattern
+		l, c := x.L, x.N
+		for i := l; i < l+c; i++ {
+			e := p.tree.Lists[i]
+			switch p.kind(e) {
+			case KSpread, KRest:
+				if p.kind(e) == KSpread && i != l+c-1 {
+					p.failNode("Rest element must be last element", e)
+				}
+				if a := p.tree.Nodes[e].A; p.kind(a) != KIdent {
+					p.failRest(a, restName)
+					return
+				}
+				p.toBinding(e)
+				continue
+			case KPropPattern:
+			default:
+				if o := p.tree.Nodes[e].Op; o != PropInit && o != PropShorthand && o != PropProto {
+					p.failNode("Invalid destructuring assignment target", e)
+					return
+				}
+				p.tree.Nodes[e].Kind = KPropPattern
+				p.tree.Nodes[e].Op = 0
+			}
+			if p.tree.Nodes[e].Flags&FComputed != 0 {
+				p.tree.Funcs[p.c.fn].Flags |= FnParamExprs
+			}
+			p.toInner(p.tree.Nodes[e].B)
+		}
+	default:
+		p.failNode(nested, n)
+	}
+}

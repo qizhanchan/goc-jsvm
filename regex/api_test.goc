@@ -1,0 +1,200 @@
+package regex
+
+import (
+	"os"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"thread"
+)
+
+func mustCompile(t *testing.T, pattern, flags string) Prog {
+	p, e := Compile(u16(pattern), flagsOf(flags))
+	if e != nil {
+		t.Fatalf("%s: %s", pattern, e.Msg)
+	}
+	return p
+}
+
+func TestFlags(t *testing.T) {
+	for _, s := range []const string{"", "dgimsuy", "dgimsvy", "y"} {
+		if f, ok := ParseFlags(u16(s)); !ok || f.String() != s {
+			t.Errorf("%q: %v %q", s, ok, f.String())
+		}
+	}
+	for _, s := range []const string{"gg", "uv", "x", "G", "vu"} {
+		if _, ok := ParseFlags(u16(s)); ok {
+			t.Errorf("%q accepted", s)
+		}
+	}
+}
+
+func TestAPI(t *testing.T) {
+	p := mustCompile(t, "(?<year>\\d+)-(x)?(?:(?<b>q)|(?<b>r))", "gu")
+	if p.NumGroups() != 4 || len(p.Names()) != 3 || p.Flags() != Global|Unicode || !p.Unicode() {
+		t.Errorf("%d groups, %d names", p.NumGroups(), len(p.Names()))
+	}
+	if n := &p.Names()[1]; n.Index != 3 || escape(n.Name) != "b" {
+		t.Errorf("name %q %d", escape(n.Name), n.Index)
+	}
+	st := Stack{}
+	caps := []int32{7, 7, 7}
+	s := []const uint8("on 12-r")
+	if p.Exec8(s, 0, false, caps, &st) != Match || caps[0] != 3 || caps[1] != 7 || caps[2] != 3 {
+		t.Error("short captures")
+	}
+	if p.Exec8(s, 0, true, caps, &st) != NoMatch || p.Exec8(s, 3, true, caps, &st) != Match {
+		t.Error("sticky")
+	}
+	if p.Exec8(s, 8, false, caps, &st) != NoMatch || p.Exec8(s, -1, false, caps, &st) != NoMatch {
+		t.Error("start outside the subject")
+	}
+	_, e := Compile(u16("a(b"), 0)
+	if e == nil || e.Msg != "Unterminated group" || e.Pos != 3 {
+		t.Error("error")
+	}
+}
+
+func TestLimits(t *testing.T) {
+	// TestCode has the same for machine code, which needs fewer frames.
+	SetJIT(JITOff)
+	defer SetJIT(JITAuto)
+	var stop atomic.Uint32
+	stop.Store(1)
+	st := Stack{}
+	unsafe(st.SetInterrupt(&stop))
+	caps := []int32{0, 0}
+	s := Vec[uint8](strings.Repeat("x", 100))
+	p := mustCompile(t, "(?:x+x+)+y", "")
+	if r := p.Exec8(s, 0, false, caps, &st); r != Interrupted {
+		t.Errorf("result %d", int(r))
+	}
+	empty := mustCompile(t, "(?:a?){1000000000}b", "")
+	as := Vec[uint8](strings.Repeat("a", 100))
+	if r := empty.Exec8(as, 0, false, caps, &st); r != Interrupted && r != TooDeep {
+		t.Errorf("result %d", int(r))
+	}
+	st.ClearInterrupt()
+	st.SetLimit(1000)
+	st.Shrink(0)
+	deep := mustCompile(t, "(x)*z", "")
+	long := Vec[uint8](strings.Repeat("x", 5000))
+	if r := deep.Exec8(long, 0, false, caps, &st); r != TooDeep {
+		t.Errorf("result %d", int(r))
+	}
+	st.SetLimit(0)
+	if r := deep.Exec8(long[:2000], 0, false, caps, &st); r != NoMatch {
+		t.Errorf("result %d", int(r))
+	}
+}
+
+// TestNesting checks that deep and nested patterns neither overflow the native
+// stack nor take exponential time.
+func TestNesting(t *testing.T) {
+	caps := []int32{0, 0}
+	st := Stack{}
+	for _, x := range []const [3]string{{"(", "a", ")"}, {"(?:", "a", ")+"}, {"(?=", "a", ")"}, {"(?:x|", "a", ")"}, {"(?:", "a", "){2}"},
+		{"(?<!", "x", ")"}, {"(?:a?", "a", ")*"}} {
+		for _, n := range []const int{20, 400} {
+			p := mustCompile(t, strings.Repeat(x[0], n)+x[1]+strings.Repeat(x[2], n), "")
+			if x[2] != "){2}" && x[2] != ")*" && x[0] != "(?<!" {
+				if r := p.Exec8([]const uint8("aa"), 0, false, caps, &st); r != Match {
+					t.Errorf("%s%s: %d", x[0], x[2], int(r))
+				}
+			}
+		}
+	}
+	src := strings.Repeat("(", maxDepth-1) + strings.Repeat(")", maxDepth-1)
+	th := thread.SpawnStack(2<<20, Box(move func() { Compile(u16(src), 0) }))
+	th.Join()
+	src = strings.Repeat("(", 100000)
+	_, e := Compile(u16(src), 0)
+	if e == nil || e.Msg != msgTooLarge {
+		t.Error("no error for too deep nesting")
+	}
+	e = Validate(u16(strings.Repeat("[", 100000)), UnicodeSets)
+	if e == nil || e.Msg != msgTooLarge {
+		t.Error("no error for too deep classes")
+	}
+}
+
+// TestTest262 runs the negative syntax tests of test262 when they are there.
+func TestTest262(t *testing.T) {
+	root := os.Getenv("TEST262")
+	if root == "" {
+		root = "../3rd_party/test262"
+	}
+	root += "/test/language/literals/regexp"
+	total, bad := 0, 0
+	for _, dir := range []const string{"", "/named-groups"} {
+		entries, err := os.ReadDir(root + dir)
+		if err != nil {
+			t.Skip("test262 is not here")
+		}
+		for i := 0; i < len(entries); i++ {
+			name := entries[i].Name()
+			if !strings.HasSuffix(name, ".js") {
+				continue
+			}
+			text, err := os.ReadFileString(root + dir + "/" + name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			at := strings.Index(text, "$DONOTEVALUATE();")
+			if at < 0 || !strings.Contains(text, "phase: parse") {
+				continue
+			}
+			body, _, _ := strings.Cut(strings.TrimSpace(text[at+17:]), "\n/*")
+			a := strings.Index(body, "/")
+			b := strings.LastIndex(body, "/")
+			if a < 0 || b <= a+1 {
+				continue
+			}
+			flags := ""
+			for k := b + 1; k < len(body) && (body[k]|0x20) >= 'a' && (body[k]|0x20) <= 'z'; k++ {
+				flags += body[k : k+1]
+			}
+			// What the lexer rejects is not our business: line terminators in the
+			// body and flags that are not plain letters.
+			if strings.ContainsAny(body[a+1:b], "\n\r\u2028\u2029/") || b+1 < len(body) && body[b+1] == '\\' {
+				continue
+			}
+			total++
+			f, ok := ParseFlags(u16(flags))
+			if ok && Validate(u16(body[a+1:b]), f) == nil {
+				bad++
+				t.Errorf("%s: /%s/%s accepted", name, body[a+1:b], flags)
+			}
+		}
+	}
+	t.Logf("%d negative tests, %d accepted", total, bad)
+}
+
+func TestDump(t *testing.T) {
+	if OpLazyRetry.String() != "lazyretry" || int(numOps) != len(strings.Fields(opNames)) {
+		t.Error("opNames does not fit the operations")
+	}
+	p := mustCompile(t, "a+b", "")
+	if !strings.Contains(p.Dump(), "loop ") {
+		t.Error(p.Dump())
+	}
+}
+
+// TestPairs: searching by units must not start a match inside a surrogate pair.
+func TestPairs(t *testing.T) {
+	st := Stack{}
+	caps := []int32{0, 0}
+	defer SetJIT(JITAuto)
+	for _, m := range []const JITMode{JITOff, JITAlways} {
+		SetJIT(m)
+		for _, src := range []const string{"\\u00e9*?\\ude00\\s", "\\ude00\\n", "(?:\\ude00|\\ude01)\\n", "[\\ude00a]\\n"} {
+			p := mustCompile(t, src, "u")
+			if r := p.Exec16([]const uint16{'x', 0xd83d, 0xde00, '\n'}, 0, false, caps, &st); r != NoMatch {
+				t.Errorf("mode %d: %s matches at %d", int(m), src, caps[0])
+			}
+			if r := p.Exec16([]const uint16{'x', 0xd83d, 0xde00, 0xde00, '\n'}, 0, false, caps, &st); r != Match || caps[0] != 3 {
+				t.Errorf("mode %d: %s: result %d at %d", int(m), src, int(r), caps[0])
+			}
+		}
+	}
+}

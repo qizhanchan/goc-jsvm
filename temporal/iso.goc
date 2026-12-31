@@ -1,0 +1,210 @@
+package temporal
+
+import "github.com/qizhanchan/goc-jsvm/intl"
+
+type Date struct {
+	Y, M, D int
+}
+
+type Time struct {
+	H, Mi, S, Ms, Us, Ns int
+}
+
+type DateTime struct {
+	Date
+	T Time
+}
+
+const (
+	NsDay = 86400 * 1000000000
+	nsSec = 1000000000
+)
+
+// The units, from the largest.
+const (
+	Year = iota
+	Month
+	Week
+	Day
+	Hour
+	Minute
+	Second
+	Milli
+	Micro
+	Nano
+	Auto
+	NoUnit
+)
+
+var unitNs = [10]int64{0, 0, 0, NsDay, 3600 * nsSec, 60 * nsSec, nsSec, 1000000, 1000, 1}
+
+// UnitNs is the length of a unit from days down.
+func UnitNs(u int) int64 { return unitNs[u] }
+
+func IsLeap(y int) bool { return y%4 == 0 && (y%100 != 0 || y%400 == 0) }
+
+func DaysInMonth(y, m int) int {
+	switch m {
+	case 2:
+		if IsLeap(y) {
+			return 29
+		}
+		return 28
+	case 4, 6, 9, 11:
+		return 30
+	}
+	return 31
+}
+
+// Days is the number of the day, 1 January 1970 is 0.
+func (d Date) Days() int64 { return intl.DaysFrom(int64(d.Y), d.M, d.D) }
+
+func DateOf(day int64) Date {
+	y, m, d := intl.Civil(day)
+	return Date{int(y), m, d}
+}
+
+func (d Date) AddDays(n int64) Date { return DateOf(d.Days() + n) }
+
+func (d Date) Cmp(e Date) int {
+	return sign64((int64(d.Y)*512 + int64(d.M*32+d.D)) - (int64(e.Y)*512 + int64(e.M*32+e.D)))
+}
+
+// Valid tells whether there is such a day; any year goes.
+func (d Date) Valid() bool { return d.M >= 1 && d.M <= 12 && d.D >= 1 && d.D <= DaysInMonth(d.Y, d.M) }
+
+const maxDays = 100000000
+
+// InLimits is ISODateWithinLimits.
+func (d Date) InLimits() bool {
+	if d.Y < -271821 || d.Y > 275760 {
+		return false
+	}
+	n := d.Days()
+	return n >= -maxDays-1 && n <= maxDays
+}
+
+// YearMonthInLimits is ISOYearMonthWithinLimits.
+func (d Date) YearMonthInLimits() bool {
+	if d.Y < -271821 || d.Y > 275760 {
+		return false
+	}
+	return !(d.Y == -271821 && d.M < 4 || d.Y == 275760 && d.M > 9)
+}
+
+func (t Time) Ns1() int64 {
+	return int64((t.H*60+t.Mi)*60+t.S)*nsSec + int64(t.Ms*1000000+t.Us*1000+t.Ns)
+}
+
+// TimeOf takes the nanoseconds of a day apart.
+func TimeOf(n int64) Time {
+	s := int(n / nsSec)
+	f := int(n % nsSec)
+	return Time{s / 3600, s / 60 % 60, s % 60, f / 1000000, f / 1000 % 1000, f % 1000}
+}
+
+func (t Time) Cmp(u Time) int { return sign64(t.Ns1() - u.Ns1()) }
+
+// EpochNs is GetUTCEpochNanoseconds.
+func (d DateTime) EpochNs() Int { return I(d.Days()).MulI(NsDay).Add(I(d.T.Ns1())) }
+
+func (d DateTime) Cmp(e DateTime) int {
+	if c := d.Date.Cmp(e.Date); c != 0 {
+		return c
+	}
+	return d.T.Cmp(e.T)
+}
+
+// InLimits is ISODateTimeWithinLimits.
+func (d DateTime) InLimits() bool {
+	if d.Y < -271822 || d.Y > 275761 {
+		return false
+	}
+	n := d.Days()
+	if n < -maxDays-1 || n > maxDays {
+		return false
+	}
+	return n > -maxDays-1 || d.T.Ns1() > 0
+}
+
+// FromEpochNs is the date and time in UTC.
+func FromEpochNs(ns Int) DateTime {
+	q, r := ns.FloorDiv(I(NsDay))
+	return DateTime{DateOf(q.Small()), TimeOf(r.Small())}
+}
+
+var maxEpoch = I(maxDays).MulI(NsDay)
+
+// ValidEpoch is IsValidEpochNanoseconds.
+func ValidEpoch(ns Int) bool { return ns.Abs().Cmp(maxEpoch) <= 0 }
+
+// EpochMs is the time in milliseconds, rounded down.
+func EpochMs(ns Int) int64 {
+	q, _ := ns.FloorDiv(I(1000000))
+	return q.Small()
+}
+
+// DayOfWeek is 1 for Monday to 7.
+func (d Date) DayOfWeek() int { return int(floorMod(d.Days()+3, 7)) + 1 }
+
+func (d Date) DayOfYear() int { return int(d.Days()-intl.DaysFrom(int64(d.Y), 1, 1)) + 1 }
+
+// Week is the ISO week and its year.
+func (d Date) Week() (week, year int) {
+	n := d.Days()
+	thursday := DateOf(n - int64(d.DayOfWeek()) + 4)
+	return (thursday.DayOfYear()-1)/7 + 1, thursday.Y
+}
+
+// RoundTime rounds a time to a multiple of a unit; the days are those it goes
+// over.
+func RoundTime(t Time, inc int64, unit, mode int) (int64, Time) {
+	n := I(t.Ns1()).Round(I(inc*unitNs[unit]), mode).Small()
+	return n / NsDay, TimeOf(n % NsDay)
+}
+
+// RoundDateTime rounds; false when the result is out of range.
+func (d DateTime) Round(inc int64, unit, mode int) DateTime {
+	days, t := RoundTime(d.T, inc, unit, mode)
+	return DateTime{d.Date.AddDays(days), t}
+}
+
+func clampInt(x float64, lo, hi int) int {
+	if x < float64(lo) {
+		return lo
+	}
+	if x > float64(hi) {
+		return hi
+	}
+	return int(x)
+}
+
+// RegulateTime makes a time of integral numbers.
+func RegulateTime(v *const [6]float64, reject bool) (Time, bool) {
+	max := [6]int{23, 59, 59, 999, 999, 999}
+	var r [6]int
+	for i := 0; i < 6; i++ {
+		if reject && ((*v)[i] < 0 || (*v)[i] > float64(max[i])) {
+			return Time{}, false
+		}
+		r[i] = clampInt((*v)[i], 0, max[i])
+	}
+	return Time{r[0], r[1], r[2], r[3], r[4], r[5]}, true
+}
+
+// RegulateDate makes a date of integral numbers.
+func RegulateDate(y, m, d float64, reject bool) (Date, bool) {
+	if y < -300000 || y > 300000 {
+		return Date{}, false
+	}
+	if reject && (m < 1 || m > 12) {
+		return Date{}, false
+	}
+	r := Date{int(y), clampInt(m, 1, 12), 1}
+	n := DaysInMonth(r.Y, r.M)
+	if reject && (d < 1 || d > float64(n)) {
+		return Date{}, false
+	}
+	r.D = clampInt(d, 1, n)
+	return r, true
+}

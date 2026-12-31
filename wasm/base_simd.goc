@@ -1,0 +1,755 @@
+package wasm
+
+import "github.com/qizhanchan/goc-jsvm/asm"
+
+// SIMD instructions of the baseline compiler. v30 and v31 are free for use.
+
+// binaryV does instructions that write their result last; false for others.
+func (b *baseline) binaryV(op int, d, x, y asm.FReg) bool {
+	switch op {
+	case opI8x16Add:
+		b.a.VAdd(asm.T16B, d, x, y)
+	case opI8x16Sub:
+		b.a.VSub(asm.T16B, d, x, y)
+	case opI8x16MinS:
+		b.a.VSmin(asm.T16B, d, x, y)
+	case opI8x16MinU:
+		b.a.VUmin(asm.T16B, d, x, y)
+	case opI8x16MaxS:
+		b.a.VSmax(asm.T16B, d, x, y)
+	case opI8x16MaxU:
+		b.a.VUmax(asm.T16B, d, x, y)
+	case opI8x16AddSatS:
+		b.a.VSqadd(asm.T16B, d, x, y)
+	case opI8x16AddSatU:
+		b.a.VUqadd(asm.T16B, d, x, y)
+	case opI8x16SubSatS:
+		b.a.VSqsub(asm.T16B, d, x, y)
+	case opI8x16SubSatU:
+		b.a.VUqsub(asm.T16B, d, x, y)
+	case opI8x16RoundingAverageU:
+		b.a.VUrhadd(asm.T16B, d, x, y)
+	case opI8x16Eq:
+		b.a.VCmeq(asm.T16B, d, x, y)
+	case opI8x16Ne:
+		b.a.VCmeq(asm.T16B, d, x, y)
+		b.a.VNot(asm.T16B, d, d)
+	case opI8x16GtS:
+		b.a.VCmgt(asm.T16B, d, x, y)
+	case opI8x16GeS:
+		b.a.VCmge(asm.T16B, d, x, y)
+	case opI8x16LtS:
+		b.a.VCmgt(asm.T16B, d, y, x)
+	case opI8x16LeS:
+		b.a.VCmge(asm.T16B, d, y, x)
+	case opI8x16GtU:
+		b.a.VCmhi(asm.T16B, d, x, y)
+	case opI8x16GeU:
+		b.a.VCmhs(asm.T16B, d, x, y)
+	case opI8x16LtU:
+		b.a.VCmhi(asm.T16B, d, y, x)
+	case opI8x16LeU:
+		b.a.VCmhs(asm.T16B, d, y, x)
+	case opI16x8Add:
+		b.a.VAdd(asm.T8H, d, x, y)
+	case opI16x8Sub:
+		b.a.VSub(asm.T8H, d, x, y)
+	case opI16x8MinS:
+		b.a.VSmin(asm.T8H, d, x, y)
+	case opI16x8MinU:
+		b.a.VUmin(asm.T8H, d, x, y)
+	case opI16x8MaxS:
+		b.a.VSmax(asm.T8H, d, x, y)
+	case opI16x8MaxU:
+		b.a.VUmax(asm.T8H, d, x, y)
+	case opI16x8AddSatS:
+		b.a.VSqadd(asm.T8H, d, x, y)
+	case opI16x8AddSatU:
+		b.a.VUqadd(asm.T8H, d, x, y)
+	case opI16x8SubSatS:
+		b.a.VSqsub(asm.T8H, d, x, y)
+	case opI16x8SubSatU:
+		b.a.VUqsub(asm.T8H, d, x, y)
+	case opI16x8RoundingAverageU:
+		b.a.VUrhadd(asm.T8H, d, x, y)
+	case opI16x8Mul:
+		b.a.VMul(asm.T8H, d, x, y)
+	case opI16x8Eq:
+		b.a.VCmeq(asm.T8H, d, x, y)
+	case opI16x8Ne:
+		b.a.VCmeq(asm.T8H, d, x, y)
+		b.a.VNot(asm.T16B, d, d)
+	case opI16x8GtS:
+		b.a.VCmgt(asm.T8H, d, x, y)
+	case opI16x8GeS:
+		b.a.VCmge(asm.T8H, d, x, y)
+	case opI16x8LtS:
+		b.a.VCmgt(asm.T8H, d, y, x)
+	case opI16x8LeS:
+		b.a.VCmge(asm.T8H, d, y, x)
+	case opI16x8GtU:
+		b.a.VCmhi(asm.T8H, d, x, y)
+	case opI16x8GeU:
+		b.a.VCmhs(asm.T8H, d, x, y)
+	case opI16x8LtU:
+		b.a.VCmhi(asm.T8H, d, y, x)
+	case opI16x8LeU:
+		b.a.VCmhs(asm.T8H, d, y, x)
+	case opI16x8ExtMulLowI8x16S:
+		b.a.VSmull(asm.T8B, d, x, y)
+	case opI16x8ExtMulHighI8x16S:
+		b.a.VSmull(asm.T16B, d, x, y)
+	case opI16x8ExtMulLowI8x16U:
+		b.a.VUmull(asm.T8B, d, x, y)
+	case opI16x8ExtMulHighI8x16U:
+		b.a.VUmull(asm.T16B, d, x, y)
+	case opI32x4Add:
+		b.a.VAdd(asm.T4S, d, x, y)
+	case opI32x4Sub:
+		b.a.VSub(asm.T4S, d, x, y)
+	case opI32x4MinS:
+		b.a.VSmin(asm.T4S, d, x, y)
+	case opI32x4MinU:
+		b.a.VUmin(asm.T4S, d, x, y)
+	case opI32x4MaxS:
+		b.a.VSmax(asm.T4S, d, x, y)
+	case opI32x4MaxU:
+		b.a.VUmax(asm.T4S, d, x, y)
+	case opI32x4Mul:
+		b.a.VMul(asm.T4S, d, x, y)
+	case opI32x4Eq:
+		b.a.VCmeq(asm.T4S, d, x, y)
+	case opI32x4Ne:
+		b.a.VCmeq(asm.T4S, d, x, y)
+		b.a.VNot(asm.T16B, d, d)
+	case opI32x4GtS:
+		b.a.VCmgt(asm.T4S, d, x, y)
+	case opI32x4GeS:
+		b.a.VCmge(asm.T4S, d, x, y)
+	case opI32x4LtS:
+		b.a.VCmgt(asm.T4S, d, y, x)
+	case opI32x4LeS:
+		b.a.VCmge(asm.T4S, d, y, x)
+	case opI32x4GtU:
+		b.a.VCmhi(asm.T4S, d, x, y)
+	case opI32x4GeU:
+		b.a.VCmhs(asm.T4S, d, x, y)
+	case opI32x4LtU:
+		b.a.VCmhi(asm.T4S, d, y, x)
+	case opI32x4LeU:
+		b.a.VCmhs(asm.T4S, d, y, x)
+	case opI32x4ExtMulLowI16x8S:
+		b.a.VSmull(asm.T4H, d, x, y)
+	case opI32x4ExtMulHighI16x8S:
+		b.a.VSmull(asm.T8H, d, x, y)
+	case opI32x4ExtMulLowI16x8U:
+		b.a.VUmull(asm.T4H, d, x, y)
+	case opI32x4ExtMulHighI16x8U:
+		b.a.VUmull(asm.T8H, d, x, y)
+	case opI64x2Add:
+		b.a.VAdd(asm.T2D, d, x, y)
+	case opI64x2Sub:
+		b.a.VSub(asm.T2D, d, x, y)
+	case opI64x2Eq:
+		b.a.VCmeq(asm.T2D, d, x, y)
+	case opI64x2Ne:
+		b.a.VCmeq(asm.T2D, d, x, y)
+		b.a.VNot(asm.T16B, d, d)
+	case opI64x2GtS:
+		b.a.VCmgt(asm.T2D, d, x, y)
+	case opI64x2GeS:
+		b.a.VCmge(asm.T2D, d, x, y)
+	case opI64x2LtS:
+		b.a.VCmgt(asm.T2D, d, y, x)
+	case opI64x2LeS:
+		b.a.VCmge(asm.T2D, d, y, x)
+	case opI64x2ExtMulLowI32x4S:
+		b.a.VSmull(asm.T2S, d, x, y)
+	case opI64x2ExtMulHighI32x4S:
+		b.a.VSmull(asm.T4S, d, x, y)
+	case opI64x2ExtMulLowI32x4U:
+		b.a.VUmull(asm.T2S, d, x, y)
+	case opI64x2ExtMulHighI32x4U:
+		b.a.VUmull(asm.T4S, d, x, y)
+	case opF32x4Add:
+		b.a.VFadd(asm.T4S, d, x, y)
+	case opF32x4Sub:
+		b.a.VFsub(asm.T4S, d, x, y)
+	case opF32x4Mul:
+		b.a.VFmul(asm.T4S, d, x, y)
+	case opF32x4Div:
+		b.a.VFdiv(asm.T4S, d, x, y)
+	case opF32x4Min, opF32x4RelaxedMin:
+		b.a.VFmin(asm.T4S, d, x, y)
+	case opF32x4Max, opF32x4RelaxedMax:
+		b.a.VFmax(asm.T4S, d, x, y)
+	case opF32x4Eq:
+		b.a.VFcmeq(asm.T4S, d, x, y)
+	case opF32x4Ne:
+		b.a.VFcmeq(asm.T4S, d, x, y)
+		b.a.VNot(asm.T16B, d, d)
+	case opF32x4Gt:
+		b.a.VFcmgt(asm.T4S, d, x, y)
+	case opF32x4Ge:
+		b.a.VFcmge(asm.T4S, d, x, y)
+	case opF32x4Lt:
+		b.a.VFcmgt(asm.T4S, d, y, x)
+	case opF32x4Le:
+		b.a.VFcmge(asm.T4S, d, y, x)
+	case opF64x2Add:
+		b.a.VFadd(asm.T2D, d, x, y)
+	case opF64x2Sub:
+		b.a.VFsub(asm.T2D, d, x, y)
+	case opF64x2Mul:
+		b.a.VFmul(asm.T2D, d, x, y)
+	case opF64x2Div:
+		b.a.VFdiv(asm.T2D, d, x, y)
+	case opF64x2Min, opF64x2RelaxedMin:
+		b.a.VFmin(asm.T2D, d, x, y)
+	case opF64x2Max, opF64x2RelaxedMax:
+		b.a.VFmax(asm.T2D, d, x, y)
+	case opF64x2Eq:
+		b.a.VFcmeq(asm.T2D, d, x, y)
+	case opF64x2Ne:
+		b.a.VFcmeq(asm.T2D, d, x, y)
+		b.a.VNot(asm.T16B, d, d)
+	case opF64x2Gt:
+		b.a.VFcmgt(asm.T2D, d, x, y)
+	case opF64x2Ge:
+		b.a.VFcmge(asm.T2D, d, x, y)
+	case opF64x2Lt:
+		b.a.VFcmgt(asm.T2D, d, y, x)
+	case opF64x2Le:
+		b.a.VFcmge(asm.T2D, d, y, x)
+	case opS128And:
+		b.a.VAnd(asm.T16B, d, x, y)
+	case opS128AndNot:
+		b.a.VBic(asm.T16B, d, x, y)
+	case opS128Or:
+		b.a.VOrr(asm.T16B, d, x, y)
+	case opS128Xor:
+		b.a.VEor(asm.T16B, d, x, y)
+	case opI16x8Q15MulRSatS, opI16x8RelaxedQ15MulRS:
+		b.a.VSqrdmulh(asm.T8H, d, x, y)
+	case opI8x16Swizzle, opI8x16RelaxedSwizzle:
+		b.a.VTbl(asm.T16B, d, x, 1, y)
+	default:
+		return false
+	}
+	return true
+}
+
+// binaryLong needs a d apart from the operands.
+func (b *baseline) binaryLong(op int, d, x, y asm.FReg) bool {
+	t, u := asm.DReg(30).Q(), asm.DReg(31).Q()
+	switch op {
+	case opF32x4Pmin:
+		b.a.VFcmgt(asm.T4S, d, x, y)
+		b.a.VBsl(asm.T16B, d, y, x)
+	case opF32x4Pmax:
+		b.a.VFcmgt(asm.T4S, d, y, x)
+		b.a.VBsl(asm.T16B, d, y, x)
+	case opF64x2Pmin:
+		b.a.VFcmgt(asm.T2D, d, x, y)
+		b.a.VBsl(asm.T16B, d, y, x)
+	case opF64x2Pmax:
+		b.a.VFcmgt(asm.T2D, d, y, x)
+		b.a.VBsl(asm.T16B, d, y, x)
+	case opI8x16SConvertI16x8:
+		b.a.VSqxtn(asm.T8B, d, x)
+		b.a.VSqxtn(asm.T16B, d, y)
+	case opI8x16UConvertI16x8:
+		b.a.VSqxtun(asm.T8B, d, x)
+		b.a.VSqxtun(asm.T16B, d, y)
+	case opI16x8SConvertI32x4:
+		b.a.VSqxtn(asm.T4H, d, x)
+		b.a.VSqxtn(asm.T8H, d, y)
+	case opI16x8UConvertI32x4:
+		b.a.VSqxtun(asm.T4H, d, x)
+		b.a.VSqxtun(asm.T8H, d, y)
+	case opI32x4DotI16x8S:
+		b.a.VSmull(asm.T4H, t, x, y)
+		b.a.VSmull(asm.T8H, u, x, y)
+		b.a.VAddp(asm.T4S, d, t, u)
+	case opI16x8DotI8x16I7x16S:
+		b.a.VSmull(asm.T8B, t, x, y)
+		b.a.VSmull(asm.T16B, u, x, y)
+		b.a.VAddp(asm.T8H, d, t, u)
+	case opI64x2Mul:
+		// The products across the halves, then those of the low halves.
+		b.a.VRev64(asm.T4S, t, y)
+		b.a.VMul(asm.T4S, t, t, x)
+		b.a.VUaddlp(asm.T4S, t, t)
+		b.a.VShlI(asm.T2D, t, t, 32)
+		b.a.VXtn(asm.T2S, u, x)
+		b.a.VXtn(asm.T2S, d, y)
+		b.a.VUmlal(asm.T2S, t, u, d)
+		b.a.VMov(d, t)
+	default:
+		return false
+	}
+	return true
+}
+
+func (b *baseline) unaryV(op int, d, x asm.FReg) bool {
+	switch op {
+	case opI8x16Abs:
+		b.a.VAbs(asm.T16B, d, x)
+	case opI8x16Neg:
+		b.a.VNeg(asm.T16B, d, x)
+	case opI16x8Abs:
+		b.a.VAbs(asm.T8H, d, x)
+	case opI16x8Neg:
+		b.a.VNeg(asm.T8H, d, x)
+	case opI16x8SConvertI8x16Low:
+		b.a.VSxtl(asm.T8B, d, x)
+	case opI16x8SConvertI8x16High:
+		b.a.VSxtl(asm.T16B, d, x)
+	case opI16x8UConvertI8x16Low:
+		b.a.VUxtl(asm.T8B, d, x)
+	case opI16x8UConvertI8x16High:
+		b.a.VUxtl(asm.T16B, d, x)
+	case opI32x4Abs:
+		b.a.VAbs(asm.T4S, d, x)
+	case opI32x4Neg:
+		b.a.VNeg(asm.T4S, d, x)
+	case opI32x4SConvertI16x8Low:
+		b.a.VSxtl(asm.T4H, d, x)
+	case opI32x4SConvertI16x8High:
+		b.a.VSxtl(asm.T8H, d, x)
+	case opI32x4UConvertI16x8Low:
+		b.a.VUxtl(asm.T4H, d, x)
+	case opI32x4UConvertI16x8High:
+		b.a.VUxtl(asm.T8H, d, x)
+	case opI64x2Abs:
+		b.a.VAbs(asm.T2D, d, x)
+	case opI64x2Neg:
+		b.a.VNeg(asm.T2D, d, x)
+	case opI64x2SConvertI32x4Low:
+		b.a.VSxtl(asm.T2S, d, x)
+	case opI64x2SConvertI32x4High:
+		b.a.VSxtl(asm.T4S, d, x)
+	case opI64x2UConvertI32x4Low:
+		b.a.VUxtl(asm.T2S, d, x)
+	case opI64x2UConvertI32x4High:
+		b.a.VUxtl(asm.T4S, d, x)
+	case opF32x4Abs:
+		b.a.VFabs(asm.T4S, d, x)
+	case opF32x4Neg:
+		b.a.VFneg(asm.T4S, d, x)
+	case opF32x4Sqrt:
+		b.a.VFsqrt(asm.T4S, d, x)
+	case opF32x4Ceil:
+		b.a.VFrintp(asm.T4S, d, x)
+	case opF32x4Floor:
+		b.a.VFrintm(asm.T4S, d, x)
+	case opF32x4Trunc:
+		b.a.VFrintz(asm.T4S, d, x)
+	case opF32x4NearestInt:
+		b.a.VFrintn(asm.T4S, d, x)
+	case opF64x2Abs:
+		b.a.VFabs(asm.T2D, d, x)
+	case opF64x2Neg:
+		b.a.VFneg(asm.T2D, d, x)
+	case opF64x2Sqrt:
+		b.a.VFsqrt(asm.T2D, d, x)
+	case opF64x2Ceil:
+		b.a.VFrintp(asm.T2D, d, x)
+	case opF64x2Floor:
+		b.a.VFrintm(asm.T2D, d, x)
+	case opF64x2Trunc:
+		b.a.VFrintz(asm.T2D, d, x)
+	case opF64x2NearestInt:
+		b.a.VFrintn(asm.T2D, d, x)
+	case opS128Not:
+		b.a.VNot(asm.T16B, d, x)
+	case opI8x16Popcnt:
+		b.a.VCnt(asm.T16B, d, x)
+	case opI16x8ExtAddPairwiseI8x16S:
+		b.a.VSaddlp(asm.T16B, d, x)
+	case opI16x8ExtAddPairwiseI8x16U:
+		b.a.VUaddlp(asm.T16B, d, x)
+	case opI32x4ExtAddPairwiseI16x8S:
+		b.a.VSaddlp(asm.T8H, d, x)
+	case opI32x4ExtAddPairwiseI16x8U:
+		b.a.VUaddlp(asm.T8H, d, x)
+	case opF32x4DemoteF64x2Zero:
+		b.a.VFcvtn(asm.T2S, d, x)
+	case opF64x2PromoteLowF32x4:
+		b.a.VFcvtl(asm.T2S, d, x)
+	case opF32x4SConvertI32x4:
+		b.a.VScvtf(asm.T4S, d, x)
+	case opF32x4UConvertI32x4:
+		b.a.VUcvtf(asm.T4S, d, x)
+	case opF64x2ConvertLowI32x4S:
+		b.a.VSxtl(asm.T2S, d, x)
+		b.a.VScvtf(asm.T2D, d, d)
+	case opF64x2ConvertLowI32x4U:
+		b.a.VUxtl(asm.T2S, d, x)
+		b.a.VUcvtf(asm.T2D, d, d)
+	case opI32x4SConvertF32x4, opI32x4RelaxedTruncF32x4S:
+		b.a.VFcvtzs(asm.T4S, d, x)
+	case opI32x4UConvertF32x4, opI32x4RelaxedTruncF32x4U:
+		b.a.VFcvtzu(asm.T4S, d, x)
+	case opI32x4TruncSatF64x2SZero, opI32x4RelaxedTruncF64x2SZero:
+		b.a.VFcvtzs(asm.T2D, d, x)
+		b.a.VSqxtn(asm.T2S, d, d)
+	case opI32x4TruncSatF64x2UZero, opI32x4RelaxedTruncF64x2UZero:
+		b.a.VFcvtzu(asm.T2D, d, x)
+		b.a.VUqxtn(asm.T2S, d, d)
+	default:
+		return false
+	}
+	return true
+}
+
+func laneArr(size uint8) asm.Arr { return [4]asm.Arr{asm.T16B, asm.T8H, asm.T4S, asm.T2D}[int(size)] }
+
+func laneKind(op int) uint8 {
+	switch op {
+	case opI64x2Splat, opI64x2ExtractLane, opI64x2ReplaceLane:
+		return tI64
+	case opF32x4Splat, opF32x4ExtractLane, opF32x4ReplaceLane:
+		return tF32
+	case opF64x2Splat, opF64x2ExtractLane, opF64x2ReplaceLane:
+		return tF64
+	}
+	return tI32
+}
+
+func q(r uint8) asm.FReg { return fr(r, tV128) }
+
+func (b *baseline) simd(op int) {
+	switch op {
+	case opI8x16Shuffle:
+		b.shuffle()
+		return
+	case opI8x16Splat, opI16x8Splat, opI32x4Splat, opI64x2Splat, opF32x4Splat, opF64x2Splat:
+		size := [6]uint8{0, 1, 2, 3, 2, 3}[op-opI8x16Splat]
+		x := b.popReg()
+		d := b.alloc(tV128)
+		if k := laneKind(op); isFP(k) {
+			b.a.VDup(laneArr(size), q(d), q(x), 0)
+		} else {
+			b.a.VDupGP(laneArr(size), q(d), gr(x, k))
+		}
+		b.pushReg(tV128, d)
+		return
+	case opS128Select, opI8x16RelaxedLaneSelect, opI16x8RelaxedLaneSelect, opI32x4RelaxedLaneSelect, opI64x2RelaxedLaneSelect,
+		opF32x4Qfma, opF32x4Qfms, opF64x2Qfma, opF64x2Qfms, opI32x4DotI8x16I7x16AddS:
+		b.ternaryV(op)
+		return
+	case opV128AnyTrue:
+		x := b.popReg()
+		t := asm.DReg(31).Q()
+		b.a.VUmaxp(asm.T4S, t, q(x), q(x))
+		b.a.FmovToGP(asm.X17, t.D())
+		b.a.CmpI(asm.X17, 0)
+		b.setCond(asm.NE)
+		return
+	case opI8x16AllTrue, opI16x8AllTrue, opI32x4AllTrue:
+		size := map3(op, opI8x16AllTrue, opI16x8AllTrue)
+		x := b.popReg()
+		t := asm.DReg(31)
+		b.a.VUminv(laneArr(size), [3]asm.FReg{t.B(), t.H(), t.S()}[int(size)], q(x))
+		b.a.FmovToGP(asm.W17, t.S())
+		b.a.CmpI(asm.W17, 0)
+		b.setCond(asm.NE)
+		return
+	case opI64x2AllTrue:
+		x := b.popReg()
+		t := asm.DReg(31)
+		b.a.VCmeq0(asm.T2D, t.Q(), q(x))
+		b.a.VAddp(asm.T2D, t.Q(), t.Q(), t.Q())
+		b.a.FmovToGP(asm.X17, t)
+		b.a.CmpI(asm.X17, 0)
+		b.setCond(asm.EQ)
+		return
+	case opI8x16BitMask, opI16x8BitMask, opI32x4BitMask, opI64x2BitMask:
+		b.bitMask(op)
+		return
+	case opI8x16Shl, opI16x8Shl, opI32x4Shl, opI64x2Shl:
+		b.shiftV(shapeOf(op, [4]int{opI8x16Shl, opI16x8Shl, opI32x4Shl, opI64x2Shl}), 0)
+		return
+	case opI8x16ShrS, opI16x8ShrS, opI32x4ShrS, opI64x2ShrS:
+		b.shiftV(shapeOf(op, [4]int{opI8x16ShrS, opI16x8ShrS, opI32x4ShrS, opI64x2ShrS}), 1)
+		return
+	case opI8x16ShrU, opI16x8ShrU, opI32x4ShrU, opI64x2ShrU:
+		b.shiftV(shapeOf(op, [4]int{opI8x16ShrU, opI16x8ShrU, opI32x4ShrU, opI64x2ShrU}), 2)
+		return
+	}
+	switch opTab[op].cls {
+	case clsExtract:
+		b.extract(op)
+		return
+	case clsReplace:
+		b.replace(op)
+		return
+	}
+	if opTab[op].sig>>8 == 0 {
+		x := b.popReg()
+		d := b.into(tV128, x)
+		if !b.unaryV(op, q(d), q(x)) {
+			panic("wasm: baseline: " + opName(op))
+		}
+		b.pushReg(tV128, d)
+		return
+	}
+	y := b.popReg()
+	x := b.popReg()
+	d := regNone
+	switch op {
+	case opF32x4Pmin, opF32x4Pmax, opF64x2Pmin, opF64x2Pmax, opI8x16SConvertI16x8, opI8x16UConvertI16x8, opI16x8SConvertI32x4,
+		opI16x8UConvertI32x4, opI32x4DotI16x8S, opI16x8DotI8x16I7x16S, opI64x2Mul:
+		d = b.alloc(tV128)
+		_ = b.binaryLong(op, q(d), q(x), q(y))
+	default:
+		d = b.into(tV128, x)
+		if !b.binaryV(op, q(d), q(x), q(y)) {
+			panic("wasm: baseline: " + opName(op))
+		}
+	}
+	b.pushReg(tV128, d)
+}
+
+func map3(op, a, c int) uint8 {
+	if op == a {
+		return 0
+	}
+	if op == c {
+		return 1
+	}
+	return 2
+}
+
+func shapeOf(op int, ops [4]int) uint8 {
+	for i, o := range ops {
+		if o == op {
+			return uint8(i)
+		}
+	}
+	panic("wasm: shape")
+}
+
+func (b *baseline) ternaryV(op int) {
+	z := b.popReg()
+	y := b.popReg()
+	x := b.popReg()
+	d := b.alloc(tV128)
+	b.a.VMov(q(d), q(z))
+	switch op {
+	case opF32x4Qfma:
+		b.a.VFmla(asm.T4S, q(d), q(x), q(y))
+	case opF64x2Qfma:
+		b.a.VFmla(asm.T2D, q(d), q(x), q(y))
+	case opF32x4Qfms:
+		b.a.VFmls(asm.T4S, q(d), q(x), q(y))
+	case opF64x2Qfms:
+		b.a.VFmls(asm.T2D, q(d), q(x), q(y))
+	case opI32x4DotI8x16I7x16AddS:
+		t, u := asm.DReg(30).Q(), asm.DReg(31).Q()
+		b.a.VSmull(asm.T8B, t, q(x), q(y))
+		b.a.VSmull(asm.T16B, u, q(x), q(y))
+		b.a.VAddp(asm.T8H, t, t, u)
+		b.a.VSaddlp(asm.T8H, t, t)
+		b.a.VAdd(asm.T4S, q(d), q(d), t)
+	default:
+		b.a.VBsl(asm.T16B, q(d), q(x), q(y))
+	}
+	b.pushReg(tV128, d)
+}
+
+func (b *baseline) shuffle() {
+	lo := b.r.fixed64()
+	hi := b.r.fixed64()
+	y := b.popReg()
+	x := b.popReg()
+	d := b.alloc(tV128)
+	first := uint(lo & 255)
+	run := first <= 16
+	for i := range uint(16) {
+		k := lo >> (8 * i)
+		if i >= 8 {
+			k = hi >> (8 * (i - 8))
+		}
+		run = run && uint(k&255) == first+i
+	}
+	if run && first < 16 {
+		b.a.VExt(asm.T16B, q(d), q(x), q(y), first)
+	} else {
+		t := asm.DReg(30).Q()
+		b.a.VMov(t, q(x))
+		b.a.VMov(asm.DReg(31).Q(), q(y))
+		b.a.LoadVec(q(d), lo, hi)
+		b.a.VTbl(asm.T16B, q(d), t, 2, q(d))
+	}
+	b.pushReg(tV128, d)
+}
+
+func (b *baseline) bitMask(op int) {
+	x := b.popReg()
+	d := b.alloc(tI32)
+	t, u := asm.DReg(31).Q(), asm.DReg(30).Q()
+	r := gr(d, tI32)
+	switch op {
+	case opI8x16BitMask:
+		b.a.VCmlt0(asm.T16B, t, q(x))
+		b.a.LoadVec(u, 0x8040201008040201, 0x8040201008040201)
+		b.a.VAnd(asm.T16B, t, t, u)
+		b.a.VExt(asm.T16B, u, t, t, 8)
+		b.a.VZip1(asm.T16B, t, t, u)
+		b.a.VAddv(asm.T8H, t.H(), t)
+	case opI16x8BitMask:
+		b.a.VCmlt0(asm.T8H, t, q(x))
+		b.a.LoadVec(u, 0x0008000400020001, 0x0080004000200010)
+		b.a.VAnd(asm.T16B, t, t, u)
+		b.a.VAddv(asm.T8H, t.H(), t)
+	case opI32x4BitMask:
+		b.a.VCmlt0(asm.T4S, t, q(x))
+		b.a.LoadVec(u, 0x0000000200000001, 0x0000000800000004)
+		b.a.VAnd(asm.T16B, t, t, u)
+		b.a.VAddv(asm.T4S, t.S(), t)
+	default:
+		b.a.VUmov(asm.Dword, asm.X17, q(x), 1)
+		b.a.FmovToGP(r.X(), q(x).D())
+		b.a.LsrI(asm.X17, asm.X17, 63)
+		b.a.LsrI(r.X(), r.X(), 63)
+		b.a.AddSh(r, r, asm.W17, asm.LSL, 1)
+		b.pushReg(tI32, d)
+		return
+	}
+	b.a.FmovToGP(r, t.S())
+	b.pushReg(tI32, d)
+}
+
+// shiftV shifts lanes left, or right with sign or zeros.
+func (b *baseline) shiftV(size, kind uint8) {
+	bits := uint(8) << size
+	t := laneArr(size)
+	if c, ok := b.constTop(); ok {
+		_ = b.popSlot()
+		n := uint(c) & (bits - 1)
+		if n == 0 {
+			return
+		}
+		x := b.popReg()
+		d := b.into(tV128, x)
+		switch kind {
+		case 0:
+			b.a.VShlI(t, q(d), q(x), n)
+		case 1:
+			b.a.VSshrI(t, q(d), q(x), n)
+		default:
+			b.a.VUshrI(t, q(d), q(x), n)
+		}
+		b.pushReg(tV128, d)
+		return
+	}
+	y := b.popReg()
+	x := b.popReg()
+	d := b.into(tV128, x)
+	b.a.AndI(asm.W17, gr(y, tI32), uint64(bits-1))
+	if kind != 0 {
+		b.a.Neg(asm.X17, asm.X17)
+	}
+	v := asm.DReg(31).Q()
+	if size == 3 {
+		b.a.VDupGP(t, v, asm.X17)
+	} else {
+		b.a.VDupGP(t, v, asm.W17)
+	}
+	if kind == 2 {
+		b.a.VUshl(t, q(d), q(x), v)
+	} else {
+		b.a.VSshl(t, q(d), q(x), v)
+	}
+	b.pushReg(tV128, d)
+}
+
+func (b *baseline) extract(op int) {
+	i := uint(b.r.u8())
+	size := opTab[op].size
+	kind := laneKind(op)
+	x := b.popReg()
+	d := b.alloc(kind)
+	switch {
+	case isFP(kind):
+		b.a.VDupScalar(fr(d, kind), q(x), i)
+	case op == opI8x16ExtractLaneS || op == opI16x8ExtractLaneS:
+		b.a.VSmov(widthOf(size), gr(d, kind), q(x), i)
+	default:
+		b.a.VUmov(widthOf(size), gr(d, kind), q(x), i)
+	}
+	b.pushReg(kind, d)
+}
+
+func (b *baseline) replace(op int) {
+	i := uint(b.r.u8())
+	w := widthOf(opTab[op].size)
+	kind := laneKind(op)
+	y := b.popReg()
+	x := b.popReg()
+	d := b.into(tV128, x)
+	if d == y {
+		d = b.alloc(tV128)
+	}
+	if d != x {
+		b.a.VMov(q(d), q(x))
+	}
+	if isFP(kind) {
+		b.a.VInsV(w, q(d), i, q(y), 0)
+	} else {
+		b.a.VIns(w, q(d), i, gr(y, kind))
+	}
+	b.pushReg(tV128, d)
+}
+
+func (b *baseline) simdLoad(op int, im memImm, is64 bool) {
+	size := opTab[op].size
+	splat := op >= opS128Load8Splat && op <= opS128Load64Splat
+	at := b.address(im, is64, size, false, splat)
+	d := b.alloc(tV128)
+	b.memSite()
+	switch op {
+	case opS128Load8Splat, opS128Load16Splat, opS128Load32Splat, opS128Load64Splat:
+		b.a.VLd1r(laneArr(size), q(d), asm.X17)
+	case opS128Load32Zero:
+		b.a.LdrF(q(d).S(), at)
+	default:
+		b.a.LdrF(q(d).D(), at)
+	}
+	switch op {
+	case opS128Load8x8S:
+		b.a.VSxtl(asm.T8B, q(d), q(d))
+	case opS128Load8x8U:
+		b.a.VUxtl(asm.T8B, q(d), q(d))
+	case opS128Load16x4S:
+		b.a.VSxtl(asm.T4H, q(d), q(d))
+	case opS128Load16x4U:
+		b.a.VUxtl(asm.T4H, q(d), q(d))
+	case opS128Load32x2S:
+		b.a.VSxtl(asm.T2S, q(d), q(d))
+	case opS128Load32x2U:
+		b.a.VUxtl(asm.T2S, q(d), q(d))
+	}
+	b.pushReg(tV128, d)
+}
+
+func (b *baseline) laneMem(op int, im memImm, is64 bool) {
+	i := uint(b.r.u8())
+	t := opTab[op]
+	x := b.popReg()
+	_ = b.address(im, is64, t.size, false, true)
+	if t.cls == clsStoreLane {
+		b.memSite()
+		b.a.VSt1Lane(widthOf(t.size), q(x), i, asm.X17)
+		return
+	}
+	d := b.into(tV128, x)
+	if d != x {
+		b.a.VMov(q(d), q(x))
+	}
+	b.memSite()
+	b.a.VLd1Lane(widthOf(t.size), q(d), i, asm.X17)
+	b.pushReg(tV128, d)
+}

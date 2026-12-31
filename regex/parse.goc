@@ -1,0 +1,1363 @@
+package regex
+
+import (
+	"slices"
+
+	"github.com/qizhanchan/goc-jsvm/unicodex"
+)
+
+const (
+	msgTooLarge           = "Regular expression too large"
+	msgUnterminatedGroup  = "Unterminated group"
+	msgUnmatchedParen     = "Unmatched ')'"
+	msgEscapeAtEnd        = "\\ at end of pattern"
+	msgPropertyName       = "Invalid property name"
+	msgEscape             = "Invalid escape"
+	msgDecimalEscape      = "Invalid decimal escape"
+	msgUnicodeEscape      = "Invalid Unicode escape"
+	msgNothingToRepeat    = "Nothing to repeat"
+	msgLoneBrackets       = "Lone quantifier brackets"
+	msgQuantifierOrder    = "numbers out of order in {} quantifier"
+	msgIncomplete         = "Incomplete quantifier"
+	msgQuantifier         = "Invalid quantifier"
+	msgGroup              = "Invalid group"
+	msgDashes             = "Multiple dashes in flag group"
+	msgRepeatedFlag       = "Repeated flag in flag group"
+	msgFlagGroup          = "Invalid flag group"
+	msgTooManyCaptures    = "Too many captures"
+	msgGroupName          = "Invalid capture group name"
+	msgDuplicateName      = "Duplicate capture group name"
+	msgNamedReference     = "Invalid named reference"
+	msgNamedCapture       = "Invalid named capture referenced"
+	msgClassProperty      = "Invalid property name in character class"
+	msgClass              = "Invalid character class"
+	msgUnterminatedClass  = "Unterminated character class"
+	msgClassOrder         = "Range out of order in character class"
+	msgSetOperation       = "Invalid set operation in character class"
+	msgClassCharacter     = "Invalid character in character class"
+	msgNegatedWithStrings = "Negated character class may contain strings"
+)
+
+const (
+	maxCaptures = 32767
+	maxDepth    = 1500
+	infinity    = 0x7fffffff
+	endMark     = rune(1 << 21)
+)
+
+// The syntax tree is an array of nodes; children are linked lists. Node 0 is a
+// shared empty node, which is also what every constructor returns when only
+// validating.
+type nodeKind uint8
+
+const (
+	nEmpty   nodeKind = iota
+	nChar             // x: code point, or code unit when it is a surrogate
+	nSet              // x: index in parser.sets
+	nSeq              // child list
+	nAlt              // child list
+	nCapture          // x: group, child
+	nLoop             // x: min, y: max, child
+	nLook             // child
+	nBackRef          // x: group
+	nAssert           // x: assertion kind
+)
+
+const (
+	fLazy    = 1 << iota // nLoop
+	fNeg                 // nLook
+	fBehind              // nLook
+	fRaw                 // nSet of code units, surrogates included
+	fFold                // nBackRef and word assertions: ignore case
+	fPending             // nBackRef: x is an index in parser.refs until resolved
+)
+
+const (
+	aStart = iota
+	aEnd
+	aLineStart
+	aLineEnd
+	aWord
+	aNotWord
+)
+
+type node struct {
+	kind   nodeKind
+	flags  uint8
+	x, y   int32
+	child  int32
+	next   int32
+	minLen int32 // code units
+	maxLen int32
+	cap0   int32 // captures inside: groups cap0+1 … cap1
+	cap1   int32
+}
+
+type setRef struct {
+	at, n int32
+}
+
+type nameRef struct {
+	name Vec[uint16]
+}
+
+// scope is an alternative of a disjunction, for the duplicate name rule.
+type scope struct {
+	parent int32
+	disj   int32
+}
+
+type groupInfo struct {
+	name  Vec[uint16]
+	scope int32
+	index int32
+}
+
+type parser struct {
+	src   []const uint16
+	flags Flags // current, with modifiers
+	uni   bool  // u or v
+	force bool  // inside a group name
+	vmode bool
+	check bool // validate only
+
+	cur  rune
+	next int
+	more bool
+
+	err    string
+	errPos int
+
+	nodes  Vec[node]
+	ranges Vec[Range]
+	sets   Vec[setRef]
+	setIDs map[uint64]int32
+
+	groups   int32 // captures started
+	total    int32 // -1 until scanned
+	hasNames bool
+	named    Vec[groupInfo] // closed named groups
+	open     Vec[groupInfo] // enclosing groups
+	refs     Vec[nameRef]
+	scopes   Vec[scope]
+	scope    int32
+	disjs    int32
+	depth    int
+	backref  bool
+	behind   bool // direction of the innermost lookaround
+}
+
+func newParser(src []const uint16, flags Flags, check bool) parser from src {
+	p := parser{src: src, flags: flags, check: check, total: -1, more: true, cur: endMark}
+	p.vmode = flags&UnicodeSets != 0
+	p.uni = p.vmode || flags&Unicode != 0
+	p.nodes = append(p.nodes, node{})
+	p.sets = append(p.sets, setRef{})
+	p.scopes = append(p.scopes, scope{-1, -1})
+	return p
+}
+
+func (p *const parser) failure() ?Error {
+	if len(p.err) == 0 {
+		return nil
+	}
+	return Error{p.err, p.errPos}
+}
+
+func (p *parser) parse() int32 {
+	p.advance()
+	root := p.disjunction()
+	if len(p.err) == 0 && p.cur == ')' {
+		p.fail(msgUnmatchedParen)
+	}
+	if len(p.err) == 0 {
+		p.resolveNames()
+	}
+	return root
+}
+
+func (p *const parser) failed() bool { return len(p.err) != 0 }
+
+func (p *parser) fail(msg string) {
+	if len(p.err) != 0 {
+		return
+	}
+	p.err = msg
+	p.errPos = p.pos()
+	// No more input is read.
+	p.cur = endMark
+	p.next = len(p.src) + 1
+	p.more = false
+}
+
+// ---- input -----------------------------------------------------------------
+
+func (p *const parser) at(i int) (rune, int) {
+	c := rune(p.src[i])
+	if (p.uni || p.force) && c&^0x3ff == 0xd800 && i+1 < len(p.src) {
+		d := rune(p.src[i+1])
+		if d&^0x3ff == 0xdc00 {
+			return (c-0xd800)<<10 + d - 0xdc00 + 0x10000, 2
+		}
+	}
+	return c, 1
+}
+
+// pos is the offset of cur.
+func (p *const parser) pos() int {
+	if p.cur >= 0x10000 && p.cur < endMark {
+		return p.next - 2
+	}
+	return p.next - 1
+}
+
+func (p *parser) advance() {
+	if p.next < len(p.src) {
+		c, n := p.at(p.next)
+		p.cur = c
+		p.next += n
+		return
+	}
+	p.cur = endMark
+	p.next = len(p.src) + 1
+	p.more = false
+}
+
+func (p *parser) skip(n int) {
+	for ; n > 0; n-- {
+		p.advance()
+	}
+}
+
+func (p *const parser) peek() rune {
+	if p.next < len(p.src) {
+		c, _ := p.at(p.next)
+		return c
+	}
+	return endMark
+}
+
+func (p *parser) reset(pos int) {
+	p.next = pos
+	p.more = pos < len(p.src)
+	p.advance()
+}
+
+func isDigit(c rune) bool { return uint32(c)-'0' < 10 }
+
+func hexValue(c rune) rune {
+	if isDigit(c) {
+		return c - '0'
+	}
+	l := c | 0x20
+	if l >= 'a' && l <= 'f' {
+		return l - 'a' + 10
+	}
+	return -1
+}
+
+// ---- nodes -----------------------------------------------------------------
+
+func (p *parser) add(n node) int32 {
+	if p.check {
+		return 0
+	}
+	p.nodes = append(p.nodes, n)
+	return int32(len(p.nodes) - 1)
+}
+
+func addLen(a, b int32) int32 {
+	s := int64(a) + int64(b)
+	if s > infinity {
+		return infinity
+	}
+	return int32(s)
+}
+
+func mulLen(a, b int32) int32 {
+	if a == 0 || b == 0 {
+		return 0
+	}
+	s := int64(a) * int64(b)
+	if s > infinity {
+		return infinity
+	}
+	return int32(s)
+}
+
+// list links nodes under a new node of the given kind; a single node stays
+// itself.
+func (p *parser) list(kind nodeKind, items []const int32) int32 {
+	if p.check || len(items) == 0 {
+		return 0
+	}
+	if len(items) == 1 {
+		return items[0]
+	}
+	n := node{kind: kind, child: items[0], cap0: infinity}
+	if kind == nAlt {
+		n.minLen = infinity
+	}
+	for i, id := range items {
+		if i+1 < len(items) {
+			p.nodes[id].next = items[i+1]
+		} else {
+			p.nodes[id].next = 0
+		}
+		m := p.nodes[id]
+		if kind == nSeq {
+			n.minLen = addLen(n.minLen, m.minLen)
+			n.maxLen = addLen(n.maxLen, m.maxLen)
+		} else {
+			n.minLen = min(n.minLen, m.minLen)
+			n.maxLen = max(n.maxLen, m.maxLen)
+		}
+		if m.cap1 > m.cap0 {
+			n.cap0 = min(n.cap0, m.cap0)
+			n.cap1 = max(n.cap1, m.cap1)
+		}
+	}
+	if n.cap1 == 0 {
+		n.cap0 = 0
+	}
+	return p.add(n)
+}
+
+// fresh returns a copy of the shared empty node, which may be linked.
+func (p *parser) fresh(id int32) int32 {
+	if id == 0 {
+		return p.add(node{})
+	}
+	return id
+}
+
+func (p *parser) ignoreCase() bool { return p.flags&IgnoreCase != 0 }
+
+// char returns the node that matches the character c under the current flags.
+func (p *parser) char(c rune) int32 {
+	if p.check {
+		return 0
+	}
+	if p.ignoreCase() {
+		eq := Vec[Range]{}
+		unicodex.AppendEquivalents(&eq, c, c, p.uni)
+		if len(eq) > 0 {
+			eq = append(eq, Range{c, c})
+			return p.set(&eq)
+		}
+	}
+	return p.literal(c)
+}
+
+func (p *parser) literal(c rune) int32 {
+	if p.check {
+		return 0
+	}
+	if p.uni && c&^0x7ff == 0xd800 {
+		r := Vec[Range]{Range{c, c}}
+		return p.set(&r)
+	}
+	n := int32(1)
+	if c >= 0x10000 {
+		n = 2
+	}
+	return p.add(node{kind: nChar, x: c, minLen: n, maxLen: n})
+}
+
+// set returns the node that matches one of rs, which it normalizes.
+func (p *parser) set(rs *Vec[Range]) int32 {
+	if p.check {
+		return 0
+	}
+	normalize(rs)
+	return p.addSet(*rs, 0)
+}
+
+func (p *parser) addSet(rs []const Range, flags uint8) int32 {
+	n := node{kind: nSet, flags: flags, minLen: 1, maxLen: 1}
+	if len(rs) == 1 && rs[0].Lo == rs[0].Hi && !(p.uni && flags&fRaw == 0 && rs[0].Lo&^0x7ff == 0xd800) {
+		n.kind = nChar
+		n.x = rs[0].Lo
+		n.flags = 0
+		if n.x >= 0x10000 {
+			n.minLen = 2
+			n.maxLen = 2
+		}
+		return p.add(n)
+	}
+	h := uint64(14695981039346656037)
+	for _, r := range rs {
+		h = (h ^ uint64(r.Lo)) * 1099511628211
+		h = (h ^ uint64(r.Hi)) * 1099511628211
+	}
+	h ^= h >> 29
+	id := p.setIDs[h]
+	same := id != 0 && int(p.sets[id].n) == len(rs)
+	for i := 0; same && i < len(rs); i++ {
+		r := p.ranges[int(p.sets[id].at)+i]
+		same = r.Lo == rs[i].Lo && r.Hi == rs[i].Hi
+	}
+	if !same {
+		id = int32(len(p.sets))
+		p.sets = append(p.sets, setRef{int32(len(p.ranges)), int32(len(rs))})
+		p.ranges = append(p.ranges, rs...)
+		p.setIDs[h] = id
+	}
+	n.x = id
+	if p.uni && len(rs) > 0 && rs[len(rs)-1].Hi >= 0x10000 {
+		n.maxLen = 2
+		if rs[0].Lo >= 0x10000 {
+			n.minLen = 2
+		}
+	}
+	return p.add(n)
+}
+
+func (p *const parser) setRanges(id int32) []const Range {
+	r := p.sets[id]
+	return p.ranges[int(r.at) : int(r.at)+int(r.n)]
+}
+
+// singleSet appends the characters a node matches when it always matches
+// exactly one character out of a set.
+func (p *const parser) singleSet(id int32, dst *Vec[Range]) bool {
+	n := p.nodes[id]
+	switch n.kind {
+	case nChar:
+		if p.uni && n.x&^0x7ff == 0xd800 {
+			return false
+		}
+		*dst = append(*dst, Range{n.x, n.x})
+		return true
+	case nSet:
+		if n.flags&fRaw != 0 {
+			return false
+		}
+		*dst = append(*dst, p.setRanges(n.x)...)
+		return true
+	}
+	return false
+}
+
+// alternatives builds a disjunction: single characters become one set, and
+// consecutive alternatives that start alike share that start.
+func (p *parser) alternatives(move alts Vec[int32]) int32 {
+	if p.check {
+		return 0
+	}
+	// Merge runs of single characters.
+	out := Vec[int32]{}
+	rs := Vec[Range]{}
+	for i := 0; i < len(alts); {
+		rs.Clear()
+		j := i
+		for j < len(alts) && p.singleSet(alts[j], &rs) {
+			j++
+		}
+		if j-i > 1 {
+			out = append(out, p.set(&rs))
+			i = j
+			continue
+		}
+		out = append(out, alts[i])
+		i++
+	}
+	if len(out) == 1 {
+		return out[0]
+	}
+	if !p.behind {
+		out = p.factor(out)
+	}
+	for i := 0; i < len(out); i++ {
+		out[i] = p.fresh(out[i])
+	}
+	return p.list(nAlt, out)
+}
+
+// head returns the first element of an alternative.
+func (p *const parser) head(id int32) int32 {
+	if p.nodes[id].kind == nSeq {
+		return p.nodes[id].child
+	}
+	return id
+}
+
+// tail returns what follows the first element of an alternative.
+func (p *parser) tail(id int32) int32 {
+	if p.nodes[id].kind != nSeq {
+		return 0
+	}
+	items := Vec[int32]{}
+	for c := p.nodes[p.nodes[id].child].next; c != 0; c = p.nodes[c].next {
+		items = append(items, c)
+	}
+	return p.list(nSeq, items)
+}
+
+func (p *const parser) sameHead(a, b int32) bool {
+	x, y := p.nodes[p.head(a)], p.nodes[p.head(b)]
+	return x.kind == y.kind && (x.kind == nChar || x.kind == nSet) && x.x == y.x && x.flags == y.flags
+}
+
+func (p *parser) factor(alts []const int32) Vec[int32] {
+	out := Vec[int32]{}
+	for i := 0; i < len(alts); {
+		j := i + 1
+		for j < len(alts) && p.sameHead(alts[i], alts[j]) {
+			j++
+		}
+		if j == i+1 || p.depth > maxDepth {
+			out = append(out, alts[i])
+			i = j
+			continue
+		}
+		rest := Vec[int32]{}
+		for k := i; k < j; k++ {
+			rest = append(rest, p.tail(alts[k]))
+		}
+		first := p.head(alts[i])
+		p.depth++
+		r := p.alternatives(move rest)
+		p.depth--
+		// Keep sequences flat.
+		seq := Vec[int32]{first}
+		if p.nodes[r].kind == nSeq {
+			for c := p.nodes[r].child; c != 0; c = p.nodes[c].next {
+				seq = append(seq, c)
+			}
+		} else if r != 0 && p.nodes[r].kind != nEmpty {
+			seq = append(seq, r)
+		}
+		out = append(out, p.list(nSeq, seq))
+		i = j
+	}
+	return out
+}
+
+// ---- grammar ---------------------------------------------------------------
+
+func (p *parser) disjunction() int32 {
+	p.depth++
+	if p.depth > maxDepth {
+		p.fail(msgTooLarge)
+		return 0
+	}
+	disj := p.disjs
+	p.disjs++
+	parent := p.scope
+	alts := Vec[int32]{}
+	for {
+		p.scopes = append(p.scopes, scope{parent, disj})
+		p.scope = int32(len(p.scopes) - 1)
+		a := p.alternative()
+		if p.failed() {
+			return 0
+		}
+		if !p.check {
+			alts = append(alts, a)
+		}
+		if p.cur != '|' {
+			break
+		}
+		p.advance()
+	}
+	p.scope = parent
+	p.depth--
+	if len(alts) == 1 {
+		return alts[0]
+	}
+	return p.alternatives(move alts)
+}
+
+func (p *parser) assert(kind int32) int32 {
+	n := node{kind: nAssert, x: kind}
+	if (kind == aWord || kind == aNotWord) && p.uni && p.ignoreCase() {
+		n.flags = fFold
+	}
+	return p.add(n)
+}
+
+// alternative parses terms up to '|', ')' or the end.
+func (p *parser) alternative() int32 {
+	items := Vec[int32]{}
+	for {
+		look := false   // the atom is a lookaround
+		behind := false // and a lookbehind
+		id := int32(0)
+		switch c := p.cur; c {
+		case endMark, '|', ')':
+			if p.check {
+				return 0
+			}
+			return p.list(nSeq, items)
+		case '*', '+', '?':
+			p.fail(msgNothingToRepeat)
+			return 0
+		case '^':
+			p.advance()
+			k := int32(aStart)
+			if p.flags&Multiline != 0 {
+				k = aLineStart
+			}
+			a := p.assert(k)
+			p.push(&items, a)
+			continue
+		case '$':
+			p.advance()
+			k := int32(aEnd)
+			if p.flags&Multiline != 0 {
+				k = aLineEnd
+			}
+			a := p.assert(k)
+			p.push(&items, a)
+			continue
+		case '.':
+			p.advance()
+			if !p.check {
+				rs := Vec[Range]{}
+				if p.flags&DotAll != 0 {
+					rs = append(rs, Range{0, 0x10ffff})
+				} else {
+					rs = append(rs, Range{0, 9}, Range{11, 12}, Range{14, 0x2027}, Range{0x202a, 0x10ffff})
+				}
+				id = p.set(&rs)
+			}
+		case '(':
+			id = p.group(&look, &behind)
+		case '[':
+			id = p.class()
+		case '\\':
+			if p.peek() == 'b' || p.peek() == 'B' {
+				k := int32(aWord)
+				if p.peek() == 'B' {
+					k = aNotWord
+				}
+				p.skip(2)
+				a := p.assert(k)
+				p.push(&items, a)
+				continue
+			}
+			id = p.atomEscape()
+		case '{':
+			_, _, ok := p.interval()
+			if ok {
+				p.fail(msgNothingToRepeat)
+				return 0
+			}
+			if p.uni {
+				p.fail(msgLoneBrackets)
+				return 0
+			}
+			p.advance()
+			id = p.char(c)
+		case '}', ']':
+			if p.uni {
+				p.fail(msgLoneBrackets)
+				return 0
+			}
+			p.advance()
+			id = p.char(c)
+		default:
+			p.advance()
+			id = p.char(c)
+		}
+		if p.failed() {
+			return 0
+		}
+		lo, hi := int32(0), int32(infinity)
+		switch p.cur {
+		case '*':
+			p.advance()
+		case '+':
+			lo = 1
+			p.advance()
+		case '?':
+			hi = 1
+			p.advance()
+		case '{':
+			l, h, ok := p.interval()
+			if !ok {
+				if p.uni {
+					p.fail(msgIncomplete)
+					return 0
+				}
+				p.push(&items, id)
+				continue
+			}
+			if h < l {
+				p.fail(msgQuantifierOrder)
+				return 0
+			}
+			lo = l
+			hi = h
+		default:
+			p.push(&items, id)
+			continue
+		}
+		flags := uint8(0)
+		if p.cur == '?' {
+			flags = fLazy
+			p.advance()
+		}
+		if look && (p.uni || behind) {
+			p.fail(msgQuantifier)
+			return 0
+		}
+		a := p.loop(id, lo, hi, flags)
+		p.push(&items, a)
+	}
+}
+
+func (p *parser) push(items *Vec[int32], id int32) {
+	if p.check || p.nodes[id].kind == nEmpty {
+		return
+	}
+	// A nested sequence, as from (?:ab), is spliced.
+	if p.nodes[id].kind == nSeq {
+		for c := p.nodes[id].child; c != 0; c = p.nodes[c].next {
+			*items = append(*items, c)
+		}
+		return
+	}
+	*items = append(*items, id)
+}
+
+func (p *parser) loop(id, lo, hi int32, flags uint8) int32 {
+	if p.check {
+		return 0
+	}
+	n := p.nodes[id]
+	if hi == 0 || n.kind == nEmpty {
+		return 0
+	}
+	if n.maxLen == 0 {
+		// Repeating what only matches the empty string changes nothing, and
+		// an optional empty iteration is not taken.
+		if lo == 0 {
+			return 0
+		}
+		return id
+	}
+	if lo == 1 && hi == 1 {
+		return id
+	}
+	p.nodes[id].next = 0
+	return p.add(node{kind: nLoop, flags: flags, x: lo, y: hi, child: id,
+		minLen: mulLen(n.minLen, lo), maxLen: mulLen(n.maxLen, hi), cap0: n.cap0, cap1: n.cap1})
+}
+
+// group parses from '(' through ')'.
+func (p *parser) group(look, behind *bool) int32 {
+	saved := p.flags
+	name := Vec[uint16]{}
+	kind := nCapture
+	flags := uint8(0)
+	named := false
+	p.advance()
+	if p.cur == '?' {
+		p.advance()
+		switch p.cur {
+		case ':':
+			kind = nSeq
+			p.advance()
+		case '=':
+			kind = nLook
+			p.advance()
+		case '!':
+			kind = nLook
+			flags = fNeg
+			p.advance()
+		case '<':
+			if c := p.peek(); c == '=' || c == '!' {
+				kind = nLook
+				flags = fBehind
+				if c == '!' {
+					flags |= fNeg
+				}
+				p.skip(2)
+				break
+			}
+			named = true
+			p.hasNames = true
+		case '-', 'i', 'm', 's':
+			if !p.modifiers() {
+				return 0
+			}
+			kind = nSeq
+		default:
+			p.fail(msgGroup)
+			return 0
+		}
+	}
+	first := p.groups
+	if kind == nCapture {
+		if p.groups >= maxCaptures {
+			p.fail(msgTooManyCaptures)
+			return 0
+		}
+		p.groups++
+		if named {
+			name = p.groupName()
+			if p.failed() {
+				return 0
+			}
+		}
+	}
+	index := p.groups
+	dir := p.behind
+	if kind == nLook {
+		p.behind = flags&fBehind != 0
+	}
+	if kind == nCapture {
+		p.open = append(p.open, groupInfo{slices.Clone(name), p.scope, index})
+	}
+	body := p.disjunction()
+	if p.failed() {
+		return 0
+	}
+	if p.cur != ')' {
+		p.fail(msgUnterminatedGroup)
+		return 0
+	}
+	p.advance()
+	p.flags = saved
+	p.behind = dir
+	if kind == nSeq {
+		return body
+	}
+	if kind == nLook {
+		*look = true
+		*behind = flags&fBehind != 0
+		if p.check {
+			return 0
+		}
+		body = p.fresh(body)
+		p.nodes[body].next = 0
+		return p.add(node{kind: nLook, flags: flags, child: body, cap0: first, cap1: p.groups})
+	}
+	p.open.Pop()
+	if len(name) > 0 && !p.nameGroup(move name, index) {
+		return 0
+	}
+	if p.check {
+		return 0
+	}
+	body = p.fresh(body)
+	p.nodes[body].next = 0
+	b := p.nodes[body]
+	return p.add(node{kind: nCapture, x: index, child: body, minLen: b.minLen, maxLen: b.maxLen, cap0: first, cap1: p.groups})
+}
+
+// modifiers parses "ims-ims:" of a modifier group and sets the flags.
+func (p *parser) modifiers() bool {
+	seen := Flags(0)
+	on := true
+	for {
+		f := Flags(0)
+		switch p.cur {
+		case '-':
+			if !on {
+				p.fail(msgDashes)
+				return false
+			}
+			on = false
+		case 'i':
+			f = IgnoreCase
+		case 'm':
+			f = Multiline
+		case 's':
+			f = DotAll
+		case ':':
+			p.advance()
+			if !on && seen == 0 {
+				p.fail(msgFlagGroup)
+				return false
+			}
+			return true
+		default:
+			p.fail(msgGroup)
+			return false
+		}
+		if seen&f != 0 {
+			p.fail(msgRepeatedFlag)
+			return false
+		}
+		seen |= f
+		if on {
+			p.flags |= f
+		} else {
+			p.flags &^= f
+		}
+		p.advance()
+	}
+}
+
+func sameName(a, b []const uint16) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i, c := range a {
+		if b[i] != c {
+			return false
+		}
+	}
+	return true
+}
+
+// exclusive reports whether two groups are in different alternatives of one
+// disjunction, so that at most one of them takes part in a match.
+func (p *const parser) exclusive(a, b int32) bool {
+	for x := a; x >= 0; x = p.scopes[x].parent {
+		for y := b; y >= 0; y = p.scopes[y].parent {
+			if p.scopes[x].disj == p.scopes[y].disj {
+				return x != y
+			}
+		}
+	}
+	return false
+}
+
+// nameGroup records a named group when it ends.
+func (p *parser) nameGroup(move name Vec[uint16], index int32) bool {
+	dup := false
+	for _, g := range p.named {
+		if sameName(g.name, name) && !p.exclusive(g.scope, p.scope) {
+			dup = true
+		}
+	}
+	for _, g := range p.open {
+		if sameName(g.name, name) {
+			dup = true
+		}
+	}
+	if dup {
+		p.fail(msgDuplicateName)
+		return false
+	}
+	p.named = append(p.named, groupInfo{move name, p.scope, index})
+	return true
+}
+
+// groupName parses a name from '<' through '>'.
+func (p *parser) groupName() Vec[uint16] {
+	name := Vec[uint16]{}
+	p.force = true
+	// cur is '<'; what follows is read with surrogate pairs.
+	for {
+		p.advance()
+		c := p.cur
+		if c == '\\' && p.peek() == 'u' {
+			p.skip(2)
+			v, ok := p.unicodeEscape()
+			if !ok {
+				p.fail(msgUnicodeEscape)
+				break
+			}
+			c = v
+			// Step back so that the next advance reads what follows.
+			if p.more {
+				p.next = p.pos()
+			}
+		} else if c == '>' && len(name) > 0 {
+			break
+		}
+		if c == endMark || c == '\\' ||
+			len(name) == 0 && !unicodex.IsIDStart(c) || len(name) > 0 && !unicodex.IsIDContinue(c) {
+			p.fail(msgGroupName)
+			break
+		}
+		if c >= 0x10000 {
+			name = append(name, uint16(0xd800+(c-0x10000)>>10), uint16(0xdc00+(c-0x10000)&0x3ff))
+		} else {
+			name = append(name, uint16(c))
+		}
+	}
+	p.force = false
+	p.advance()
+	return name
+}
+
+// interval parses {n}, {n,} or {n,m}; the position is unchanged if it is not
+// one.
+func (p *parser) interval() (int32, int32, bool) {
+	start := p.pos()
+	p.advance()
+	lo, ok := p.number()
+	if !ok {
+		p.reset(start)
+		return 0, 0, false
+	}
+	hi := lo
+	if p.cur == ',' {
+		p.advance()
+		hi, ok = p.number()
+		if !ok {
+			hi = infinity
+		}
+	}
+	if p.cur != '}' {
+		p.reset(start)
+		return 0, 0, false
+	}
+	p.advance()
+	return lo, hi, true
+}
+
+func (p *parser) number() (int32, bool) {
+	if !isDigit(p.cur) {
+		return 0, false
+	}
+	v := int64(0)
+	for isDigit(p.cur) {
+		v = min(v*10+int64(p.cur-'0'), infinity)
+		p.advance()
+	}
+	return int32(v), true
+}
+
+// scan counts the groups of the whole pattern and notes whether one is named.
+// It is only needed for \N and \k that come before the groups.
+func (p *parser) scan(inClass bool) {
+	n := p.groups
+	i := p.pos()
+	depth := 0
+	if inClass {
+		depth = 1
+	}
+	for ; i < len(p.src); i++ {
+		c := p.src[i]
+		if c == '\\' {
+			i++
+			continue
+		}
+		if depth > 0 {
+			if c == ']' {
+				depth--
+			} else if c == '[' && p.vmode {
+				depth++
+			}
+			continue
+		}
+		if c == '[' {
+			depth = 1
+			continue
+		}
+		if c != '(' {
+			continue
+		}
+		if i+1 < len(p.src) && p.src[i+1] == '?' {
+			if i+3 >= len(p.src) || p.src[i+2] != '<' || p.src[i+3] == '=' || p.src[i+3] == '!' {
+				continue
+			}
+			p.hasNames = true
+		}
+		n++
+	}
+	p.total = n
+}
+
+func (p *parser) namedGroups(inClass bool) bool {
+	if !p.hasNames && p.total < 0 {
+		p.scan(inClass)
+	}
+	return p.hasNames
+}
+
+// ---- escapes ---------------------------------------------------------------
+
+func (p *parser) backReference(group int32) int32 {
+	p.backref = true
+	for _, g := range p.open {
+		if g.index == group {
+			return 0 // inside the group itself: always empty
+		}
+	}
+	n := p.refNode(group)
+	return p.add(n)
+}
+
+func (p *const parser) refNode(group int32) node {
+	n := node{kind: nBackRef, x: group, maxLen: infinity}
+	if p.flags&IgnoreCase != 0 {
+		n.flags = fFold
+	}
+	return n
+}
+
+func (p *parser) atomEscape() int32 {
+	switch c := p.peek(); c {
+	case endMark:
+		p.fail(msgEscapeAtEnd)
+		return 0
+	case '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		start := p.pos()
+		p.advance()
+		v := int32(0)
+		for isDigit(p.cur) && v <= maxCaptures {
+			v = v*10 + int32(p.cur-'0')
+			p.advance()
+		}
+		if v > p.groups && v <= maxCaptures && p.total < 0 {
+			p.scan(false)
+		}
+		if v <= maxCaptures && v <= max(p.groups, p.total) {
+			return p.backReference(v)
+		}
+		p.reset(start)
+		if p.uni {
+			p.fail(msgEscape)
+			return 0
+		}
+		p.advance()
+		if c >= '8' {
+			p.advance()
+			return p.char(c)
+		}
+		r := p.octal()
+		return p.char(r)
+	case '0':
+		p.advance()
+		if p.uni && isDigit(p.peek()) {
+			p.fail(msgDecimalEscape)
+			return 0
+		}
+		r := p.octal()
+		return p.char(r)
+	case 'd', 'D', 's', 'S', 'w', 'W':
+		p.skip(2)
+		rs := Vec[Range]{}
+		p.classEscape(c, &rs)
+		return p.set(&rs)
+	case 'p', 'P':
+		if !p.uni {
+			p.skip(2)
+			return p.char(c)
+		}
+		v := classValue{}
+		p.property(&v, false)
+		if p.failed() || p.check {
+			return 0
+		}
+		if !p.vmode && p.ignoreCase() {
+			closeOver(&v.ranges, true)
+		}
+		return p.classNode(&v)
+	case 'k':
+		if p.uni || p.namedGroups(false) {
+			p.skip(2)
+			if p.cur != '<' {
+				p.fail(msgNamedReference)
+				return 0
+			}
+			name := p.groupName()
+			if p.failed() {
+				return 0
+			}
+			p.backref = true
+			for _, g := range p.open {
+				if sameName(g.name, name) {
+					return 0
+				}
+			}
+			p.refs = append(p.refs, nameRef{move name})
+			n := p.refNode(int32(len(p.refs) - 1))
+			n.flags |= fPending
+			return p.add(n)
+		}
+	}
+	r := p.characterEscape(false)
+	return p.char(r)
+}
+
+// resolveNames binds \k<name>. A reference to a duplicated name becomes one
+// reference per group: the groups that did not take part match empty.
+func (p *parser) resolveNames() {
+	if len(p.refs) == 0 {
+		return
+	}
+	for _, r := range p.refs {
+		found := false
+		for _, g := range p.named {
+			found = found || sameName(g.name, r.name)
+		}
+		if !found {
+			p.fail(msgNamedCapture)
+			return
+		}
+	}
+	for i := 0; i < len(p.nodes); i++ {
+		if p.nodes[i].kind != nBackRef || p.nodes[i].flags&fPending == 0 {
+			continue
+		}
+		flags := p.nodes[i].flags &^ fPending
+		ref := p.nodes[i].x
+		items := Vec[int32]{}
+		for _, g := range p.named {
+			if sameName(g.name, p.refs[ref].name) {
+				items = append(items, g.index)
+			}
+		}
+		if len(items) == 1 {
+			p.nodes[i].x = items[0]
+			p.nodes[i].flags = flags
+			continue
+		}
+		next := p.nodes[i].next
+		child := int32(0)
+		for _, g := range items {
+			p.nodes = append(p.nodes, node{kind: nBackRef, flags: flags, x: g, maxLen: infinity, next: child})
+			child = int32(len(p.nodes) - 1)
+		}
+		p.nodes[i] = node{kind: nSeq, child: child, next: next, maxLen: infinity}
+	}
+}
+
+// octal parses a legacy octal escape; cur is its first digit.
+func (p *parser) octal() rune {
+	v := p.cur - '0'
+	p.advance()
+	for i := 0; i < 2 && p.cur >= '0' && p.cur <= '7' && v < 32; i++ {
+		v = v*8 + p.cur - '0'
+		p.advance()
+	}
+	return v
+}
+
+func (p *parser) hex(n int) (rune, bool) {
+	start := p.pos()
+	v := rune(0)
+	for ; n > 0; n-- {
+		d := hexValue(p.cur)
+		if d < 0 {
+			p.reset(start)
+			return 0, false
+		}
+		v = v*16 + d
+		p.advance()
+	}
+	return v, true
+}
+
+// unicodeEscape parses what follows \u.
+func (p *parser) unicodeEscape() (rune, bool) {
+	uni := p.uni || p.force
+	if p.cur == '{' && uni {
+		start := p.pos()
+		p.advance()
+		v := rune(0)
+		ok := hexValue(p.cur) >= 0
+		for ok && hexValue(p.cur) >= 0 {
+			v = v*16 + hexValue(p.cur)
+			ok = v <= 0x10ffff
+			p.advance()
+		}
+		if ok && p.cur == '}' {
+			p.advance()
+			return v, true
+		}
+		p.reset(start)
+		return 0, false
+	}
+	v, ok := p.hex(4)
+	if ok && uni && v&^0x3ff == 0xd800 && p.cur == '\\' && p.peek() == 'u' {
+		start := p.pos()
+		p.skip(2)
+		w, ok2 := p.hex(4)
+		if ok2 && w&^0x3ff == 0xdc00 {
+			return (v-0xd800)<<10 + w - 0xdc00 + 0x10000, true
+		}
+		p.reset(start)
+	}
+	return v, ok
+}
+
+func isSyntaxChar(c rune) bool {
+	switch c {
+	case '^', '$', '\\', '.', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|', '/':
+		return true
+	}
+	return false
+}
+
+// characterEscape parses CharacterEscape; cur is the backslash.
+func (p *parser) characterEscape(inClass bool) rune {
+	p.advance()
+	c := p.cur
+	switch c {
+	case endMark:
+		p.fail(msgEscapeAtEnd)
+		return 0
+	case 'f':
+		p.advance()
+		return 12
+	case 'n':
+		p.advance()
+		return 10
+	case 'r':
+		p.advance()
+		return 13
+	case 't':
+		p.advance()
+		return 9
+	case 'v':
+		p.advance()
+		return 11
+	case 'c':
+		l := p.peek()
+		if l < 128 && uint32(l|0x20)-'a' < 26 || !p.uni && inClass && (isDigit(l) || l == '_') {
+			p.skip(2)
+			return l & 0x1f
+		}
+		if p.uni {
+			p.fail(msgUnicodeEscape)
+			return 0
+		}
+		return '\\' // and the c is read again
+	case '0', '1', '2', '3', '4', '5', '6', '7':
+		if c == '0' && !isDigit(p.peek()) {
+			p.advance()
+			return 0
+		}
+		if p.uni {
+			p.fail(msgDecimalEscape)
+			return 0
+		}
+		return p.octal()
+	case 'x':
+		p.advance()
+		v, ok := p.hex(2)
+		if ok {
+			return v
+		}
+		if p.uni {
+			p.fail(msgEscape)
+			return 0
+		}
+		return 'x'
+	case 'u':
+		p.advance()
+		v, ok := p.unicodeEscape()
+		if ok {
+			return v
+		}
+		if p.uni {
+			p.fail(msgUnicodeEscape)
+			return 0
+		}
+		return 'u'
+	}
+	if p.vmode && inClass && isReservedPunctuator(c) {
+		p.advance()
+		return c
+	}
+	if p.uni && !isSyntaxChar(c) {
+		p.fail(msgEscape)
+		return 0
+	}
+	p.advance()
+	if !p.uni && c == 'k' && p.namedGroups(inClass) {
+		p.fail(msgEscape)
+		return 0
+	}
+	return c
+}

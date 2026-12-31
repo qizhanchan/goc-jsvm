@@ -1,0 +1,616 @@
+package wasm
+
+import (
+	"github.com/qizhanchan/goc-jsvm/asm"
+	"sync"
+)
+
+// The pieces of code that all modules share, and the functions of the runtime
+// that code calls.
+//
+// Entry. enter(ctx, entry, args, results) uint32 has the C calling convention
+// and is made per signature: it loads the arguments from words, as Func.Call
+// has them, calls entry with x28 = ctx and stores the results. Its frame, from
+// x29 down: the saved x19-x28 and d8-d15, the frame of the entry stub that was
+// innermost before, the address of the results, and the frame of the import that
+// is running, for LiveTrace.
+//
+// Unwinding never passes frames of goc: a trap cuts the stack back to the
+// innermost entry stub, which returns the status; the caller, if it is a host
+// function, returns it to the stub that called it, which goes on unwinding.
+
+const (
+	enPrev    = -152 // relative to x29
+	enResults = -160
+	enCtx     = -8
+	enHost    = -16 // frame of the import that is running, 0: none
+	enFrame   = 176
+)
+
+// saveAll makes the frame of an entry below x29 and links it; ctx goes to x28.
+// Only x21 and x17 are used besides.
+func saveAll(a *asm.Asm, ctx asm.Reg) {
+	a.SubI(asm.SP, asm.SP, enFrame)
+	a.Stp(asm.X19, asm.X20, asm.Ptr(asm.X29, -96))
+	a.Stp(asm.X21, asm.X22, asm.Ptr(asm.X29, -80))
+	a.Stp(asm.X23, asm.X24, asm.Ptr(asm.X29, -64))
+	a.Stp(asm.X25, asm.X26, asm.Ptr(asm.X29, -48))
+	a.Stp(asm.X27, asm.X28, asm.Ptr(asm.X29, -32))
+	a.StpF(asm.DReg(8), asm.DReg(9), asm.Ptr(asm.X29, -112))
+	a.StpF(asm.DReg(10), asm.DReg(11), asm.Ptr(asm.X29, -128))
+	a.StpF(asm.DReg(12), asm.DReg(13), asm.Ptr(asm.X29, -144))
+	a.StpF(asm.DReg(14), asm.DReg(15), asm.Ptr(asm.X29, -176))
+	a.Mov(asm.X28, ctx)
+	a.Str(asm.X28, asm.Ptr(asm.X29, enCtx))
+	a.Ldr(asm.X21, asm.Ptr(asm.X28, oStore))
+	a.Ldr(asm.X17, asm.Ptr(asm.X21, sEntry))
+	a.Str(asm.X17, asm.Ptr(asm.X29, enPrev))
+	a.Str(asm.X29, asm.Ptr(asm.X21, sEntry))
+	a.Str(asm.XZR, asm.Ptr(asm.X29, enHost))
+}
+
+func restoreAll(a *asm.Asm) {
+	a.Ldp(asm.X19, asm.X20, asm.Ptr(asm.X29, -96))
+	a.Ldp(asm.X21, asm.X22, asm.Ptr(asm.X29, -80))
+	a.Ldp(asm.X23, asm.X24, asm.Ptr(asm.X29, -64))
+	a.Ldp(asm.X25, asm.X26, asm.Ptr(asm.X29, -48))
+	a.Ldp(asm.X27, asm.X28, asm.Ptr(asm.X29, -32))
+	a.LdpF(asm.DReg(8), asm.DReg(9), asm.Ptr(asm.X29, -112))
+	a.LdpF(asm.DReg(10), asm.DReg(11), asm.Ptr(asm.X29, -128))
+	a.LdpF(asm.DReg(12), asm.DReg(13), asm.Ptr(asm.X29, -144))
+	a.LdpF(asm.DReg(14), asm.DReg(15), asm.Ptr(asm.X29, -176))
+}
+
+// For embedders that make machine code of their own: the pieces that calls
+// between it and wasm code need. All are 0 if functions are interpreted.
+
+// EnterRegs is the address of a stub that calls wasm code whose arguments and
+// results are all in registers and there already: x9 has the first and x10 the
+// second word of Func.EntryPoint. Afterwards w9 is the status. It preserves what
+// the C convention does; x17 is used.
+func EnterRegs() uintptr {
+	if !compiles() {
+		return 0
+	}
+	return theStubs().regs
+}
+
+// HostStub is the code that wasm calls for a function of the embedder with a type
+// if there is none of its own. Code for Func.SetEntry has to make a frame with
+// x28 at x29-8, to note x29 at OffHostFrame from the word at OffEntry of the
+// store while it runs, and to call UnwindStub, by a BLR in this frame, with the
+// status in w0 if that is not OK. It need not preserve registers.
+func HostStub(sig uint32) uintptr { return hostEntry(sig) }
+
+func UnwindStub() uintptr { return theStubs().addrs.unwind }
+
+const (
+	OffStore     = oStore   // in a function object: its store
+	OffHostID    = fHostID  // the id
+	OffExtra     = fExtra   // see Func.Extra
+	OffCtx       = fCtx     // what EntryPoint returns
+	OffCode      = fEntry
+	OffEntry     = sEntry   // in a store
+	OffHostFrame = enHost
+)
+
+// The stubs for objects preserve all registers but x16 and x17, like poll:
+//
+//	barrier: rtBarrier for the object in x17
+//	newCell: x17 = size, then the object
+//	refIs:   rtRefIs of the value at sp, w17 = type, then the answer
+//	intern:  x17 = internal of x17
+type stubSet struct {
+	space uintptr // *asm.CodeSpace
+	addrs stubAddrs
+	exit  uintptr // x29 = entry frame, w0 = status; returns it in w9 too
+	regs  uintptr
+	fault uintptr // memory fault, x17 = pc | 1
+	lazy  uintptr // w17 = function index
+	tier  uintptr // rtTierUp with all registers preserved but x16 and x17; w17 = function index
+	poll  uintptr // rtPoll with all registers preserved but x16 and x17; w17 = status
+}
+
+type sigStubs struct{ enter, host Vec[uintptr] } // by canonical type
+
+var stubsOnce sync.Lazy[stubSet]
+var bySig = sync.NewMutex(sigStubs{})
+
+func theStubs() *const stubSet { return stubsOnce.Get(makeStubs) }
+
+func install(sp *const asm.CodeSpace, a *asm.Asm) uintptr {
+	p := sp.Install(a)
+	if p == 0 {
+		panic("wasm: out of code memory")
+	}
+	return p
+}
+
+// keepAll makes a stub that calls the runtime with the instance in x0 and
+// preserves all registers but x16 and x17; the result comes in x17.
+// x19-x28 must also be spilled on the stack so conservative GC stack scanning
+// sees live WasmGC references held in callee-saved registers across allocations.
+func keepAll(a *asm.Asm, call func(a *asm.Asm)) {
+	a.Reset()
+	a.Stp(asm.X29, asm.X30, asm.PreIdx(asm.SP, -16))
+	a.SubI(asm.SP, asm.SP, 26*8+32*16)
+	for i := 0; i < 16; i += 2 {
+		a.Stp(asm.XReg(i), asm.XReg(i+1), asm.Ptr(asm.SP, int64(i*8)))
+	}
+	for i := 0; i < 10; i += 2 {
+		a.Stp(asm.XReg(19+i), asm.XReg(20+i), asm.Ptr(asm.SP, int64(128+i*8)))
+	}
+	for i := 0; i < 32; i += 2 {
+		a.StpF(fr(uint8(32+i), tV128), fr(uint8(33+i), tV128), asm.Ptr(asm.SP, int64(208+i*16)))
+	}
+	a.Mov(asm.X0, asm.X28)
+	call(a)
+	a.Mov(asm.X17, asm.X0)
+	for i := 0; i < 32; i += 2 {
+		a.LdpF(fr(uint8(32+i), tV128), fr(uint8(33+i), tV128), asm.Ptr(asm.SP, int64(208+i*16)))
+	}
+	for i := 0; i < 10; i += 2 {
+		a.Ldp(asm.XReg(19+i), asm.XReg(20+i), asm.Ptr(asm.SP, int64(128+i*8)))
+	}
+	for i := 0; i < 16; i += 2 {
+		a.Ldp(asm.XReg(i), asm.XReg(i+1), asm.Ptr(asm.SP, int64(i*8)))
+	}
+	a.AddI(asm.SP, asm.SP, 26*8+32*16)
+	a.Ldp(asm.X29, asm.X30, asm.PostIdx(asm.SP, 16))
+	a.Ret()
+	a.Finish()
+}
+
+func makeStubs() stubSet {
+	space := asm.NewCodeSpace(64<<20) ?? panic("wasm: no code memory")
+	leaked := unsafe.Leak(Box(move space))
+	sp := unsafe(leaked.Raw())
+	s := stubSet{space: leaked.Addr()}
+
+	var a asm.Asm
+	a.Ldr(asm.X17, asm.Ptr(asm.X29, enPrev))
+	a.Str(asm.X17, asm.Ptr(asm.X21, sEntry))
+	restoreAll(&a)
+	a.Mov(asm.W9, asm.W0)
+	a.Mov(asm.SP, asm.X29)
+	a.Ldp(asm.X29, asm.X30, asm.PostIdx(asm.SP, 16))
+	a.Ret()
+	a.Finish()
+	s.exit = install(sp, &a)
+
+	// See EnterRegs.
+	a.Reset()
+	a.Stp(asm.X29, asm.X30, asm.PreIdx(asm.SP, -16))
+	a.Mov(asm.X29, asm.SP)
+	saveAll(&a, asm.X9)
+	a.Ldr(asm.X27, asm.Ptr(asm.X28, iMem0))
+	a.Blr(asm.X10)
+	a.Ldr(asm.X9, asm.Ptr(asm.X29, enCtx))
+	a.Ldr(asm.X9, asm.Ptr(asm.X9, oStore))
+	a.Ldr(asm.X10, asm.Ptr(asm.X29, enPrev))
+	a.Str(asm.X10, asm.Ptr(asm.X9, sEntry))
+	restoreAll(&a)
+	a.MovImm(asm.W9, 0)
+	a.Mov(asm.SP, asm.X29)
+	a.Ldp(asm.X29, asm.X30, asm.PostIdx(asm.SP, 16))
+	a.Ret()
+	a.Finish()
+	s.regs = install(sp, &a)
+
+	keepAll(&a, func(a *asm.Asm) { a.CallAbs(asm.FuncAddr(unsafe.FuncOf(rtPoll))) })
+	s.poll = install(sp, &a)
+	keepAll(&a, func(a *asm.Asm) {
+		a.Mov(asm.W1, asm.W17)
+		a.CallAbs(asm.FuncAddr(unsafe.FuncOf(rtTierUp)))
+	})
+	s.tier = install(sp, &a)
+
+	keepAll(&a, func(a *asm.Asm) {
+		a.Mov(asm.X1, asm.X17)
+		a.CallAbs(asm.FuncAddr(unsafe.FuncOf(rtBarrier)))
+	})
+	s.addrs.barrier = install(sp, &a)
+	keepAll(&a, func(a *asm.Asm) {
+		a.Mov(asm.X1, asm.X17)
+		a.CallAbs(asm.FuncAddr(unsafe.FuncOf(rtNewCell)))
+	})
+	s.addrs.newCell = install(sp, &a)
+	keepAll(&a, func(a *asm.Asm) {
+		a.Ldr(asm.X1, asm.Ptr(asm.SP, 16+32*16+26*8))
+		a.Mov(asm.W2, asm.W17)
+		a.CallAbs(asm.FuncAddr(unsafe.FuncOf(rtRefIs)))
+	})
+	s.addrs.refIs = install(sp, &a)
+	keepAll(&a, func(a *asm.Asm) {
+		a.Mov(asm.X0, asm.X17)
+		a.CallAbs(asm.FuncAddr(unsafe.FuncOf(internal)))
+	})
+	s.addrs.intern = install(sp, &a)
+
+	// Traps: x30 or x17 tells where, w17 which. The stack pointer may be
+	// too low to be used.
+	a.Reset()
+	a.Mov(asm.X2, asm.X17)
+	a.MovImm(asm.W3, uint64(TrapMemory))
+	common := a.NewLabel()
+	a.B(common)
+	trap := a.Pos() * 4
+	a.Mov(asm.X2, asm.X30)
+	a.Mov(asm.W3, asm.W17)
+	a.Bind(common)
+	a.SubI(asm.SP, asm.X29, 16)
+	a.Ldr(asm.X0, asm.Ptr(asm.X29, -8))
+	a.Ldr(asm.X21, asm.Ptr(asm.X0, oStore))
+	a.Mov(asm.X1, asm.X29)
+	a.CallAbs(asm.FuncAddr(unsafe.FuncOf(rtTrap)))
+	a.Ldr(asm.X29, asm.Ptr(asm.X21, sEntry))
+	a.JumpAbs(s.exit)
+	a.Finish()
+	s.fault = install(sp, &a)
+	s.addrs.trap = s.fault + uintptr(trap)
+
+	// Unwinding: w0 is the status, x30 where. The stack pointer stays: a
+	// handler in this very frame goes on with what is in its slots.
+	a.Reset()
+	a.Mov(asm.W3, asm.W0)
+	a.Mov(asm.X2, asm.X30)
+	a.Ldr(asm.X0, asm.Ptr(asm.X29, -8))
+	a.Ldr(asm.X21, asm.Ptr(asm.X0, oStore))
+	a.Mov(asm.X1, asm.X29)
+	a.CallAbs(asm.FuncAddr(unsafe.FuncOf(rtUnwind)))
+	out := a.NewLabel()
+	a.Cbz(asm.X0, out)
+	a.Mov(asm.X17, asm.X0)
+	a.Ldr(asm.X29, asm.Ptr(asm.X21, sLand))
+	a.Ldr(asm.X0, asm.Ptr(asm.X21, sExn))
+	a.Br(asm.X17)
+	a.Bind(out)
+	a.Ldr(asm.X29, asm.Ptr(asm.X21, sEntry))
+	a.Ldr(asm.W0, asm.Ptr(asm.X21, sStatus))
+	a.JumpAbs(s.exit)
+	a.Finish()
+	s.addrs.unwind = install(sp, &a)
+
+	// The first call of a function comes here and compiles it.
+	a.Reset()
+	a.Stp(asm.X29, asm.X30, asm.PreIdx(asm.SP, -16))
+	a.Mov(asm.X29, asm.SP)
+	a.SubI(asm.SP, asm.SP, 16+64+128)
+	a.Str(asm.X28, asm.Ptr(asm.X29, -8))
+	for i := range 4 {
+		a.Stp(asm.XReg(2*i), asm.XReg(2*i+1), asm.Ptr(asm.SP, int64(16*i)))
+		a.StpF(asm.DReg(2*i).Q(), asm.DReg(2*i+1).Q(), asm.Ptr(asm.SP, int64(64+32*i)))
+	}
+	a.Mov(asm.X0, asm.X28)
+	a.Mov(asm.W1, asm.W17)
+	a.CallAbs(asm.FuncAddr(unsafe.FuncOf(rtCompile)))
+	a.Mov(asm.X17, asm.X0)
+	for i := range 4 {
+		a.Ldp(asm.XReg(2*i), asm.XReg(2*i+1), asm.Ptr(asm.SP, int64(16*i)))
+		a.LdpF(asm.DReg(2*i).Q(), asm.DReg(2*i+1).Q(), asm.Ptr(asm.SP, int64(64+32*i)))
+	}
+	a.Mov(asm.SP, asm.X29)
+	a.Ldp(asm.X29, asm.X30, asm.PostIdx(asm.SP, 16))
+	a.Br(asm.X17)
+	a.Finish()
+	s.lazy = install(sp, &a)
+	return s
+}
+
+// loadWord loads a value from memory by its kind.
+func loadWord(a *asm.Asm, l argLoc, reg uint8, at asm.Mem) {
+	if isFP(l.kind) {
+		a.LdrF(fr(reg, l.kind), at)
+	} else {
+		a.Ldr(gr(reg, l.kind), at)
+	}
+}
+
+func makeEnter(t *const FuncType) asm.Asm {
+	s := theStubs()
+	var a asm.Asm
+	a.Stp(asm.X29, asm.X30, asm.PreIdx(asm.SP, -16))
+	a.Mov(asm.X29, asm.SP)
+	var locs Vec[argLoc]
+	area := assignLocs(t.Results[:], &locs)
+	area = max(area, assignLocs(t.Params[:], &locs))
+	saveAll(&a, asm.X0)
+	a.Mov(asm.X19, asm.X1)
+	a.Mov(asm.X20, asm.X2)
+	a.Str(asm.X3, asm.Ptr(asm.X29, enResults))
+	a.Ldr(asm.X27, asm.Ptr(asm.X28, iMem0))
+	if area > 0 {
+		a.SubI(asm.SP, asm.SP, int64(area))
+	}
+	off := int64(0)
+	for _, l := range locs {
+		at := asm.Ptr(asm.X20, off)
+		if l.reg != regNone {
+			loadWord(&a, l, l.reg, at)
+		} else if l.kind == tV128 {
+			a.LdrF(fr(63, tV128), at)
+			a.StrF(fr(63, tV128), asm.Ptr(asm.SP, int64(l.off)))
+		} else {
+			a.Ldr(asm.X17, at)
+			a.Str(asm.X17, asm.Ptr(asm.SP, int64(l.off)))
+		}
+		off += int64(slotSize(l.kind))
+	}
+	a.Blr(asm.X19)
+	a.Ldr(asm.X20, asm.Ptr(asm.X29, enResults))
+	_ = assignLocs(t.Results[:], &locs)
+	off = 0
+	for _, l := range locs {
+		at := asm.Ptr(asm.X20, off)
+		r := l.reg
+		if r == regNone {
+			r = rScratch
+			if isFP(l.kind) {
+				r = 63
+			}
+			loadWord(&a, l, r, asm.Ptr(asm.SP, int64(l.off)))
+		}
+		switch {
+		case l.kind == tF32:
+			a.Str(asm.XZR, at)
+			a.StrF(fr(r, tF32), at)
+		case isFP(l.kind):
+			a.StrF(fr(r, l.kind), at)
+		default:
+			a.Str(gr(r, tI64), at)
+		}
+		off += int64(slotSize(l.kind))
+	}
+	// Nothing keeps registers across the call.
+	a.Ldr(asm.X28, asm.Ptr(asm.X29, enCtx))
+	a.Ldr(asm.X21, asm.Ptr(asm.X28, oStore))
+	a.MovImm(asm.W0, 0)
+	a.JumpAbs(s.exit)
+	a.Finish()
+	return move a
+}
+
+// makeHost makes the code that wasm calls for a host function: x28 is the
+// function object.
+func makeHost(t *const FuncType) asm.Asm {
+	s := theStubs()
+	var a asm.Asm
+	pw, rw := t.ParamWords(), t.ResultWords()
+	a.Stp(asm.X29, asm.X30, asm.PreIdx(asm.SP, -16))
+	a.Mov(asm.X29, asm.SP)
+	a.SubI(asm.SP, asm.SP, int64((pw+rw)*8+16+15)&^15)
+	a.Str(asm.X28, asm.Ptr(asm.X29, -8))
+	var locs Vec[argLoc]
+	_ = assignLocs(t.Params[:], &locs)
+	off := int64(0)
+	for _, l := range locs {
+		at := asm.Ptr(asm.SP, off)
+		r := l.reg
+		if r == regNone {
+			r = rScratch
+			if isFP(l.kind) {
+				r = 63
+			}
+			loadWord(&a, l, r, asm.Ptr(asm.X29, int64(16+l.off)))
+		}
+		if isFP(l.kind) {
+			a.StrF(fr(r, l.kind), at)
+		} else {
+			a.Str(gr(r, tI64), at)
+		}
+		off += int64(slotSize(l.kind))
+	}
+	a.Mov(asm.X0, asm.X28)
+	a.Mov(asm.X1, asm.SP)
+	a.AddI(asm.X2, asm.SP, int64(pw*8))
+	a.Ldr(asm.X9, asm.Ptr(asm.X28, oStore))
+	a.Ldr(asm.X9, asm.Ptr(asm.X9, sEntry))
+	a.Str(asm.X29, asm.Ptr(asm.X9, enHost))
+	a.CallAbs(asm.FuncAddr(unsafe.FuncOf(rtHost)))
+	ok := a.NewLabel()
+	a.Cbz(asm.W0, ok)
+	a.CallAbs(s.addrs.unwind)
+	a.Bind(ok)
+	a.Ldr(asm.X9, asm.Ptr(asm.X29, -8))
+	a.Ldr(asm.X9, asm.Ptr(asm.X9, oStore))
+	a.Ldr(asm.X9, asm.Ptr(asm.X9, sEntry))
+	a.Str(asm.XZR, asm.Ptr(asm.X9, enHost))
+	_ = assignLocs(t.Results[:], &locs)
+	off = int64(pw * 8)
+	for _, l := range locs {
+		at := asm.Ptr(asm.SP, off)
+		if l.reg != regNone {
+			loadWord(&a, l, l.reg, at)
+		} else if l.kind == tV128 {
+			a.LdrF(fr(63, tV128), at)
+			a.StrF(fr(63, tV128), asm.Ptr(asm.X29, int64(16+l.off)))
+		} else {
+			a.Ldr(asm.X17, at)
+			a.Str(asm.X17, asm.Ptr(asm.X29, int64(16+l.off)))
+		}
+		off += int64(slotSize(l.kind))
+	}
+	a.Mov(asm.SP, asm.X29)
+	a.Ldp(asm.X29, asm.X30, asm.PostIdx(asm.SP, 16))
+	a.Ret()
+	a.Finish()
+	return move a
+}
+
+// sigStub returns the entry or host stub of a canonical type.
+func sigStub(sig uint32, host bool) uintptr {
+	space := unsafe(unsafe.FromAddr[asm.CodeSpace](theStubs().space).Raw())
+	r := uintptr(0)
+	bySig.With(func(t *sigStubs) {
+		v := &t.enter
+		if host {
+			v = &t.host
+		}
+		for len(*v) <= int(sig) {
+			*v = append(*v, 0)
+		}
+		r = (*v)[int(sig)]
+		if r != 0 {
+			return
+		}
+		f := canonFuncSig(sig)
+		if host {
+			a := makeHost(&f)
+			r = install(space, &a)
+		} else {
+			a := makeEnter(&f)
+			r = install(space, &a)
+		}
+		(*v)[int(sig)] = r
+	})
+	return r
+}
+
+// What code calls.
+
+func rtCompile(inst uintptr, index uint32) uintptr {
+	return Instance(inst).module().compiled(int(index))
+}
+
+func rtIsSub(have, want uint32) uint32 {
+	if canonIsSub(have, want) {
+		return 1
+	}
+	return 0
+}
+
+func rtPoll(inst uintptr) uint32 { return uint32(storeOf(inst).interrupted()) }
+
+func rtHost(f, args, results uintptr) uint32 { return uint32(callHost(f, args, results)) }
+
+func rtBulk(inst uintptr, op uint32, sp uintptr, a, b uint32) uint32 {
+	return uint32(bulkOp(inst, int(op), sp, a, b))
+}
+
+func rtNotify(at uintptr, count uint32) uint32 { return AtomicNotify(at, count) }
+
+func rtWait(inst, at uintptr, want uint64, timeout int64, op, mem uint32) uint32 {
+	d := ldp(inst + uintptr(Instance(inst).module().layout.mems) + uintptr(mem)*imSize + imData)
+	if storeOf(inst).data().noBlock || ld32(d+bFlags)&bfShared == 0 {
+		return 3
+	}
+	return AtomicWait(at, want, opTab[int(op)].size == 3, timeout)
+}
+
+func rtThrow(inst uintptr, tag uint32, args uintptr) uint32 {
+	s := storeOf(inst)
+	t := ldp(inst + uintptr(Instance(inst).module().layout.tags) + uintptr(tag)*8)
+	n := canonFuncSig(ld32(t + tgSig)).ParamWords()
+	x := s.newExn(t, n)
+	copyMem(x+xData, args, uint64(n*8))
+	return s.Throw(Exn(x))
+}
+
+func rtThrowRef(inst, x uintptr) uint32 { return storeOf(inst).Throw(Exn(x)) }
+
+// placeOf finds the function and site of an address in code; nil if the frame
+// is not one of a function.
+func placeOf(obj, pc uintptr) (int, site, uintptr) {
+	if ld32(obj+oKind) != koInstance {
+		return -1, site{inl: -1}, 0
+	}
+	return Instance(obj).module().code.find(pc)
+}
+
+func rtTrap(obj, fp, pc uintptr, trap uint32) uint32 {
+	s := storeOf(obj)
+	if pc&1 != 0 {
+		if f, x, _ := placeOf(ldp(fp-8), pc); f >= 0 && x.null {
+			trap = uint32(TrapNullRef)
+		}
+	}
+	st := s.trap(Trap(trap))
+	st32(uintptr(s)+sStatus, uint32(st))
+	d := s.data()
+	d.trace.Clear()
+	entry := ldp(uintptr(s) + sEntry)
+	for fp != entry && len(d.trace) < 100 {
+		if f, x, code := placeOf(ldp(fp-8), pc); f >= 0 {
+			_ = addFrames(&d.trace, Instance(ldp(fp-8)), f, x, code)
+		} else if len(d.trace) == 0 && pc&1 != 0 {
+			panic("wasm: memory fault outside of a memory access")
+		}
+		pc = ldp(fp + 8)
+		fp = ldp(fp)
+	}
+	return uint32(st)
+}
+
+// addFrames adds the function f with a site, and before it those inlined there.
+func addFrames(l *Vec[Frame], i Instance, f int, x site, code uintptr) int {
+	pos, n := int(x.pos), 1
+	c := fcodeAt(code)
+	for k := x.inl; k >= 0; k = c.inls[int(k)].parent {
+		*l = append(*l, Frame{Inst: i, Func: int(c.inls[int(k)].fn), Offset: pos})
+		pos = int(c.inls[int(k)].pos)
+		n++
+	}
+	*l = append(*l, Frame{Inst: i, Func: f, Offset: pos})
+	return n
+}
+
+// LiveTrace returns the wasm frames that are on the stack while functions of the
+// embedder run, innermost first: a list per call from the embedder. Interpreted
+// functions are not listed.
+func (s Store) LiveTrace(limit int) Vec[Vec[Frame]] {
+	var r Vec[Vec[Frame]]
+	n := 0
+	for e := ldp(uintptr(s) + sEntry); e != 0 && n < limit; e = ldp(e - 152) {
+		var l Vec[Frame]
+		if fp := ldp(e - 16); fp != 0 {
+			pc := uintptr(0)
+			for fp != e && n < limit {
+				if f, x, code := placeOf(ldp(fp-8), pc); pc != 0 && f >= 0 {
+					n += addFrames(&l, Instance(ldp(fp-8)), f, x, code)
+				}
+				pc = ldp(fp + 8)
+				fp = ldp(fp)
+			}
+		}
+		r = append(r, move l)
+	}
+	return r
+}
+
+// rtUnwind looks for a handler and returns its address, 0 if there is none.
+func rtUnwind(obj, fp, pc uintptr, status uint32) uintptr {
+	s := storeOf(obj)
+	st32(uintptr(s)+sStatus, status)
+	entry := ldp(uintptr(s) + sEntry)
+	stp(entry-16, 0)
+	if Status(status) != Thrown {
+		return 0
+	}
+	tag := uintptr(s.Exn().Tag())
+	for fp != entry {
+		o := ldp(fp - 8)
+		if f, x, code := placeOf(o, pc); f >= 0 && x.try >= 0 {
+			tags := o + uintptr(Instance(o).module().layout.tags)
+			if t := handlerIn(code, x.try, tags, tag); t != 0 {
+				stp(uintptr(s)+sLand, fp)
+				return t
+			}
+		}
+		pc = ldp(fp + 8)
+		fp = ldp(fp)
+	}
+	return 0
+}
+
+func handlerIn(code uintptr, try int32, tags, tag uintptr) uintptr {
+	c := unsafe(unsafe.FromAddr[fcode](code).Raw())
+	for t := try; t >= 0; t = c.tries[int(t)].parent {
+		y := c.tries[int(t)]
+		for k := int(y.first); k < int(y.first+y.count); k++ {
+			if q := c.clauses[k]; q.tag < 0 || ldp(tags+uintptr(q.tag)*8) == tag {
+				return c.start + uintptr(q.target)
+			}
+		}
+	}
+	return 0
+}

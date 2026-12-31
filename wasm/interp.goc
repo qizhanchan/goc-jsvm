@@ -1,0 +1,878 @@
+package wasm
+
+import "github.com/qizhanchan/goc-jsvm/asm"
+
+// The interpreter: the reference for the compilers, and what runs where there
+// is no executable memory.
+
+const (
+	interpStack = 16 << 20
+	interpDepth = 100000
+)
+
+type iframe struct {
+	inst uintptr
+	f    uintptr // *ifunc
+	pc   uintptr // where to go on
+	fp   uintptr
+}
+
+type interpState struct {
+	base   uintptr
+	sp     uintptr // first free word, right while calls out are made
+	frames Vec[iframe]
+}
+
+func (t *const interpState) used() (uintptr, uintptr) { return t.base, t.sp }
+
+func (t *interpState) free() {
+	if t.base != 0 {
+		_ = unsafe(cMunmap(t.base, interpStack))
+		t.base, t.sp = 0, 0
+	}
+}
+
+func ifuncOf(p uintptr) *const ifunc { return unsafe(unsafe.FromAddr[ifunc](p).Raw()) }
+
+// maskWords clears the upper halves of 32-bit values.
+func maskWords(ts []const ValType, p uintptr) {
+	for _, t := range ts {
+		if t == I32 || t == F32 {
+			st64(p, uint64(ld32(p)))
+		}
+		p += uintptr(8 * t.words())
+	}
+}
+
+// callIndex calls a function of the instance's module.
+func (i Instance) callIndex(f int, args, results uintptr) Status {
+	m := i.module()
+	if f < m.impFuncs {
+		return Func(ldp(uintptr(i)+uintptr(m.layout.imports+8*f))).Call(args, results)
+	}
+	s := storeOf(uintptr(i))
+	here := uint64(0)
+	if unsafe.Of(&here).Addr() < ldp(uintptr(s)+sLimit) {
+		s.data().trace.Clear()
+		return s.trap(TrapStackOverflow)
+	}
+	if compiles() {
+		s.data().trapText = ""
+		stub := sigStub(m.canonOf(m.funcs[f].typ), false)
+		return Status(uint32(unsafe(asm.Call4(stub, uint64(uintptr(i)), uint64(m.code.entry(m, f)), uint64(args), uint64(results)))))
+	}
+	t := &s.data().interp
+	if t.base == 0 {
+		p := unsafe(cMmap(0, interpStack, protRW, mapReserve, -1, 0))
+		if p == ^uintptr(0) {
+			panic("wasm: out of memory")
+		}
+		t.base, t.sp = p, p
+	}
+	at := t.sp
+	sig := m.sigOf(uint32(f))
+	n := sig.ParamWords()
+	if at+uintptr(n*8) > t.base+interpStack {
+		s.data().trace.Clear()
+		return s.trap(TrapStackOverflow)
+	}
+	copyMem(at, args, uint64(n*8))
+	maskWords(sig.Params[:], at)
+	st := interpret(s, uintptr(i), f, at)
+	s.data().interp.sp = at
+	if st == OK {
+		copyMem(results, at, uint64(sig.ResultWords()*8))
+	}
+	return st
+}
+
+// lineAt finds the byte offset of the instruction that a code index is in.
+func (f *const ifunc) lineAt(i int) int {
+	lo, hi := 0, len(f.lines)
+	for lo < hi {
+		k := (lo + hi) / 2
+		if int(f.lines[k]>>32) <= i {
+			lo = k + 1
+		} else {
+			hi = k
+		}
+	}
+	if lo == 0 {
+		return 0
+	}
+	return int(uint32(f.lines[lo-1]))
+}
+
+func (f *const ifunc) tryAt(i int) int {
+	lo, hi := 0, len(f.regions)
+	for lo < hi {
+		k := (lo + hi) / 2
+		if int(f.regions[k].from) <= i {
+			lo = k + 1
+		} else {
+			hi = k
+		}
+	}
+	return int(f.regions[lo-1].try)
+}
+
+func codeIndex(f *const ifunc, pc uintptr) int {
+	return int(pc-unsafe.Of(&f.code[0]).Addr()) / 4
+}
+
+const (
+	actEnter = 0 + iota
+	actReturn
+	actFail
+)
+
+// interpret runs a function whose arguments are at a place on the stack, and
+// leaves the results there.
+func interpret(s Store, inst0 uintptr, index int, start uintptr) Status {
+	first := len(s.data().interp.frames)
+	stackEnd := s.data().interp.base + interpStack
+	inst, nInst := inst0, inst0
+	nIdx, nFp := index, start
+	f, pc, fp, sp := uintptr(0), uintptr(0), start, start
+	act := actEnter
+	st := OK
+	for {
+		switch act {
+		case actEnter:
+			m := Instance(nInst).module()
+			g := m.ifuncAt(nIdx)
+			x := ifuncOf(g)
+			if nFp+uintptr((x.locals+x.top+4)*8) > stackEnd || len(s.data().interp.frames) > interpDepth {
+				st = s.trap(TrapStackOverflow)
+				if f == 0 {
+					s.data().trace.Clear()
+					return st
+				}
+				act = actFail
+				continue
+			}
+			inst, f, fp = nInst, g, nFp
+			fillMem(fp+uintptr(x.params*8), 0, uint64((x.locals-x.params)*8))
+			sp = fp + uintptr(x.locals*8)
+			pc = unsafe.Of(&x.code[0]).Addr()
+		case actReturn:
+			n := uint64(ifuncOf(f).results * 8)
+			moveMem(fp, sp-uintptr(n), n)
+			sp = fp + uintptr(n)
+			d := s.data()
+			if len(d.interp.frames) == first {
+				return OK
+			}
+			r := d.interp.frames.Pop() ?? panic("wasm: no frame")
+			inst, f, pc, fp = r.inst, r.f, r.pc, r.fp
+		case actFail:
+			if st == Trapped {
+				interpTrace(s, inst, f, pc)
+			}
+			found := false
+			for !found {
+				if st == Thrown {
+					x := ifuncOf(f)
+					if q := x.handler(inst, s.Exn(), codeIndex(x, pc)-1); q >= 0 {
+						c := x.clauses[q&0xffffff]
+						e := uintptr(s.Exn())
+						sp = fp + uintptr((x.locals+q>>24)*8)
+						if c.hidden {
+							stp(sp, e)
+							sp += 8
+						}
+						if c.tag >= 0 {
+							n := uint64(ld32(e+xLen)) * 8
+							copyMem(sp, e+xData, n)
+							sp += uintptr(n)
+						}
+						if c.ref {
+							stp(sp, e)
+							sp += 8
+						}
+						pc = unsafe.Of(&x.code[0]).Addr() + uintptr(c.target)*4
+						st = OK
+						found = true
+						continue
+					}
+				}
+				d := s.data()
+				if len(d.interp.frames) == first {
+					return st
+				}
+				r := d.interp.frames.Pop() ?? panic("wasm: no frame")
+				inst, f, pc, fp = r.inst, r.f, r.pc, r.fp
+			}
+		}
+
+		trap := TrapNone
+		callee := uintptr(0)
+		tail := false
+	run:
+		for {
+			op := int(ld32(pc))
+			pc += 4
+			switch op {
+			case xGet:
+				st64(sp, ld64(fp+uintptr(ld32(pc))*8))
+				pc += 4
+				sp += 8
+			case xSet:
+				sp -= 8
+				st64(fp+uintptr(ld32(pc))*8, ld64(sp))
+				pc += 4
+			case xTee:
+				st64(fp+uintptr(ld32(pc))*8, ld64(sp-8))
+				pc += 4
+			case xGet2:
+				storeVec(sp, loadVec(fp+uintptr(ld32(pc))*8))
+				pc += 4
+				sp += 16
+			case xSet2:
+				sp -= 16
+				storeVec(fp+uintptr(ld32(pc))*8, loadVec(sp))
+				pc += 4
+			case xTee2:
+				storeVec(fp+uintptr(ld32(pc))*8, loadVec(sp-16))
+				pc += 4
+			case xConst:
+				st64(sp, uint64(ld32(pc)))
+				pc += 4
+				sp += 8
+			case xConst8:
+				st64(sp, uint64(ld32(pc))|uint64(ld32(pc+4))<<32)
+				pc += 8
+				sp += 8
+			case xConst16:
+				st64(sp, uint64(ld32(pc))|uint64(ld32(pc+4))<<32)
+				st64(sp+8, uint64(ld32(pc+8))|uint64(ld32(pc+12))<<32)
+				pc += 16
+				sp += 16
+			case xDrop:
+				sp -= 8
+			case xDrop2:
+				sp -= 16
+			case xSelect:
+				sp -= 16
+				if ld64(sp+8) == 0 {
+					st64(sp-8, ld64(sp))
+				}
+			case xSelect2:
+				sp -= 24
+				if ld64(sp+16) == 0 {
+					storeVec(sp-16, loadVec(sp))
+				}
+			case xBr, xBrIf, xBrIfNot, xBrTable, xBrNull, xBrNonNull, xBrCast, xBrCastFail:
+				at := pc
+				pc += 12
+				switch op {
+				case xBrCast, xBrCastFail:
+					pc += 4
+					at += 4
+					if refIs(ld64(sp-8), ValType(ld32(at-4))) != (op == xBrCast) {
+						continue
+					}
+				case xBrIf:
+					sp -= 8
+					if ld64(sp) == 0 {
+						continue
+					}
+				case xBrIfNot:
+					sp -= 8
+					if ld64(sp) != 0 {
+						continue
+					}
+				case xBrTable:
+					sp -= 8
+					n := ld32(at)
+					at += 4 + uintptr(min(uint32(ld64(sp)), n))*12
+				case xBrNull:
+					if ld64(sp-8) != 0 {
+						continue
+					}
+					sp -= 8
+				case xBrNonNull:
+					if ld64(sp-8) == 0 {
+						sp -= 8
+						continue
+					}
+				}
+				if drop := uintptr(ld32(at+8)) * 8; drop != 0 {
+					keep := uintptr(ld32(at+4)) * 8
+					if keep != 0 {
+						moveMem(sp-keep-drop, sp-keep, uint64(keep))
+					}
+					sp -= drop
+				}
+				pc = unsafe.Of(&ifuncOf(f).code[0]).Addr() + uintptr(ld32(at))*4
+			case xLoop:
+				if ld32(ldp(inst+iFlag)) != 0 {
+					s.data().interp.sp = sp
+					if st = s.interrupted(); st != OK {
+						act = actFail
+						break run
+					}
+				}
+			case xReturn:
+				act = actReturn
+				break run
+			case xGlobalGet, xGlobalSet:
+				at := inst + uintptr(ld32(pc))
+				flags := ld32(pc + 4)
+				pc += 8
+				if flags&1 != 0 {
+					at = ldp(at)
+				}
+				n := uintptr(8 + flags&2*4)
+				if op == xGlobalGet {
+					copyMem(sp, at, uint64(n))
+					sp += n
+				} else {
+					sp -= n
+					copyMem(at, sp, uint64(n))
+				}
+			case xCall, xTail:
+				nIdx = int(ld32(pc))
+				pc += 4
+				nInst = inst
+				callee = 0
+				tail = op == xTail
+				act = actEnter
+				break run
+			case xCallImport, xTailImport:
+				callee = ldp(inst + uintptr(Instance(inst).module().layout.imports) + uintptr(ld32(pc))*8)
+				pc += 4
+				tail = op == xTailImport
+				act = actEnter
+				break run
+			case xCallRef, xTailRef:
+				sp -= 8
+				callee = ldp(sp)
+				if callee == 0 {
+					trap = TrapNullRef
+					break run
+				}
+				tail = op == xTailRef
+				act = actEnter
+				break run
+			case xCallIndirect, xTailIndirect:
+				want := ld32(pc)
+				t := ldp(inst + uintptr(Instance(inst).module().layout.tables) + uintptr(ld32(pc+4))*8)
+				pc += 8
+				sp -= 8
+				k := ld64(sp)
+				if k >= ld64(t+tLen) {
+					trap = TrapTable
+					break run
+				}
+				callee = ldp(ldp(t+tBase) + uintptr(k)*8)
+				if callee == 0 {
+					trap = TrapNullFunc
+					break run
+				}
+				if have := ld32(callee + fSig); have != want && !canonIsSub(have, want) {
+					trap = TrapSignature
+					break run
+				}
+				tail = op == xTailIndirect
+				act = actEnter
+				break run
+			case opUnreachable:
+				trap = TrapUnreachable
+				break run
+			case xGC:
+				n, words := int(ld32(pc+12)), uintptr(ld32(pc+16))
+				s.data().interp.sp = sp
+				trap = gcOp(s, inst, int(ld32(pc)), sp, n, ld32(pc+4), ld32(pc+8))
+				if trap != TrapNone {
+					break run
+				}
+				pc += 20
+				sp = sp - uintptr(n)*8 + words*8
+			case opRefIsNull:
+				st64(sp-8, b2i(ld64(sp-8) == 0))
+			case opRefAsNonNull:
+				if ld64(sp-8) == 0 {
+					trap = TrapNullRef
+					break run
+				}
+			case opRefFunc:
+				stp(sp, Instance(inst).funcRef(Instance(inst).module(), int(ld32(pc))))
+				pc += 4
+				sp += 8
+			case xThrow:
+				l := Instance(inst).module().layout
+				tag := ldp(inst + uintptr(l.tags) + uintptr(ld32(pc))*8)
+				n := int(ld32(pc + 4))
+				pc += 8
+				s.data().interp.sp = sp
+				e := s.newExn(tag, n)
+				copyMem(e+xData, sp-uintptr(n*8), uint64(n*8))
+				st = Status(s.Throw(Exn(e)))
+				act = actFail
+				break run
+			case opThrowRef, xRethrow:
+				e := uintptr(0)
+				if op == xRethrow {
+					e = ldp(sp - uintptr(ld32(pc))*8)
+					pc += 4
+				} else {
+					e = ldp(sp - 8)
+				}
+				if e == 0 {
+					trap = TrapNullExn
+					break run
+				}
+				st = Status(s.Throw(Exn(e)))
+				act = actFail
+				break run
+			case opI32Add:
+				sp -= 8
+				st64(sp-8, uint64(uint32(ld64(sp-8))+uint32(ld64(sp))))
+			case opI32Sub:
+				sp -= 8
+				st64(sp-8, uint64(uint32(ld64(sp-8))-uint32(ld64(sp))))
+			case opI32And, opI64And:
+				sp -= 8
+				st64(sp-8, ld64(sp-8)&ld64(sp))
+			case opI64Add:
+				sp -= 8
+				st64(sp-8, ld64(sp-8)+ld64(sp))
+			case opF64Add:
+				sp -= 8
+				st64(sp-8, bitsd(f64of(ld64(sp-8))+f64of(ld64(sp))))
+			case opF64Mul:
+				sp -= 8
+				st64(sp-8, bitsd(f64of(ld64(sp-8))*f64of(ld64(sp))))
+			case opI32Eqz:
+				st64(sp-8, b2i(ld64(sp-8) == 0))
+			default:
+				t := opTab[op]
+				switch t.cls {
+				case clsSimple, clsExtract, clsReplace:
+					if op >= baseSimd {
+						sp = simd(op, sp, pc)
+						if t.cls != clsSimple {
+							pc += 4
+						}
+						continue
+					}
+					if t.sig>>8 == 0 {
+						r, bad := numeric1(op, ld64(sp-8))
+						if bad != TrapNone {
+							trap = bad
+							break run
+						}
+						st64(sp-8, r)
+						continue
+					}
+					r, bad := numeric2(op, ld64(sp-16), ld64(sp-8))
+					if bad != TrapNone {
+						trap = bad
+						break run
+					}
+					sp -= 8
+					st64(sp-8, r)
+				case clsSpecial:
+					if op == opI8x16Shuffle {
+						sp = simd(op, sp, pc)
+						pc += 16
+						continue
+					}
+					s.data().interp.sp = sp
+					if trap = bulkOp(inst, op, sp, ld32(pc), ld32(pc+4)); trap != TrapNone {
+						break run
+					}
+					sp += uintptr(bulkDelta(op))
+					pc += 4
+					if op == opMemoryInit || op == opMemoryCopy || op == opTableInit || op == opTableCopy {
+						pc += 4
+					}
+				default:
+					np, nsp, bad := memoryOp(s, inst, op, pc, sp)
+					if bad != TrapNone {
+						trap = bad
+						break run
+					}
+					pc, sp = np, nsp
+				}
+			}
+		}
+
+		if trap != TrapNone {
+			st = s.trap(trap)
+			act = actFail
+			continue
+		}
+		if act != actEnter {
+			continue
+		}
+		// A call. Its arguments are on top of the stack.
+		if callee != 0 {
+			if ld32(callee+oKind) == koHost {
+				args := sp - uintptr(ld32(callee+fParams))*8
+				n := uintptr(ld32(callee+fResults)) * 8
+				if sp+n+64 > stackEnd {
+					st = s.trap(TrapStackOverflow)
+					act = actFail
+					continue
+				}
+				s.data().interp.sp = sp + n
+				if st = callHost(callee, args, sp); st != OK {
+					act = actFail
+					continue
+				}
+				if n != 0 {
+					r := Func(callee).Type()
+					maskWords(r.Results[:], sp)
+					moveMem(args, sp, uint64(n))
+				}
+				sp = args + n
+				if tail {
+					act = actReturn
+				} else {
+					act = actResume
+				}
+				continue
+			}
+			nInst, nIdx = ldp(callee+fCtx), int(ld32(callee+fIndex))
+		}
+		words := uintptr(Instance(nInst).module().sigOf(uint32(nIdx)).ParamWords()) * 8
+		if tail {
+			moveMem(fp, sp-words, uint64(words))
+			nFp = fp
+		} else {
+			nFp = sp - words
+			d := s.data()
+			d.interp.frames = append(d.interp.frames, iframe{inst: inst, f: f, pc: pc, fp: fp})
+			d.interp.sp = sp
+		}
+	}
+}
+
+const actResume = 3 // go on where the code was
+
+// handler finds what catches the exception thrown at a code index: the clause,
+// with the height of the operands above bit 24, or -1.
+func (f *const ifunc) handler(inst uintptr, x Exn, at int) int {
+	t := f.tryAt(at)
+	tags := inst + uintptr(Instance(inst).module().layout.tags)
+	for t >= 0 {
+		y := f.tries[t]
+		for k := int(y.first); k < int(y.first+y.count); k++ {
+			c := f.clauses[k]
+			if c.tag < 0 || ldp(tags+uintptr(c.tag)*8) == uintptr(x.Tag()) {
+				return k | int(y.height)<<24
+			}
+		}
+		t = int(y.parent)
+	}
+	return -1
+}
+
+func interpTrace(s Store, inst, f, pc uintptr) {
+	d := s.data()
+	d.trace.Clear()
+	x := ifuncOf(f)
+	d.trace = append(d.trace, Frame{Inst: Instance(inst), Func: x.index, Offset: x.lineAt(codeIndex(x, pc) - 1)})
+	for i := len(d.interp.frames) - 1; i >= 0 && len(d.trace) < 100; i-- {
+		r := d.interp.frames[i]
+		y := ifuncOf(r.f)
+		d.trace = append(d.trace, Frame{Inst: Instance(r.inst), Func: y.index, Offset: y.lineAt(codeIndex(y, r.pc) - 1)})
+	}
+}
+
+// interrupted asks the embedder what to do about the interrupt word.
+func (s Store) interrupted() Status {
+	h := s.data().hooks
+	if h.Interrupt.IsNil() {
+		return OK
+	}
+	return Status(unsafe(h.Interrupt(h.Ctx)))
+}
+
+func bulkDelta(op int) int {
+	switch op {
+	case opMemorySize, opTableSize:
+		return 8
+	case opMemoryGrow, opTableGet, opDataDrop, opElemDrop:
+		return 0
+	case opTableGrow:
+		return -8
+	case opTableSet:
+		return -16
+	}
+	return -24
+}
+
+// bulkOp does an instruction on whole memories, tables and segments. The
+// operands end at sp; the result goes where the first of them is. a and b are
+// the immediates.
+func bulkOp(inst uintptr, op int, sp uintptr, a, b uint32) Trap {
+	m := Instance(inst).module()
+	l := m.layout
+	memAt := func(i uint32) uintptr { return inst + uintptr(l.mems) + uintptr(i)*imSize }
+	tabAt := func(i uint32) uintptr { return ldp(inst + uintptr(l.tables) + uintptr(i)*8) }
+	x, y, n := uint64(0), uint64(0), uint64(0)
+	if bulkDelta(op) == -24 {
+		x, y, n = ld64(sp-24), ld64(sp-16), ld64(sp-8)
+	}
+	switch op {
+	case opMemorySize:
+		st64(sp, backingLen(ldp(memAt(a)+imData))/PageSize)
+	case opMemoryGrow:
+		is64 := m.mems[int(a)].lim.is64
+		old, ok := Memory(ldp(memAt(a) + imObj)).Grow(ld64(sp - 8))
+		if !ok {
+			old = ^uint64(0)
+			if !is64 {
+				old = 0xffffffff
+			}
+		}
+		st64(sp-8, old)
+	case opMemoryFill:
+		d := ldp(memAt(a) + imData)
+		size := backingLen(d)
+		if x > size || n > size-x {
+			return TrapMemory
+		}
+		fillMem(ldp(d+bBase)+uintptr(x), uint8(y), n)
+	case opMemoryCopy:
+		d, e := ldp(memAt(a)+imData), ldp(memAt(b)+imData)
+		ds, es := backingLen(d), backingLen(e)
+		if x > ds || n > ds-x || y > es || n > es-y {
+			return TrapMemory
+		}
+		moveMem(ldp(d+bBase)+uintptr(x), ldp(e+bBase)+uintptr(y), n)
+	case opMemoryInit:
+		seg := m.datas[int(a)]
+		have := uint64(seg.size)
+		if ld8(inst+uintptr(l.dropped+len(m.elems)+int(a))) != 0 {
+			have = 0
+		}
+		d := ldp(memAt(b) + imData)
+		size := backingLen(d)
+		if x > size || n > size-x || y > have || n > have-y {
+			return TrapMemory
+		}
+		copyMem(ldp(d+bBase)+uintptr(x), addrOf(m.bytes[:])+uintptr(seg.pos)+uintptr(y), n)
+	case opDataDrop:
+		st8(inst+uintptr(l.dropped+len(m.elems)+int(a)), 1)
+	case opElemDrop:
+		st8(inst+uintptr(l.dropped+int(a)), 1)
+	case opTableSize:
+		st64(sp, ld64(tabAt(a)+tLen))
+	case opTableGet:
+		v, ok := Table(tabAt(a)).Get(ld64(sp - 8))
+		if !ok {
+			return TrapTable
+		}
+		st64(sp-8, v)
+	case opTableSet:
+		if !Table(tabAt(a)).Set(ld64(sp-16), ld64(sp-8)) {
+			return TrapTable
+		}
+	case opTableGrow:
+		t := tabAt(a)
+		old, ok := Table(t).Grow(ld64(sp-8), ld64(sp-16))
+		if !ok {
+			old = ^uint64(0)
+			if ld32(t+tIs64) == 0 {
+				old = 0xffffffff
+			}
+		}
+		st64(sp-16, old)
+	case opTableFill:
+		t := tabAt(a)
+		size := ld64(t + tLen)
+		if x > size || n > size-x {
+			return TrapTable
+		}
+		tableFill(t, x, y, n)
+	case opTableCopy:
+		d, e := tabAt(a), tabAt(b)
+		ds, es := ld64(d+tLen), ld64(e+tLen)
+		if x > ds || n > ds-x || y > es || n > es-y {
+			return TrapTable
+		}
+		moveMem(ldp(d+tBase)+uintptr(x)*8, ldp(e+tBase)+uintptr(y)*8, n*8)
+	case opTableInit:
+		if !Instance(inst).tableInit(m, int(a), tabAt(b), x, y, n) {
+			// V8 tells the two apart.
+			t := tabAt(b)
+			if x > ld64(t+tLen) || n > ld64(t+tLen)-x {
+				return TrapTable
+			}
+			return TrapElemSegment
+		}
+	default:
+		panic("wasm: unknown instruction " + opName(op))
+	}
+	return TrapNone
+}
+
+// memoryOp does a load, store or atomic instruction and returns the new pc
+// and sp.
+func memoryOp(s Store, inst uintptr, op int, pc, sp uintptr) (uintptr, uintptr, Trap) {
+	t := opTab[op]
+	data := ldp(inst + iDyn + uintptr(ld32(pc))*imSize + imData)
+	off := uint64(ld32(pc+4)) | uint64(ld32(pc+8))<<32
+	pc += 12
+	words := uintptr(0)
+	for x := t.sig >> 4; x != 0; x >>= 4 {
+		words++
+		if uint8(x&15) == tV128 {
+			words++
+		}
+	}
+	at := sp - words*8 // the address operand; the result goes here too
+	idx := ld64(at)
+	ea := idx + off
+	size := backingLen(data)
+	n := uint64(1) << t.size
+	// V8 looks at the alignment first.
+	if t.cls >= clsAtomicLoad && ea&(n-1) != 0 {
+		return pc, sp, TrapUnaligned
+	}
+	if ea < idx || ea > size || n > size-ea {
+		return pc, sp, TrapMemory
+	}
+	p := ldp(data+bBase) + uintptr(ea)
+	switch t.cls {
+	case clsLoad:
+		if op >= baseSimd {
+			storeVec(at, simdLoad(op, p))
+			return pc, at + 16, TrapNone
+		}
+		st64(at, loadScalar(op, p))
+		return pc, at + 8, TrapNone
+	case clsStore:
+		if op == opS128StoreMem {
+			storeVec(p, loadVec(at+8))
+		} else {
+			storeN(p, t.size, ld64(at+8))
+		}
+		return pc, at, TrapNone
+	case clsLoadLane:
+		v := loadVec(at + 8)
+		v.set(uint(t.size), int(ld32(pc)), loadN(p, t.size))
+		storeVec(at, v)
+		return pc + 4, at + 16, TrapNone
+	case clsStoreLane:
+		v := loadVec(at + 8)
+		storeN(p, t.size, v.lane(uint(t.size), int(ld32(pc))))
+		return pc + 4, at, TrapNone
+	case clsAtomicLoad:
+		st64(at, atomicUpdate(p, t.size, func(old uint64) uint64 { return old }))
+		return pc, at + 8, TrapNone
+	case clsAtomicStore:
+		v := ld64(at + 8)
+		_ = atomicUpdate(p, t.size, func(old uint64) uint64 { return v })
+		return pc, at, TrapNone
+	case clsAtomicRmw:
+		v := ld64(at + 8)
+		k := (op - opI32AtomicAdd) / 7
+		st64(at, atomicUpdate(p, t.size, func(old uint64) uint64 {
+			switch k {
+			case 0:
+				return old + v
+			case 1:
+				return old - v
+			case 2:
+				return old & v
+			case 3:
+				return old | v
+			case 4:
+				return old ^ v
+			}
+			return v
+		}))
+		return pc, at + 8, TrapNone
+	case clsAtomicCas:
+		want, v := ld64(at+8), ld64(at+16)
+		want &= ^uint64(0) >> (64 - 8<<t.size)
+		st64(at, atomicUpdate(p, t.size, func(old uint64) uint64 {
+			if old == want {
+				return v
+			}
+			return old
+		}))
+		return pc, at + 8, TrapNone
+	case clsAtomicNotify:
+		st64(at, uint64(AtomicNotify(p, uint32(ld64(at+8)))))
+		return pc, at + 8, TrapNone
+	case clsAtomicWait:
+		if s.data().noBlock || ld32(data+bFlags)&bfShared == 0 {
+			return pc, sp, TrapWait
+		}
+		st64(at, uint64(AtomicWait(p, ld64(at+8), t.size == 3, int64(ld64(at+16)))))
+		return pc, at + 8, TrapNone
+	}
+	panic("wasm: unknown instruction " + opName(op))
+}
+
+func loadN(p uintptr, size uint8) uint64 {
+	switch size {
+	case 0:
+		return uint64(ld8(p))
+	case 1:
+		return uint64(ld16(p))
+	case 2:
+		return uint64(ld32(p))
+	}
+	return ld64(p)
+}
+
+func storeN(p uintptr, size uint8, v uint64) {
+	switch size {
+	case 0:
+		st8(p, uint8(v))
+	case 1:
+		st16(p, uint16(v))
+	case 2:
+		st32(p, uint32(v))
+	default:
+		st64(p, v)
+	}
+}
+
+func loadScalar(op int, p uintptr) uint64 {
+	v := loadN(p, opTab[op].size)
+	switch op {
+	case opI32LoadMem8S:
+		return uint64(uint32(int32(int8(uint8(v)))))
+	case opI32LoadMem16S:
+		return uint64(uint32(int32(int16(uint16(v)))))
+	case opI64LoadMem8S:
+		return uint64(int64(int8(uint8(v))))
+	case opI64LoadMem16S:
+		return uint64(int64(int16(uint16(v))))
+	case opI64LoadMem32S:
+		return uint64(int64(int32(uint32(v))))
+	}
+	return v
+}
+
+// atomicUpdate replaces an aligned value by what f makes of it and returns the
+// old one, zero-extended. Narrow values are part of a word that is replaced.
+func atomicUpdate(p uintptr, size uint8, f func(old uint64) uint64) uint64 {
+	if size == 3 {
+		a := atom64(p)
+		for {
+			old := a.Load()
+			if a.CompareAndSwap(old, f(old)) {
+				return old
+			}
+		}
+	}
+	a := atom32(p &^ 3)
+	shift := uint32(p&3) * 8
+	mask := ^uint32(0) >> (32 - 8<<size) << shift
+	for {
+		w := a.Load()
+		old := uint64(w & mask >> shift)
+		if a.CompareAndSwap(w, w&^mask|uint32(f(old))<<shift&mask) {
+			return old
+		}
+	}
+}

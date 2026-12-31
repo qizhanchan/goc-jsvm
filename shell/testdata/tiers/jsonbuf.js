@@ -1,0 +1,5 @@
+// JSON.stringify writes to one buffer again and again: nested calls, errors, wide text.
+function f(o){ return JSON.stringify(o) } var A=[0,9,10,99,100,101,999,1000,-1,-10,2147483647,-2147483648,1e9,123456789,-0], s=f(A); print(s,f([1.5,1e21,NaN,,undefined,null,true]),f([[],[1],[[2]],{}]));
+var N={toJSON(){ return f({in:A.slice(0,3)}) }}; print(f({a:1,n:N,b:[N,2,N]})); var big=[]; for(var i=0;i<30000;i++) big.push(i*7919-1e8|0); var b=f(big); print(b.length,b==="["+big.join()+"]",f([1]),f("x"));
+print(f(["\u4e2d",12,-345,{a:67}]),f([1,"\ud800",22]),f({a:12345,"\u4e2d":-678,b:[9,10]}),JSON.stringify([1,-22,[333]],null,1),JSON.stringify([1,22],(k,v)=>typeof v=="number"?v+1:v)); var c=[5]; c.push(c); try{ f(c) }catch(e){ print(e.name) } try{ f([1,{toJSON(){ throw new Error("t") }}]) }catch(e){ print(e.message) } try{ f([1n]) }catch(e){ print(e.name) }
+var h=[1,,3]; Array.prototype[1]=77; print(f(h)); delete Array.prototype[1]; var g=[1,{toJSON(){ g.length=2; return 5 }},3,4]; print(f(g)); var m=0; for(i=0;i<3000;i++) m+=f({i:i,a:[i,-i],s:"v"+i}).length; print(m,f(new Proxy([1,2],{})),f(Object.assign([1,2],{x:1})),f(undefined),f(()=>1));

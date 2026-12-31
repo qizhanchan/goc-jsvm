@@ -1,0 +1,723 @@
+package vm
+
+import (
+	"fmt"
+	"os"
+	"slices"
+	"strconv"
+	"sync/atomic"
+
+	"github.com/qizhanchan/goc-jsvm/asm"
+)
+
+// The second tier (docs/design.md §7): functions that proved to be hot become
+// a graph of nodes in SSA form, built from the bytecode and what the first
+// tier saw (inline caches, profile bytes). Speculation is guarded; a guard
+// that fails writes the interpreter's registers back to the JS stack and goes
+// on in the first tier's code.
+//
+//	opt_bc.goc     the bytecode's blocks and which registers live where
+//	opt_build.goc  bytecode → graph, inlining
+//	opt_pass.goc   representations, common subexpressions, loop invariants
+//	opt_ra.goc     order and registers
+//	opt_gen.goc    machine code
+
+// Representations of a node's value.
+const (
+	repNone uint8 = iota
+	repTag        // a Value
+	repInt        // an int32, the upper half zero
+	repDbl
+	repBool // 0 or 1
+	repPtr  // the address of a KVals; never leaves machine code
+)
+
+// Node operations.
+const (
+	oNop uint8 = iota
+	// Constants.
+	oInt // x
+	oDbl // x: the bits
+	oVal // x
+	oPhi
+	// The frame.
+	oArg    // x: a register of the JS stack
+	oFrame  // x: offset in the Frame
+	oThis   // this as passed
+	oLdStk  // register x, written by the call before
+	oStk    // register x = a
+	// int32; those with fs guard against leaving it.
+	oIadd
+	oIsub
+	oImul
+	oImod
+	oIneg
+	oIand
+	oIor
+	oIxor
+	oIshl
+	oIsar
+	oIshr
+	oInot
+	oWadd // modulo 2^32
+	oWsub
+	oWmul
+	// Doubles.
+	oDadd
+	oDsub
+	oDmul
+	oDdiv
+	oDmod
+	oDneg
+	oDabs
+	oDsqrt
+	oDround // x: 0 floor, 1 ceil, 2 trunc, 3 Math.round, 4 fround
+	oDmin
+	oDmax
+	oIclz
+	oCharCode // a: a string, b: int32
+	oInstOf   // a instanceof b, of an ordinary function b
+	oElemOr   // element b of the plain array a, or undefined
+	oElemMix  // element b of a, a plain array or a typed one of type x: a number
+	oTruncT // ToInt32 of a tagged number
+	oSloppy // this of a sloppy function: a if it is an object, else what sloppyThis makes of it
+	oTyPtr  // address of the elements of a typed array
+	oTyLen  // how many
+	oTyGet  // a: oTyPtr, b: index, x: element type; with dvMode a: oDvAt, b: whether little-endian
+	oDvAt   // the address of byte b from a, an oTyPtr
+	oCkFn    // a is a function
+	oCkTyped // a is a typed array of type x that keeps its length
+	oDshr // unsigned shift, as a double
+	oDfun // x: the address of a function of one or two doubles, which does nothing else
+	// Between representations.
+	oW2D   // the double of an integer of 48 bits (oElemMix)
+	oLow   // its lowest 32 bits
+	oI2D
+	oD2I    // guard: it is an int32
+	oTrunc  // ToInt32 of a double
+	oTagI
+	oTagD
+	oTagB
+	oUntagI // guard
+	oUntagD // guard: a number
+	oI2B
+	oD2B
+	oTruthy
+	// Conditions.
+	oCmpI // x: asm.Cond
+	oCmpD
+	oNot
+	oSEq     // a === b
+	oSame    // the same bits; x asm.LO: a's are below b's
+	oHasShape // a (shape id u32) == uint32(x)
+	oNullish // undefined or null
+	oEqNull  // == null
+	oAtom // the string a as an atom, anything else as it is
+	oTypeof
+	oTypeIs // x: tiNum …
+	oIsObj
+	// Guards.
+	oCkShape // x: shape
+	oCkFunc  // x: KInfo
+	oCkObj   // an object
+	oCkArr   // an object with ordinary dense elements; x: 1 writable
+	oCkVal   // x: the Value
+	oCkFull  // not Empty
+	oCkEqv   // a == b is what a === b is
+	oCkNum   // a number
+	oCkEmpty
+	oCkEpoch // x
+	oCkIdx   // a < b unsigned (x != 0: a <= b unsigned)
+	oCkPacked // a (KVals) has no vfHoley
+	oCkShapes // the shape is one of up to four: two in x, two in y, in rising order, 0 for none
+	oAssumeShape // a is known to have shape x from here on; emits no code
+	oDeopt
+	oSuspend // the end of a coroutine's code: runs opYield or the like
+	oLoop // interrupts
+	// Memory; y is the class (m…).
+	oLd      // at x
+	oLdInt   // an int32 at x
+	oLdPoly  // through the entries [x, x+y) of polys
+	oLen     // length of an array or a string
+	oLdElem  // a: KVals, b: index; guard: no hole
+	oSt      // at x of a: b
+	oStShape // shape of a = x
+	oArgsObj // the arguments object of inlined function x, never made either
+	oVirtual // an oNewObj that is not made, see escape
+	oStPoly  // a's property that is in the entries [x, x+y) of polys = b
+	oPutElem // a[b] = c of a plain array, also where there is no element yet
+	oMixSet  // a[b] = c, an int32, of a plain array or a typed one of type x
+	oTySet // a: oTyPtr, b: index, c: value, x: element type; with dvMode as oTyGet
+	oStElem  // a[b] = c
+	// Allocation.
+	oNewObj // x: slots
+	oNewArr
+	oNewEnv // a: parent, x: slots
+	oNewArrN // [] with room for x
+	oClosure // of the info x, a: environment
+	oArrPush // append b to the array a, which nobody else has yet
+	oNewThis // a: the constructor
+	oCollNext // a: an iterator, b: its next, x: which stub; NotFound at the end, Empty if it is not of a map or set
+	oNewRe   // a copy of the regular expression x, as a literal makes one; y: 1 for opRegExpOnce
+	// Calls: anything can happen.
+	oCall  // x: base register, y: argc | ic << 32
+	oNew   // the same
+	oGen   // slowOp of the instruction x; the result tells if it jumped
+	oGetIC // a, x: cache
+	oSetIC // a, b
+	oDefIC // a, b
+	oGetElem
+	oSetElem
+	oArith // a, b; x: pc
+	oCompare // a, b; x: pc, y: k
+	oEq    // a == b
+	oToStr // x: with ToPrimitive
+	oConcat // x: base register, y: count
+	oGetGlobal // x: cache
+	oTypeofGlobal
+	oSetGlobal
+	oForNext // a: enumerator; NotFound at the end
+	oCallArr // x: slot of callee, this, array with the arguments; y: 1 for apply
+	oIn      // a in b
+	oRun // call the function at address x with a, if there is one
+	oCtorRet
+	oWasmCall // direct call to wasm.Func x with wsig y, JS wrapper in k, args in a, b, c
+	oHelp // pure helper: x: address, a, b
+	// Control.
+	oJmp
+	oBr // if a, succs[0], else succs[1]
+	oRet
+	oRetLong
+	oOps
+)
+
+// What oTypeIs asks for.
+const (
+	tiNum = iota
+	tiStr
+	tiBool
+	tiUndef
+	tiFunc
+	tiObj
+	tiNever
+)
+
+// Classes of memory: a store to one leaves what was read from the others.
+const (
+	mConst uint8 = iota // never changes
+	mShape              // shapes and flags of objects
+	mField              // slots of objects
+	mElem               // elements, their number, array lengths
+	mEnv                // environments and refs
+	mEpoch
+	mClasses
+)
+
+// Node flags.
+const (
+	nfCell  uint8 = 1 << iota // a is known to be a cell
+	nfWrap                    // the overflow does not matter; oLdPoly: the shape is known
+	nfDead
+	nfHoist // moved out of a loop
+	nfPriv  // a store into an object nobody else has yet
+	nfFresh // a store into an object as new as the last collection
+	nfRe    // oStk: the regular expression a built-in function is to work with, see regexps
+)
+
+type onode struct {
+	op   uint8
+	rep  uint8
+	fl   uint8
+	mem  uint8
+	a    int32 // inputs, -1: none
+	b    int32
+	c    int32
+	fs   int32 // state for a guard or a call, or -1
+	blk  int32
+	dep  int32 // for loads: the guard they must stay behind, or -1
+	uses int32
+	x    uint64
+	y    uint64
+	k    uintptr // for a call: the KInfo the callee is known to have, or 0
+	in   Vec[int32] // of a phi, in the order of the block's preds
+	// Register allocation.
+	pos  int32
+	end  int32
+	loc  int32
+	hint int32
+	twin int32 // a loop's phi and what it is in the next round, if they can share their place; or -1
+	wt   float32
+	call bool // lives across a call
+}
+
+type oblk struct {
+	n     Vec[int32]
+	preds Vec[int32]
+	succ  [2]int32
+	ns    int32
+	idom  int32
+	order int32 // in the final order; -1: not reachable
+	loop  int32 // the innermost loop's header, or -1
+	depth int32
+	head  bool // of a loop
+	out   int32 // state for guards at its end, or -1
+	from  int32 // positions
+	to    int32
+	lab   asm.Label
+	up    int32 // for a header: the header of the loop around it, or -1
+	last  int32 // for a header: the last position of its loop
+	pre   int32 // numbers of a walk over the dominator tree
+	post  int32
+	kill  [killWords]uint64 // for a header: what its loop writes, see memIndex
+	inV   Vec[uint32] // versions of the memory at the start
+	outV  Vec[uint32]
+}
+
+// ofs is what the interpreter's registers hold at an instruction: for guards
+// the state before it, from where the first tier does it again; for calls the
+// state while it runs.
+type ofs struct {
+	inl  int32
+	pc   int32 // index of the instruction to go on with
+	at   int32 // (register, node) pairs in regs
+	n    int32
+	uses int32
+	made int32 // how many nodes there were
+	seen bool // by truncate
+	vis  bool // by sweep, as the innermost
+	lab  asm.Label
+	used bool
+}
+
+// oinl is a function that takes part: 0 the compiled one, others inlined.
+type oinl struct {
+	code     uintptr
+	info     uintptr
+	base     int32 // its registers in those of function 0
+	below    int32 // how many arguments are below them: none but with cfExtras
+	parent   int32
+	parentFs int32 // the caller's state while this runs
+	fn       int32
+	this     int32
+	nt       int32 // new.target, or -1
+	env      int32
+	argc     int32
+	dst      int32
+	depth    int32
+	isNew    bool
+	kept     bool // its arguments are on the JS stack
+	noThis   bool // this is not
+	argAt    int32 // its arguments in ograph.argv
+	hot      int32 // loops it is in, of the functions around it
+}
+
+// For oTyGet and oTySet of a DataView.
+const (
+	dvMode = 0x100
+	dvKind = 254 // for oCkTyped
+)
+
+const (
+	maxNodes   = 24000
+	maxInsns   = 4000
+	maxInline  = 10 // depth
+	deepInline = 5  // from here on only small functions
+	smallInline = 20 // instructions of functions that are inlined past maxInlined too
+	maxInlined = 1000 // instructions
+	moreInlined = 1800 // the same in a small program, see roomy
+	callRoom = 60 // instructions of small functions under an f.call(…) whose f is guessed
+)
+
+type optRealm struct {
+	arrShape   uint32
+	objShape   uint32
+	reShape    uint32
+	funcShapes [4]Shape
+	genNext    Value // the realm's own next of generators
+}
+
+func (vm VM) optRealmSnap() optRealm {
+	return optRealm{
+		genNext:  vm.in(rGenNext),
+		arrShape: Shape(vm.in(rArrayShape)).id(),
+		objShape: Shape(vm.in(rObjectShape)).id(),
+		reShape:  Shape(vm.in(rRegExpShape)).id(),
+		funcShapes: [4]Shape{
+			Shape(vm.in(rFuncShape)),
+			Shape(vm.in(rAsyncFuncShape)),
+			Shape(vm.in(rGenFuncShape)),
+			Shape(vm.in(rAsyncGenFuncShape)),
+		},
+	}
+}
+
+func (r *const optRealm) closureShape(info uintptr) (Shape, uint8) {
+	f := infoFlags(info)
+	of := OFCallable
+	if f&ifCtor != 0 {
+		of |= OFCtor
+	}
+	idx := 0
+	switch f & (ifAsync | ifGen) {
+	case 0:
+	case ifAsync:
+		idx = 1
+	case ifGen:
+		idx = 2
+	default:
+		idx = 3
+	}
+	return r.funcShapes[idx], of
+}
+
+type ograph struct {
+	n      Vec[onode]
+	b      Vec[oblk]
+	fs     Vec[ofs]
+	regs   Vec[int32]
+	inl    Vec[oinl]
+	polys  Vec[IC] // snapshot of cache entries
+	order  Vec[int32]
+	rlm    optRealm
+	top    int32 // slots of the JS stack needed
+	room   int32 // instructions that may still be inlined
+	roomy bool // little has been compiled yet, so more may be spent on this
+	loops  bool  // there is one somewhere
+	bail   string
+	why    uint32
+	entry int32 // where the code begins, see optCompile
+	kept   uint64 // registers to save
+	spills int32
+	virt   Vec[virt]
+	argv   Vec[int32]
+	hints  Vec[uint64] // node<<32 | shape: what polyCall found out, for the code of the method
+	now    Vec[uint64] // pairs: a load and what it would give at this moment
+	nvirt  int32 // objects not made
+	scratch int32 // a place on the JS stack for remake
+	listed uintptr // the code, with perfAsm
+}
+
+// og is the graph being compiled; a handle, so that methods do not borrow.
+// Pointers to nodes stay good: the list never grows past its capacity.
+type og uintptr
+
+func (o og) g() *ograph        { return unsafe(unsafe.FromAddr[ograph](uintptr(o)).Raw()) }
+func (o og) at(i int32) *onode { return &o.g().n[int(i)] }
+func (o og) blk(i int32) *oblk { return &o.g().b[int(i)] }
+
+// add puts a node at the end of a block.
+func (o og) add(k, id int32) {
+	b := o.blk(k)
+	b.n = append(b.n, id)
+}
+
+// phiIn adds an operand to a phi.
+func (o og) phiIn(p, v int32) {
+	n := o.at(p)
+	n.in = append(n.in, v)
+}
+
+func (o og) fail(why string) {
+	g := o.g()
+	if g.bail == "" {
+		g.bail = why
+	}
+}
+
+func (o og) failed() bool { return o.g().bail != "" }
+
+// node makes a node that is in no block yet.
+func (o og) node(op, rep uint8, a, b, c int32, x uint64) int32 {
+	g := o.g()
+	if len(g.n) >= maxNodes {
+		o.fail("too many nodes")
+		return int32(len(g.n) - 1)
+	}
+	g.n = append(g.n, onode{op: op, rep: rep, a: a, b: b, c: c, fs: -1, blk: -1, dep: -1, x: x, loc: -1, hint: -1, twin: -1})
+	return int32(len(g.n) - 1)
+}
+
+func (o og) newBlock() int32 {
+	g := o.g()
+	g.b = append(g.b, oblk{succ: [2]int32{-1, -1}, idom: -1, order: -1, loop: -1, up: -1, out: -1})
+	return int32(len(g.b) - 1)
+}
+
+func (o og) edge(from, to int32) {
+	b := o.blk(from)
+	b.succ[int(b.ns)] = to
+	b.ns++
+	t := o.blk(to)
+	t.preds = append(t.preds, from)
+}
+
+// For finding which function goes wrong: only the compilations from the first
+// to the last of these are made.
+var optFrom = envInt("GOCJS_OPT_FROM", 0)
+var optTo = envInt("GOCJS_OPT_TO", 1<<30)
+var optCount atomic.Int32
+
+func envInt(name string, def int) int {
+	n, err := strconv.Atoi(os.Getenv(name))
+	if err != nil {
+		return def
+	}
+	return n
+}
+
+var optOnly = os.Getenv("GOCJS_OPT_ONLY")
+var optTrace = os.Getenv("GOCJS_OPT")
+
+// optExact makes a deopt name the instruction that failed, not an earlier one the
+// interpreter can also go on from (GOCJS_OPT=4).
+var optExact = optTrace == "4"
+
+// optCompile makes the second tier's code of a function: entry is the index of
+// a loop's opLoop to enter at, or 0 for the function itself. It returns the
+// address, 0 if it cannot.
+func (vm VM) optCompile(code *Code, entry int32) uintptr {
+	r := vm.optCompileWith(code, entry, 0)
+	why := uint32(0)
+	for i := 0; i < 5 && r == 0 && vm.j().og != 0; i++ {
+		switch og(vm.j().og).g().bail {
+		case bailArgs:
+			why |= whyNoArgs
+		case bailLoop:
+			why |= whyAllPhis
+		case bailCtor:
+		default:
+			return 0
+		}
+		r = vm.optCompileWith(code, entry, why)
+	}
+	return r
+}
+
+func (o og) resetFor(vm VM, code *const Code, entry int32, why uint32) {
+	g := o.g()
+	g.n.Clear()
+	g.b.Clear()
+	g.fs.Clear()
+	g.virt.Clear()
+	g.argv.Clear()
+	g.now.Clear()
+	g.hints.Clear()
+	g.nvirt = 0
+	g.regs.Clear()
+	g.inl.Clear()
+	g.polys.Clear()
+	g.order.Clear()
+	g.rlm = vm.optRealmSnap()
+	g.bail = ""
+	g.why = why
+	g.entry = entry
+	if code.jitState/jsTry >= 2 {
+		g.why |= whyNoHoist
+	}
+	if code.jitState/jsTry >= 3 {
+		g.why |= whyNoSpec
+	}
+	g.roomy = vm.j().optWork < optFree/1 || vm.x().opts.EagerOpt
+	g.room = maxInlined
+	if g.roomy {
+		g.room = moreInlined
+	}
+	g.loops = false
+}
+
+func (vm VM) optCompileWith(code *Code, entry int32, why uint32) uintptr {
+	j := vm.j()
+	if k := int(optCount.Add(1)); j.full || k < optFrom || k > optTo {
+		return 0
+	}
+	if optOnly != "" && optOnly != vm.goStr(Str(ldv(code.info+inName))) {
+		return 0
+	}
+	if j.og == 0 {
+		b := Box(ograph{})
+		b.n = make(Vec[onode], 0, maxNodes)
+		j.og = unsafe.Leak(move b).Addr()
+	}
+	if j.busy {
+		return 0
+	}
+	j.busy = true
+	vm.loadOptLib()
+	o := og(j.og)
+	o.resetFor(vm, code, entry, why)
+	vm.s().gcOff++ // the graph refers to shapes nothing else may keep
+	o.build(vm, code, entry)
+	if !o.failed() {
+		o.passes(vm)
+	}
+	if !o.failed() {
+		o.allocate()
+	}
+	r := uintptr(0)
+	if !o.failed() {
+		r = o.generate(vm, code)
+	}
+	vm.s().gcOff--
+	if r != 0 {
+		j.optWork += len(o.g().n)
+		o.keep(vm, code)
+		mapCode("opt", vm.codeLabel(code.info), r, j.space.SizeOf(r))
+	}
+	if optTrace != "" {
+		if o.failed() {
+			println_("opt", vm.goStr(Str(ldv(code.info+inName))), entry, "not:", o.g().bail)
+		} else {
+			println_("opt", vm.goStr(Str(ldv(code.info+inName))), entry, "nodes", len(o.g().n), "inlined", len(o.g().inl)-1, "bytes", j.space.SizeOf(r))
+		}
+		if optTrace == "2" {
+			o.dump()
+		}
+	}
+	j.busy = false
+	return r
+}
+
+func println_(args ...any) { fmt.Println(args...) }
+
+var opNames = [...]string{"nop", "int", "dbl", "val", "phi", "arg", "frame", "this", "ldstk", "stk", "iadd", "isub", "imul", "imod", "ineg",
+	"iand", "ior", "ixor", "ishl", "isar", "ishr", "inot", "wadd", "wsub", "wmul", "dadd", "dsub", "dmul", "ddiv", "dmod", "dneg", "dabs", "dsqrt", "dround", "dmin", "dmax",
+	"iclz", "charcode", "instof", "elemor", "elemmix", "trunct", "sloppy", "typtr", "tylen", "tyget", "dvat", "ckfn", "cktyped", "dshr", "dfun", "w2d", "low", "i2d", "d2i", "trunc", "tagi", "tagd", "tagb", "untagi", "untagd", "i2b", "d2b", "truthy", "cmpi", "cmpd", "not", "seq", "same", "hasshape",
+	"nullish", "eqnull", "atom", "typeof", "typeis", "isobj", "ckshape", "ckfunc", "ckobj", "ckarr", "ckval", "ckfull", "ckeqv", "cknum", "ckempty", "ckepoch", "ckidx", "ckpacked", "ckshapes", "assumeshape",
+	"deopt", "suspend", "loop", "ld", "ldint", "ldpoly", "len", "ldelem", "st", "stshape", "argsobj", "virtual", "stpoly", "putelem", "mixset", "tyset", "stelem", "newobj", "newarr", "newenv", "newarrn", "closure", "arrpush", "newthis", "collnext", "newre", "call", "new",
+	"gen", "getic", "setic", "defic", "getelem", "setelem", "arith", "compare", "eq", "tostr", "concat", "getglobal", "typeofglobal",
+	"setglobal", "fornext", "callarr", "in", "run", "ctorret", "wasmcall", "help", "jmp", "br", "ret", "retlong"}
+
+func (o og) dump() {
+	g := o.g()
+	for i := 0; i < len(g.order); i++ {
+		k := int(g.order[i])
+		b := &g.b[k]
+		println_("block", k, "preds", b.preds, "succ", b.succ[0], b.succ[1], "depth", b.depth, "loop", b.loop)
+		for z := 0; z < len(b.n); z++ {
+			id := b.n[z]
+			n := o.at(id)
+			println_("  ", id, "=", opNames[int(n.op)], n.a, n.b, n.c, "x", n.x, "in", n.in, "fs", n.fs, "loc", n.loc, "pos", n.pos, n.end, "uses", n.uses)
+		}
+	}
+}
+
+// keep makes the function hold on to every cell its code refers to: shapes by
+// their numbers, constants, the functions inlined.
+func (o og) keep(vm VM, code *Code) { o.keepList(vm, code, false) }
+
+// keepNodes pins every cell referenced anywhere in g.n before background passes run.
+func (o og) keepNodes(vm VM, code *Code) { o.keepList(vm, code, true) }
+
+func (o og) keepList(vm VM, code *Code, allNodes bool) {
+	g := o.g()
+	out := Vec[uintptr]{}
+	shape := func(out *Vec[uintptr], id uint64) {
+		if p := vm.shapeAt(uint32(id)); p != 0 {
+			out.push(p)
+		}
+	}
+	visit := func(out *Vec[uintptr], g *const ograph, n *const onode) {
+		if n.fl&nfDead != 0 {
+			return
+		}
+		switch n.op {
+		case oCkShape, oStShape, oNewObj, oHasShape:
+			shape(out, n.x)
+		case oCkShapes:
+			shape(out, n.x&0xffffffff)
+			shape(out, n.x>>32)
+			shape(out, n.y&0xffffffff)
+			shape(out, n.y>>32)
+		case oVal:
+			if Value(n.x).isCell() {
+				out.push(uintptr(n.x))
+			}
+		case oCkFunc, oClosure, oNewRe:
+			out.push(uintptr(n.x))
+		case oWasmCall:
+			if n.k != 0 {
+				out.push(n.k)
+			}
+		case oVirtual:
+			if n.mem == virtRe {
+				out.push(uintptr(n.x))
+			}
+		case oCall:
+			if n.k != 0 {
+				out.push(n.k)
+			}
+		case oLdPoly, oStPoly:
+			for q := 0; q < int(n.y); q++ {
+				e := &g.polys[int(n.x)+q]
+				shape(out, uint64(e.shape))
+				if n.op == oStPoly && (e.kind == icAddInline || e.kind == icAddSlots) {
+					shape(out, uint64(e.newShape))
+				}
+				if e.holder != 0 {
+					out.push(e.holder)
+				}
+			}
+		default:
+		}
+	}
+	if allNodes {
+		for i := 0; i < len(g.n); i++ {
+			visit(&out, g, &g.n[i])
+		}
+	} else {
+		for i := 0; i < len(g.order); i++ {
+			b := o.blk(g.order[i])
+			for z := 0; z < len(b.n); z++ {
+				visit(&out, g, o.at(b.n[z]))
+			}
+		}
+	}
+	for i := 0; i < len(g.virt); i++ {
+		shape(&out, o.at(g.virt[i].obj).x)
+		if g.virt[i].off < 0 {
+			shape(&out, uint64(g.virt[i].x))
+		}
+	}
+	for i := 1; i < len(g.inl); i++ {
+		out.push(g.inl[i].info)
+	}
+	for i := 0; i < 4; i++ {
+		out.push(uintptr(g.rlm.funcShapes[i]))
+	}
+	out.push(uintptr(vm.in(rArrayShape)))
+	slices.Sort(out[:])
+	d := code.dataRef()
+	last := uintptr(0)
+	for _, c := range out {
+		if c != last {
+			d.kept = append(d.kept, c)
+		}
+		last = c
+	}
+	vm.barrier(code.info)
+}
+
+// With GOCJS_PERFMAP every piece of machine code is listed on standard error:
+// kind, address, size, name.
+var perfMap = os.Getenv("GOCJS_PERFMAP") != ""
+
+// GOCJS_PERFMAP=2 also lists the second tier's instructions, each with the node it is of.
+var perfAsm = os.Getenv("GOCJS_PERFMAP") == "2"
+
+func mapCode(kind, name string, p uintptr, size int) {
+	if perfMap {
+		e := os.Stderr()
+		fmt.Fprintln(&e, "code", kind, p, size, name)
+	}
+}
+
+// codeLabel names a function for mapCode: one without a name by its position in the text of its script.
+func (vm VM) codeLabel(info uintptr) string {
+	if !perfMap {
+		return ""
+	}
+	if n := vm.goStr(Str(ldv(info + inName))); n != "" || ldp(info+inData) == 0 {
+		return n
+	}
+	return "pos" + itoa(int(vm.infoData(info).pos))
+}

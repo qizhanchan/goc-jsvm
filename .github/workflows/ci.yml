@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86-64 (interpreter)
+            os: ubuntu-24.04
+          - name: Linux arm64
+            os: ubuntu-24.04-arm
+          - name: macOS arm64
+            os: macos-15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Cache the goc built from source
+        if: matrix.os == 'ubuntu-24.04-arm'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/goc
+          key: goc-${{ matrix.os }}-${{ hashFiles('scripts/ci/setup-goc.sh') }}
+      - name: Install goc
+        run: scripts/ci/setup-goc.sh
+      - name: Check
+        run: scripts/check.sh
+
+  # The conformance tests, all 52,776 of them, once for each way to run code.
+  test262:
+    name: test262 (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86-64, interpreter
+            os: ubuntu-24.04
+            jit: "0"
+          - name: arm64, default
+            os: ubuntu-24.04-arm
+            jit: ""
+          - name: arm64, optimizer
+            os: ubuntu-24.04-arm
+            jit: opt
+          - name: arm64, optimizer in the background
+            os: ubuntu-24.04-arm
+            jit: bg
+    steps:
+      - uses: actions/checkout@v5
+      - name: Cache the goc built from source
+        if: matrix.os == 'ubuntu-24.04-arm'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/goc
+          key: goc-${{ matrix.os }}-${{ hashFiles('scripts/ci/setup-goc.sh') }}
+      - name: Install goc
+        run: scripts/ci/setup-goc.sh
+      - name: Fetch test262
+        run: scripts/get-test262.sh
+      - name: Run
+        env:
+          GOCJS_JIT: ${{ matrix.jit }}
+          TIMEOUT: "60" # seconds for one test
+        run: scripts/test262.sh -check -j 4

@@ -1,0 +1,113 @@
+package vm
+
+import "github.com/qizhanchan/goc-jsvm/wasm"
+
+// Structs and arrays of wasm are cells of this heap, of kind KWObj: exotic
+// objects without prototype or properties, which cannot be changed from
+// JavaScript. The layout of the rest is package wasm's (gcobj.goc): the type
+// takes the place of the slots, and there is an empty vector for the elements.
+
+func (vm VM) wasmHeap() wasm.Heap {
+	if KWObj != wasm.GCKind {
+		panic("goc-jsvm: KWObj is not wasm.GCKind")
+	}
+	s := vm.s()
+	shape := vm.rootShape(Null, 0, clsOther|clsExotic)
+	return wasm.Heap{
+		Alloc: unsafe.FuncOf(wasmAlloc), Barrier: unsafe.FuncOf(wasmBarrier),
+		Free: unsafe.Of(&s.free[0]).Addr(), Class: unsafe.Of(&vm.h().classOf[0]).Addr(), MaxSmall: maxSmall,
+		Header: header(shape.id(), KWObj, OFExotic|OFNoExt, 0), Word: uint64(s.noElems),
+	}
+}
+
+func wasmAlloc(ctx uintptr, size uint64, keep uint32) uintptr {
+	vm := VM(ctx)
+	s := vm.s()
+	if keep != 0 {
+		s.gcOff++
+	}
+	c := vm.alloc(int(size), vm.ws().header)
+	if keep != 0 {
+		s.gcOff--
+	}
+	stp(c+objSlots, 0)
+	stp(c+objElems, s.noElems)
+	return c
+}
+
+func wasmBarrier(ctx, cell uintptr) { VM(ctx).barrier(cell) }
+
+func (vm VM) traceWObj(c uintptr) {
+	vm.mark(vm.shapeAt(ld32(c)))
+	if ldp(c+objSlots) == 0 {
+		return // not finished
+	}
+	n, at, offs, objects := wasm.GCEdges(c)
+	if offs == 0 {
+		if objects {
+			for i := 0; i < n; i++ {
+				vm.markWasmObject(ldp(c + at + uintptr(i)*8))
+			}
+			return
+		}
+		vm.markRange(c+at, n)
+		return
+	}
+	for i := 0; i < n; i++ {
+		o := uintptr(ld32(offs + uintptr(i)*4))
+		if o&wasm.EdgeObject != 0 {
+			vm.markWasmObject(ldp(c + o&^wasm.EdgeObject))
+		} else {
+			vm.markV(ldv(c + o))
+		}
+	}
+}
+
+// markWasmObject marks a function or exception that a struct or an array has.
+// Between full collections nothing of the store goes away.
+func (vm VM) markWasmObject(o uintptr) {
+	if o != 0 && vm.h().full {
+		w := vm.ws()
+		w.held = append(w.held, o)
+		vm.store().Mark(wasm.Object(o), func(v uint64) { vm.wasmRef_(v) }, func(o wasm.Object) { vm.wasmReached(o) })
+	}
+}
+
+func (vm VM) throwOpaque() { _ = vm.throwType("WebAssembly objects are opaque") }
+
+// wasmAny converts to a type below any; the text is V8's reason why it cannot.
+func (vm VM) wasmAny(t wasm.ValType, v Value) (uint64, string) {
+	if v == Null {
+		return 0, wasmAnyError(t)
+	}
+	w := wasm.Internal(uint64(v))
+	if v.isNum() || v.isKind(KWObj) || t.Top() {
+		if wasm.GCMatches(w, t) {
+			return w, ""
+		}
+	}
+	if t.Indexed() && v.isKind(KWObj) {
+		return 0, "object is not a subtype of expected type"
+	}
+	if t.Indexed() && wasmFnOf(v) != 0 {
+		return 0, "assigned exported function has to be a subtype of the expected type"
+	}
+	return 0, wasmAnyError(t)
+}
+
+func wasmAnyError(t wasm.ValType) string {
+	if t.Indexed() {
+		return "JS object does not match expected wasm type"
+	}
+	switch t.HeapName() {
+	case "struct":
+		return "structref object must be null (if nullable) or a wasm struct"
+	case "array":
+		return "arrayref object must be null (if nullable) or a wasm array"
+	case "eq":
+		return "eqref object must be null (if nullable), or a wasm struct/array, or a Number that fits in i31ref range"
+	case "i31":
+		return "i31ref object must be null (if nullable) or a Number that fits in i31ref range"
+	}
+	return "null is not allowed for (ref any)"
+}

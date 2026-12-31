@@ -1,0 +1,786 @@
+package vm
+
+import (
+	"sync/atomic"
+	"unicode/utf8"
+)
+
+// Objects with keys of their own: strings, mapped arguments, typed arrays,
+// module namespaces and the embedder's objects.
+
+// plainKey: this key of an exotic object behaves as on an ordinary one, so the
+// inline caches may look at the shape.
+func (vm VM) plainKey(o Obj, k Key) bool {
+	switch o.kind() {
+	case KStringObj:
+		return !k.isIdx() && k != vm.nm(nLength)
+	case KArguments:
+		return !k.isIdx()
+	case KTyped:
+		return !k.isIdx() && (k.isSym() || !numericKey(Str(k)))
+	case KHost, KGlobal:
+		return vm.hostPlainKey(o, k)
+	default:
+		return false
+	}
+}
+
+// numericKey: an atom that is a CanonicalNumericIndexString (array indexes are
+// not strings).
+func numericKey(s Str) bool {
+	if s.two() || s.len() == 0 {
+		return false
+	}
+	c := ld8(uintptr(s) + strData)
+	if !(c >= '0' && c <= '9' || c == '-' || c == 'I' || c == 'N') {
+		return false
+	}
+	b := bytesAt(uintptr(s)+strData, s.len())
+	if len(b) == 2 && b[0] == '-' && b[1] == '0' {
+		return true
+	}
+	t := plainText(s)
+	f := textToNum(&t.t)
+	return fmtNum(f) == string(b)
+}
+
+// typedKey: 0 the key is ordinary, 1 a valid index, 2 a numeric key that is not.
+func (vm VM) typedKey(o Obj, k Key) int {
+	if k.isIdx() {
+		if int(k.idx()) < vm.typedLen(o) {
+			return 1
+		}
+		return 2
+	}
+	if k.isSym() || !numericKey(Str(k)) {
+		return 0
+	}
+	return 2
+}
+
+func (vm VM) getOwnExotic(o Obj, k Key, d *Desc) (found, ok bool) {
+	vm.fillIntl(o)
+	switch o.kind() {
+	case KProxy:
+		return vm.proxyGetOwn(o, k, d)
+	case KStringObj:
+		s := Str(o.f(0))
+		if k.isIdx() && int(k.idx()) < s.len() {
+			t := vm.textOf(s)
+			*d = dataDesc(vm.charStr(t.at(int(k.idx()))).v(), AE)
+			return true, true
+		}
+		if k == vm.nm(nLength) {
+			*d = dataDesc(intV(int32(s.len())), 0)
+			return true, true
+		}
+	case KArguments:
+		if !vm.ownOrdinary(o, k, d) {
+			return false, true
+		}
+		if p := vm.mappedSlot(o, k); p != 0 {
+			d.value = ldv(p)
+		}
+		return true, true
+	case KTyped:
+		if r := vm.typedKey(o, k); r != 0 {
+			if r == 2 {
+				return false, true
+			}
+			*d = dataDesc(vm.typedGet(o, int(k.idx())), AttrAll)
+			return true, true
+		}
+	case KNamespace:
+		if !vm.nsReady(o, k) {
+			return false, false
+		}
+		if !vm.ownOrdinary(o, k, d) {
+			return false, true
+		}
+		if d.value.isKind(KRef) {
+			v := ldv(uintptr(d.value) + 8)
+			if v == Empty {
+				_ = vm.throwTDZ(vm.str(vm.keyText(k)).v())
+				return false, false
+			}
+			d.value = v
+		}
+		return true, true
+	case KHost, KGlobal:
+		return vm.hostGetOwn(o, k, d)
+	default:
+	}
+	return vm.ownOrdinary(o, k, d), true
+}
+
+// mappedSlot is the address of the parameter behind an element of arguments.
+func (vm VM) mappedSlot(o Obj, k Key) uintptr {
+	if !k.isIdx() {
+		return 0
+	}
+	m := uintptr(o.f(1))
+	i := int(k.idx())
+	if i >= valsLen(m) {
+		return 0
+	}
+	s := valsAt(m, i)
+	if s == Undefined {
+		return 0
+	}
+	return uintptr(o.f(0)) + envHdr + uintptr(s.int())*8
+}
+
+// getExotic is get for one object of the chain; NotFound: go on.
+func (vm VM) getExotic(o Obj, k Key, recv Value) Value {
+	vm.fillIntl(o)
+	switch o.kind() {
+	case KProxy:
+		return vm.proxyGet(o, k, recv)
+	case KTyped:
+		if k.isIdx() {
+			v := vm.typedGet(o, int(k.idx()))
+			if v == Empty {
+				return Undefined
+			}
+			return v
+		}
+		if !k.isSym() && numericKey(Str(k)) {
+			return Undefined
+		}
+	case KHost, KGlobal:
+		return vm.hostGet(o, k, recv)
+	default:
+	}
+	var d Desc
+	f, ok := vm.getOwnExotic(o, k, &d)
+	if !ok {
+		return Exc
+	}
+	if !f {
+		return NotFound
+	}
+	if d.isAccessor() {
+		if d.get == Undefined {
+			return Undefined
+		}
+		return vm.call(d.get, recv)
+	}
+	return d.value
+}
+
+// setExotic: whether the kind takes care of the assignment itself.
+func (vm VM) setExotic(o Obj, k Key, v, recv Value) (handled, done, ok bool) {
+	vm.fillIntl(o)
+	switch o.kind() {
+	case KTyped:
+		r := vm.typedKey(o, k)
+		if r == 0 {
+			return false, false, true
+		}
+		if recv == o.v() {
+			i := -1
+			if k.isIdx() {
+				i = int(k.idx())
+			}
+			return true, true, vm.typedSet(o, i, v)
+		}
+		if r == 2 {
+			return true, true, true
+		}
+	case KNamespace:
+		return true, false, true
+	case KArguments:
+		if recv == o.v() {
+			if p := vm.mappedSlot(o, k); p != 0 {
+				stv(p, v)
+				vm.barrier(uintptr(o.f(0)))
+				vm.storeOwn(o, k, v)
+				return true, true, true
+			}
+		}
+	case KHost, KGlobal:
+		return vm.hostSet(o, k, v, recv)
+	case KWObj:
+		if recv == o.v() {
+			vm.throwOpaque()
+			return true, false, false
+		}
+	default:
+	}
+	return false, false, true
+}
+
+func (vm VM) defineExotic(o Obj, k Key, d *const Desc) (done, ok bool) {
+	vm.fillIntl(o)
+	switch o.kind() {
+	case KProxy:
+		return vm.proxyDefine(o, k, d)
+	case KStringObj:
+		var cur Desc
+		if k.isIdx() && int(k.idx()) < Str(o.f(0)).len() || k == vm.nm(nLength) {
+			_, _ = vm.getOwnExotic(o, k, &cur)
+			return validate(&cur, d), true
+		}
+	case KArguments:
+		p := vm.mappedSlot(o, k)
+		if p == 0 {
+			break
+		}
+		nd := *d
+		if d.isData() && d.has&DValue == 0 && d.has&AW != 0 && d.attrs&AW == 0 {
+			nd.value = ldv(p)
+			nd.has |= DValue
+		}
+		if !vm.defineOrdinary(o, k, &nd) {
+			return false, true
+		}
+		if d.isAccessor() {
+			vm.unmap(o, k)
+			return true, true
+		}
+		if d.has&DValue != 0 {
+			stv(p, d.value)
+			vm.barrier(uintptr(o.f(0)))
+		}
+		if d.has&AW != 0 && d.attrs&AW == 0 {
+			vm.unmap(o, k)
+		}
+		return true, true
+	case KTyped:
+		r := vm.typedKey(o, k)
+		if r == 0 {
+			break
+		}
+		if r == 2 || d.isAccessor() || d.has&AttrAll&^d.attrs != 0 {
+			return false, true
+		}
+		if d.has&DValue != 0 {
+			return true, vm.typedSet(o, int(k.idx()), d.value)
+		}
+		return true, true
+	case KNamespace:
+		var cur Desc
+		f, good := vm.getOwnExotic(o, k, &cur)
+		if !good || !f {
+			return false, good
+		}
+		if k.isSym() {
+			return validate(&cur, d), true
+		}
+		if d.isAccessor() || d.has&AC != 0 && d.attrs&AC != 0 || d.has&(AE|AW)&^d.attrs != 0 {
+			return false, true
+		}
+		return d.has&DValue == 0 || sameValue(d.value, cur.value), true
+	case KHost, KGlobal:
+		return vm.hostDefine(o, k, d)
+	case KWObj:
+		vm.throwOpaque()
+		return false, false
+	default:
+	}
+	return vm.defineOrdinary(o, k, d), true
+}
+
+func (vm VM) unmap(o Obj, k Key) { stv(uintptr(o.f(1))+valsHdr+uintptr(k.idx())*8, Undefined) }
+
+func (vm VM) delExotic(o Obj, k Key) (done, ok bool) {
+	vm.fillIntl(o)
+	switch o.kind() {
+	case KProxy:
+		return vm.proxyDel(o, k)
+	case KStringObj:
+		if k.isIdx() && int(k.idx()) < Str(o.f(0)).len() || k == vm.nm(nLength) {
+			return false, true
+		}
+	case KArguments:
+		p := vm.mappedSlot(o, k)
+		r := vm.delOrdinary(o, k)
+		if r && p != 0 {
+			vm.unmap(o, k)
+		}
+		return r, true
+	case KTyped:
+		if r := vm.typedKey(o, k); r != 0 {
+			return r == 2, true
+		}
+	case KNamespace:
+		if !vm.nsReady(o, k) {
+			return false, false
+		}
+		var cur Desc
+		return !vm.ownOrdinary(o, k, &cur), true
+	case KHost, KGlobal:
+		return vm.hostDel(o, k)
+	case KWObj:
+		vm.throwOpaque()
+		return false, false
+	default:
+	}
+	return vm.delOrdinary(o, k), true
+}
+
+// exoticKeys appends the keys that are not ordinary properties.
+func (vm VM) exoticKeys(o Obj, out Obj, what uint8) bool {
+	vm.fillIntl(o)
+	switch o.kind() {
+	case KStringObj:
+		if what&kStrings != 0 {
+			n := Str(o.f(0)).len()
+			for i := 0; i < n; i++ {
+				vm.push(out, vm.u32Str(uint32(i)).v())
+			}
+		}
+	case KTyped:
+		if what&kStrings != 0 {
+			n := vm.typedLen(o)
+			for i := 0; i < n; i++ {
+				vm.push(out, vm.u32Str(uint32(i)).v())
+			}
+		}
+	case KNamespace:
+		return vm.nsReady(o, 0)
+	case KHost, KGlobal:
+		return vm.hostKeys(o, out, what)
+	default:
+	}
+	return true
+}
+
+// --- buffers and typed arrays ---
+
+// rawV keeps an address or a size in a field the collector must not follow.
+func rawV(p uintptr) Value  { return numTag | Value(p) }
+func rawP(v Value) uintptr  { return uintptr(v &^ numTag) }
+
+// A Store is the memory of an ArrayBuffer or SharedArrayBuffer; buffers in
+// several VMs can share one.
+type Store struct {
+	data  uintptr
+	len   atomic.Uint64
+	max   uint64
+	refs  atomic.Int32
+	flags uint32
+	owner uintptr // for release
+	release unsafe.Ptr[func(owner, data uintptr)]
+}
+
+const (
+	stShared uint32 = 1 << iota
+	stGrowable
+	stMapped // reserved address space of max bytes
+	stForeign // release frees the data
+	stWasm
+	stImmutable
+)
+
+// cost is what a store counts for in the heap's bookkeeping; it never changes.
+func (s *const Store) cost() int {
+	if s.flags&stWasm != 0 {
+		return 256 // the memory itself counts, see wasmTook
+	}
+	return int(min(s.max, 64<<20))
+}
+
+func storeAt(p uintptr) *Store { return unsafe(unsafe.FromAddr[Store](p).Raw()) }
+
+const (
+	mapFrom   = 1 << 20
+	storeRoom = 64 // more than a Store takes
+)
+
+func initStore(at, data uintptr, n, size uint64, flags uint32) {
+	s := storeAt(at)
+	s.data = data
+	s.max = size
+	s.flags = flags
+	s.len.Store(n)
+	s.refs.Store(1)
+}
+
+// newStore allocates zeroed memory; 0 if there is none.
+func newStore(n, max_ uint64, flags uint32) uintptr {
+	size := max(n, max_)
+	p := uintptr(0)
+	if size >= mapFrom {
+		p = unsafe(cMmap(0, size, 3, mapReserve, -1, 0))
+		if p == ^uintptr(0) {
+			return 0
+		}
+		flags |= stMapped
+	} else {
+		// Behind the Store itself.
+		q := unsafe(cCalloc(storeRoom+size, 1))
+		if q == 0 {
+			return 0
+		}
+		initStore(q, q+storeRoom, n, size, flags)
+		return q
+	}
+	q := unsafe(cCalloc(storeRoom, 1))
+	initStore(q, p, n, size, flags)
+	return q
+}
+
+func dropStore(p uintptr) {
+	s := storeAt(p)
+	if s.refs.Add(-1) != 0 {
+		return
+	}
+	if s.flags&stForeign != 0 {
+		unsafe(s.release(s.owner, s.data))
+	} else if s.flags&stMapped != 0 {
+		_ = unsafe(cMunmap(s.data, s.max))
+	}
+	unsafe(cFree(p))
+}
+
+// Fields of KBuffer and KShared.
+const (
+	bfStore = iota // raw *Store, raw 0 once detached
+	bfData         // raw
+	bfLen          // raw; of a growable shared one ask the store
+	bfMax          // raw, undefined if it has a fixed length
+	bfViews        // the typed arrays and data views on it, held weakly: one raw, or a KRaw list
+	bfKey          // what detaching asks for (wasm memories)
+	bfCount
+)
+
+// newBufferOf makes the object of a store, whose reference it takes.
+func (vm VM) newBufferOf(store uintptr, proto Value) Obj {
+	s := storeAt(store)
+	k := KBuffer
+	if s.flags&stShared != 0 {
+		k = KShared
+	}
+	o := vm.newObj(k, proto, bfCount)
+	c := uintptr(o) + objFields
+	stv(c+bfStore*8, rawV(store))
+	stv(c+bfData*8, rawV(s.data))
+	stv(c+bfLen*8, rawV(uintptr(s.len.Load())))
+	if s.flags&stGrowable != 0 {
+		stv(c+bfMax*8, rawV(uintptr(s.max)))
+	}
+	vm.h().ext += s.cost()
+	return o
+}
+
+// newBuffer allocates an ArrayBuffer of n zero bytes.
+func (vm VM) newBuffer(n int64, proto Value) Value {
+	if n > 1<<40 {
+		return vm.throwRange("Array buffer allocation failed")
+	}
+	p := newStore(uint64(n), 0, 0)
+	if p == 0 {
+		return vm.throwRange("Array buffer allocation failed")
+	}
+	o := vm.newBufferOf(p, proto)
+	s := vm.s()
+	s.budget -= n / 4
+	return o.v()
+}
+
+func (o Obj) bufLen() int {
+	if o.kind() == KShared && o.f(bfMax) != Undefined {
+		if s := storeAt(rawP(o.f(bfStore))); s.flags&stWasm != 0 {
+			return wasmStoreLen(s)
+		}
+		return int(storeAt(rawP(o.f(bfStore))).len.Load())
+	}
+	return int(rawP(o.f(bfLen)))
+}
+
+func (o Obj) bufData() uintptr  { return rawP(o.f(bfData)) }
+func (o Obj) detached() bool    { return rawP(o.f(bfStore)) == 0 }
+
+// Views: a KRaw cell: 8 u32 len, u32 cap; pointers.
+func (vm VM) addView(b, view Obj) {
+	l := b.f(bfViews)
+	n := uint32(0)
+	c := uint32(0)
+	if l == Undefined {
+		stv(uintptr(b)+objFields+bfViews*8, rawV(uintptr(view)))
+		vm.barrier(uintptr(b))
+		return
+	}
+	if l.isInt() {
+		// As an address it lives through the collection this may cause.
+		first := rawP(l)
+		q := vm.alloc(16+4*8, header(0, KRaw, 0, 0))
+		st32(q+12, 4)
+		stp(q+16, first)
+		b.setF(vm, bfViews, Value(q))
+		l = Value(q)
+		n = 1
+		c = 4
+	} else {
+		n = ld32(uintptr(l) + 8)
+		c = ld32(uintptr(l) + 12)
+	}
+	if n == c {
+		m := max(4, c*2)
+		q := vm.alloc(16+int(m)*8, header(0, KRaw, 0, 0))
+		if n > 0 {
+			copyMem(q+16, uintptr(l)+16, int(n)*8)
+		}
+		st32(q+12, m)
+		b.setF(vm, bfViews, Value(q))
+		l = Value(q)
+	}
+	stp(uintptr(l)+16+uintptr(n)*8, uintptr(view))
+	st32(uintptr(l)+8, n+1)
+	// The next collection must drop the view if it dies.
+	vm.barrier(uintptr(b))
+}
+
+// sweepViews forgets dead views; it runs for each buffer a collection traced.
+func (vm VM) sweepViews(b Obj) {
+	l := b.f(bfViews)
+	if l == Undefined {
+		return
+	}
+	if l.isInt() {
+		if gcOf(rawP(l)) != vm.s().color {
+			stv(uintptr(b)+objFields+bfViews*8, Undefined)
+		}
+		return
+	}
+	p := uintptr(l)
+	n := ld32(p + 8)
+	out := uint32(0)
+	for i := uint32(0); i < n; i++ {
+		v := ldp(p + 16 + uintptr(i)*8)
+		if gcOf(v) == vm.s().color {
+			stp(p+16+uintptr(out)*8, v)
+			out++
+		}
+	}
+	st32(p+8, out)
+}
+
+// bufferChanged updates the views after the buffer was resized or detached.
+func (vm VM) bufferChanged(b Obj) {
+	l := b.f(bfViews)
+	if l == Undefined {
+		return
+	}
+	if l.isInt() {
+		vm.typedUpdate(Obj(rawP(l)))
+		return
+	}
+	n := ld32(uintptr(l) + 8)
+	for i := uint32(0); i < n; i++ {
+		vm.typedUpdate(Obj(ldp(uintptr(l) + 16 + uintptr(i)*8)))
+	}
+}
+
+// detach leaves the buffer without memory and returns its store.
+func (vm VM) detach(b Obj) uintptr {
+	p := rawP(b.f(bfStore))
+	c := uintptr(b) + objFields
+	stv(c+bfStore*8, rawV(0))
+	stv(c+bfData*8, rawV(0))
+	stv(c+bfLen*8, rawV(0))
+	if p != 0 {
+		vm.h().ext -= storeAt(p).cost()
+	}
+	vm.bufferChanged(b)
+	return p
+}
+
+// Fields of KTyped and KDataView.
+const (
+	tyBuf = iota
+	tyData  // raw address of element 0
+	tyLen   // raw length in elements that needs no further check; 0 if out of bounds
+	tyKind
+	tyOff   // raw byte offset
+	tyFixed // raw length given, undefined for one that follows the buffer
+	tyCount
+)
+
+// Element types.
+const (
+	etI8 int32 = iota
+	etU8
+	etU8C
+	etI16
+	etU16
+	etI32
+	etU32
+	etF16
+	etF32
+	etF64
+	etI64
+	etU64
+	etCount
+)
+
+var elemShift = [etCount]uint8{0, 0, 0, 1, 1, 2, 2, 1, 2, 3, 3, 3}
+
+// typedUpdate computes tyData and tyLen from the buffer.
+func (vm VM) typedUpdate(o Obj) {
+	b := Obj(o.f(tyBuf))
+	c := uintptr(o) + objFields
+	n := vm.typedReal(o)
+	if n < 0 {
+		n = 0
+	}
+	if b.kind() == KShared && o.f(tyFixed) == Undefined {
+		// It may grow at any time.
+		n = 0
+	}
+	stv(c+tyLen*8, rawV(uintptr(n)))
+	stv(c+tyData*8, rawV(b.bufData()+rawP(o.f(tyOff))))
+}
+
+// typedReal is the length in elements (bytes for a DataView), -1 if the view is
+// out of bounds or its buffer detached.
+func (vm VM) typedReal(o Obj) int {
+	b := Obj(o.f(tyBuf))
+	if b.detached() {
+		return -1
+	}
+	n := b.bufLen()
+	off := int(rawP(o.f(tyOff)))
+	if off > n {
+		return -1
+	}
+	sh := uint8(0)
+	if o.kind() == KTyped {
+		sh = elemShift[int(o.f(tyKind).int())]
+	}
+	if o.f(tyFixed) == Undefined {
+		return (n - off) >> sh
+	}
+	m := int(rawP(o.f(tyFixed)))
+	if off+m<<sh > n {
+		return -1
+	}
+	return m
+}
+
+// typedLen is the number of elements, 0 when out of bounds.
+func (vm VM) typedLen(o Obj) int {
+	if o.f(tyFixed) == Undefined && Obj(o.f(tyBuf)).kind() == KShared {
+		return max(0, vm.typedReal(o))
+	}
+	return int(rawP(o.f(tyLen)))
+}
+
+// typedGet reads an element, Empty if there is none.
+func (vm VM) typedGet(o Obj, i int) Value {
+	if uint(i) >= uint(vm.typedLen(o)) {
+		return Empty
+	}
+	return vm.loadElem(o.f(tyKind).int(), o.f(tyData)&^numTag, i)
+}
+
+func (vm VM) loadElem(kind int32, data Value, i int) Value {
+	p := uintptr(data)
+	switch kind {
+	case etI8:
+		return intV(int32(int8(ld8(p + uintptr(i)))))
+	case etU8, etU8C:
+		return intV(int32(ld8(p + uintptr(i))))
+	case etI16:
+		return intV(int32(int16(ld16(p + uintptr(i)*2))))
+	case etU16:
+		return intV(int32(ld16(p + uintptr(i)*2)))
+	case etI32:
+		return intV(int32(ld32(p + uintptr(i)*4)))
+	case etU32:
+		return u32V(ld32(p + uintptr(i)*4))
+	case etF16:
+		return numV(f16ToF64(ld16(p + uintptr(i)*2)))
+	case etF32:
+		return numV(float64(f32frombits(ld32(p + uintptr(i)*4))))
+	case etF64:
+		return numV(f64frombits(ld64(p + uintptr(i)*8)))
+	case etI64:
+		return vm.bigFromI64(int64(ld64(p + uintptr(i)*8)))
+	default:
+		return vm.bigFromU64(ld64(p+uintptr(i)*8), false)
+	}
+}
+
+// typedSet is TypedArraySetElement; false if converting the value threw.
+func (vm VM) typedSet(o Obj, i int, v Value) bool {
+	kind := o.f(tyKind).int()
+	if kind >= etI64 {
+		if !v.isBig() {
+			v = vm.toBig(v)
+			if v == Exc {
+				return false
+			}
+		}
+	} else if !v.isNum() {
+		v = vm.toNumber(v)
+		if v == Exc {
+			return false
+		}
+	}
+	if uint(i) >= uint(vm.typedLen(o)) {
+		return true
+	}
+	storeElem(kind, uintptr(o.f(tyData)&^numTag), i, v)
+	return true
+}
+
+// storeElem stores a number (or a BigInt for the 64-bit kinds).
+func storeElem(kind int32, p uintptr, i int, v Value) {
+	switch kind {
+	case etI8, etU8:
+		st8(p+uintptr(i), uint8(numI32(v)))
+	case etU8C:
+		st8(p+uintptr(i), clamp8(v))
+	case etI16, etU16:
+		st16(p+uintptr(i)*2, uint16(numI32(v)))
+	case etI32, etU32:
+		st32(p+uintptr(i)*4, uint32(numI32(v)))
+	case etF16:
+		st16(p+uintptr(i)*2, f64ToF16(v.num()))
+	case etF32:
+		st32(p+uintptr(i)*4, f32bits(float32(v.num())))
+	case etF64:
+		st64(p+uintptr(i)*8, f64bits(v.num()))
+	default:
+		st64(p+uintptr(i)*8, bigLow64(v))
+	}
+}
+
+func numI32(v Value) int32 {
+	if v.isInt() {
+		return v.int()
+	}
+	return f2i32(v.dbl())
+}
+
+func clamp8(v Value) uint8 {
+	if v.isInt() {
+		return uint8(min(max(v.int(), 0), 255))
+	}
+	f := v.dbl()
+	if !(f > 0) {
+		return 0
+	}
+	if f >= 255 {
+		return 255
+	}
+	i := int32(f)
+	d := f - float64(i)
+	if d > 0.5 || d == 0.5 && i&1 != 0 {
+		i++
+	}
+	return uint8(i)
+}
+
+// typedFixed: IsTypedArrayFixedLength.
+func (vm VM) typedFixed(o Obj) bool {
+	if o.f(tyFixed) == Undefined {
+		return false
+	}
+	b := Obj(o.f(tyBuf))
+	return b.f(bfMax) == Undefined || b.kind() == KShared
+}
+
+var _ = utf8.RuneError

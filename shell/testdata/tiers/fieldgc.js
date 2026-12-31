@@ -1,0 +1,3 @@
+// The literals of class fields must outlive collections while the rest of the class is compiled.
+function mk(n){ var s="(class { foo='foo"+n+"'; n=12345678901234567890n; m(){return 42}"; for(var i=0;i<8;i++) s+=" #a"+i+"; #q"+i+"='v"+n+"_"+i+"'; get #g"+i+"(){ return this.#a"+i+" }"; s+=" bar='bar"+n+"'; "; for(i=0;i<8;i++) s+=" s"+i+"(v){ this.#a"+i+"=v; return this.#g"+i+"+this.#q"+i+" }"; return (0,eval)(s+"})") }
+var bad=0; for(var n=0;n<12;n++){ var C=mk(n), c=new C; if(c.foo!=="foo"+n||c.bar!=="bar"+n||c.n!==12345678901234567890n||c.m()!==42) bad++; for(var i=0;i<8;i++) if(c["s"+i](i)!==i+"v"+n+"_"+i) bad++ } print(bad);

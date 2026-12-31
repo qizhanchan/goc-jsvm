@@ -1,0 +1,890 @@
+package vm
+
+import (
+	"math"
+	"strconv"
+
+	"github.com/qizhanchan/goc-jsvm/wasm"
+)
+
+// WebAssembly.Table, Memory, Global, Tag and Exception.
+
+// --- arguments ---
+
+// wasmU32 is a WebIDL [EnforceRange] unsigned long.
+func (vm VM) wasmU32(v Value, name, what string) (uint64, bool) {
+	f, ok := vm.toNum(v)
+	if !ok {
+		return 0, false
+	}
+	switch {
+	case f != f || math.IsInf(f, 0):
+		_ = vm.wasmTypeErr(what, name+" must be convertible to a valid number")
+	case f < 0:
+		_ = vm.wasmTypeErr(what, name+" must be non-negative")
+	case f > 1<<32-1:
+		_ = vm.wasmTypeErr(what, name+" must be in the unsigned long range")
+	default:
+		return uint64(f), true
+	}
+	return 0, false
+}
+
+// wasmAddr is an address or a size: a number, or a BigInt with 64-bit ones.
+func (vm VM) wasmAddr(v Value, is64 bool, name, what string) (uint64, bool) {
+	if !is64 {
+		return vm.wasmU32(v, name, what)
+	}
+	b := vm.toBig(v)
+	if b == Exc {
+		return 0, false
+	}
+	if bigLen(b) > 1 || bigNeg(b) {
+		_ = vm.wasmTypeErr(what, name+" must be in u64 range")
+		return 0, false
+	}
+	return bigLow64(b), true
+}
+
+func (vm VM) wasmAddrV(n uint64, is64 bool) Value {
+	if is64 {
+		return vm.bigFromU64(n, false)
+	}
+	return numV(float64(n))
+}
+
+// wasmLimit reads an optional property of a descriptor.
+func (vm VM) wasmLimit(o Obj, prop string, is64 bool, lo, hi uint64, what string) (n uint64, given, ok bool) {
+	v := vm.getK(o, vm.keyOfText(prop))
+	if v == Exc {
+		return 0, false, false
+	}
+	if v == Undefined {
+		return 0, false, true
+	}
+	name := "Property '" + prop + "'"
+	n, ok = vm.wasmAddr(v, is64, name, what)
+	if !ok {
+		return 0, false, false
+	}
+	if n < lo {
+		_ = vm.wasmErr(rRangeErrorProto, what, name+": value "+strconv.FormatUint(n, 10)+" is below the lower bound "+strconv.FormatUint(lo, 16))
+		return 0, false, false
+	}
+	if n > hi {
+		_ = vm.wasmErr(rRangeErrorProto, what, name+": value "+strconv.FormatUint(n, 10)+" is above the upper bound "+strconv.FormatUint(hi, 10))
+		return 0, false, false
+	}
+	return n, true, true
+}
+
+// wasmAddrType reads the property address.
+func (vm VM) wasmAddrType(o Obj, what string) (is64, ok bool) {
+	v := vm.getN(o, nAddress)
+	if v == Exc {
+		return false, false
+	}
+	if v == Undefined {
+		return false, true
+	}
+	s, good := vm.ToString(v)
+	if !good {
+		return false, false
+	}
+	if s != "i32" && s != "i64" {
+		_ = vm.wasmTypeErr(what, "Unknown address type '"+s+"'; pass 'i32' or 'i64'")
+		return false, false
+	}
+	return s == "i64", true
+}
+
+// wasmLimits reads address, initial and maximum.
+func (vm VM) wasmLimits(o Obj, t *wasm.ExternType, top32, top64, max_ uint64, what string) bool {
+	is64, ok := vm.wasmAddrType(o, what)
+	if !ok {
+		return false
+	}
+	top := top32
+	if is64 {
+		top = top64
+	}
+	n, given, good := vm.wasmLimit(o, "initial", is64, 0, top, what)
+	if !good {
+		return false
+	}
+	if !given {
+		_ = vm.wasmTypeErr(what, "Property 'initial' is required")
+		return false
+	}
+	m, has, fine := vm.wasmLimit(o, "maximum", is64, n, max(top, max_), what)
+	if !fine {
+		return false
+	}
+	t.Is64, t.Min, t.Max, t.HasMax = is64, n, m, has
+	return true
+}
+
+// wasmType reads the name of a value type; Bottom if it is none.
+func (vm VM) wasmType(v Value) (wasm.ValType, bool) {
+	if v == Exc {
+		return wasm.Bottom, false
+	}
+	s, ok := vm.ToString(v)
+	if !ok {
+		return wasm.Bottom, false
+	}
+	return wasm.TypeNamed(s), true
+}
+
+func (vm VM) descriptor(a Args, what, kind string) Obj {
+	if d := a.at(0); d.isObj() {
+		return Obj(d)
+	}
+	_ = vm.wasmTypeErr(what, "Argument 0 must be a "+kind)
+	return 0
+}
+
+// --- Table ---
+
+const (
+	wasmMaxTable = 10000000
+)
+
+func wasmTableCtor(vm VM, a Args) Value {
+	const what = "WebAssembly.Table()"
+	if !vm.wasmNew(a, "Table") {
+		return Exc
+	}
+	d := vm.descriptor(a, what, "table descriptor")
+	if d == 0 {
+		return Exc
+	}
+	var t wasm.ExternType
+	et, ok := vm.wasmType(vm.getN(d, nElement))
+	if !ok {
+		return Exc
+	}
+	if !et.IsRef() || et.IsExn() {
+		return vm.wasmTypeErr(what, "Descriptor property 'element' must be a WebAssembly reference type")
+	}
+	t.Val = et
+	if !vm.wasmLimits(d, &t, wasmMaxTable, wasmMaxTable, ^uint64(0), what) {
+		return Exc
+	}
+	init := wasmDefault(et)
+	if t.Min > 0 && a.at(1) != Undefined {
+		r, msg := vm.wasmRef(et, a.at(1))
+		if msg != "" {
+			return vm.wasmTypeErr(what, "Argument 2 must be undefined or a value of type compatible with the type of the new table: "+msg+".")
+		}
+		init = r
+	}
+	p := vm.protoFrom(a.newTarget(), rWasmTableProto)
+	if p == Exc {
+		return Exc
+	}
+	x, good := vm.store().NewTable(t, init)
+	if !good {
+		return vm.wasmErr(rRangeErrorProto, what, "could not allocate table")
+	}
+	return vm.wrapWasm(wcTable, uintptr(x), p).v()
+}
+
+func (vm VM) tableThis(a Args, what string) wasm.Table {
+	o := vm.wasmThis(a, wcTable, what)
+	if o == 0 {
+		return 0
+	}
+	return wasm.Table(wasmPtr(o.v()))
+}
+
+func wasmTableLength(vm VM, a Args) Value {
+	t := vm.tableThis(a, "WebAssembly.Table.length()")
+	if t == 0 {
+		return Exc
+	}
+	return vm.wasmAddrV(t.Len(), t.Type().Is64)
+}
+
+func wasmTableGrow(vm VM, a Args) Value {
+	const what = "WebAssembly.Table.grow()"
+	t := vm.tableThis(a, what)
+	if t == 0 {
+		return Exc
+	}
+	y := t.Type()
+	n, ok := vm.wasmAddr(a.at(0), y.Is64, "Argument 0", what)
+	if !ok {
+		return Exc
+	}
+	init := wasmDefault(y.Val)
+	if a.len() >= 2 {
+		r, msg := vm.wasmRef(y.Val, a.at(1))
+		if msg != "" {
+			return vm.wasmTypeErr(what, "Argument 1 is invalid: "+msg)
+		}
+		init = r
+	} else if !y.Val.Nullable() {
+		return vm.wasmTypeErr(what, "Argument 1 must be specified for non-nullable element type")
+	}
+	old, good := t.Grow(n, init)
+	if !good {
+		return vm.wasmErr(rRangeErrorProto, what, "failed to grow table by "+strconv.FormatUint(n, 10))
+	}
+	return vm.wasmAddrV(old, y.Is64)
+}
+
+func (vm VM) tableIndex(a Args, t wasm.Table, y *const wasm.ExternType, what string) (uint64, bool) {
+	i, ok := vm.wasmAddr(a.at(0), y.Is64, "Argument 0", what)
+	if !ok {
+		return 0, false
+	}
+	if i >= t.Len() {
+		_ = vm.wasmErr(rRangeErrorProto, what, "invalid address "+strconv.FormatUint(i, 10)+" in "+y.Val.String()+" table of size "+strconv.FormatUint(t.Len(), 10))
+		return 0, false
+	}
+	return i, true
+}
+
+func wasmTableGet(vm VM, a Args) Value {
+	const what = "WebAssembly.Table.get()"
+	t := vm.tableThis(a, what)
+	if t == 0 {
+		return Exc
+	}
+	y := t.Type()
+	i, ok := vm.tableIndex(a, t, &y, what)
+	if !ok {
+		return Exc
+	}
+	if y.Val.IsExn() {
+		return vm.wasmTypeErr(what, "invalid type "+y.Val.String())
+	}
+	v, _ := t.Get(i)
+	return vm.wasmToJS(y.Val, v)
+}
+
+func wasmTableSet(vm VM, a Args) Value {
+	const what = "WebAssembly.Table.set()"
+	t := vm.tableThis(a, what)
+	if t == 0 {
+		return Exc
+	}
+	y := t.Type()
+	i, ok := vm.tableIndex(a, t, &y, what)
+	if !ok {
+		return Exc
+	}
+	v := wasmDefault(y.Val)
+	if a.len() >= 2 {
+		r, msg := vm.wasmRef(y.Val, a.at(1))
+		if msg != "" {
+			return vm.wasmTypeErr(what, "Argument 1 is invalid for table: "+msg)
+		}
+		v = r
+	} else if !y.Val.Nullable() {
+		return vm.wasmTypeErr(what, "Table of non-defaultable type "+y.Val.String()+" needs explicit element")
+	}
+	_ = t.Set(i, v)
+	return Undefined
+}
+
+// --- Memory ---
+
+func wasmMemoryCtor(vm VM, a Args) Value {
+	const what = "WebAssembly.Memory()"
+	if !vm.wasmNew(a, "Memory") {
+		return Exc
+	}
+	d := vm.descriptor(a, what, "memory descriptor")
+	if d == 0 {
+		return Exc
+	}
+	var t wasm.ExternType
+	if !vm.wasmLimits(d, &t, 65536, 1<<37-1, 0, what) {
+		return Exc
+	}
+	sh := vm.getN(d, nShared)
+	if sh == Exc {
+		return Exc
+	}
+	t.Shared = vm.truthy(sh)
+	if t.Shared && !t.HasMax {
+		return vm.wasmTypeErr(what, "If shared is true, maximum property should be defined.")
+	}
+	p := vm.protoFrom(a.newTarget(), rWasmMemoryProto)
+	if p == Exc {
+		return Exc
+	}
+	m, ok := vm.store().NewMemory(t)
+	if !ok {
+		vm.collect(true)
+		m, ok = vm.store().NewMemory(t)
+		if !ok {
+			return vm.wasmErr(rRangeErrorProto, what, "could not allocate memory")
+		}
+	}
+	vm.wasmTook(int(t.Min) * wasm.PageSize)
+	return vm.wrapWasm(wcMemory, uintptr(m), p).v()
+}
+
+func (vm VM) memoryThis(a Args, what string) wasm.Memory {
+	o := vm.wasmThis(a, wcMemory, what)
+	if o == 0 {
+		return 0
+	}
+	return wasm.Memory(wasmPtr(o.v()))
+}
+
+func wasmMemoryGrow(vm VM, a Args) Value {
+	const what = "WebAssembly.Memory.grow()"
+	m := vm.memoryThis(a, what)
+	if m == 0 {
+		return Exc
+	}
+	t := m.Type()
+	n, ok := vm.wasmAddr(a.at(0), t.Is64, "Argument 0", what)
+	if !ok {
+		return Exc
+	}
+	top := uint64(65536)
+	if t.Is64 {
+		top = 1<<37 - 1
+	}
+	if t.HasMax {
+		top = min(top, t.Max)
+	}
+	t = m.Type()
+	if n > top-min(t.Min, top) {
+		return vm.wasmErr(rRangeErrorProto, what, "Maximum memory size exceeded")
+	}
+	old, good := m.Grow(n)
+	if !good {
+		return vm.wasmErr(rRangeErrorProto, what, "Unable to grow instance memory")
+	}
+	return vm.wasmAddrV(old, t.Is64)
+}
+
+func wasmDropBuffer(owner, data uintptr) { wasm.SharedMemory(owner).Release() }
+
+// makeWasmBuffer makes a buffer over the memory.
+func (vm VM) makeWasmBuffer(w Obj, resizable bool) Value {
+	m := wasm.Memory(wasmPtr(w.v()))
+	t := m.Type()
+	base, n := m.Buffer()
+	flags := stForeign | stWasm
+	proto := rArrayBufferProto
+	size := n
+	if t.Shared {
+		flags |= stShared
+		proto = rSharedArrayBufferProto
+	}
+	if resizable {
+		flags |= stGrowable
+		size = t.Max * wasm.PageSize
+	}
+	q := unsafe(cCalloc(storeRoom, 1))
+	initStore(q, base, n, size, flags)
+	s := storeAt(q)
+	s.owner = uintptr(m.Retain())
+	s.release = unsafe.FuncOf(wasmDropBuffer)
+	b := vm.newBufferOf(q, vm.in(proto))
+	b.setF(vm, bfKey, w.v())
+	if t.Shared {
+		_, _ = vm.preventExt(b)
+	}
+	w.setF(vm, wfAux, b.v())
+	return b.v()
+}
+
+// wasmGrown is called when a memory has grown, by whatever means.
+func wasmGrown(ctx, memory uintptr) {
+	vm := VM(ctx)
+	if u := wasm.Object(memory).User(); u != 0 {
+		vm.wasmRefresh(Obj(u))
+	}
+}
+
+// wasmRefresh detaches the buffer of a memory, or makes one of variable length
+// longer.
+func (vm VM) wasmRefresh(w Obj) {
+	b := w.f(wfAux)
+	if !b.isKind(KBuffer) {
+		return
+	}
+	o := Obj(b)
+	if o.f(bfMax) == Undefined {
+		vm.wasmDetach(w, o)
+		return
+	}
+	_, n := wasm.Memory(wasmPtr(w.v())).Buffer()
+	storeAt(rawP(o.f(bfStore))).len.Store(n)
+	stv(uintptr(o)+objFields+bfLen*8, rawV(uintptr(n)))
+	vm.bufferChanged(o)
+}
+
+func (vm VM) wasmDetach(w, b Obj) {
+	if p := vm.detach(b); p != 0 {
+		dropStore(p)
+	}
+	w.setF(vm, wfAux, Undefined)
+}
+
+func (vm VM) wasmBuffer(w Obj) Value {
+	b := w.f(wfAux)
+	if b.isObj() {
+		if b.isKind(KBuffer) || Obj(b).f(bfMax) != Undefined {
+			return b
+		}
+		if _, n := wasm.Memory(wasmPtr(w.v())).Buffer(); int(n) == Obj(b).bufLen() {
+			return b
+		}
+		// The memory grew, here or on another thread.
+	}
+	return vm.makeWasmBuffer(w, false)
+}
+
+func wasmMemoryBuffer(vm VM, a Args) Value {
+	if vm.memoryThis(a, "WebAssembly.Memory.buffer") == 0 {
+		return Exc
+	}
+	return vm.wasmBuffer(Obj(a.this()))
+}
+
+func (vm VM) convertBuffer(a Args, resizable bool, what string) Value {
+	m := vm.memoryThis(a, what)
+	if m == 0 {
+		return Exc
+	}
+	if resizable && !m.Type().HasMax {
+		return vm.wasmTypeErr(what, "Memory must have a maximum")
+	}
+	w := Obj(a.this())
+	b := Obj(vm.wasmBuffer(w))
+	if (b.f(bfMax) != Undefined) == resizable {
+		return b.v()
+	}
+	if b.kind() == KBuffer {
+		vm.wasmDetach(w, b)
+	}
+	return vm.makeWasmBuffer(w, resizable)
+}
+
+func wasmFixedBuffer(vm VM, a Args) Value {
+	return vm.convertBuffer(a, false, "WebAssembly.Memory.toFixedLengthBuffer()")
+}
+
+func wasmResizableBuffer(vm VM, a Args) Value {
+	return vm.convertBuffer(a, true, "WebAssembly.Memory.toResizableBuffer()")
+}
+
+// resizeWasm is resize or grow of a buffer over a memory: it can only grow, by
+// whole pages.
+func (vm VM) resizeWasm(b Obj, n int64, name string) Value {
+	m := wasm.Memory(wasmPtr(b.f(bfKey)))
+	_, old := m.Buffer()
+	if n < int64(old) || n%wasm.PageSize != 0 {
+		return vm.throwRange(name + ": Invalid length parameter")
+	}
+	if _, ok := m.Grow((uint64(n) - old) / wasm.PageSize); !ok {
+		return vm.throwRange(name + ": Invalid length parameter")
+	}
+	return Undefined
+}
+
+// wasmStoreLen is the length of a growable shared buffer over a memory, which
+// other threads may change.
+func wasmStoreLen(s *const Store) int {
+	_, n := wasm.SharedMemory(s.owner).Buffer()
+	return int(n)
+}
+
+// --- Global ---
+
+func wasmGlobalCtor(vm VM, a Args) Value {
+	const what = "WebAssembly.Global()"
+	if !vm.wasmNew(a, "Global") {
+		return Exc
+	}
+	d := vm.descriptor(a, what, "global descriptor")
+	if d == 0 {
+		return Exc
+	}
+	mu := vm.getN(d, nMutable)
+	if mu == Exc {
+		return Exc
+	}
+	t, ok := vm.wasmType(vm.getN(d, nValue))
+	if !ok {
+		return Exc
+	}
+	if t == wasm.Bottom {
+		return vm.wasmTypeErr(what, "Descriptor property 'value' must be a WebAssembly type")
+	}
+	if t == wasm.V128 {
+		return vm.wasmTypeErr(what, "A global of type 'v128' cannot be created in JavaScript")
+	}
+	v := a.at(1)
+	w := [1]uint64{0}
+	if t.IsRef() {
+		if a.len() < 2 {
+			w[0] = wasmDefault(t)
+		} else {
+			r, msg := vm.wasmRef(t, v)
+			if msg != "" {
+				return vm.wasmTypeErr(what, msg)
+			}
+			w[0] = r
+		}
+	} else if v != Undefined {
+		if !vm.wasmFromJS(t, v, unsafe.Of(&w[0]).Addr()) {
+			return Exc
+		}
+	}
+	p := vm.protoFrom(a.newTarget(), rWasmGlobalProto)
+	if p == Exc {
+		return Exc
+	}
+	g := vm.store().NewGlobal(t, vm.truthy(mu), w[0], 0)
+	return vm.wrapWasm(wcGlobal, uintptr(g), p).v()
+}
+
+func (vm VM) globalValue(a Args, what string) Value {
+	o := vm.wasmThis(a, wcGlobal, what)
+	if o == 0 {
+		return Exc
+	}
+	g := wasm.Global(wasmPtr(o.v()))
+	t := g.Type().Val
+	if t == wasm.V128 {
+		return vm.wasmTypeErr(what, "Can't get the value of s128 WebAssembly.Global")
+	}
+	if t.IsExn() {
+		return vm.wasmTypeErr(what, "invalid type "+t.String())
+	}
+	return vm.wasmToJS(t, g.Get())
+}
+
+func wasmGlobalValueOf(vm VM, a Args) Value { return vm.globalValue(a, "WebAssembly.Global.valueOf()") }
+func wasmGlobalGet(vm VM, a Args) Value     { return vm.globalValue(a, "get WebAssembly.Global.value)") }
+
+func wasmGlobalSet(vm VM, a Args) Value {
+	const what = "set WebAssembly.Global.value)"
+	o := vm.wasmThis(a, wcGlobal, what)
+	if o == 0 {
+		return Exc
+	}
+	g := wasm.Global(wasmPtr(o.v()))
+	t := g.Type()
+	if !t.Mutable {
+		return vm.wasmTypeErr(what, "Can't set the value of an immutable global.")
+	}
+	if t.Val == wasm.V128 {
+		return vm.wasmTypeErr(what, "Can't set the value of s128 WebAssembly.Global")
+	}
+	if t.Val.IsRef() {
+		r, msg := vm.wasmRef(t.Val, a.at(0))
+		if msg != "" {
+			return vm.wasmTypeErr(what, msg)
+		}
+		g.Set(r)
+		return Undefined
+	}
+	w := uint64(0)
+	if !vm.wasmFromJS(t.Val, a.at(0), unsafe.Of(&w).Addr()) {
+		return Exc
+	}
+	g.Set(w)
+	return Undefined
+}
+
+// --- Tag and Exception ---
+
+// wasmLength is the length of a list that need not be an array; -1 if it has
+// none, -2 if it threw.
+func (vm VM) wasmLength(o Obj) int64 {
+	v := vm.getN(o, nLength)
+	if v == Exc {
+		return -2
+	}
+	if v.isNum() {
+		if f := v.num(); f >= 0 && f < 1<<32-1 && f == math.Floor(f) {
+			return int64(f)
+		}
+		return -1
+	}
+	s := vm.toStr(v)
+	if s == Exc {
+		return -2
+	}
+	if k := vm.keyOfStr(Str(s)); k.isIdx() {
+		return int64(k.idx())
+	}
+	return -1
+}
+
+func wasmTagCtor(vm VM, a Args) Value {
+	const what = "WebAssembly.Tag()"
+	if !vm.wasmNew(a, "Tag") {
+		return Exc
+	}
+	d := vm.descriptor(a, what, "tag type")
+	if d == 0 {
+		return Exc
+	}
+	pv := vm.getN(d, nParameters)
+	if pv == Exc {
+		return Exc
+	}
+	if !pv.isObj() {
+		return vm.wasmTypeErr(what, "Argument 0 must be a tag type with 'parameters'")
+	}
+	n := vm.wasmLength(Obj(pv))
+	if n == -2 {
+		return Exc
+	}
+	if n < 0 {
+		return vm.wasmTypeErr(what, "Argument 0 contains parameters without 'length'")
+	}
+	if n > 1000 {
+		return vm.wasmTypeErr(what, "Argument 0 contains too many parameters")
+	}
+	var ts Vec[wasm.ValType]
+	for i := uint32(0); i < uint32(n); i++ {
+		t, ok := vm.wasmType(vm.getIdx(Obj(pv), i))
+		if !ok {
+			return Exc
+		}
+		if t == wasm.Bottom {
+			return vm.wasmTypeErr(what, "Argument 0 parameter type at index #"+strconv.Itoa(int(i))+" must be a value type")
+		}
+		ts = append(ts, t)
+	}
+	p := vm.protoFrom(a.newTarget(), rWasmTagProto)
+	if p == Exc {
+		return Exc
+	}
+	return vm.wrapWasm(wcTag, uintptr(vm.store().NewTag(ts[:])), p).v()
+}
+
+func wasmExceptionCtor(vm VM, a Args) Value {
+	const what = "WebAssembly.Exception()"
+	if !vm.wasmNew(a, "Exception") {
+		return Exc
+	}
+	if !isWasm(a.at(0), wcTag) {
+		return vm.wasmTypeErr(what, "Argument 0 must be a WebAssembly tag")
+	}
+	tag := vm.wasmTag(a.at(0))
+	if tag == vm.store().HostTag() {
+		return vm.wasmTypeErr(what, "Argument 0 cannot be WebAssembly.JSTag")
+	}
+	if !a.at(1).isObj() {
+		return vm.wasmTypeErr(what, "Exception values must be an iterable object")
+	}
+	list := Obj(a.at(1))
+	n := vm.wasmLength(list)
+	if n == -2 {
+		return Exc
+	}
+	if n < 0 {
+		return vm.wasmTypeErr(what, "Exception values argument has no length")
+	}
+	ts := tag.Params()
+	if int(n) != len(ts) {
+		return vm.wasmTypeErr(what, "Number of exception values does not match signature length")
+	}
+	s := vm.s()
+	sp := s.sp
+	// The words are where the collectors see them.
+	room := vm.room(2*len(ts) + 1)
+	if room == 0 {
+		return Exc
+	}
+	defer func() { vm.s().sp = sp }()
+	words := 0
+	for i, t := range ts {
+		v := vm.getIdx(list, uint32(i))
+		if v == Exc {
+			return Exc
+		}
+		at := room + uintptr(words)*8
+		if t == wasm.V128 {
+			return vm.wasmTypeErr(what, "Invalid type v128")
+		}
+		if t.IsRef() {
+			r, msg := vm.wasmRef(t, v)
+			if msg != "" {
+				return vm.wasmTypeErr(what, msg)
+			}
+			st64(at, r)
+		} else if v != Undefined && !vm.wasmFromJS(t, v, at) {
+			return Exc
+		}
+		words++
+	}
+	o := a.at(2)
+	if !o.isNullish() && !o.isObj() {
+		return vm.wasmTypeErr(what, "Argument 2 is not an object")
+	}
+	trace := false
+	if o.isObj() {
+		x := vm.getN(Obj(o), nTraceStack)
+		if x == Exc {
+			return Exc
+		}
+		trace = vm.truthy(x)
+	}
+	p := vm.protoFrom(a.newTarget(), rWasmExceptionProto)
+	if p == Exc {
+		return Exc
+	}
+	var pay Vec[uint64]
+	for i := 0; i < words; i++ {
+		pay = append(pay, ld64(room+uintptr(i)*8))
+	}
+	x := vm.store().NewExn(tag, pay[:])
+	w := vm.wrapWasm(wcExn, uintptr(x), p)
+	if trace {
+		e := vm.newObj(KError, vm.in(rErrorProto), errCount)
+		vm.setTrace(e, a.newTarget())
+		t := vm.stackText(Obj(w), e)
+		if t == Exc {
+			return Exc
+		}
+		vm.putA(w, vm.nm(nStack), t, AWC)
+	}
+	return w.v()
+}
+
+func (vm VM) exnThis(a Args, what string) wasm.Exn {
+	o := vm.wasmThis(a, wcExn, what)
+	if o == 0 {
+		return 0
+	}
+	return wasm.Exn(wasmPtr(o.v()))
+}
+
+func (vm VM) tagArg(a Args, what string) wasm.Tag {
+	if isWasm(a.at(0), wcTag) {
+		return vm.wasmTag(a.at(0))
+	}
+	_ = vm.wasmTypeErr(what, "Argument 0 must be a WebAssembly.Tag")
+	return 0
+}
+
+func wasmExceptionArg(vm VM, a Args) Value {
+	const what = "WebAssembly.Exception.getArg()"
+	x := vm.exnThis(a, what)
+	if x == 0 {
+		return Exc
+	}
+	t := vm.tagArg(a, what)
+	if t == 0 {
+		return Exc
+	}
+	i, ok := vm.wasmU32(a.at(1), "Index", what)
+	if !ok {
+		return Exc
+	}
+	if x.Tag() != t {
+		return vm.wasmTypeErr(what, "First argument does not match the exception tag")
+	}
+	ts := t.Params()
+	if i >= uint64(len(ts)) {
+		return vm.wasmErr(rRangeErrorProto, what, "Index out of range")
+	}
+	at := 0
+	for k := 0; k < int(i); k++ {
+		at++
+		if ts[k] == wasm.V128 {
+			at++
+		}
+	}
+	y := ts[int(i)]
+	if y == wasm.V128 {
+		return vm.wasmTypeErr(what, "Invalid type v128")
+	}
+	if y.IsExn() {
+		return vm.wasmTypeErr(what, "invalid type "+y.String())
+	}
+	return vm.wasmToJS(y, x.Word(at))
+}
+
+func wasmExceptionIs(vm VM, a Args) Value {
+	const what = "WebAssembly.Exception.is()"
+	x := vm.exnThis(a, what)
+	if x == 0 {
+		return Exc
+	}
+	t := vm.tagArg(a, what)
+	if t == 0 {
+		return Exc
+	}
+	return boolV(x.Tag() == t)
+}
+
+func wasmExceptionStack(vm VM, a Args) Value {
+	if vm.exnThis(a, "WebAssembly.Exception.stack()") == 0 {
+		return Exc
+	}
+	return Undefined
+}
+
+// --- for tests and debuggers ---
+
+// WasmTagIndex is the index an exception's tag has in the module of an instance,
+// -1 if it is not one of its tags.
+func (vm VM) WasmTagIndex(e, instance Value) Value {
+	if !isWasm(e, wcExn) || !isWasm(instance, wcInstance) {
+		return Undefined
+	}
+	return intV(int32(wasm.Instance(wasmPtr(instance)).TagIndex(wasm.Exn(wasmPtr(e)).Tag())))
+}
+
+// WasmInstances counts the instances of a module that are not collected.
+func (vm VM) WasmInstances(module Value) int {
+	if !isWasm(module, wcModule) || vm.x().wasm == 0 {
+		return 0
+	}
+	return vm.store().InstancesOf(wasmModule(module).Get().ID())
+}
+
+// WasmPayload lists the values of an exception with their types.
+func (vm VM) WasmPayload(e Value) Value {
+	if !isWasm(e, wcExn) {
+		return Undefined
+	}
+	x := wasm.Exn(wasmPtr(e))
+	l := vm.newArray(0)
+	at := 0
+	for _, t := range x.Tag().Params() {
+		if t == wasm.V128 {
+			for k := 0; k < 4; k++ {
+				w := uint32(x.Word(at+k/2) >> uint(k&1*32))
+				vm.push(l, vm.arrayOf(vm.atomValue("i32"), intV(int32(w))).v())
+			}
+			at += 2
+			continue
+		}
+		v := Undefined
+		if !t.IsExn() {
+			v = vm.wasmToJS(t, x.Word(at))
+		}
+		vm.push(l, vm.arrayOf(vm.str(t.String()).v(), v).v())
+		at++
+	}
+	return l.v()
+}
+
+// DetachWasm detaches a buffer even if it belongs to a WebAssembly.Memory.
+func (vm VM) DetachWasm(b Value) {
+	if !b.isKind(KBuffer) {
+		return
+	}
+	if w := Obj(b).f(bfKey); w != Undefined {
+		vm.wasmDetach(Obj(w), Obj(b))
+		return
+	}
+	_ = vm.Detach(b)
+}

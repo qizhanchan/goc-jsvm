@@ -1,0 +1,274 @@
+package vm
+
+// Making and throwing errors.
+
+func (vm VM) throw(v Value) Value {
+	vm.s().exc = v
+	vm.noteThrow(v)
+	return Exc
+}
+
+// takeExc returns the pending exception and clears it.
+func (vm VM) takeExc() Value {
+	s := vm.s()
+	v := s.exc
+	s.exc = Empty
+	return v
+}
+
+func (vm VM) newError(proto int, msg string) Obj {
+	o := vm.makeError(vm.in(proto))
+	m := vm.str(msg).v()
+	vm.putA(o, vm.nm(nMessage), m, AWC)
+	o.setF(vm, errMessage, m)
+	return o
+}
+
+// Fields of a KError: the frames where it was made, then the text of stack
+// once asked for (or what script set; Empty for undefined).
+const (
+	errFrames = 0
+	errStack  = 1
+	errPlace  = 2 // of a syntax error: a record of url, line, column, script id
+	errShown  = 3 // how many of the frames stack shows, below 0: there is no stack
+	errMessage = 4 // the message it was made with, which stack shows
+	errCount  = 5
+)
+
+func (vm VM) makeError(proto Value) Obj {
+	o := vm.newObj(KError, proto, errCount)
+	vm.captureStack(o, skipNone)
+	return o
+}
+
+func (vm VM) throwType(msg string) Value   { return vm.throw(vm.newError(rTypeErrorProto, msg).v()) }
+func (vm VM) throwRange(msg string) Value  { return vm.throw(vm.newError(rRangeErrorProto, msg).v()) }
+func (vm VM) throwSyntax(msg string) Value { return vm.throw(vm.newError(rSyntaxErrorProto, msg).v()) }
+func (vm VM) throwRef(msg string) Value    { return vm.throw(vm.newError(rReferenceErrorProto, msg).v()) }
+
+// throwTypeK formats %k as the key, %v and %o as the value.
+func (vm VM) throwTypeK(f string, k Key, v Value) Value {
+	return vm.throwType(vm.format(f, k, v))
+}
+
+func (vm VM) format(f string, k Key, v Value) string {
+	var out Vec[byte]
+	for i := 0; i < len(f); i++ {
+		if f[i] == '%' && i+1 < len(f) {
+			switch f[i+1] {
+			case 'k':
+				out = append(out, vm.keyText(k)...)
+				i++
+				continue
+			case 'v', 'o':
+				out = append(out, vm.describe(v)...)
+				i++
+				continue
+			default:
+			}
+		}
+		out = append(out, f[i])
+	}
+	return string(out)
+}
+
+func (vm VM) keyText(k Key) string {
+	if k.isIdx() {
+		return vm.goStr(vm.u32Str(k.idx()))
+	}
+	if k.isSym() {
+		if isPrivateKey(k) {
+			return vm.privText(k)
+		}
+		return vm.symText(Value(k))
+	}
+	return vm.goStr(Str(k))
+}
+
+func (vm VM) symText(v Value) string {
+	d := Sym(v).desc()
+	if !d.isStr() {
+		return "Symbol()"
+	}
+	return "Symbol(" + vm.goStr(Str(d)) + ")"
+}
+
+// describe is a short text for messages, as V8 writes it. It runs no script.
+func (vm VM) describe(v Value) string {
+	if v.isStr() {
+		return vm.goStr(Str(v))
+	}
+	if v.isSym() {
+		return vm.symText(v)
+	}
+	if v.isBig() {
+		return vm.goStr(vm.bigToStr(v, 10))
+	}
+	if !v.isObj() {
+		p := vm.primStr(v)
+		if p == Exc {
+			return "?"
+		}
+		return vm.goStr(Str(p))
+	}
+	o := Obj(v)
+	if o.has(OFCallable) {
+		return vm.goStr(Str(vm.funcText(o)))
+	}
+	switch o.kind() {
+	case KArray:
+		return "[object Array]"
+	case KError:
+		return vm.errorText(o)
+	default:
+		return "#<" + vm.className(o) + ">"
+	}
+}
+
+// plainGet reads a data property along the prototype chain without running
+// script; Undefined if there is none or it is an accessor.
+func (vm VM) plainGet(o Obj, k Key) Value {
+	var d Desc
+	for {
+		if o.kind() == KProxy {
+			return Undefined
+		}
+		if vm.ownOrdinary(o, k, &d) {
+			if d.has&DValue != 0 {
+				return d.value
+			}
+			return Undefined
+		}
+		p := o.shape(vm).proto()
+		if p == Null {
+			return Undefined
+		}
+		o = Obj(p)
+	}
+}
+
+func (vm VM) className(o Obj) string {
+	c := vm.plainGet(o, vm.nm(nConstructor))
+	if isCallable(c) {
+		if n := vm.plainGet(Obj(c), vm.nm(nName)); n.isStr() && Str(n).len() > 0 {
+			return vm.goStr(Str(n))
+		}
+	}
+	return "Object"
+}
+
+func (vm VM) errorText(o Obj) string {
+	n := vm.plainGet(o, vm.nm(nName))
+	m := vm.plainGet(o, vm.nm(nMessage))
+	name := "Error"
+	if n.isStr() {
+		name = vm.goStr(Str(n))
+	}
+	msg := ""
+	if m.isStr() {
+		msg = vm.goStr(Str(m))
+	}
+	if msg == "" {
+		return name
+	}
+	if name == "" {
+		return msg
+	}
+	return name + ": " + msg
+}
+
+// selfName is the name of the native function that runs.
+func (vm VM) selfName() string {
+	fn := frameAt(vm.s().frame).fn
+	if kindOf(fn) != KFunc {
+		return ""
+	}
+	if n := ldv(Obj(fn).info() + inName); n.isStr() {
+		return vm.goStr(Str(n))
+	}
+	return ""
+}
+
+// throwReceiver: a method was called on something else than it is for.
+func (vm VM) throwReceiver(name string, v Value) Value {
+	if n := vm.selfName(); len(n) > 4 && n[:4] == "get " && (len(name) < 4 || name[:4] != "get ") {
+		name = "get " + name
+	}
+	return vm.throwTypeK("Method "+name+" called on incompatible receiver %v", 0, v)
+}
+
+// kindText says what a value is, as in "which is a number".
+func (vm VM) kindText(v Value) string {
+	if v == Null || v == Undefined {
+		return vm.describe(v)
+	}
+	t := vm.goStr(Str(vm.typeOf(v)))
+	if t == "object" {
+		return "an object"
+	}
+	return "a " + t
+}
+
+func (vm VM) throwNotFunction(v Value) Value {
+	return vm.throwType(vm.valueText(v) + " is not a function")
+}
+
+func (vm VM) throwReadOf(v Value, k Key) Value {
+	return vm.throwTypeK("Cannot read properties of %v (reading '%k')", k, v)
+}
+
+func (vm VM) throwSetOf(v Value, k Key) Value {
+	return vm.throwTypeK("Cannot set properties of %v (setting '%k')", k, v)
+}
+
+func (vm VM) throwReadOnly(o Obj, k Key) Value {
+	if o.kind() == KProxy {
+		return vm.throwTypeK("'set' on proxy: trap returned falsish for property '%k'", k, 0)
+	}
+	var d Desc
+	p := o
+	for !p.has(OFExotic) || p.kind() == KHost || p.kind() == KGlobal {
+		if vm.ownOrdinary(p, k, &d) {
+			if d.isAccessor() {
+				return vm.throwTypeK("Cannot set property %k of %v which has only a getter", k, p.v())
+			}
+			break
+		}
+		q := p.shape(vm).proto()
+		if q == Null {
+			return vm.throwTypeK("Cannot add property %k, object is not extensible", k, o.v())
+		}
+		p = Obj(q)
+	}
+	return vm.throwType("Cannot assign to read only property '" + vm.keyText(k) + "' of object '" + vm.objText(o) + "'")
+}
+
+func (vm VM) objText(o Obj) string {
+	if o.kind() == KGlobal {
+		if t := vm.plainGet(o, vm.sy(syToStringTag)); t.isStr() {
+			return "[object " + vm.goStr(Str(t)) + "]"
+		}
+		return "[object Object]"
+	}
+	return vm.describe(o.v())
+}
+
+func (vm VM) throwCannotDefine(o Obj, k Key) Value {
+	if o.kind() == KProxy {
+		return vm.throwTypeK("'defineProperty' on proxy: trap returned falsish for property '%k'", k, 0)
+	}
+	var d Desc
+	if f, ok := vm.getOwn(o, k, &d); ok && !f {
+		return vm.throwTypeK("Cannot define property %k, object is not extensible", k, o.v())
+	}
+	return vm.throwTypeK("Cannot redefine property: %k", k, o.v())
+}
+
+// heapLimitReached stops the script: see State.interrupt.
+func (vm VM) heapLimitReached() {
+	x := vm.x()
+	if !x.extra.limitReached {
+		x.extra.limitReached = true
+		vm.requestInterrupt(intTerminate)
+	}
+}

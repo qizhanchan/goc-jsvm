@@ -1,0 +1,925 @@
+package regex
+
+import (
+	"meta"
+	"slices"
+	"sync/atomic"
+
+	"github.com/qizhanchan/goc-jsvm/unicodex"
+)
+
+// Result is the outcome of an execution.
+type Result uint8
+
+const (
+	NoMatch     Result = iota
+	Match              // the captures are set
+	Interrupted        // the interrupt flag was set
+	TooDeep            // the backtrack stack reached its limit
+	NotReady           // from Quick8: nothing was done, Exec8 has to
+)
+
+// Frame is an entry of the backtrack stack; see Op.
+type Frame struct {
+	A, B int32
+}
+
+// Stack is the memory an execution works in. It grows as needed and is meant
+// to be kept and reused; it must not be used by two executions at once.
+type Stack struct {
+	frames    Vec[Frame]
+	regs      Vec[int32]
+	limit     int
+	interrupt unsafe.Ptr[atomic.Uint32]
+}
+
+const defaultLimit = 32 << 20 // frames, 256 MB
+
+// SetLimit sets the largest number of 8-byte frames; 0 is the default.
+func (st *Stack) SetLimit(frames int) { st.limit = frames }
+
+// SetInterrupt sets a flag that execution polls: when it is not zero the
+// execution returns Interrupted. The flag must outlive the stack or be cleared
+// with ClearInterrupt.
+unsafe func (st *Stack) SetInterrupt(flag *atomic.Uint32) { st.interrupt = unsafe.Of(flag) }
+
+// ClearInterrupt removes the flag of SetInterrupt.
+func (st *Stack) ClearInterrupt() { st.interrupt = unsafe.Ptr[atomic.Uint32]{} }
+
+// Shrink releases the memory if it is larger than the given number of frames.
+func (st *Stack) Shrink(frames int) {
+	if len(st.frames) > frames {
+		st.frames = Vec[Frame]{}
+	}
+}
+
+func interrupted(flag unsafe.Ptr[atomic.Uint32]) bool {
+	if flag.IsNil() {
+		return false
+	}
+	return unsafe(flag.Raw()).Load() != 0
+}
+
+// grow makes room for more frames; false when the limit is reached.
+func grow(frames *Vec[Frame], limit int) bool {
+	if limit == 0 {
+		limit = defaultLimit
+	}
+	n := len(*frames)
+	if n >= limit {
+		return false
+	}
+	n = min(max(2*n, 256), limit)
+	next := make(Vec[Frame], n)
+	copy(next[:], *frames)
+	*frames = move next
+	return true
+}
+
+// Exec8 runs p on a Latin-1 string from the code unit start on; with sticky it
+// matches only at start. caps receives 2*(NumGroups()+1) offsets, -1 for the
+// groups that did not take part; it is written only for Match and may be
+// shorter if not all are wanted.
+func (p *const Prog) Exec8(s []const uint8, start int, sticky bool, caps []int32, st *Stack) Result {
+	if p.narrow != nil {
+		return execAny(&p.narrow, 0, s, start, sticky, caps, st)
+	}
+	if e := p.ready(0); e != 0 && uint(start) <= uint(len(s)) && (st.limit == 0 || st.limit >= leastLimit) {
+		return execJIT(p, e, s, start, sticky, caps, st) // Latin-1 has no pairs
+	}
+	return execAny(p, 0, s, start, sticky, caps, st)
+}
+
+// Exec16 is Exec8 for a UTF-16 string.
+func (p *const Prog) Exec16(s []const uint16, start int, sticky bool, caps []int32, st *Stack) Result {
+	return execAny(p, 1, s, start, sticky, caps, st)
+}
+
+// execAny chooses between machine code and the interpreter.
+func execAny[C unicodex.Code](p *const Prog, width int, s []const C, start int, sticky bool, caps []int32, st *Stack) Result {
+	if start < 0 || start > len(s) {
+		return NoMatch
+	}
+	if st.limit == 0 || st.limit >= leastLimit {
+		if e := p.jitEntry(width, len(s)-start); e != 0 {
+			return execJIT(p, e, s, wholePair(p, s, start), sticky, caps, st)
+		}
+	}
+	r := exec(p, s, start, sticky, caps, st)
+	seen := 0
+	if r == Match {
+		seen = int(st.regs[1]) - start
+	} else if !sticky && p.Scan.Kind != ScanStart {
+		seen = len(s) - start
+	}
+	p.warm(width, seen)
+	return r
+}
+
+// wholePair moves a start in the middle of a surrogate pair back.
+func wholePair[C unicodex.Code](p *const Prog, s []const C, start int) int {
+	if p.Unicode() && start > 0 && start < len(s) && isLow(rune(s[start])) && isHigh(rune(s[start-1])) {
+		return start - 1
+	}
+	return start
+}
+
+// splits reports whether pos is in the middle of a surrogate pair.
+func splits[C unicodex.Code](s []const C, pos int) bool {
+	return pos > 0 && pos < len(s) && isLow(rune(s[pos])) && isHigh(rune(s[pos-1]))
+}
+
+// giveCaptures copies the captures from the registers.
+func giveCaptures(p *const Prog, st *const Stack, caps []int32) {
+	n := min(len(caps), 2*(p.groups+1))
+	for i := 0; i < n; i++ {
+		caps[i] = st.regs[i]
+	}
+	for i := n; i < len(caps); i++ {
+		caps[i] = -1
+	}
+}
+
+func exec[C unicodex.Code](p *const Prog, s []const C, start int, sticky bool, caps []int32, st *Stack) Result {
+	uni := p.Unicode()
+	start = wholePair(p, s, start)
+	if len(st.regs) < p.NumReg {
+		st.regs = make(Vec[int32], p.NumReg)
+	}
+	for i := 0; i < p.NumReg; i++ {
+		st.regs[i] = -1
+	}
+	if len(st.frames) == 0 {
+		grow(&st.frames, st.limit)
+	}
+	budget := pollEvery
+	for pos := start; ; {
+		if !sticky {
+			pos = findStart(&p.Scan, s, pos)
+			if pos < 0 {
+				return NoMatch
+			}
+			if uni && wholePair(p, s, pos) != pos && pos > start {
+				// The search looks at units: this is the middle of a pair.
+				pos++
+				continue
+			}
+		} else if pos+int(p.Scan.MinLen) > len(s) || p.Scan.Kind == ScanStart && pos > 0 {
+			return NoMatch
+		}
+		r := run(p, s, pos, st, &budget)
+		if r == Match {
+			st.regs[0] = int32(pos)
+			giveCaptures(p, st, caps)
+			return Match
+		}
+		if r != NoMatch {
+			return r
+		}
+		if sticky || pos >= len(s) {
+			return NoMatch
+		}
+		if p.Scan.Run >= 0 {
+			set := &p.Sets[p.Scan.Run]
+			for pos < len(s) && hasUnit(p, set, uint32(s[pos])) {
+				pos++
+			}
+			pos++ // s[pos-1] is not in the set
+			if pos > len(s) {
+				return NoMatch
+			}
+			if uni && pos < len(s) && isLow(rune(s[pos])) && isHigh(rune(s[pos-1])) {
+				pos++
+			}
+			continue
+		}
+		if uni && isHigh(rune(s[pos])) && pos+1 < len(s) && isLow(rune(s[pos+1])) {
+			pos++
+		}
+		pos++
+	}
+}
+
+func isHigh(c rune) bool { return c&^0x3ff == 0xd800 }
+func isLow(c rune) bool  { return c&^0x3ff == 0xdc00 }
+
+// findStart returns the first position from pos on where a match can start, or
+// -1.
+func findStart[C unicodex.Code](sc *const Scan, s []const C, pos int) int {
+	last := len(s) - int(sc.MinLen)
+	if pos > last {
+		return -1
+	}
+	switch sc.Kind {
+	case ScanStart:
+		if pos > 0 {
+			return -1
+		}
+	case ScanUnit:
+		if uint32(sc.Unit[0]) != uint32(C(sc.Unit[0])) {
+			return -1
+		}
+		i := indexUnit(s[pos:last+1], C(sc.Unit[0]))
+		if i < 0 {
+			return -1
+		}
+		return pos + i
+	case ScanPair:
+		u, v := C(sc.Unit[0]), C(sc.Unit[1])
+		if uint16(u) != sc.Unit[0] || uint16(v) != sc.Unit[1] {
+			return -1
+		}
+		i := indexPair(s[pos+int(sc.At[0]):last+1+int(sc.At[0])], s[pos+int(sc.At[1]):last+1+int(sc.At[1])],
+			u, v, C(sc.Mask[0]), C(sc.Mask[1]))
+		if i < 0 {
+			return -1
+		}
+		return pos + i
+	case ScanSet:
+		for ; pos <= last; pos++ {
+			c := uint32(s[pos])
+			if c > 255 {
+				if sc.High {
+					return pos
+				}
+				continue
+			}
+			if sc.First[c>>6]>>(c&63)&1 != 0 {
+				return pos
+			}
+		}
+		return -1
+	case ScanShift:
+		k := int(sc.K) - 1
+		for i := pos + k; i < len(s); {
+			d := sc.Shift[uint32(s[i])&255]
+			if d == 0 {
+				// The units before it can rule the window out as well.
+				m := 1
+				for m <= k && int(sc.Shift[uint32(s[i-m])&255]) <= m {
+					m++
+				}
+				if m <= k {
+					i += int(sc.Shift[uint32(s[i-m])&255]) - m
+					continue
+				}
+				pos = i - k
+				if pos > last {
+					return -1
+				}
+				c := uint32(s[pos])
+				if c > 255 && sc.High || c <= 255 && sc.First[c>>6]>>(c&63)&1 != 0 {
+					return pos
+				}
+				d = 1
+			}
+			i += int(d)
+		}
+		return -1
+	}
+	return pos
+}
+
+// A word holds 8/size units; these are the lowest and the highest bit of every
+// unit in a word.
+func lanes[C unicodex.Code]() (int, uint64, uint64) {
+	const if meta.TypeID[C]() == meta.TypeID[uint8]() {
+		return 8, 0x0101010101010101, 0x8080808080808080
+	} else {
+		return 4, 0x0001000100010001, 0x8000800080008000
+	}
+}
+
+// load reads the units of one word from s, which has exactly that many.
+func load[C unicodex.Code](s []const C) uint64 {
+	const if meta.TypeID[C]() == meta.TypeID[uint8]() {
+		return uint64(s[0]) | uint64(s[1])<<8 | uint64(s[2])<<16 | uint64(s[3])<<24 |
+			uint64(s[4])<<32 | uint64(s[5])<<40 | uint64(s[6])<<48 | uint64(s[7])<<56
+	} else {
+		return uint64(s[0]) | uint64(s[1])<<16 | uint64(s[2])<<32 | uint64(s[3])<<48
+	}
+}
+
+// indexUnit is the offset of the first c in s, or -1.
+func indexUnit[C unicodex.Code](s []const C, c C) int {
+	return indexPair(s, s, c, c, 0, 0)
+}
+
+// indexPair is the first i with a[i]|m == u and b[i]|o == v, or -1; a and b
+// have the same length. It looks at a few words, then at blocks that the
+// compiler turns into vector code, then at the words of the block with a hit.
+func indexPair[C unicodex.Code](a, b []const C, u, v, m, o C) int {
+	n := min(len(a), len(b))
+	i := 0
+	near := min(n, 32)
+	for {
+		if r := pairIn(a[i:near], b[i:near], u, v, m, o); r >= 0 {
+			return i + r
+		}
+		i = near
+		if i == n {
+			return -1
+		}
+		for i+64 <= n && missing(a[i:i+64], b[i:i+64], u, v, m, o) {
+			i += 64
+		}
+		near = min(i+64, n)
+	}
+}
+
+// missing reports whether a block of 64 has no hit.
+func missing[C unicodex.Code](a, b []const C, u, v, m, o C) bool {
+	least := ^C(0)
+	for k := 0; k < 64; k++ {
+		d := ((a[k] | m) ^ u) | ((b[k] | o) ^ v)
+		if d < least {
+			least = d
+		}
+	}
+	return least != 0
+}
+
+func pairIn[C unicodex.Code](a, b []const C, u, v, m, o C) int {
+	k, low, high := lanes[C]()
+	us, vs, ms, os := uint64(u)*low, uint64(v)*low, uint64(m)*low, uint64(o)*low
+	n := len(a)
+	i := 0
+	for i+k <= n && i+k <= len(b) {
+		x := ((load(a[i:i+k]) | ms) ^ us) | ((load(b[i:i+k]) | os) ^ vs)
+		if (x-low)&^x&high != 0 {
+			break
+		}
+		i += k
+	}
+	for ; i < n; i++ {
+		if a[i]|m == u && b[i]|o == v {
+			return i
+		}
+	}
+	return -1
+}
+
+func hasUnit(p *const Prog, set *const SetInfo, c uint32) bool {
+	if c < 256 {
+		return set.Bits[c>>6]>>(c&63)&1 != 0
+	}
+	return inRanges(p.Ranges[int(set.R16):int(set.R16)+2*int(set.N16)], c)
+}
+
+func hasPoint(p *const Prog, set *const SetInfo, c uint32) bool {
+	if c < 0x10000 {
+		return hasUnit(p, set, c)
+	}
+	return inRanges(p.Ranges[int(set.R32):int(set.R32)+2*int(set.N32)], c)
+}
+
+func inRanges(r []const uint32, c uint32) bool {
+	if len(r) <= 8 {
+		for i := 0; i+1 < len(r); i += 2 {
+			if c <= r[i+1] {
+				return c >= r[i]
+			}
+		}
+		return false
+	}
+	lo, hi := 0, len(r)/2
+	for lo < hi {
+		m := (lo + hi) / 2
+		if r[2*m+1] < c {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	return 2*lo < len(r) && c >= r[2*lo]
+}
+
+// decode returns the code point at pos and its length; pos < len(s).
+func decode[C unicodex.Code](s []const C, pos int) (uint32, int) {
+	c := rune(s[pos])
+	if isHigh(c) && pos+1 < len(s) {
+		if d := rune(s[pos+1]); isLow(d) {
+			return uint32((c-0xd800)<<10 + d - 0xdc00 + 0x10000), 2
+		}
+	}
+	return uint32(c), 1
+}
+
+// before returns the length of the code point that ends at pos > lo.
+func before[C unicodex.Code](s []const C, lo, pos int) int {
+	if pos-2 >= lo && isLow(rune(s[pos-1])) && isHigh(rune(s[pos-2])) {
+		return 2
+	}
+	return 1
+}
+
+func isWord(c uint32, fold bool) bool {
+	if c < 128 {
+		return (c|0x20)-'a' < 26 || c-'0' < 10 || c == '_'
+	}
+	return fold && (c == 0x17f || c == 0x212a)
+}
+
+func wordBoundary[C unicodex.Code](s []const C, pos int, fold bool) bool {
+	a := pos > 0 && isWord(uint32(s[pos-1]), fold)
+	b := pos < len(s) && isWord(uint32(s[pos]), fold)
+	return a != b
+}
+
+func isLineEnd(c uint32) bool { return c == 10 || c == 13 || c == 0x2028 || c == 0x2029 }
+
+// sameText compares s[a:a+n] with s[b:b+n].
+func sameText[C unicodex.Code](p *const Prog, s []const C, a, b, n int, fold bool) bool {
+	x, y := s[a:a+n], s[b:b+n]
+	if !fold {
+		for i := 0; i < n; i++ {
+			if x[i] != y[i] {
+				return false
+			}
+		}
+		return true
+	}
+	if !p.Unicode() {
+		for i := 0; i < n; i++ {
+			if x[i] != y[i] && unicodex.LegacyFold(uint16(x[i])) != unicodex.LegacyFold(uint16(y[i])) {
+				return false
+			}
+		}
+		return true
+	}
+	for i := 0; i < n; {
+		c, k := decode(x, i)
+		d, l := decode(y, i)
+		if c != d && (k != l || unicodex.SimpleFold(rune(c)) != unicodex.SimpleFold(rune(d))) {
+			return false
+		}
+		i += k
+	}
+	return true
+}
+
+const pollEvery = 10000
+
+// run makes one attempt at start. The registers are -1 before it, and again
+// after it unless the result is Match.
+func run[C unicodex.Code](p *const Prog, s []const C, start int, st *Stack, budget *int) Result {
+	code := p.Code[:]
+	regs := st.regs[:]
+	frames := st.frames[:]
+	n := len(s)
+	pos := start
+	pc := 1
+	frames[0] = Frame{0, int32(start)}
+	sp := 1
+	for {
+		// Two frames is the most an instruction pushes without checking.
+		if sp+2 > len(frames) {
+			if !grow(&st.frames, st.limit) {
+				return TooDeep
+			}
+			frames = st.frames[:]
+		}
+		in := &code[pc]
+		ok := false
+		switch in.Op {
+		case OpNoMatch:
+			return NoMatch
+		case OpMatch:
+			regs[1] = int32(pos)
+			return Match
+		case OpFail:
+		case OpJmp:
+			pc = int(in.X)
+			continue
+		case OpFork:
+			frames[sp] = Frame{in.X, int32(pos)}
+			sp++
+			pc++
+			continue
+		case OpForkTo:
+			frames[sp] = Frame{int32(pc + 1), int32(pos)}
+			sp++
+			pc = int(in.X)
+			continue
+		case OpJmpNot, OpForkIf:
+			in2 := in.B != 0
+			if pos < n {
+				in2 = hasUnit(p, &p.Sets[in.X], uint32(s[pos]))
+			}
+			if !in2 {
+				pc = int(in.Y)
+				continue
+			}
+			if in.Op == OpForkIf {
+				frames[sp] = Frame{in.Y, int32(pos)}
+				sp++
+			}
+			pc++
+			continue
+		case OpSwitch:
+			if pos < n {
+				if t := p.Tables[int(in.X)+int(min(uint32(s[pos]), 256))]; t >= 0 {
+					pc = int(t)
+					continue
+				}
+			}
+		case OpSearch:
+			if pos < n {
+				if t := search(p.Tables[int(in.X):int(in.X)+2*int(in.Y)], int32(s[pos])); t >= 0 {
+					pc = t
+					continue
+				}
+			}
+		case OpChar:
+			if pos < n && int32(s[pos]) == in.X {
+				pos++
+				ok = true
+			}
+		case OpMask:
+			if pos < n && int32(s[pos])|in.Y == in.X {
+				pos++
+				ok = true
+			}
+		case OpSet:
+			if pos < n && hasUnit(p, &p.Sets[in.X], uint32(s[pos])) {
+				pos++
+				ok = true
+			}
+		case OpAny:
+			if pos < n {
+				pos++
+				ok = true
+			}
+		case OpPoint:
+			if pos < n {
+				c, k := decode(s, pos)
+				if hasPoint(p, &p.Sets[in.X], c) {
+					pos += k
+					ok = true
+				}
+			}
+		case OpStr:
+			k := int(in.Y)
+			if n-pos >= k {
+				a, b := s[pos:pos+k], p.Units[int(in.X):int(in.X)+k]
+				i := 0
+				for i < k && uint32(a[i]) == uint32(b[i]) {
+					i++
+				}
+				if i == k {
+					pos += k
+					ok = true
+				}
+			}
+		case OpStrMask:
+			k := int(in.Y)
+			if n-pos >= k {
+				a, b := s[pos:pos+k], p.Units[int(in.X):int(in.X)+2*k]
+				i := 0
+				for i < k && uint32(a[i])|uint32(b[k+i]) == uint32(b[i]) {
+					i++
+				}
+				if i == k {
+					pos += k
+					ok = true
+				}
+			}
+		case OpBack:
+			if pos >= int(in.X) {
+				pos -= int(in.X)
+				ok = true
+			}
+		case OpBackPoint:
+			if pos > 0 {
+				pos -= before(s, 0, pos)
+				ok = true
+			}
+		case OpAtStart:
+			ok = pos == 0
+		case OpAtEnd:
+			ok = pos == n
+		case OpLineStart:
+			ok = pos == 0 || isLineEnd(uint32(s[pos-1]))
+		case OpLineEnd:
+			ok = pos == n || isLineEnd(uint32(s[pos]))
+		case OpWord:
+			ok = wordBoundary(s, pos, in.B != 0)
+		case OpNotWord:
+			ok = !wordBoundary(s, pos, in.B != 0)
+		case OpNotNext:
+			ok = pos == n || !hasUnit(p, &p.Sets[in.X], uint32(s[pos]))
+		case OpNotPrev:
+			ok = pos == 0 || !hasUnit(p, &p.Sets[in.X], uint32(s[pos-1]))
+		case OpSave:
+			frames[sp] = Frame{^in.X, regs[in.X]}
+			sp++
+			regs[in.X] = int32(pos)
+			ok = true
+		case OpClear:
+			for sp+int(in.Y-in.X) > len(frames) {
+				if !grow(&st.frames, st.limit) {
+					return TooDeep
+				}
+				frames = st.frames[:]
+			}
+			for r := in.X; r < in.Y; r++ {
+				if regs[r] != -1 {
+					frames[sp] = Frame{^r, regs[r]}
+					sp++
+					regs[r] = -1
+				}
+			}
+			ok = true
+		case OpZero:
+			frames[sp] = Frame{^in.X, regs[in.X]}
+			sp++
+			regs[in.X] = 0
+			ok = true
+		case OpInc:
+			frames[sp] = Frame{^in.X, regs[in.X]}
+			sp++
+			regs[in.X]++
+			ok = true
+			// Loops of empty iterations do not backtrack: poll here too.
+			*budget--
+			if *budget <= 0 {
+				*budget = pollEvery
+				if interrupted(st.interrupt) {
+					return Interrupted
+				}
+			}
+		case OpJmpLess:
+			if regs[in.X] < in.Y {
+				pc = int(in.Z)
+				continue
+			}
+			ok = true
+		case OpEmpty:
+			ok = int(regs[in.X]) != pos || in.Y >= 0 && regs[in.Y] <= in.Z
+		case OpBackRef:
+			a, b := int(regs[2*in.X]), int(regs[2*in.X+1])
+			k := b - a
+			if a < 0 || b < 0 || k == 0 {
+				ok = true
+			} else if in.B&2 != 0 {
+				if pos >= k && sameText(p, s, a, pos-k, k, in.B&1 != 0) {
+					pos -= k
+					ok = !p.Unicode() || !splits(s, pos)
+				}
+			} else if n-pos >= k && sameText(p, s, a, pos, k, in.B&1 != 0) {
+				pos += k
+				ok = !p.Unicode() || !splits(s, pos)
+			}
+		case OpLook:
+			frames[sp] = Frame{^in.X, regs[in.X]}
+			frames[sp+1] = Frame{^(in.X + 1), regs[in.X+1]}
+			sp += 2
+			regs[in.X] = int32(sp)
+			regs[in.X+1] = int32(pos)
+			ok = true
+		case OpLookEnd:
+			pos = int(regs[in.X+1])
+			top := sp
+			sp = int(regs[in.X])
+			for i := sp; i < top; i++ {
+				if f := frames[i]; f.A < 0 && f.A != noteFrame {
+					frames[sp] = f
+					sp++
+				}
+			}
+			ok = true
+		case OpLookNot:
+			for h := int(regs[in.X]); sp > h; {
+				sp--
+				if f := frames[sp]; f.A < 0 && f.A != noteFrame {
+					regs[^f.A] = f.B
+				}
+			}
+		case OpLoop:
+			q := takeMany(p, s, pos, in, int(in.Z))
+			if in.Y > 0 {
+				lo := pos + int(in.Y)
+				if in.B&loopWide != 0 {
+					lo = takeMany(p, s, pos, in, int(in.Y))
+					if countPoints(s, pos, lo) < int(in.Y) {
+						break
+					}
+				}
+				if q < lo {
+					break
+				}
+				pos = lo
+			}
+			// pos is the least end, q the greatest.
+			if in.B&loopAtomic == 0 {
+				q = giveUp(p, s, pos, q, &code[pc+1])
+				if q < 0 {
+					break
+				}
+				if q > pos {
+					frames[sp] = Frame{noteFrame, int32(pos)}
+					frames[sp+1] = Frame{int32(pc + 1), int32(q)}
+					sp += 2
+				}
+			}
+			pos = q
+			pc += 2
+			continue
+		case OpLoopRetry:
+			sp--
+			lo := int(frames[sp].B)
+			if in.B&loopWide != 0 {
+				pos -= before(s, lo, pos)
+			} else {
+				pos--
+			}
+			pos = giveUp(p, s, lo, pos, in)
+			if pos < 0 {
+				break
+			}
+			if pos > lo {
+				frames[sp+1] = Frame{int32(pc), int32(pos)}
+				sp += 2
+			}
+			pc++
+			continue
+		case OpLazy, OpLazyRetry:
+			left := int(in.Z)
+			retry := in
+			if in.Op == OpLazy {
+				retry = &code[pc+1]
+				if in.Y > 0 {
+					q := takeMany(p, s, pos, in, int(in.Y))
+					if in.B&loopWide != 0 && countPoints(s, pos, q) < int(in.Y) || in.B&loopWide == 0 && q-pos < int(in.Y) {
+						break
+					}
+					pos = q
+					if left > 0 {
+						left -= int(in.Y)
+					}
+				}
+			} else {
+				sp--
+				left = int(frames[sp].B)
+				q := takeMany(p, s, pos, in, 1)
+				if q == pos {
+					break
+				}
+				pos = q
+				if left > 0 {
+					left--
+				}
+			}
+			ok = true
+			for !passes(p, s, pos, retry) {
+				if left == 0 {
+					ok = false
+					break
+				}
+				q := takeMany(p, s, pos, in, 1)
+				if q == pos {
+					ok = false
+					break
+				}
+				pos = q
+				if left > 0 {
+					left--
+				}
+			}
+			if !ok {
+				break
+			}
+			at := pc
+			if in.Op == OpLazy {
+				at++
+			}
+			if left != 0 {
+				frames[sp] = Frame{noteFrame, int32(left)}
+				frames[sp+1] = Frame{int32(at), int32(pos)}
+				sp += 2
+			}
+			pc = at + 1
+			continue
+		}
+		if ok {
+			pc++
+			continue
+		}
+		// fail
+		for {
+			sp--
+			f := frames[sp]
+			if f.A >= 0 {
+				pc = int(f.A)
+				pos = int(f.B)
+				break
+			}
+			regs[^f.A] = f.B
+		}
+		*budget--
+		if *budget <= 0 {
+			*budget = pollEvery
+			if interrupted(st.interrupt) {
+				return Interrupted
+			}
+		}
+	}
+}
+
+func search(t []const int32, u int32) int {
+	lo, hi := 0, len(t)/2
+	for lo < hi {
+		m := (lo + hi) / 2
+		if t[2*m] < u {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	if 2*lo < len(t) && t[2*lo] == u {
+		return int(t[2*lo+1])
+	}
+	return -1
+}
+
+func countPoints[C unicodex.Code](s []const C, a, b int) int {
+	k := 0
+	for a < b {
+		_, n := decode(s, a)
+		a += n
+		k++
+	}
+	return k
+}
+
+// takeMany returns the end of the longest run from pos of at most limit
+// characters of the set of a loop; a negative limit is none.
+func takeMany[C unicodex.Code](p *const Prog, s []const C, pos int, in *const Inst, limit int) int {
+	set := &p.Sets[in.X]
+	if in.B&loopWide != 0 {
+		for limit != 0 && pos < len(s) {
+			c, k := decode(s, pos)
+			if !hasPoint(p, set, c) {
+				break
+			}
+			pos += k
+			limit--
+		}
+		return pos
+	}
+	end := len(s)
+	if limit >= 0 && limit < end-pos {
+		end = pos + limit
+	}
+	if in.B&loopAll != 0 {
+		return end
+	}
+	for pos < end && hasUnit(p, set, uint32(s[pos])) {
+		pos++
+	}
+	return pos
+}
+
+// passes tests the filter of a loop at pos. in is the retry instruction.
+func passes[C unicodex.Code](p *const Prog, s []const C, pos int, in *const Inst) bool {
+	if in.B&loopChar != 0 {
+		return pos < len(s) && int32(s[pos]) == in.Y
+	}
+	if in.B&loopFollow != 0 {
+		if pos == len(s) {
+			return in.B&loopEnd != 0
+		}
+		return hasUnit(p, &p.Sets[in.Y], uint32(s[pos]))
+	}
+	return true
+}
+
+// giveUp returns the greatest position in lo … pos where the filter of a loop
+// passes, or -1. in is the retry instruction.
+func giveUp[C unicodex.Code](p *const Prog, s []const C, lo, pos int, in *const Inst) int {
+	if in.B&loopChar != 0 {
+		if pos >= len(s) {
+			pos = len(s) - 1
+		}
+		for pos >= lo && int32(s[pos]) != in.Y {
+			pos--
+		}
+		if pos < lo {
+			return -1
+		}
+		if in.B&loopWide == 0 {
+			return pos
+		}
+	}
+	for !passes(p, s, pos, in) {
+		if pos <= lo {
+			return -1
+		}
+		if in.B&loopWide != 0 {
+			pos -= before(s, lo, pos)
+		} else {
+			pos--
+		}
+	}
+	return pos
+}

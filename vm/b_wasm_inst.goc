@@ -1,0 +1,401 @@
+package vm
+
+import (
+	"errors"
+	"strconv"
+
+	"github.com/qizhanchan/goc-jsvm/wasm"
+)
+
+// WebAssembly.Module and WebAssembly.Instance, validate, compile, instantiate.
+
+const wasmMaxBytes = 1 << 30
+
+// wasmBytes copies a buffer source; ok is false if it threw.
+func (vm VM) wasmBytes(v Value, what string) (b Vec[byte], ok bool) {
+	p, n := uintptr(0), 0
+	switch {
+	case v.isKind(KBuffer):
+		p, n = Obj(v).bufData(), Obj(v).bufLen()
+	case v.isKind(KTyped):
+		o := Obj(v)
+		n = max(vm.typedReal(o), 0) << elemShift[int(o.elemKind())]
+		p = Obj(o.f(tyBuf)).bufData() + rawP(o.f(tyOff))
+	case v.isKind(KDataView):
+		o := Obj(v)
+		n = max(vm.typedReal(o), 0)
+		p = Obj(o.f(tyBuf)).bufData() + rawP(o.f(tyOff))
+	default:
+		_ = vm.wasmTypeErr(what, "Argument 0 must be a buffer source")
+		return b, false
+	}
+	if n == 0 {
+		_ = vm.wasmErr(rWasmCompileErrorProto, what, "BufferSource argument is empty")
+		return b, false
+	}
+	if n > wasmMaxBytes {
+		_ = vm.wasmErr(rWasmCompileErrorProto, what, "buffer source exceeds maximum size of "+strconv.Itoa(wasmMaxBytes)+" (is "+strconv.Itoa(n)+")")
+		return b, false
+	}
+	b = append(b, bytesAt(p, n)...)
+	return move b, true
+}
+
+// SetWasmAllowed decides whether the current realm may compile WebAssembly, as a
+// content security policy does. msg is the text of the CompileError; "" is
+// V8's.
+func (vm VM) SetWasmAllowed(yes bool, msg string) {
+	if yes {
+		vm.setIn(rWasmDenied, Undefined)
+		return
+	}
+	if msg == "" {
+		msg = "Wasm code generation disallowed by embedder"
+	}
+	vm.setIn(rWasmDenied, vm.str(msg).v())
+}
+
+func (vm VM) wasmMayCompile(what string) bool {
+	if m := vm.in(rWasmDenied); m.isStr() {
+		_ = vm.wasmErr(rWasmCompileErrorProto, what, vm.goStr(Str(m)))
+		return false
+	}
+	return true
+}
+
+// newWasmModule wraps a module.
+func (vm VM) newWasmModule(move r wasm.ModuleRef, proto Value) Value {
+	n := len(r.Get().Bytes())
+	p := unsafe.Leak(Box(move r)).Addr()
+	vm.s().budget -= int64(n)
+	return vm.newWasm(wcModule, p, proto).v()
+}
+
+func wasmModule(v Value) *wasm.ModuleRef {
+	return unsafe(unsafe.FromAddr[wasm.ModuleRef](wasmPtr(v)).Raw())
+}
+
+func wasmModuleCtor(vm VM, a Args) Value {
+	const what = "WebAssembly.Module()"
+	if !vm.wasmNew(a, "Module") || !vm.wasmMayCompile(what) {
+		return Exc
+	}
+	b, ok := vm.wasmBytes(a.at(0), what)
+	if !ok {
+		return Exc
+	}
+	o, good := vm.wasmOptions(a.at(1))
+	if !good {
+		return Exc
+	}
+	p := vm.protoFrom(a.newTarget(), rWasmModuleProto)
+	if p == Exc {
+		return Exc
+	}
+	m, err := wasm.CompileWith(move b, o)
+	if err != nil {
+		return vm.wasmErr(rWasmCompileErrorProto, what, err.Error())
+	}
+	return vm.newWasmModule(move m, p)
+}
+
+func wasmValidate(vm VM, a Args) Value {
+	b, ok := vm.wasmBytes(a.at(0), "WebAssembly.validate()")
+	if !ok {
+		e := vm.s().exc
+		if e.isObj() && Obj(e).shape(vm).proto() == vm.in(rWasmCompileErrorProto) {
+			_ = vm.takeExc()
+			return False
+		}
+		return Exc
+	}
+	o, good := vm.wasmOptions(a.at(1))
+	if !good {
+		if vm.s().interrupt&intTerminate != 0 {
+			return Exc
+		}
+		_ = vm.takeExc()
+		return False
+	}
+	_, err := wasm.CompileWith(move b, o)
+	return boolV(err == nil)
+}
+
+func (vm VM) moduleArg(a Args, what string) Value {
+	if m := a.at(0); isWasm(m, wcModule) {
+		return m
+	}
+	return vm.wasmTypeErr(what, "Argument 0 must be a WebAssembly.Module")
+}
+
+func wasmModuleImports(vm VM, a Args) Value {
+	v := vm.moduleArg(a, "WebAssembly.Module.imports()")
+	if v == Exc {
+		return Exc
+	}
+	l := vm.newArray(0)
+	for _, d := range wasmModule(v).Get().Imports() {
+		if d.Builtin {
+			continue
+		}
+		o := vm.newPlain()
+		vm.push(l, o.v())
+		vm.putN(o, nModule, vm.str(d.Module).v())
+		vm.putN(o, nName, vm.str(d.Name).v())
+		vm.putN(o, nKind, vm.atomValue(d.Kind.String()))
+	}
+	return l.v()
+}
+
+func wasmModuleExports(vm VM, a Args) Value {
+	v := vm.moduleArg(a, "WebAssembly.Module.exports()")
+	if v == Exc {
+		return Exc
+	}
+	l := vm.newArray(0)
+	for _, d := range wasmModule(v).Get().Exports() {
+		o := vm.newPlain()
+		vm.push(l, o.v())
+		vm.putN(o, nName, vm.str(d.Name).v())
+		vm.putN(o, nKind, vm.atomValue(d.Kind.String()))
+	}
+	return l.v()
+}
+
+func wasmCustomSections(vm VM, a Args) Value {
+	const what = "WebAssembly.Module.customSections()"
+	v := vm.moduleArg(a, what)
+	if v == Exc {
+		return Exc
+	}
+	if a.at(1) == Undefined {
+		return vm.wasmTypeErr(what, "Argument 1 is required")
+	}
+	t := vm.toStr(a.at(1))
+	if t == Exc {
+		return Exc
+	}
+	name := string(vm.wtf8(Str(t), false)) // a lone surrogate matches nothing
+	l := vm.newArray(0)
+	for _, s := range wasmModule(v).Get().CustomSections(name) {
+		b := vm.newBuffer(int64(len(s)), vm.in(rArrayBufferProto))
+		if b == Exc {
+			return Exc
+		}
+		if len(s) > 0 {
+			copyMem(Obj(b).bufData(), unsafe.Of(&s[0]).Addr(), len(s))
+		}
+		vm.push(l, b)
+	}
+	return l.v()
+}
+
+// --- instances ---
+
+func wasmInstanceCtor(vm VM, a Args) Value {
+	const what = "WebAssembly.Instance()"
+	if !vm.wasmNew(a, "Instance") || vm.moduleArg(a, what) == Exc {
+		return Exc
+	}
+	if f := a.at(1); f != Undefined && !f.isObj() {
+		return vm.wasmTypeErr(what, "Argument 1 must be an object")
+	}
+	p := vm.protoFrom(a.newTarget(), rWasmInstanceProto)
+	if p == Exc {
+		return Exc
+	}
+	return vm.wasmLink(a.at(0), a.at(1), p, what)
+}
+
+func wasmInstanceExports(vm VM, a Args) Value {
+	o := vm.wasmThis(a, wcInstance, "WebAssembly.Instance.exports()")
+	if o == 0 {
+		return Exc
+	}
+	return o.f(wfAux)
+}
+
+func wasmImportName(i int, d *const wasm.ImportDesc) string {
+	return "Import #" + strconv.Itoa(i) + " \"" + d.Module + "\" \"" + d.Name + "\": "
+}
+
+// wasmLink instantiates a module: Exc, or the instance. what is the name of the
+// API function for errors.
+func (vm VM) wasmLink(module, ffi, proto Value, what string) Value {
+	mr := wasmModule(module)
+	m := mr.Get()
+	ds := m.Imports()
+	vals := vm.newList()
+	defer vals.drop()
+	for i := 0; i < len(ds); i++ {
+		if ds[i].Builtin {
+			vals.add(vm.wasmBuiltin(&ds[i], m))
+			continue
+		}
+		if ffi == Undefined {
+			return vm.wasmTypeErr(what, "Imports argument must be present and must be an object")
+		}
+		x := vm.getK(Obj(ffi), vm.keyOfText(ds[i].Module))
+		if x == Exc {
+			return Exc
+		}
+		if !x.isObj() {
+			return vm.wasmTypeErr(what, "Import #"+strconv.Itoa(i)+" \""+ds[i].Module+"\": module is not an object or function")
+		}
+		y := vm.getK(Obj(x), vm.keyOfText(ds[i].Name))
+		if y == Exc {
+			return Exc
+		}
+		vals.add(y)
+	}
+	inst := wasm.Instance(0)
+	// From here to the wrapper only wasm objects are made, so none can be
+	// collected before something refers to it.
+	for try := 0; ; try++ {
+		var objs Vec[wasm.Object]
+		nf := 0
+		for i := 0; i < len(ds); i++ {
+			v := vals.at_(i)
+			o := wasm.Object(0)
+			if ds[i].Kind == wasm.KindFunc {
+				nf++
+			}
+			if msg := vm.wasmImportObj(m, i, nf-1, &ds[i], v, &o); msg != "" {
+				return vm.wasmErr(rWasmLinkErrorProto, what, wasmImportName(i, &ds[i])+msg)
+			}
+			objs = append(objs, o)
+		}
+		x, err := vm.store().Instantiate(mr, objs[:])
+		if err == nil {
+			inst = x
+			break
+		}
+		full := false
+		if e := errors.As[wasm.LinkError](err); e != nil {
+			full = e.Memory
+		}
+		if full && try == 0 {
+			vm.collect(true)
+			continue
+		}
+		p := rWasmLinkErrorProto
+		if full {
+			p = rRangeErrorProto
+		}
+		return vm.wasmErr(p, what, err.Error())
+	}
+	vm.wasmTook(m.MemoryBytes())
+	w := vm.wrapWasm(wcInstance, uintptr(inst), proto)
+	vm.wasmExportsObj(w, m, inst)
+	if st := inst.Initialize(); st != wasm.OK {
+		return vm.wasmTrap(rWasmRuntimeErrorProto, what+": "+vm.store().TrapMessage())
+	}
+	if st := inst.RunStart(); st != wasm.OK {
+		return vm.wasmFailed(st)
+	}
+	return w.v()
+}
+
+// wasmImportObj finds or makes the wasm object for an import; it returns the
+// reason if there is none.
+func (vm VM) wasmImportObj(m *const wasm.Module, i, index int, d *const wasm.ImportDesc, v Value, out *wasm.Object) string {
+	class := wcTable
+	switch d.Kind {
+	case wasm.KindFunc:
+		if f := wasmFnOf(v); f != 0 {
+			*out = wasm.Object(uintptr(f))
+			return ""
+		}
+		if isWasm(v, wcSuspending) {
+			*out = wasm.Object(uintptr(vm.importFunc(m, i, index, Obj(v).f(wfAux), true)))
+			return ""
+		}
+		if !isCallable(v) {
+			return "function import requires a callable"
+		}
+		*out = wasm.Object(uintptr(vm.importFunc(m, i, index, v, false)))
+		return ""
+	case wasm.KindGlobal:
+		return vm.wasmImportGlobal(d, v, out)
+	case wasm.KindMemory:
+		class = wcMemory
+	case wasm.KindTag:
+		class = wcTag
+		if isWasm(v, wcTag) {
+			_ = vm.wasmTag(v)
+		}
+	}
+	if isWasm(v, class) {
+		*out = wasm.Object(wasmPtr(v))
+	}
+	return ""
+}
+
+func (vm VM) wasmImportGlobal(d *const wasm.ImportDesc, v Value, out *wasm.Object) string {
+	if isWasm(v, wcGlobal) {
+		*out = wasm.Object(wasmPtr(v))
+		return ""
+	}
+	t := d.Type.Val
+	if t == wasm.V128 {
+		return "global import of type v128 must be a WebAssembly.Global"
+	}
+	if d.Type.Mutable {
+		return "imported mutable global must be a WebAssembly.Global object"
+	}
+	w := uint64(0)
+	switch {
+	case t.IsRef():
+		r, msg := vm.wasmRef(t, v)
+		if msg != "" {
+			return msg
+		}
+		w = r
+	case t == wasm.I64 && v.isBig():
+		w = bigLow64(v)
+	case t == wasm.I32 && v.isNum():
+		x, _ := vm.toInt32(v)
+		w = uint64(uint32(x))
+	case t == wasm.F32 && v.isNum():
+		w = uint64(f32bits(float32(v.num())))
+	case t == wasm.F64 && v.isNum():
+		w = f64bits(v.num())
+	default:
+		return "global import must be a number, valid Wasm reference, or WebAssembly.Global object"
+	}
+	*out = wasm.Object(uintptr(vm.store().NewGlobal(t, false, w, 0)))
+	return ""
+}
+
+// wasmExportsObj makes the exports of an instance.
+func (vm VM) wasmExportsObj(w Obj, m *const wasm.Module, inst wasm.Instance) {
+	x := vm.newPlainProto(Null)
+	w.setF(vm, wfAux, x.v())
+	for i, d := range m.Exports() {
+		p := uintptr(inst.Export(i))
+		v := Undefined
+		switch d.Kind {
+		case wasm.KindFunc:
+			v = vm.wasmFn(wasm.Func(p))
+		case wasm.KindTable:
+			v = vm.wasmObj(wcTable, p)
+		case wasm.KindMemory:
+			v = vm.wasmObj(wcMemory, p)
+		case wasm.KindGlobal:
+			v = vm.wasmObj(wcGlobal, p)
+		case wasm.KindTag:
+			v = vm.wasmTagObj(p)
+		}
+		vm.putA(x, vm.keyOfText(d.Name), v, AE)
+	}
+	_, _ = vm.preventExt(x)
+}
+
+// NewBytes makes an ArrayBuffer with a copy of some bytes; Exc if it threw.
+func (vm VM) NewBytes(b []const byte) Value {
+	r := vm.newBuffer(int64(len(b)), vm.in(rArrayBufferProto))
+	if r != Exc && len(b) > 0 {
+		copyMem(Obj(r).bufData(), unsafe.Of(&b[0]).Addr(), len(b))
+	}
+	return r
+}

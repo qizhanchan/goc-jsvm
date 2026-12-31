@@ -1,0 +1,206 @@
+package crmath
+
+import "math"
+
+// expm1Small is e^r-1 for |r| < 2^-8.5.
+func expm1Small(r dd, fine bool) dd {
+	if fine {
+		return r.add(r.mul(r).mul(poly(r, factTab[2:12])))
+	}
+	q := r.h * r.h
+	ql := fma(r.h, r.h, -q) + 2*r.h*r.l
+	p := fma(r.h, 1.0/40320, 1.0/5040)
+	p = fma(r.h, p, 1.0/720)
+	p = fma(r.h, p, 1.0/120)
+	p = fma(r.h, p, 1.0/24)
+	p = fma(r.h, p, 1.0/6)
+	s := fast(r.h, 0.5*q)
+	return fast(s.h, s.l+(r.l+0.5*ql+q*r.h*p))
+}
+
+// expParts gives e^x as (t + t*e) * 2^k, for |x| < 1500.
+func expParts(x float64, fine bool) (t, e dd, k int) {
+	n := nearest(x * inv2x)
+	i := int(n)
+	p := n * ln2x2
+	r := two(x-n*ln2x1, -p)
+	r.l -= fma(n, ln2x2, -p) + n*ln2x3
+	return expTab[i&127], expm1Small(fast(r.h, r.l), fine), i >> 7
+}
+
+func expOf(x float64, fine bool) (dd, int) {
+	if fine {
+		t, e, k := expParts(x, true)
+		return t.add(t.mul(e)), k
+	}
+	n := nearest(x * inv2x)
+	i := int(n)
+	t := expTab[i&127]
+	r := fma(-n, ln2xh, x) // exact
+	q := r * r
+	// (e^r-1-r)/r^2
+	p := fma(q, fma(q, 1.0/720, fma(r, 1.0/120, 1.0/24)), fma(r, 1.0/6, 0.5))
+	d := -n * ln2xl
+	p = fma(q, p, fma(d, r, d))
+	h := t.h * r
+	s := fast(t.h, h)
+	return dd{s.h, s.l + (fma(t.h, r, -h) + fma(t.h, p, fma(t.l, r, t.l)))}, i >> 7
+}
+
+// Exp is e^x.
+func Exp(x float64) float64 {
+	switch a := math.Abs(x); {
+	case isNaN(x):
+		return x
+	case a < 0x1p-54:
+		return 1 + x
+	case x > 709.79:
+		return math.Inf(1)
+	case x < -745.2:
+		return 0
+	}
+	for _, fine := range ways {
+		r, k := expOf(x, fine)
+		if k <= -1022 {
+			break
+		}
+		if v, ok := r.round(fine); ok {
+			return scale(v, k)
+		}
+	}
+	return slowExp(x)
+}
+
+// expm1Of is e^x-1 for 2^-54 <= |x| < 100 or so.
+func expm1Of(x float64, fine bool) dd {
+	t, e, k := expParts(x, fine)
+	if k == 0 && t.h == 1 {
+		return e
+	}
+	f := pow2(k)
+	p := t.mul(e)
+	return dd{-1, 0}.add(t.by(f)).add(p.by(f))
+}
+
+// Expm1 is e^x-1.
+func Expm1(x float64) float64 {
+	switch a := math.Abs(x); {
+	case isNaN(x) || a < 0x1p-54:
+		return x
+	case x > 100:
+		if x > 709.79 {
+			return math.Inf(1)
+		}
+		// The one is far below half a unit.
+		return Exp(x)
+	case x < -40:
+		return -1
+	}
+	for _, fine := range ways {
+		if v, ok := expm1Of(x, fine).round(fine); ok {
+			return v
+		}
+	}
+	return slowExpm1(x)
+}
+
+// Sinh is the hyperbolic sine.
+func Sinh(x float64) float64 {
+	a := math.Abs(x)
+	switch {
+	case isNaN(x) || a < 0x1p-28:
+		return x
+	case a < 0x1p-9:
+		q := x * x
+		p := fma(q, 1.0/362880, 1.0/5040)
+		p = fma(q, p, 1.0/120)
+		p = fma(q, p, 1.0/6)
+		if v, ok := fast(x, x*q*p).round(false); ok {
+			return v
+		}
+	case a > 711:
+		return math.Copysign(math.Inf(1), x)
+	}
+	for _, fine := range ways {
+		t, e, k := expParts(a, fine)
+		r := t.mul(e)
+		if k < 60 {
+			u, d, j := expParts(-a, fine)
+			f := pow2(j - k)
+			t = t.add(u.by(-f))
+			r = r.add(u.mul(d).by(-f))
+		}
+		if v, ok := t.add(r).round(fine); ok {
+			return math.Copysign(scale(v, k-1), x)
+		}
+	}
+	return slowSinh(x)
+}
+
+// Cosh is the hyperbolic cosine.
+func Cosh(x float64) float64 {
+	a := math.Abs(x)
+	switch {
+	case isNaN(x):
+		return x
+	case a < 0x1p-27:
+		return 1
+	case a > 711:
+		return math.Inf(1)
+	}
+	for _, fine := range ways {
+		r, k := expOf(a, fine)
+		if k < 60 {
+			s, j := expOf(-a, fine)
+			r = r.add(s.by(pow2(j - k)))
+		}
+		if v, ok := r.round(fine); ok {
+			return scale(v, k-1)
+		}
+	}
+	return slowCosh(x)
+}
+
+// Tanh is the hyperbolic tangent.
+func Tanh(x float64) float64 {
+	a := math.Abs(x)
+	switch {
+	case isNaN(x) || a < 0x1p-28:
+		return x
+	case a > 20:
+		return math.Copysign(1, x)
+	case a >= 0.25:
+		// 1 - 2/(e^2a+1). The error of e^2a, below 2^-63, at most doubles.
+		r, k := expOf(2*a, false)
+		f := pow2(k)
+		d := two(r.h*f, 1)
+		d = fast(d.h, d.l+r.l*f)
+		i := 1 / d.h
+		q := 2 * i
+		v := fast(1, -q)
+		v.l -= (fma(-q, d.h, 2) - q*d.l) * i
+		if y, ok := v.within(0x1p-60); ok {
+			return math.Copysign(y, x)
+		}
+	case a < 0.0625:
+		// What is added to x is below x/700, so its error is below 2^-60.
+		q := x * x
+		p := fma(q, -929569.0/638512875, 21844.0/6081075)
+		p = fma(q, p, -1382.0/155925)
+		p = fma(q, p, 62.0/2835)
+		p = fma(q, p, -17.0/315)
+		p = fma(q, p, 2.0/15)
+		p = fma(q, p, -1.0/3)
+		if y, ok := fast(x, x*q*p).within(0x1p-59); ok {
+			return y
+		}
+	default:
+	}
+	for _, fine := range ways {
+		e := expm1Of(2*a, fine)
+		if v, ok := e.div(dd{2, 0}.add(e)).round(fine); ok {
+			return math.Copysign(v, x)
+		}
+	}
+	return slowTanh(x)
+}

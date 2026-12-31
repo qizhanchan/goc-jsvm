@@ -1,0 +1,1759 @@
+package vm
+
+import (
+	"mem"
+
+	"github.com/qizhanchan/goc-jsvm/syntax"
+)
+
+func (c *fnc) stmts(l, n int32) {
+	for i := int32(0); i < n; i++ {
+		c.stmt(c.t.Lists[int(l+i)])
+	}
+}
+
+// hoist makes the functions declared directly in a statement list.
+func (c *fnc) hoist(l, n int32) {
+	for i := int32(0); i < n; i++ {
+		id := c.t.Lists[int(l+i)]
+		x := c.node(id)
+		for x.Kind == syntax.KLabeled {
+			x = c.node(x.A)
+		}
+		if x.Kind == syntax.KExportDefault {
+			y := c.node(x.A)
+			if y.Kind != syntax.KFuncDecl {
+				continue
+			}
+			x = y
+		}
+		if x.Kind != syntax.KFuncDecl {
+			continue
+		}
+		m := c.next
+		r := c.closure(x.A, -1)
+		c.initVar(x.B, r)
+		c.next = m
+	}
+}
+
+func (c *fnc) protect(kind uint8) {
+	c.ctl = append(c.ctl, control{kind: kind, brk: newLabel(), cont: newLabel(), fin: newLabel(), reg: -1, start: -1, nscope: int32(len(c.scopes))})
+}
+
+// open starts (again) the protected region of the innermost control entry.
+func (c *fnc) open() { c.ctl[len(c.ctl)-1].start = c.here() }
+
+func (c *fnc) suspend(i int) {
+	x := &c.ctl[i]
+	if x.start >= 0 {
+		if x.start < int32(len(c.ins)) {
+			x.regions = append(x.regions, posEntry{uint32(x.start), uint32(len(c.ins))})
+		}
+		x.start = -1
+	}
+}
+
+// close ends the region and adds its handlers.
+func (c *fnc) close(target *label, reg int32) {
+	i := len(c.ctl) - 1
+	c.suspend(i)
+	for _, r := range c.ctl[i].regions {
+		c.data.handlers = append(c.data.handlers, handler{r.pc, r.pos, uint32(target.pos), reg, false})
+	}
+	c.ctl[i].regions.Clear()
+}
+
+// exit jumps out to the control entry at depth (-1: out of the function, with
+// the value in val), closing iterators and running finally blocks on the way.
+func (c *fnc) exit(what uint8, depth int, val int32) {
+	i := len(c.ctl) - 1
+	var resumed Vec[int32]
+	done := false
+	for ; i > depth; i-- {
+		if c.ctl[i].start >= 0 {
+			c.suspend(i)
+			resumed = append(resumed, int32(i))
+		}
+		switch c.ctl[i].kind {
+		case ctIter:
+			_ = c.emit(opIterClose, int(c.ctl[i].reg), 0, 0)
+		case ctAsyncIter:
+			c.closeAsync(c.ctl[i].reg)
+		case ctFinally:
+			// The finally block goes on with the jump.
+			k := -1
+			for j := 0; j < len(c.ctl[i].exits); j++ {
+				if c.ctl[i].exits[j].what == what && c.ctl[i].exits[j].depth == int32(depth) {
+					k = j
+				}
+			}
+			if k < 0 {
+				k = len(c.ctl[i].exits)
+				c.ctl[i].exits = append(c.ctl[i].exits, exitTo{what, int32(depth)})
+			}
+			r := c.ctl[i].reg
+			if what == 0 {
+				c.mov(r+1, val)
+			}
+			_ = c.emitBC(opInt, int(r), int32(k+2))
+			at := c.emitBC(opJmp, 0, 0)
+			c.refCtl(i, 2, at)
+			done = true
+		default:
+		}
+		if done {
+			break
+		}
+	}
+	if !done {
+		switch what {
+		case 0:
+			c.ret(val)
+		case 1:
+			at := c.emitBC(opJmp, 0, 0)
+			c.refCtl(depth, 0, at)
+		default:
+			at := c.emitBC(opJmp, 0, 0)
+			c.refCtl(depth, 1, at)
+		}
+	}
+	for _, j := range resumed {
+		c.ctl[int(j)].start = c.here()
+	}
+}
+
+func (c *fnc) ret(val int32) {
+	if c.flags&cfDerived != 0 {
+		m := c.next
+		t := c.rawThis()
+		if c.retPos != 0 {
+			c.mark(c.retPos)
+		}
+		_ = c.emit(opCtorRet, int(val), int(t), 0)
+		c.next = m
+		return
+	}
+	if c.retPos != 0 {
+		c.mark(c.retPos)
+	}
+	_ = c.emit(opRet, int(val), 0, 0)
+}
+
+func (c *fnc) returnValue(val int32) { c.exit(0, -1, val) }
+
+func (c *fnc) closeAsync(base int32) {
+	m := c.next
+	t := c.tmp()
+	l := newLabel()
+	_ = c.emit(opIterReturn, int(t), int(base), 0)
+	c.jump(opJUndef, t, &l)
+	_ = c.emit(opAwait, int(t), 0, 0)
+	_ = c.emit(opIterReturn, int(t), int(base), 2) // check that it is an object
+	c.bind(&l)
+	c.next = m
+}
+
+func (c *fnc) complete(id syntax.NodeID) {
+	if c.compl >= 0 {
+		_ = c.emit(opUndef, int(c.compl), 0, 0)
+	}
+	_ = id
+}
+
+func (c *fnc) stmt(id syntax.NodeID) {
+	n := c.node(id)
+	m := c.next
+	if n.Kind != syntax.KBlock && n.Kind != syntax.KEmpty && n.Kind != syntax.KFuncDecl {
+		c.at(id)
+		switch n.Kind {
+		case syntax.KFor, syntax.KForIn, syntax.KForOf, syntax.KWhile, syntax.KDoWhile, syntax.KLabeled, syntax.KTry, syntax.KVar:
+			// Their parts are marked.
+		case syntax.KReturn:
+			if c.fn.Flags&syntax.FnExprBody != 0 && n.A != 0 {
+				c.mark(c.posAt(n.A))
+			} else {
+				c.mark(n.Pos)
+			}
+		default:
+			c.mark(n.Pos)
+		}
+	}
+	switch n.Kind {
+	case syntax.KVar:
+		for i := 0; i < int(n.N); i++ {
+			d := c.node(c.kid(&n, i))
+			c.declare(&d, &n)
+			c.next = m
+		}
+	case syntax.KExprStmt:
+		if c.compl >= 0 {
+			_ = c.expr(n.A, c.compl)
+		} else {
+			c.void(n.A)
+		}
+	case syntax.KBlock:
+		c.block(&n)
+	case syntax.KEmpty, syntax.KFuncDecl:
+		if n.Kind == syntax.KFuncDecl && n.C != 0 {
+			r := c.getVar(n.B, -1)
+			c.initVarOuter(n.C, r)
+		}
+	case syntax.KIf:
+		c.complete(id)
+		els := newLabel()
+		c.cond(n.A, &els, false)
+		c.next = m
+		c.stmt(n.B)
+		if n.C != 0 {
+			end := newLabel()
+			c.jump(opJmp, 0, &end)
+			c.bind(&els)
+			c.stmt(n.C)
+			c.bind(&end)
+		} else {
+			c.bind(&els)
+		}
+	case syntax.KFor:
+		c.forStmt(id, &n, 0)
+	case syntax.KForIn:
+		c.forIn(id, &n, 0)
+	case syntax.KForOf:
+		c.forOf(id, &n, 0)
+	case syntax.KWhile, syntax.KDoWhile:
+		c.while(id, &n, 0)
+	case syntax.KReturn:
+		c.returnStmt(&n)
+	case syntax.KBreak:
+		c.breakStmt(&n)
+	case syntax.KContinue:
+		c.continueStmt(&n)
+	case syntax.KThrow:
+		r := c.expr(n.A, -1)
+		c.at(id)
+		_ = c.emit(opThrow, int(r), 0, 0)
+	case syntax.KTry:
+		c.tryStmt(id, &n)
+	case syntax.KSwitch:
+		c.switchStmt(id, &n)
+	case syntax.KLabeled:
+		c.labeled(id, &n)
+	case syntax.KWith:
+		c.with(id, &n)
+	case syntax.KDebugger:
+		_ = c.emit(opDebugger, 0, 0, 0)
+	case syntax.KClass:
+		_ = c.class(id, -1, n.A)
+	case syntax.KExportDefault:
+		x := c.node(n.A)
+		if x.Kind == syntax.KFuncDecl {
+			break
+		}
+		if x.Kind == syntax.KClass && x.A != 0 {
+			_ = c.class(n.A, -1, x.A)
+			break
+		}
+		r := c.expr(n.A, -1)
+		c.initVar(n.B, r)
+	default:
+		panic("goc-jsvm: statement kind")
+	}
+	c.next = m
+}
+
+// initVarOuter writes the var of Annex B.3.3.
+func (c *fnc) initVarOuter(v syntax.VarID, r int32) { c.initVar(v, r) }
+
+func (c *fnc) declare(d *const syntax.Node, v *const syntax.Node) {
+	t := c.node(d.A)
+	if d.B == 0 {
+		if v.Op == syntax.TVar {
+			return
+		}
+		c.mark(t.Pos)
+		if t.Kind == syntax.KIdent {
+			r := c.simple(opUndef, c.varDirect(t.A))
+			if c.varDirect(t.A) < 0 {
+				c.initVar(t.A, r)
+			}
+		}
+		return
+	}
+	c.mark(c.node(d.B).Pos)
+	if t.Kind == syntax.KIdent {
+		if v.Op == syntax.TUsing {
+			r := c.expr(d.B, -1)
+			c.useValue(r, v.Flags&syntax.FAwait != 0)
+			c.initVar(t.A, r)
+			return
+		}
+		if v.Op == syntax.TVar && (t.Flags&syntax.FDynamic != 0 || t.A == 0) {
+			// The initializer of a var goes through the scope chain.
+			r := c.refOf(d.A)
+			val := c.expr(d.B, -1)
+			c.set(&r, val)
+			return
+		}
+		r := c.varDirect(t.A)
+		if r >= 0 && (c.late(d.B) || v.Op != syntax.TVar && c.t.Vars[int(t.A)].Flags&syntax.VNeedsTDZ == 0) {
+			c.exprNamed(d.B, r)
+			return
+		}
+		val := c.expr(d.B, -1)
+		c.at(d.A)
+		c.initVar(t.A, val)
+		return
+	}
+	val := c.expr(d.B, -1)
+	c.pat = patFrom{psDecl, d.B, 0}
+	c.bindTarget(d.A, val)
+}
+
+// varDirect is a variable's register, -1 if it has none.
+func (c *const fnc) varDirect(v syntax.VarID) int32 {
+	if v == 0 {
+		return -1
+	}
+	return c.varTarget(v)
+}
+
+// bindTarget stores a value in a target or takes it apart by a pattern.
+func (c *fnc) bindTarget(id syntax.NodeID, val int32) {
+	n := c.node(id)
+	from := c.pat
+	c.pat = patFrom{psNone, 0, 0}
+	switch n.Kind {
+	case syntax.KIdent:
+		if n.Flags&syntax.FBinding != 0 && n.Flags&syntax.FDynamic == 0 && n.A != 0 {
+			c.initVar(n.A, val)
+			return
+		}
+		m := c.next
+		r := c.refOf(id)
+		c.set(&r, val)
+		c.next = m
+	case syntax.KArrayPattern:
+		c.arrayPattern(id, &n, val, from)
+	case syntax.KObjectPattern:
+		c.objectPattern(id, &n, val, from)
+	default:
+		m := c.next
+		r := c.refOf(id)
+		c.set(&r, val)
+		c.next = m
+	}
+}
+
+// element2 assigns to a pattern's element: the target's parts are evaluated
+// first, then get produces the value, then the default applies.
+func (c *fnc) patternElem(id syntax.NodeID, get func(c *fnc, d int32)) {
+	m := c.next
+	from := c.pat
+	n := c.node(id)
+	def := syntax.NodeID(0)
+	if n.Kind == syntax.KDefault {
+		def = n.B
+		from = patFrom{psDefault, def, 0}
+		id = n.A
+		n = c.node(id)
+	}
+	simple := n.Kind == syntax.KIdent && n.Flags&syntax.FBinding != 0 && n.Flags&syntax.FDynamic == 0 || n.Kind == syntax.KArrayPattern || n.Kind == syntax.KObjectPattern
+	var r ref
+	if !simple {
+		r = c.refOf(id)
+	}
+	v := c.tmp()
+	get(c, v)
+	if def != 0 {
+		l := newLabel()
+		c.jump(opJNotUndef, v, &l)
+		c.exprNamed(def, v)
+		c.bind(&l)
+	}
+	if simple {
+		c.pat = from
+		c.bindTarget(id, v)
+	} else {
+		c.set(&r, v)
+	}
+	c.next = m
+}
+
+func (c *fnc) arrayPattern(id syntax.NodeID, n *const syntax.Node, val int32, from patFrom) {
+	m := c.next
+	base := c.tmps(3)
+	switch from.kind {
+	case psDecl:
+		c.atPos(c.t.Nodes[int(from.value)].Pos)
+	case psAssign:
+		p := c.t.Nodes[int(from.value)].Pos
+		src := c.script.src[:]
+		for p > 0 && src[int(p)] != '=' {
+			p--
+		}
+		c.atPos(p)
+	default:
+		c.at(id)
+	}
+	c.noteArrayPattern(from)
+	_ = c.emit(opGetIter, int(base), int(val), 0)
+	c.protect(ctIter)
+	c.ctl[len(c.ctl)-1].reg = base
+	c.open()
+	for i := 0; i < int(n.N); i++ {
+		x := c.kid(n, i)
+		if x == 0 {
+			t := c.tmp()
+			_ = c.emit(opIterNext, int(t), int(base), 1)
+			_ = c.emitBC(opExt, 0, 0)
+			c.next = t
+			continue
+		}
+		e := c.node(x)
+		c.pat = patFrom{psElem, 0, 0}
+		if e.Kind == syntax.KRest {
+			c.patternElem(e.A, func(c *fnc, d int32) {
+				_ = c.emitBC(opNewArray, int(d), 0)
+				t := c.tmp()
+				top := c.here()
+				at := c.emit(opIterNext, int(t), int(base), 0)
+				_ = at
+				j := c.emitBC(opExt, 0, 0)
+				_ = c.emit(opArrPush, int(d), int(t), 0)
+				at2 := c.here()
+				_ = c.emitBC(opJmp, 0, top-at2-1)
+				c.ins[int(j)] = insBC(opExt, 0, c.here()-j-1)
+			})
+			continue
+		}
+		c.patternElem(x, func(c *fnc, d int32) {
+			_ = c.emit(opIterNext, int(d), int(base), 0)
+			_ = c.emitBC(opExt, 0, 0)
+		})
+	}
+	c.suspend(len(c.ctl) - 1)
+	_ = c.emit(opIterClose, int(base), 0, 0)
+	end := newLabel()
+	c.jump(opJmp, 0, &end)
+	h := newLabel()
+	c.bind(&h)
+	e := c.tmp()
+	c.close(&h, e)
+	_ = c.ctl.Pop()
+	_ = c.emit(opIterCloseThrow, int(base), 0, 0)
+	_ = c.emit(opThrow, int(e), 1, 0)
+	c.bind(&end)
+	c.next = m
+}
+
+func (c *fnc) objectPattern(id syntax.NodeID, n *const syntax.Node, val int32, from patFrom) {
+	m := c.next
+	c.atPattern(id, n)
+	c.noteObjectPattern(n, from)
+	_ = c.emit(opCheckObj, int(val), 1, 0)
+	hasRest := n.N > 0 && c.node(c.kid(n, int(n.N)-1)).Kind == syntax.KRest
+	seen := int32(-1)
+	if hasRest {
+		seen = c.tmp()
+		_ = c.emitBC(opNewArray, int(seen), 0)
+	}
+	for i := 0; i < int(n.N); i++ {
+		x := c.node(c.kid(n, i))
+		q := c.next
+		if x.Kind == syntax.KRest {
+			c.patternElem(x.A, func(c *fnc, d int32) {
+				_ = c.emit(opNewObject, int(d), defaultInline, 0)
+				_ = c.emit(opCopyData, int(d), int(val), int(seen))
+			})
+			c.next = q
+			continue
+		}
+		key, name, constant := c.propKey(x.A, x.Flags&syntax.FComputed != 0)
+		if hasRest {
+			k := key
+			if constant {
+				key2 := c.strKey(name)
+				k = c.loadConst(key2, -1)
+			}
+			_ = c.emit(opArrPush, int(seen), int(k), 0)
+		}
+		kn := x.A
+		c.pat = patFrom{psElem, 0, 0}
+		if x.Flags&syntax.FComputed == 0 {
+			c.pat = patFrom{psProp, from.value, x.A}
+		}
+		c.patternElem(x.B, func(c *fnc, d int32) {
+			c.at(kn)
+			if constant {
+				c.getProp(d, val, name)
+			} else {
+				_ = c.emit(opGetElem, int(d), int(val), int(key))
+			}
+		})
+		c.next = q
+	}
+	c.next = m
+}
+
+func (c *fnc) block(n *const syntax.Node) {
+	if n.Scope != 0 {
+		c.enter(n.Scope, ssBlock, 0)
+		using := c.usingScope(n.Scope)
+		if using {
+			c.openUsing()
+		}
+		c.hoist(n.L, n.N)
+		c.stmts(n.L, n.N)
+		if using {
+			c.closeUsing()
+		}
+		c.leave()
+		return
+	}
+	c.hoist(n.L, n.N)
+	c.stmts(n.L, n.N)
+}
+
+// --- loops ---
+
+func (c *fnc) loop(label0 syntax.StrID) {
+	c.protect(ctLoop)
+	c.takeLabels(label0)
+}
+
+// takeLabels gives a loop the labels in front of it.
+func (c *fnc) takeLabels(_ syntax.StrID) {
+	i := len(c.ctl) - 1
+	for j := i - 1; j >= 0 && c.ctl[j].kind == ctLabel && c.ctl[j].start == -2; j-- {
+		for k := 0; k < len(c.ctl[j].labels); k++ {
+			s := c.ctl[j].labels[k]
+			c.ctl[i].labels = append(c.ctl[i].labels, s)
+		}
+		c.ctl[j].start = -1
+	}
+}
+
+// refCtl is ref for a label of a control: 0 break, 1 continue, 2 finally.
+func (c *fnc) refCtl(i, which int, at int32) {
+	x := &c.ctl[i]
+	l := &x.brk
+	if which == 1 {
+		l = &x.cont
+	} else if which == 2 {
+		l = &x.fin
+	}
+	if l.pos < 0 {
+		l.refs = append(l.refs, at)
+		return
+	}
+	p := l.pos
+	c.patch(at, p)
+}
+
+func (c *fnc) endLoop() {
+	x := c.ctl.Pop()
+	if x != nil {
+		c.bind(&x.brk)
+	}
+}
+
+func (c *fnc) bindCont() {
+	i := len(c.ctl) - 1
+	l := mem.Replace(&c.ctl[i].cont, newLabel())
+	c.bind(&l)
+	c.ctl[i].cont = move l
+}
+
+func (c *fnc) while(id syntax.NodeID, n *const syntax.Node, lbl syntax.StrID) {
+	c.complete(id)
+	c.loop(lbl)
+	test := newLabel()
+	always := c.node(n.A).Kind == syntax.KTrue || c.node(n.A).Kind == syntax.KNumber && c.node(n.A).Num != 0
+	if n.Kind == syntax.KWhile && !always {
+		c.jump(opJmp, 0, &test)
+	}
+	top := newLabel()
+	c.bind(&top)
+	_ = c.emit(opLoop, 0, 0, 0)
+	c.stmt(n.D)
+	c.bindCont()
+	c.bind(&test)
+	if always {
+		c.jump(opJmp, 0, &top)
+	} else {
+		c.atStmt(n.A)
+		c.cond(n.A, &top, true)
+	}
+	c.endLoop()
+}
+
+func (c *fnc) atStmt(id syntax.NodeID) {
+	c.at(id)
+	c.mark(c.posAt(id))
+}
+
+func (c *fnc) forStmt(id syntax.NodeID, n *const syntax.Node, lbl syntax.StrID) {
+	c.complete(id)
+	m := c.next
+	scoped := n.Scope != 0
+	using := false
+	if scoped {
+		c.enter(n.Scope, ssBlock, 0)
+		using = c.usingScope(n.Scope)
+		if using {
+			c.openUsing()
+		}
+	}
+	if n.A != 0 {
+		if c.node(n.A).Kind == syntax.KVar {
+			c.stmt(n.A)
+		} else {
+			c.atStmt(n.A)
+			c.void(n.A)
+		}
+	}
+	// Each round has its own copy of the bindings, if something captured them.
+	env := int32(-1)
+	if scoped {
+		env = c.scopes[len(c.scopes)-1].env
+		if env >= 0 {
+			_ = c.emit(opCopyEnv, int(env), 0, 0)
+		}
+	}
+	c.loop(lbl)
+	test := newLabel()
+	if n.B != 0 {
+		c.jump(opJmp, 0, &test)
+	}
+	top := newLabel()
+	c.bind(&top)
+	_ = c.emit(opLoop, 0, 0, 0)
+	c.stmt(n.D)
+	c.bindCont()
+	if env >= 0 {
+		_ = c.emit(opCopyEnv, int(env), 0, 0)
+	}
+	if n.C != 0 {
+		c.atStmt(n.C)
+		c.void(n.C)
+	}
+	c.bind(&test)
+	if n.B != 0 {
+		c.atStmt(n.B)
+		c.cond(n.B, &top, true)
+	} else {
+		c.jump(opJmp, 0, &top)
+	}
+	c.endLoop()
+	if scoped {
+		if using {
+			c.closeUsing()
+		}
+		c.leave()
+	}
+	c.next = m
+}
+
+// headScope evaluates the object of for-in and for-of with the head's bindings
+// in their dead zone.
+func (c *fnc) headExpr(n *const syntax.Node, want int32) int32 {
+	if n.Scope == 0 {
+		return c.expr(n.B, want)
+	}
+	s := c.t.Scopes[int(n.Scope)]
+	needs := false
+	for i := 0; i < int(s.N); i++ {
+		if c.t.Vars[int(c.t.ScopeVars[int(s.L)+i])].Flags&syntax.VNeedsTDZ != 0 {
+			needs = true
+		}
+	}
+	if !needs {
+		return c.expr(n.B, want)
+	}
+	c.enter(n.Scope, ssBlock, 0)
+	r := c.expr(n.B, -1)
+	d := want
+	c.mov(d, r)
+	c.leave()
+	return d
+}
+
+// loopTarget binds the value of a round.
+func (c *fnc) loopTarget(n *const syntax.Node, v int32) {
+	h := c.node(n.A)
+	if h.Kind == syntax.KVar {
+		d := c.node(c.kid(&h, 0))
+		c.markNop(c.node(d.A).Pos)
+		if h.Op == syntax.TUsing {
+			c.useValue(v, h.Flags&syntax.FAwait != 0)
+		}
+		c.pat = patFrom{psFor, 0, 0}
+		c.bindTarget(d.A, v)
+		return
+	}
+	c.pat = patFrom{psElem, 0, 0}
+	c.markNop(h.Pos)
+	c.bindTarget(n.A, v)
+}
+
+// markNop marks what may compile to nothing: the body's first statement
+// must not take its place.
+func (c *fnc) markNop(pos uint32) { c.mark(pos) }
+
+func (c *fnc) forIn(id syntax.NodeID, n *const syntax.Node, lbl syntax.StrID) {
+	c.complete(id)
+	m := c.next
+	if h := c.node(n.A); h.Kind == syntax.KVar {
+		// for (var x = 1 in …), Annex B.
+		d := c.node(c.kid(&h, 0))
+		if d.B != 0 {
+			c.declare(&d, &h)
+			c.next = m
+		}
+	}
+	it := c.tmp()
+	t := c.tmp()
+	c.mark(c.posAt(n.B))
+	o := c.headExpr(n, t)
+	c.at(n.B)
+	_ = c.emit(opForIn, int(it), int(o), 0)
+	c.next = it + 1
+	c.loop(lbl)
+	c.bindCont()
+	_ = c.emit(opLoop, 0, 0, 0)
+	v := c.tmp()
+	_ = c.emit(opForInNext, int(v), int(it), 0)
+	j := c.emitBC(opExt, 0, 0)
+	if n.Scope != 0 {
+		c.enter(n.Scope, ssBlock, 0)
+	}
+	c.loopTarget(n, v)
+	c.stmt(n.D)
+	if n.Scope != 0 {
+		c.leave()
+	}
+	c.backToCont()
+	c.ins[int(j)] = insBC(opExt, 0, c.here()-j-1)
+	c.endLoop()
+	c.next = m
+}
+
+func (c *fnc) backToCont() {
+	p := c.ctl[len(c.ctl)-1].cont.pos
+	at := c.here()
+	_ = c.emitBC(opJmp, 0, p-at-1)
+}
+
+func (c *fnc) forOf(id syntax.NodeID, n *const syntax.Node, lbl syntax.StrID) {
+	c.complete(id)
+	m := c.next
+	isAsync := n.Flags&syntax.FAwait != 0
+	base := c.tmps(3)
+	t2 := c.tmp()
+	c.mark(c.posAt(n.B))
+	o := c.headExpr(n, t2)
+	c.at(n.B)
+	if isAsync {
+		c.noteErr(ekAsync, n.B, 0, vtValue)
+	} else {
+		c.noteErr(ekIter, n.B, 0, vtValue)
+	}
+	if isAsync {
+		_ = c.emit(opGetAsyncIter, int(base), int(o), 0)
+	} else {
+		_ = c.emit(opGetIter, int(base), int(o), 0)
+	}
+	c.next = base + 3
+	// The loop is outside the iterator: break closes it, continue does not.
+	c.loop(lbl)
+	c.bindCont()
+	_ = c.emit(opLoop, 0, 0, 0)
+	v := c.tmp()
+	c.at(n.B)
+	j := int32(0)
+	if isAsync {
+		_ = c.emit(opIterStep, int(v), int(base), noReg)
+		_ = c.emit(opAwait, int(v), 0, 0)
+		_ = c.emit(opIterResult, int(v), int(v), 0)
+		j = c.emitBC(opExt, 0, 0)
+	} else {
+		_ = c.emit(opIterNext, int(v), int(base), 0)
+		j = c.emitBC(opExt, 0, 0)
+	}
+	if isAsync {
+		c.protect(ctAsyncIter)
+	} else {
+		c.protect(ctIter)
+	}
+	c.ctl[len(c.ctl)-1].reg = base
+	// continue of this loop must not close the iterator: its label sits inside.
+	c.protect(ctLabel)
+	inner := len(c.ctl) - 1
+	c.ctl[inner].start = -3
+	for k := 0; k < len(c.ctl[inner-2].labels); k++ {
+		s := c.ctl[inner-2].labels[k]
+		c.ctl[inner].labels = append(c.ctl[inner].labels, s)
+	}
+	c.ctl[inner-1].start = c.here()
+	if n.Scope != 0 {
+		c.enter(n.Scope, ssBlock, 0)
+		if c.usingScope(n.Scope) {
+			c.openUsing()
+			c.loopTarget(n, v)
+			c.stmt(n.D)
+			c.closeUsing()
+		} else {
+			c.loopTarget(n, v)
+			c.stmt(n.D)
+		}
+		c.leave()
+	} else {
+		c.loopTarget(n, v)
+		c.stmt(n.D)
+	}
+	in := c.ctl.Pop()
+	if in != nil {
+		c.bind(&in.cont)
+	}
+	c.suspend(len(c.ctl) - 1)
+	at := c.here()
+	_ = c.emitBC(opJmp, 0, c.ctl[len(c.ctl)-2].cont.pos-at-1)
+	// An exception from the body.
+	h := newLabel()
+	c.bind(&h)
+	e := c.tmp()
+	c.close(&h, e)
+	_ = c.ctl.Pop()
+	if isAsync {
+		c.protect(ctIter)
+		c.ctl[len(c.ctl)-1].reg = -1
+		c.ctl[len(c.ctl)-1].kind = ctLabel
+		c.open()
+		t := c.tmp()
+		l := newLabel()
+		_ = c.emit(opIterReturn, int(t), int(base), 0)
+		c.jump(opJUndef, t, &l)
+		_ = c.emit(opAwait, int(t), 0, 0)
+		c.bind(&l)
+		c.suspend(len(c.ctl) - 1)
+		_ = c.emit(opThrow, int(e), 1, 0)
+		h2 := newLabel()
+		c.bind(&h2)
+		t3 := c.tmp()
+		c.close(&h2, t3)
+		_ = c.ctl.Pop()
+	} else {
+		_ = c.emit(opIterCloseThrow, int(base), 0, 0)
+	}
+	_ = c.emit(opThrow, int(e), 1, 0)
+	c.ins[int(j)] = insBC(opExt, 0, c.here()-j-1)
+	c.endLoop()
+	c.next = m
+}
+
+func (c *fnc) hasLabel(i int, s syntax.StrID) bool {
+	for _, x := range c.ctl[i].labels {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *fnc) breakStmt(n *const syntax.Node) {
+	for i := len(c.ctl) - 1; i >= 0; i-- {
+		k := c.ctl[i].kind
+		if k == ctLabel && c.ctl[i].start == -3 {
+			continue
+		}
+		if n.Str == 0 && (k == ctLoop || k == ctSwitch) || n.Str != 0 && c.hasLabel(i, n.Str) {
+			c.exit(1, i, -1)
+			return
+		}
+	}
+	panic("goc-jsvm: break without a target")
+}
+
+func (c *fnc) continueStmt(n *const syntax.Node) {
+	for i := len(c.ctl) - 1; i >= 0; i-- {
+		k := c.ctl[i].kind
+		inner := k == ctLabel && c.ctl[i].start == -3
+		if !inner && k != ctLoop {
+			continue
+		}
+		if n.Str == 0 || c.hasLabel(i, n.Str) {
+			c.exit(2, i, -1)
+			return
+		}
+	}
+	panic("goc-jsvm: continue without a target")
+}
+
+func (c *fnc) labeled(id syntax.NodeID, n *const syntax.Node) {
+	c.protect(ctLabel)
+	i := len(c.ctl) - 1
+	c.ctl[i].labels = append(c.ctl[i].labels, n.Str)
+	x := c.node(n.A)
+	switch x.Kind {
+	case syntax.KFor, syntax.KForIn, syntax.KForOf, syntax.KWhile, syntax.KDoWhile, syntax.KLabeled:
+		c.ctl[i].start = -2
+	default:
+	}
+	c.stmt(n.A)
+	_ = id
+	c.endLoop()
+}
+
+func (c *fnc) returnStmt(n *const syntax.Node) {
+	m := c.next
+	r := int32(0)
+	if n.A == 0 {
+		r = c.simple(opUndef, -1)
+	} else {
+		r = c.expr(n.A, -1)
+		if len(c.ctl) > 0 {
+			// Closing iterators must not change the value.
+			r = c.ownVar(r)
+		}
+	}
+	if c.isAsync && c.gen && n.A != 0 {
+		r = c.own(r)
+		_ = c.emit(opAwait, int(r), 0, 0)
+	}
+	c.retPos = n.End
+	if c.fn.Flags&syntax.FnExprBody != 0 {
+		c.retPos = c.fn.End
+	}
+	c.returnValue(r)
+	c.retPos = 0
+	c.next = m
+}
+
+// --- switch, try, with ---
+
+func (c *fnc) switchStmt(id syntax.NodeID, n *const syntax.Node) {
+	c.complete(id)
+	m := c.next
+	v := c.stableAll(n.A)
+	c.protect(ctSwitch)
+	if n.Scope != 0 {
+		c.enter(n.Scope, ssBlock, 0)
+		for i := 0; i < int(n.N); i++ {
+			x := c.node(c.kid(n, i))
+			c.hoist(x.L, x.N)
+		}
+	}
+	var labels Vec[label]
+	def := -1
+	for i := 0; i < int(n.N); i++ {
+		x := c.node(c.kid(n, i))
+		labels = append(labels, newLabel())
+		if x.A == 0 {
+			def = i
+		}
+	}
+	end := newLabel()
+	if low, size, ok := c.switchInts(n); ok {
+		// The table and all in it are opExt words, so that nothing that walks
+		// the code takes them for instructions.
+		_ = c.emitBC(opSwitchInt, int(v), low)
+		first := c.emitBC(opExt, size, 0) + 1
+		for i := 0; i < size; i++ {
+			_ = c.emitBC(opExt, 0, 0)
+		}
+		// The first of equal labels is the one that counts.
+		done := make(Vec[bool], size)
+		for i := 0; i < int(n.N); i++ {
+			x := c.node(c.kid(n, i))
+			if x.A == 0 {
+				continue
+			}
+			if k := int(int32(c.literal(x.A)) - low); !done[k] {
+				done[k] = true
+				c.ref(&labels[i], first+int32(k))
+			}
+		}
+		for k := -1; k < size; k++ {
+			if k >= 0 && done[k] {
+				continue
+			}
+			if def >= 0 {
+				c.ref(&labels[def], first+int32(k))
+			} else {
+				c.ref(&end, first+int32(k))
+			}
+		}
+	} else {
+		// Many labels that are names may all be constants: see opSwitchVals.
+		head, count := int32(-1), 0
+		if c.switchNames(n) {
+			c.vm.push(c.consts, Undefined)
+			head = c.emitBC(opSwitchVals, int(v), int32(c.consts.arrLen())-1)
+			_ = c.emitBC(opExt, 0, 0)
+		}
+		for i := 0; i < int(n.N); i++ {
+			x := c.node(c.kid(n, i))
+			if x.A == 0 {
+				continue
+			}
+			q := c.next
+			from := c.here()
+			t := c.expr(x.A, -1)
+			c.at(x.A)
+			c.jump2(opJSEq, v, t, &labels[i])
+			c.next = q
+			if head >= 0 && (c.here() != from+2 || iop(c.ins[int(from)+1]) != opJSEq || !switchLoad(c.ins[int(from)], t) || t == v) {
+				c.ins[int(head)] = ins(opNop, 0, 0, 0)
+				head = -1
+			}
+			count++
+		}
+		if head >= 0 {
+			c.ins[int(head)+1] = insBC(opExt, count, 0)
+		}
+		if def >= 0 {
+			c.jump(opJmp, 0, &labels[def])
+		} else {
+			c.jump(opJmp, 0, &end)
+		}
+	}
+	for i := 0; i < int(n.N); i++ {
+		x := c.node(c.kid(n, i))
+		c.bind(&labels[i])
+		c.stmts(x.L, x.N)
+	}
+	if n.Scope != 0 {
+		c.leave()
+	}
+	c.bind(&end)
+	c.endLoop()
+	c.next = m
+}
+
+// A switch becomes a jump table when it has at least switchMin labels, all of
+// them int32 literals, and the table is not much larger than their number.
+const (
+	switchMin = 4
+	switchMax = 4096
+	// A switch with fewer labels that are names is not worth a table.
+	switchNamesMin = 8
+	// So often are the values of the labels looked at before the table is given up.
+	switchTries = 4
+)
+
+// switchLoad tells whether w is an instruction that loads a label switchTable
+// knows into register t.
+func switchLoad(w uint64, t int32) bool {
+	switch iop(w) {
+	case opGetGlobal, opNull, opTrue, opFalse:
+		return iA(w) == int(t)
+	default:
+		return false
+	}
+}
+
+// switchNames tells whether the switch n has enough labels, all of them names
+// or null, true and false, to try a table of their values.
+func (c *fnc) switchNames(n *const syntax.Node) bool {
+	count := 0
+	for i := 0; i < int(n.N); i++ {
+		x := c.node(c.kid(n, i))
+		if x.A == 0 {
+			continue
+		}
+		switch k := c.node(x.A); k.Kind {
+		case syntax.KIdent:
+			if k.Flags&syntax.FDynamic != 0 {
+				return false
+			}
+		case syntax.KNull, syntax.KTrue, syntax.KFalse:
+		default:
+			return false
+		}
+		count++
+	}
+	return count >= switchNamesMin && count < 1<<16 && !c.long
+}
+
+// switchInts tells whether the switch n is to be a table, and its lowest
+// label and size.
+func (c *fnc) switchInts(n *const syntax.Node) (int32, int, bool) {
+	lo, hi := int64(0), int64(0)
+	count := 0
+	for i := 0; i < int(n.N); i++ {
+		x := c.node(c.kid(n, i))
+		if x.A == 0 {
+			continue
+		}
+		v := c.literal(x.A)
+		if !v.isInt() {
+			return 0, 0, false
+		}
+		k := int64(int32(v))
+		if count == 0 || k < lo {
+			lo = k
+		}
+		if count == 0 || k > hi {
+			hi = k
+		}
+		count++
+	}
+	size := hi - lo + 1
+	if count < switchMin || size > int64(count)*4+16 || size > switchMax {
+		return 0, 0, false
+	}
+	return int32(lo), int(size), true
+}
+
+func (c *fnc) stableAll(id syntax.NodeID) int32 {
+	r := c.expr(id, -1)
+	return c.ownVar(r)
+}
+
+func (c *fnc) tryStmt(id syntax.NodeID, n *const syntax.Node) {
+	c.complete(id)
+	m := c.next
+	if n.C != 0 {
+		c.beginFinally()
+	}
+	if n.B != 0 {
+		c.protect(ctLabel)
+		c.open()
+		c.stmt(n.A)
+		c.suspend(len(c.ctl) - 1)
+		end := newLabel()
+		c.jump(opJmp, 0, &end)
+		h := newLabel()
+		c.bind(&h)
+		e := c.tmp()
+		from := len(c.data.handlers)
+		c.close(&h, e)
+		for i := from; i < len(c.data.handlers); i++ {
+			c.data.handlers[i].catches = true
+		}
+		_ = c.ctl.Pop()
+		k := c.node(n.B)
+		if c.compl >= 0 {
+			_ = c.emit(opUndef, int(c.compl), 0, 0)
+		}
+		if k.Scope != 0 {
+			c.enter(k.Scope, ssBlock, 0)
+		}
+		if k.A != 0 {
+			c.pat = patFrom{psCatch, 0, 0}
+			c.bindTarget(k.A, e)
+		}
+		c.stmt(k.B)
+		if k.Scope != 0 {
+			c.leave()
+		}
+		c.bind(&end)
+	} else {
+		c.stmt(n.A)
+	}
+	if n.C != 0 {
+		fin := n.C
+		c.endFinally(func(c *fnc) {
+			save := int32(-1)
+			if c.compl >= 0 {
+				save = c.tmp()
+				c.mov(save, c.compl)
+				_ = c.emit(opUndef, int(c.compl), 0, 0)
+			}
+			c.stmt(fin)
+			if save >= 0 {
+				c.mov(c.compl, save)
+			}
+		})
+	}
+	c.next = m
+}
+
+// beginFinally opens a region whose every exit runs what endFinally emits.
+func (c *fnc) beginFinally() {
+	r := c.tmps(2)
+	c.protect(ctFinally)
+	c.ctl[len(c.ctl)-1].reg = r
+	c.open()
+}
+
+func (c *fnc) endFinally(body func(c *fnc)) {
+	i := len(c.ctl) - 1
+	r := c.ctl[i].reg
+	c.suspend(i)
+	_ = c.emitBC(opInt, int(r), 0)
+	skip := newLabel()
+	c.jump(opJmp, 0, &skip)
+	h := newLabel()
+	c.bind(&h)
+	c.close(&h, r+1)
+	_ = c.emitBC(opInt, int(r), 1)
+	c.bind(&skip)
+	x := c.ctl.Pop()
+	if x == nil {
+		return
+	}
+	c.bind(&x.fin)
+	body(c)
+	m := c.next
+	t := c.tmp()
+	l := newLabel()
+	_ = c.emitBC(opInt, int(t), 1)
+	c.jump2(opJSNe, r, t, &l)
+	_ = c.emit(opThrow, int(r+1), 1, 0)
+	c.bind(&l)
+	for k := 0; k < len(x.exits); k++ {
+		n := newLabel()
+		_ = c.emitBC(opInt, int(t), int32(k+2))
+		c.jump2(opJSNe, r, t, &n)
+		c.exit(x.exits[k].what, int(x.exits[k].depth), r+1)
+		c.bind(&n)
+	}
+	c.next = m
+}
+
+func (c *fnc) with(id syntax.NodeID, n *const syntax.Node) {
+	c.complete(id)
+	m := c.next
+	o := c.expr(n.A, -1)
+	cs := cscope{id: 0, env: -1, kind: ssWith, base: c.next, from: c.here()}
+	env := c.tmp()
+	c.at(id)
+	_ = c.emit(opNewEnv, int(env), int(c.curEnv()), 1)
+	t := c.tmp()
+	_ = c.emit(opToKey, int(t), int(o), 1) // ToObject
+	_ = c.emit(opSetEnv, int(env), 0, int(t))
+	cs.env = env
+	cs.top = env + 1
+	c.next = env + 1
+	c.scopes = append(c.scopes, move cs)
+	c.stmt(n.D)
+	c.leave()
+	c.next = m
+}
+
+// --- using ---
+
+func (c *const fnc) usingScope(s syntax.ScopeID) bool {
+	x := &c.t.Scopes[int(s)]
+	for i := 0; i < int(x.N); i++ {
+		if c.t.Vars[int(c.t.ScopeVars[int(x.L)+i])].Kind == syntax.VarUsing {
+			return true
+		}
+	}
+	return false
+}
+
+// openUsing opens a block with using declarations: a register keeps the stack
+// of what is to be disposed.
+func (c *fnc) openUsing() {
+	r := c.tmp()
+	_ = c.emit(opUndef, int(r), 0, 0)
+	c.usings = append(c.usings, r)
+	c.beginFinally()
+}
+
+func (c *fnc) useValue(v int32, isAsync bool) {
+	r := c.usings[len(c.usings)-1]
+	a := 0
+	if isAsync {
+		a = 1
+	}
+	_ = c.emit(opUsing, int(r), int(v), a)
+}
+
+func (c *fnc) closeUsing() {
+	r := c.usings.Pop() ?? 0
+	fr := c.ctl[len(c.ctl)-1].reg
+	c.endFinally(func(c *fnc) {
+		// opDispose disposes one entry after another; it yields what to await,
+		// and at the end merges the exceptions.
+		m := c.next
+		t := c.tmp()
+		top := newLabel()
+		end := newLabel()
+		c.protect(ctLabel)
+		c.bind(&top)
+		c.open()
+		_ = c.emit(opDispose, int(t), int(r), int(fr))
+		c.jump(opJUndef, t, &end)
+		if c.isAsync {
+			_ = c.emit(opAwait, int(t), 0, 0)
+		}
+		c.suspend(len(c.ctl) - 1)
+		c.jump(opJmp, 0, &top)
+		h := newLabel()
+		c.bind(&h)
+		e := c.tmp()
+		c.close(&h, e)
+		_ = c.ctl.Pop()
+		_ = c.emit(opUsing, int(r), int(e), 2) // note the exception
+		c.jump(opJmp, 0, &top)
+		c.bind(&end)
+		c.next = m
+	})
+}
+
+// --- generators ---
+
+// resumed emits what follows a yield: rMode says how the generator went on.
+func (c *fnc) afterYield(v, mode int32) {
+	l := newLabel()
+	c.jump(opJF, mode, &l)
+	if c.isAsync {
+		_ = c.emit(opAwait, int(v), 0, 0)
+	}
+	c.returnValue(v)
+	c.bind(&l)
+}
+
+func (c *fnc) yield(id syntax.NodeID, n *const syntax.Node, want int32) int32 {
+	d := c.temp(want)
+	m := c.next
+	mode := c.tmp()
+	if n.A != 0 {
+		_ = c.expr(n.A, d)
+	} else {
+		_ = c.emit(opUndef, int(d), 0, 0)
+	}
+	c.at(id)
+	if c.isAsync {
+		_ = c.emit(opAwait, int(d), 0, 0)
+	}
+	_ = c.emit(opYield, int(d), int(mode), 0)
+	c.afterYield(d, mode)
+	c.next = m
+	return c.done(d, want)
+}
+
+func (c *fnc) yieldStar(id syntax.NodeID, n *const syntax.Node, want int32) int32 {
+	d := c.temp(want)
+	m := c.next
+	base := c.tmps(3)
+	recv := c.tmp()
+	mode := c.tmp()
+	r := c.tmp()
+	o := c.expr(n.A, -1)
+	c.at(id)
+	if c.isAsync {
+		_ = c.emit(opGetAsyncIter, int(base), int(o), 1)
+	} else {
+		_ = c.emit(opGetIter, int(base), int(o), 1)
+	}
+	c.next = r + 1
+	_ = c.emit(opUndef, int(recv), 0, 0)
+	end := newLabel()
+	top := newLabel()
+	yieldIt := newLabel()
+	isThrow := newLabel()
+	isReturn := newLabel()
+	c.bind(&top)
+	_ = c.emit(opLoop, 0, 0, 0)
+	_ = c.emit(opIterStep, int(r), int(base), int(recv))
+	if c.isAsync {
+		_ = c.emit(opAwait, int(r), 0, 0)
+	}
+	_ = c.emit(opIterResult, int(d), int(r), 1) // only check it is an object, and done
+	c.jumpExt(&end)
+	c.bind(&yieldIt)
+	// Hand the result on.
+	if c.isAsync {
+		_ = c.emit(opIterResult, int(r), int(r), 2) // its value
+		_ = c.emitBC(opExt, 0, 0)
+		c.mov(recv, r)
+		_ = c.emit(opYield, int(recv), int(mode), ycThrow)
+	} else {
+		c.mov(recv, r)
+		_ = c.emit(opYield, int(recv), int(mode), ycThrow|ycRaw)
+	}
+	t := c.tmp()
+	_ = c.emitBC(opInt, int(t), 2)
+	c.jump2(opJSEq, mode, t, &isThrow)
+	_ = c.emitBC(opInt, int(t), 1)
+	c.jump2(opJSEq, mode, t, &isReturn)
+	c.jump(opJmp, 0, &top)
+
+	c.bind(&isThrow)
+	call := c.tmps(3)
+	name := c.atomOf("throw")
+	konst := c.constV(name)
+	_ = c.emit(opGetMethod, int(call), int(base), int(konst))
+	noThrow := newLabel()
+	c.jump(opJUndef, call, &noThrow)
+	c.mov(call+1, base)
+	c.mov(call+2, recv)
+	_ = c.emit(opCall, int(call), 1, int(r))
+	ic := c.callIC()
+	_ = c.emitBC(opExt, 0, ic)
+	if c.isAsync {
+		_ = c.emit(opAwait, int(r), 0, 0)
+	}
+	_ = c.emit(opIterResult, int(d), int(r), 1)
+	c.jumpExt(&end)
+	c.jump(opJmp, 0, &yieldIt)
+	c.bind(&noThrow)
+	if c.isAsync {
+		c.closeAsync(base)
+	} else {
+		_ = c.emit(opIterClose, int(base), 0, 0)
+	}
+	c.throwMsg(1, "The iterator does not provide a 'throw' method")
+
+	c.bind(&isReturn)
+	if c.isAsync {
+		// Awaiting the value comes first; if that throws, it is a throw.
+		c.protect(ctLabel)
+		c.open()
+		_ = c.emit(opAwait, int(recv), 0, 0)
+		c.suspend(len(c.ctl) - 1)
+		ok := newLabel()
+		c.jump(opJmp, 0, &ok)
+		h := newLabel()
+		c.bind(&h)
+		c.close(&h, recv)
+		_ = c.ctl.Pop()
+		c.jump(opJmp, 0, &isThrow)
+		c.bind(&ok)
+	}
+	name2 := c.atomOf("return")
+	konst2 := c.constV(name2)
+	_ = c.emit(opGetMethod, int(call), int(base), int(konst2))
+	noReturn := newLabel()
+	c.jump(opJUndef, call, &noReturn)
+	c.mov(call+1, base)
+	c.mov(call+2, recv)
+	_ = c.emit(opCall, int(call), 1, int(r))
+	ic2 := c.callIC()
+	_ = c.emitBC(opExt, 0, ic2)
+	if c.isAsync {
+		_ = c.emit(opAwait, int(r), 0, 0)
+	}
+	done := newLabel()
+	_ = c.emit(opIterResult, int(recv), int(r), 1)
+	c.jumpExt(&done)
+	c.jump(opJmp, 0, &yieldIt)
+	c.bind(&noReturn)
+	if c.isAsync {
+		_ = c.emit(opAwait, int(recv), 0, 0)
+	}
+	c.bind(&done)
+	c.returnValue(recv)
+	c.bind(&end)
+	c.next = m
+	return c.done(d, want)
+}
+
+// jumpExt emits the opExt of an instruction that jumps to l.
+func (c *fnc) jumpExt(l *label) {
+	at := c.emitBC(opExt, 0, 0)
+	c.ref(l, at)
+}
+
+// --- programs ---
+
+// globalDecl is what a script or eval declares outside itself.
+type globalDecl struct {
+	vars  Vec[string]
+	funcs Vec[string]
+	lex   Vec[lexDecl]
+	eval  bool
+}
+
+type lexDecl struct {
+	name   string
+	konst  bool
+}
+
+func (c *fnc) program(o *const compileOpts, pseudo uint8) {
+	f := c.fn
+	s := c.t.Scopes[int(f.Scope)]
+	switch s.Kind {
+	case syntax.ScopeModule:
+		c.enter(f.Scope, ssFunc, pseudo)
+		cs := len(c.scopes) - 1
+		if pseudo != 0 || f.Flags&syntax.FnUsesThis != 0 {
+			// this is undefined.
+			c.thisReg = c.tmp()
+			_ = c.emit(opUndef, int(c.thisReg), 0, 0)
+			if pseudo != 0 {
+				_ = c.emit(opSetEnv, int(c.scopes[cs].env), 0, int(c.thisReg))
+			}
+			c.scopes[cs].top = c.next
+		}
+		using := c.usingScope(f.Scope)
+		c.hoist(f.Body, f.NBody)
+		// Linking stops here: imports get their places, functions exist.
+		_ = c.emit(opGenStart, 0, 0, 1)
+		if using {
+			c.openUsing()
+		}
+		c.stmts(f.Body, f.NBody)
+		if using {
+			c.closeUsing()
+		}
+		c.finish(false)
+		return
+	case syntax.ScopeScript:
+		d := globalDecl{}
+		for i := 0; i < int(s.N); i++ {
+			v := int(c.t.ScopeVars[int(s.L)+i])
+			x := &c.t.Vars[v]
+			c.ts.loc[v] = vloc{vlGlobal, 0, 0, c.f}
+			c.declGlobal(&d, x)
+		}
+		cs := cscope{id: 0, env: -1, kind: ssFunc, pseudo: pseudo, base: c.next, from: 0}
+		if pseudo != 0 {
+			cs.env = c.tmp()
+			_ = c.emit(opNewEnv, int(cs.env), noReg, 1)
+			cs.pseudo = 1
+		}
+		c.scopes = append(c.scopes, move cs)
+		c.thisReg = c.tmp()
+		_ = c.emit(opThis, int(c.thisReg), 0, 0)
+		if pseudo != 0 {
+			_ = c.emit(opSetEnv, int(c.scopes[0].env), 0, int(c.thisReg))
+		}
+		c.scopes[0].top = c.next
+		c.data.decl = Box(move d)
+		_ = c.emit(opDeclGlobals, 0, 0, 0)
+		c.hoistGlobal(f.Body, f.NBody)
+		c.stmts(f.Body, f.NBody)
+		c.finish(false)
+		return
+	default:
+	}
+	c.evalProgram(o, pseudo)
+}
+
+func (c *fnc) declGlobal(d *globalDecl, x *const syntax.Var) {
+	name := c.text(x.Name)
+	switch x.Kind {
+	case syntax.VarVar, syntax.VarFuncName, syntax.VarParam:
+		if x.Flags&syntax.VIsFunc != 0 {
+			d.funcs = append(d.funcs, name)
+		} else {
+			d.vars = append(d.vars, name)
+		}
+	default:
+		d.lex = append(d.lex, lexDecl{name, x.Kind == syntax.VarConst || x.Kind == syntax.VarUsing})
+	}
+}
+
+func (c *fnc) hoistGlobal(l, n int32) {
+	for i := int32(0); i < n; i++ {
+		id := c.t.Lists[int(l+i)]
+		x := c.node(id)
+		for x.Kind == syntax.KLabeled {
+			x = c.node(x.A)
+		}
+		if x.Kind != syntax.KFuncDecl {
+			continue
+		}
+		m := c.next
+		r := c.closure(x.A, -1)
+		name := c.atomOf(c.text(c.t.Vars[int(x.B)].Name))
+		konst := c.constV(name)
+		_ = c.emitBC(opDeclFunc, int(r), konst)
+		c.next = m
+	}
+}
+
+// evalProgram compiles eval code. In strict code its variables are its own;
+// else vars go to the calling function's variable object, or are global.
+func (c *fnc) evalProgram(o *const compileOpts, pseudo uint8) {
+	f := c.fn
+	s := c.t.Scopes[int(f.Scope)]
+	d := globalDecl{eval: true}
+	if c.strict {
+		c.enter(f.Scope, ssFunc, pseudo)
+	} else {
+		// Lexical variables stay here, vars go out.
+		at := int32(len(c.scopes))
+		cs := cscope{id: 0, env: -1, kind: ssFunc, pseudo: pseudo, base: c.next, from: 0}
+		slots := 0
+		if pseudo&1 != 0 {
+			slots = 1
+		}
+		if pseudo&2 != 0 {
+			slots = 3
+		}
+		lexStart := slots
+		for i := 0; i < int(s.N); i++ {
+			v := int(c.t.ScopeVars[int(s.L)+i])
+			x := &c.t.Vars[v]
+			if x.Kind == syntax.VarVar {
+				c.ts.loc[v] = vloc{vlGlobal, 0, 0, c.f}
+				name := c.text(x.Name)
+				if x.Flags&syntax.VBlockFunc != 0 && (c.evalClash(name) || !o.evalVars && c.vm.lexRef(c.vm.atomKey(name)) != 0) {
+					c.evalSkip[name] = true
+					continue
+				}
+				c.declGlobal(&d, x)
+				continue
+			}
+			c.ts.loc[v] = vloc{vlEnv, int32(slots), at, c.f}
+			slots++
+		}
+		_ = lexStart
+		cs.id = f.Scope
+		if slots > 0 {
+			cs.env = c.tmp()
+			_ = c.emit(opNewEnv, int(cs.env), noReg, slots)
+		}
+		c.scopes = append(c.scopes, move cs)
+	}
+	i := len(c.scopes) - 1
+	if c.outer == nil && f.Flags&(syntax.FnUsesThis|syntax.FnCapturesThis|syntax.FnHasEval) != 0 {
+		c.thisReg = c.tmp()
+		_ = c.emit(opThis, int(c.thisReg), 0, 0)
+		if pseudo&1 != 0 {
+			_ = c.emit(opSetEnv, int(c.scopes[i].env), 0, int(c.thisReg))
+		}
+	}
+	c.scopes[i].top = c.next
+	d2 := evalNames(&d)
+	c.data.decl = Box(move d)
+	c.evalVars = !c.strict && o.evalVars
+	if c.evalVars {
+		c.data.decl = nil
+		c.declEvalVars(&d2)
+	} else if !c.strict {
+		for _, name := range &d2 {
+			if c.evalClash(name) {
+				c.throwMsg(0, "Identifier '"+name+"' has already been declared")
+			}
+		}
+		_ = c.emit(opDeclGlobals, 0, 0, 0)
+	}
+	if !c.strict {
+		c.hoistEval(f.Body, f.NBody)
+	} else {
+		c.hoist(f.Body, f.NBody)
+	}
+	c.stmts(f.Body, f.NBody)
+	c.finish(false)
+}
+
+func (c *fnc) hoistEval(l, n int32) {
+	if !c.evalVars {
+		c.hoistGlobal(l, n)
+		return
+	}
+	for i := int32(0); i < n; i++ {
+		id := c.t.Lists[int(l+i)]
+		x := c.node(id)
+		for x.Kind == syntax.KLabeled {
+			x = c.node(x.A)
+		}
+		if x.Kind != syntax.KFuncDecl {
+			continue
+		}
+		m := c.next
+		r := c.closure(x.A, -1)
+		c.setEvalVar(c.text(c.t.Vars[int(x.B)].Name), r)
+		c.next = m
+	}
+}
+
+// setEvalVar assigns to a var of a sloppy eval inside a function: the function's
+// own variable of that name if it has one, else its variable object.
+func (c *fnc) setEvalVar(name string, r int32) {
+	hops := 0
+	s := c.outer
+	for s != nil {
+		if i := s.find(name); i >= 0 && s.vars[i].flags&(svVar|svLexical) == svVar {
+			_ = c.emit(opSetUp, hops, int(s.vars[i].slot), int(r))
+			return
+		}
+		if s.kind == ssEvalVars {
+			t := c.tmp()
+			_ = c.emit(opGetUp, int(t), hops, 0)
+			c.setProp(t, name, r)
+			return
+		}
+		if s.hasEnv {
+			hops++
+		}
+		s = parentOf(s)
+	}
+	ic := c.ic(name, opSetGlobal)
+	_ = c.emitBC(opSetGlobal, int(r), ic)
+}
+
+func evalNames(d *const globalDecl) Vec[string] {
+	var out Vec[string]
+	for _, v := range d.vars {
+		out = append(out, v)
+	}
+	for _, v := range d.funcs {
+		out = append(out, v)
+	}
+	return out
+}
+
+// evalClash: a var of a sloppy eval would have to go through a scope with
+// something else of its name.
+func (c *const fnc) evalClash(name string) bool {
+	for s := c.outer; s != nil; s = parentOf(s) {
+		inParams := (s.kind == ssFunc || s.kind == ssArrow) && s.flags&syntax.FnParamExprs != 0
+		if inParams && s.kind == ssFunc && name == "arguments" {
+			return true
+		}
+		if i := s.find(name); i >= 0 {
+			if s.vars[i].flags&svLexical != 0 || inParams {
+				return true
+			}
+			if s.vars[i].flags&svVar != 0 {
+				return false
+			}
+		}
+		if s.kind == ssEvalVars {
+			return false
+		}
+	}
+	return false
+}
+
+// declEvalVars creates the vars of a sloppy eval in the function around it.
+func (c *fnc) declEvalVars(names *const Vec[string]) {
+	for _, name := range names {
+		hops := 0
+		s := c.outer
+		for s != nil {
+			inParams := (s.kind == ssFunc || s.kind == ssArrow) && s.flags&syntax.FnParamExprs != 0
+			if inParams && s.kind == ssFunc && name == "arguments" {
+				c.throwMsg(0, "Identifier 'arguments' has already been declared")
+				break
+			}
+			if i := s.find(name); i >= 0 {
+				if s.vars[i].flags&svLexical != 0 || inParams {
+					c.throwMsg(0, "Identifier '"+name+"' has already been declared")
+					break
+				}
+				if s.vars[i].flags&svVar != 0 {
+					break
+				}
+			}
+			if s.kind == ssEvalVars {
+				m := c.next
+				o := c.tmp()
+				t := c.tmp()
+				_ = c.emit(opGetUp, int(o), hops, 0)
+				key := c.strKey(name)
+				konst := c.constV(key)
+				_ = c.emit(opVarHas, int(t), int(o), int(konst))
+				l := newLabel()
+				c.jump(opJT, t, &l)
+				_ = c.emit(opUndef, int(t), 0, 0)
+				c.setProp(o, name, t)
+				c.bind(&l)
+				c.next = m
+				break
+			}
+			if s.hasEnv {
+				hops++
+			}
+			s = parentOf(s)
+		}
+	}
+}

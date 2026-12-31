@@ -1,0 +1,370 @@
+package syntax
+
+// The tokens. The operators among them are also the Op of nodes.
+const (
+	TEOF Op = iota
+	TArrowEnd // stands in for the token after an arrow function: nothing continues it
+	TIdent
+	TPrivate
+	TNumber
+	TBigInt
+	TString
+	TTemplate   // the opening `
+	TEscKeyword // a reserved word written with escapes
+	TLBrace
+	TRBrace
+	TLParen
+	TRParen
+	TLBracket
+	TRBracket
+	TSemi
+	TComma
+	TColon
+	TDot
+	TEllipsis
+	TQuest
+	TQuestDot
+	TArrow
+	TNot
+	TTilde
+	TInc
+	TDec
+
+	// Binary operators.
+	TQuestQuest
+	TOrOr
+	TAndAnd
+	TOr
+	TXor
+	TAnd
+	TEq
+	TNe
+	TEqStrict
+	TNeStrict
+	TLt
+	TGt
+	TLe
+	TGe
+	TInstanceof
+	TIn
+	TShl
+	TSar // >>
+	TShr // >>>
+	TPlus
+	TMinus
+	TStar
+	TSlash
+	TPercent
+	TStarStar
+
+	// Assignments.
+	TAssign
+	TQuestQuestAssign
+	TOrOrAssign
+	TAndAndAssign
+	TOrAssign
+	TXorAssign
+	TAndAssign
+	TShlAssign
+	TSarAssign
+	TShrAssign
+	TPlusAssign
+	TMinusAssign
+	TStarAssign
+	TSlashAssign
+	TPercentAssign
+	TStarStarAssign
+
+	// Keywords (in and instanceof are above).
+	TBreak
+	TCase
+	TCatch
+	TClass
+	TConst
+	TContinue
+	TDebugger
+	TDefault
+	TDelete
+	TDo
+	TElse
+	TEnum
+	TExport
+	TExtends
+	TFalse
+	TFinally
+	TFor
+	TFunction
+	TIf
+	TImport
+	TNew
+	TNull
+	TReturn
+	TSuper
+	TSwitch
+	TThis
+	TThrow
+	TTrue
+	TTry
+	TTypeof
+	TVar
+	TVoid
+	TWhile
+	TWith
+
+	// Never tokens: only the Op of a KVar.
+	TLet
+	TUsing
+)
+
+// Texts every parse knows by number, in this order.
+const (
+	sEmpty StrID = iota
+	sBreak
+	sCase
+	sCatch
+	sClass
+	sConst
+	sContinue
+	sDebugger
+	sDefault
+	sDelete
+	sDo
+	sElse
+	sEnum
+	sExport
+	sExtends
+	sFalse
+	sFinally
+	sFor
+	sFunction
+	sIf
+	sImport
+	sIn
+	sInstanceof
+	sNew
+	sNull
+	sReturn
+	sSuper
+	sSwitch
+	sThis
+	sThrow
+	sTrue
+	sTry
+	sTypeof
+	sVar
+	sVoid
+	sWhile
+	sWith // the last keyword
+
+	sImplements
+	sInterface
+	sPackage
+	sPrivate
+	sProtected
+	sPublic
+	sStatic
+	sLet
+	sYield // the last word reserved in strict code
+	sAwait
+	sEval
+	sArguments // the last name with rules of its own
+
+	sAsync
+	sOf
+	sGet
+	sSet
+	sAs
+	sFrom
+	sUsing
+	sTarget
+	sMeta
+	sSource
+	sDefer
+	sConstructor
+	sHashConstructor
+	sPrototype
+	sProto
+	sUseStrict
+	sStar
+	sDefaultVar
+	sAnonymous
+	sCaller
+	nKnown
+)
+
+const (
+	lastKeyword  = sWith
+	lastReserved = sYield
+	lastSpecial  = sArguments
+)
+
+var knownStrs = []const string{
+	"", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else",
+	"enum", "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof",
+	"new", "null", "return", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void",
+	"while", "with",
+	"implements", "interface", "package", "private", "protected", "public", "static", "let", "yield",
+	"await", "eval", "arguments",
+	"async", "of", "get", "set", "as", "from", "using", "target", "meta", "source", "defer",
+	"constructor", "#constructor", "prototype", "__proto__", "use strict", "*", "*default*", "anonymous", "caller",
+}
+
+var keywordTok = [lastKeyword + 1]Op{
+	TEOF, TBreak, TCase, TCatch, TClass, TConst, TContinue, TDebugger, TDefault, TDelete, TDo, TElse,
+	TEnum, TExport, TExtends, TFalse, TFinally, TFor, TFunction, TIf, TImport, TIn, TInstanceof,
+	TNew, TNull, TReturn, TSuper, TSwitch, TThis, TThrow, TTrue, TTry, TTypeof, TVar, TVoid,
+	TWhile, TWith,
+}
+
+// binPrec is the precedence of the binary operators, 0 for other tokens.
+var binPrec [256]uint8 = mkBinPrec()
+
+const (
+	precRel      = 8
+	precStarStar = 12
+)
+
+func mkBinPrec() [256]uint8 {
+	var t [256]uint8
+	t[TQuestQuest] = 1
+	t[TOrOr] = 2
+	t[TAndAnd] = 3
+	t[TOr] = 4
+	t[TXor] = 5
+	t[TAnd] = 6
+	for op := TEq; op <= TNeStrict; op++ {
+		t[op] = 7
+	}
+	for op := TLt; op <= TIn; op++ {
+		t[op] = precRel
+	}
+	for op := TShl; op <= TShr; op++ {
+		t[op] = 9
+	}
+	t[TPlus] = 10
+	t[TMinus] = 10
+	t[TStar] = 11
+	t[TSlash] = 11
+	t[TPercent] = 11
+	t[TStarStar] = precStarStar
+	return t
+}
+
+// assignOp maps the assignment tokens to the operator of a KAssign.
+func assignOp(t Op) Op {
+	switch t {
+	case TQuestQuestAssign:
+		return TQuestQuest
+	case TOrOrAssign:
+		return TOrOr
+	case TAndAndAssign:
+		return TAndAnd
+	case TOrAssign:
+		return TOr
+	case TXorAssign:
+		return TXor
+	case TAndAssign:
+		return TAnd
+	case TShlAssign:
+		return TShl
+	case TSarAssign:
+		return TSar
+	case TShrAssign:
+		return TShr
+	case TPlusAssign:
+		return TPlus
+	case TMinusAssign:
+		return TMinus
+	case TStarAssign:
+		return TStar
+	case TSlashAssign:
+		return TSlash
+	case TPercentAssign:
+		return TPercent
+	case TStarStarAssign:
+		return TStarStar
+	}
+	return TAssign
+}
+
+// Classes of bytes that start a token.
+const (
+	cBad uint8 = iota
+	cSpace
+	cNewline
+	cIdent
+	cDigit
+	cQuote
+	cSingle // a token of its own
+	cPunct
+	cHigh // not ASCII
+	cBackslash
+)
+
+var byteClass [256]uint8 = mkByteClass()
+var singleTok [256]Op = mkSingleTok()
+
+// identPart: 1 for the ASCII bytes of identifiers, 2 for those that may
+// continue one in another form (escapes, not ASCII), else 0.
+var identPart [256]uint8 = mkIdentPart()
+
+func mkByteClass() [256]uint8 {
+	var t [256]uint8
+	for i := 0; i < 256; i++ {
+		c := byte(i)
+		switch {
+		case c == ' ' || c == '\t' || c == '\v' || c == '\f':
+			t[i] = cSpace
+		case c == '\n' || c == '\r':
+			t[i] = cNewline
+		case c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '$' || c == '_':
+			t[i] = cIdent
+		case c >= '0' && c <= '9':
+			t[i] = cDigit
+		case c == '"' || c == '\'':
+			t[i] = cQuote
+		case c == '\\':
+			t[i] = cBackslash
+		case c >= 0x80:
+			t[i] = cHigh
+		}
+	}
+	for _, c := range []const byte("(){}[];,:~`") {
+		t[c] = cSingle
+	}
+	for _, c := range []const byte("!%&*+-./<=>?^|#") {
+		t[c] = cPunct
+	}
+	return t
+}
+
+func mkSingleTok() [256]Op {
+	var t [256]Op
+	t['('] = TLParen
+	t[')'] = TRParen
+	t['{'] = TLBrace
+	t['}'] = TRBrace
+	t['['] = TLBracket
+	t[']'] = TRBracket
+	t[';'] = TSemi
+	t[','] = TComma
+	t[':'] = TColon
+	t['~'] = TTilde
+	t['`'] = TTemplate
+	return t
+}
+
+func mkIdentPart() [256]uint8 {
+	t := mkByteClass()
+	for i := 0; i < 256; i++ {
+		switch t[i] {
+		case cIdent, cDigit:
+			t[i] = 1
+		case cHigh, cBackslash:
+			t[i] = 2
+		default:
+			t[i] = 0
+		}
+	}
+	return t
+}

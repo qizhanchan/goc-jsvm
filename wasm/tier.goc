@@ -1,0 +1,296 @@
+package wasm
+
+import (
+	"github.com/qizhanchan/goc-jsvm/asm"
+	"mem"
+	"os"
+	"strconv"
+	"sync"
+	"thread"
+)
+
+// Tiering. Code of the baseline compiler counts calls and turns of loops down;
+// at zero the function is handed to a thread that compiles it with the
+// optimizing compiler, and the jump table then leads to the new code. Counters
+// belong to the module, so that its instances add up; threads that count at the
+// same time may lose some.
+
+const (
+	tierCall  = 20
+	tierLoop  = 4
+
+	tierWorkers = 2
+)
+
+// tierStart is what counters start with; GOCJS_WASM_TIERUP is for tests.
+var tierStart = tierFrom()
+
+func tierFrom() uint32 {
+	if n, err := strconv.Atoi(os.Getenv("GOCJS_WASM_TIERUP")); err == nil && n > 0 && n < 1<<24 {
+		return uint32(n)
+	}
+	return 60000
+}
+
+// What became of a function, in codeState.tiers.
+const (
+	tsBase uint32 = 0 + iota
+	tsQueued
+	tsDone
+	tsRefused
+	tsOSRQueued // it has been compiled, but a loop goes on in the old code
+	tsOSRDone
+)
+
+type tierJob struct {
+	module ModuleRef
+	f      int
+	osr    bool
+}
+
+type tierQueue struct {
+	jobs    Vec[tierJob]
+	workers int
+}
+
+var tierJobs = sync.NewMutex(tierQueue{})
+
+// rtTierUp runs when the counter of a function is used up.
+func rtTierUp(inst uintptr, f uint32) {
+	m := Instance(inst).module()
+	state := atom32(m.code.tiers + uintptr(f)*4)
+	osr := false
+	if state.CompareAndSwap(tsBase, tsQueued) {
+		// Should it still count then, it is in a loop that does not end.
+		st32(m.code.counts+uintptr(f)*4, 2*tierStart)
+	} else if state.CompareAndSwap(tsDone, tsOSRQueued) {
+		st32(m.code.counts+uintptr(f)*4, 1<<31-1)
+		osr = true
+	} else {
+		n := uint32(1<<31 - 1)
+		if state.Load() == tsQueued {
+			n = 2 * tierStart
+		}
+		st32(m.code.counts+uintptr(f)*4, n)
+		return
+	}
+	queueTier(inst, int(f), osr)
+}
+
+func queueTier(inst uintptr, f int, osr bool) {
+	info := unsafe(unsafe.FromAddr[instInfo](ldp(inst + iInfo)).Raw())
+	var job ?tierJob = tierJob{module: info.module, f: f, osr: osr}
+	spawn := false
+	tierJobs.With(func(q *tierQueue) {
+		if j := mem.Take(&job); j != nil {
+			q.jobs = append(q.jobs, move j)
+		}
+		if q.workers < tierWorkers {
+			q.workers++
+			spawn = true
+		}
+	})
+	if spawn {
+		h := thread.SpawnStack(4<<20, Box(func() { tierWorker() }))
+		h.Detach()
+	}
+}
+
+func tierWorker() {
+	var g graph
+	for {
+		var job ?tierJob
+		tierJobs.With(func(q *tierQueue) {
+			if len(q.jobs) == 0 {
+				q.workers--
+				return
+			}
+			job = q.jobs.Remove(0)
+		})
+		if job == nil {
+			return
+		}
+		m := job.module.Get()
+		st := tsRefused
+		if job.osr {
+			st = tsOSRDone
+			m.optimizeLoops(&g, job.f)
+		} else if m.optimizeWith(&g, job.f, nil) {
+			st = tsDone
+		}
+		state := atom32(m.code.tiers + uintptr(job.f)*4)
+		// It stays as it is when there was code already.
+		if !state.CompareAndSwap(tsQueued, st) {
+			_ = state.CompareAndSwap(tsOSRQueued, tsOSRDone)
+		}
+	}
+}
+
+// countDown emits the counting; x16 and x17 are used.
+func (b *baseline) countDown(by int64) {
+	if !b.tiering {
+		return
+	}
+	b.a.Ldr(asm.X16, asm.Ptr(asm.X28, iCounters))
+	off := int64(b.index) * 4
+	if off > 16380 {
+		b.a.LoadConst(asm.X17, uint64(off))
+		b.a.Add(asm.X16, asm.X16, asm.X17)
+		off = 0
+	}
+	b.a.Ldr(asm.W17, asm.Ptr(asm.X16, off))
+	b.a.SubsI(asm.W17, asm.W17, by)
+	b.a.Str(asm.W17, asm.Ptr(asm.X16, off))
+	l := b.a.NewLabel()
+	back := b.a.NewLabel()
+	b.ools = append(b.ools, ool{kind: oolTier, label: l, back: back, pos: int32(b.pos), try: b.try, inl: -1})
+	b.a.Bcond(asm.MI, l)
+	b.a.Bind(back)
+}
+
+// On-stack replacement. A function that was compiled anew may be in a loop that
+// was entered before. The outermost loops therefore look at a word of their own,
+// which gets the address of code that takes over from there, with the frame as it
+// is: that code reads the locals and operands from their slots.
+
+// osrLoop describes an outermost loop to the optimizing compiler.
+type osrLoop struct {
+	pos    int32
+	word   uintptr       // *uint64: the address of the code, 0 before there is any
+	values Vec[vslot]    // locals and operands: kind and slot
+	open   Vec[osrBlock] // the blocks around it
+	frame  int32
+}
+
+type osrBlock struct {
+	kind uint8
+	bt   blockType
+	base int32
+}
+
+// osrCheck is emitted after the poll of a loop.
+func (b *baseline) osrCheck() {
+	if !b.tiering || b.try >= 0 {
+		return
+	}
+	for k := range len(b.ctl) - 1 {
+		if b.ctl[k].kind == cLoop || b.ctl[k].hidden >= 0 {
+			return
+		}
+	}
+	l := osrLoop{pos: int32(b.pos), word: alloc(8), frame: 0}
+	for i := range len(b.ctl) - 1 {
+		l.open = append(l.open, osrBlock{kind: b.ctl[i].kind, bt: b.ctl[i].bt, base: b.ctl[i].base})
+	}
+	first := int32(len(b.polls))
+	for i := range len(b.s) {
+		v := b.s[i]
+		l.values = append(l.values, v)
+		if v.loc != lMem {
+			b.polls = append(b.polls, v)
+		}
+	}
+	b.a.LoadConst(asm.X17, uint64(l.word))
+	b.a.Ldr(asm.X17, asm.Ptr(asm.X17, 0))
+	take := b.a.NewLabel()
+	b.ools = append(b.ools, ool{kind: oolOSR, label: take, pos: int32(b.pos), try: b.try, inl: -1, from: first, to: int32(len(b.polls))})
+	b.a.Cbnz(asm.X17, take)
+	b.osr = append(b.osr, move l)
+}
+
+// optimizeLoops makes the code for all outermost loops of a function.
+func (m *const Module) optimizeLoops(g *graph, f int) {
+	code := uintptr(atom64(m.code.bases + uintptr(f)*8).Load())
+	if code == 0 {
+		return
+	}
+	for i := range len(fcodeAt(code).osr) {
+		_ = m.optimizeWith(g, f, &fcodeAt(code).osr[i])
+	}
+}
+
+const maxCalleeFeed = 4
+
+// What a call_indirect or call_ref calls. The baseline code of a function notes
+// the entries of up to maxCalleeFeed callees; if there are no more, the
+// optimizing compiler asks for them and has their bodies in place.
+type callFeed struct {
+	pos  int32   // of the instruction's immediates
+	word uintptr // maxCalleeFeed entries, and then one overflow slot
+}
+
+// noteCallee is emitted where register r has the function; x16 and x17 are used.
+func (b *baseline) noteCallee(pos int, r uint8) {
+	if !b.tiering {
+		return
+	}
+	word := alloc((maxCalleeFeed + 1) * 8)
+	b.feeds = append(b.feeds, callFeed{pos: int32(pos), word: word})
+	b.feedWord(word, 0)
+	b.a.Ldr(asm.X16, asm.Ptr(gr(r, tI64), fEntry))
+	b.a.Cmp(asm.X16, asm.X17)
+	l := b.a.NewLabel()
+	back := b.a.NewLabel()
+	b.ools = append(b.ools, ool{kind: oolCallee, label: l, back: back, pos: int32(b.pos), try: b.try, inl: -1, word: word})
+	b.a.Bcond(asm.NE, l)
+	b.a.Bind(back)
+}
+
+func (b *baseline) feedWord(word uintptr, off int64) {
+	b.a.LoadConst(asm.X17, uint64(word))
+	b.a.Ldr(asm.X17, asm.Ptr(asm.X17, off))
+}
+
+// likelyCallee is a function of this module that a call_indirect or call_ref
+// in function f has called (slot which in 0..maxCalleeFeed-1), or -1 if empty
+// or overflowed. The word is non-zero when slot which is empty so optimized
+// code can record a newly seen callee.
+func (m *const Module) likelyCallee(f, pos, which int) (int, uintptr) {
+	p := uintptr(atom64(m.code.bases + uintptr(f)*8).Load())
+	if p == 0 {
+		return -1, 0
+	}
+	jumps := m.codeSpace().jumps
+	for _, x := range fcodeAt(p).feeds {
+		if int(x.pos) != pos {
+			continue
+		}
+		if atom64(x.word+maxCalleeFeed*8).Load() != 0 {
+			return -1, 0
+		}
+		at := uintptr(atom64(x.word + uintptr(which)*8).Load())
+		if at == 0 {
+			return -1, x.word
+		}
+		if at < jumps || at >= jumps+uintptr(len(m.funcs)-m.impFuncs)*4 {
+			return -1, 0
+		}
+		return int(at-jumps)/4 + m.impFuncs, 0
+	}
+	return -1, 0
+}
+
+// rtNewCallee runs when optimized code meets another callee: record it in the
+// next free slot (or mark overflow if full) and trigger recompilation.
+func rtNewCallee(inst uintptr, f uint32, word, ref uintptr) {
+	at := ldp(ref + fEntry)
+	for i := 0; i < maxCalleeFeed; i++ {
+		cur := uintptr(atom64(word + uintptr(i)*8).Load())
+		if cur == 0 {
+			if atom64(word+uintptr(i)*8).CompareAndSwap(0, uint64(at)) {
+				queueTier(inst, int(f), false)
+			}
+			return
+		}
+		if cur == at {
+			// Same entry from another instance: mark overflow so we stop speculating.
+			if atom64(word+maxCalleeFeed*8).CompareAndSwap(0, 1) {
+				queueTier(inst, int(f), false)
+			}
+			return
+		}
+	}
+	if atom64(word+maxCalleeFeed*8).CompareAndSwap(0, uint64(at)) {
+		queueTier(inst, int(f), false)
+	}
+}

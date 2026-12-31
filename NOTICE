@@ -1,0 +1,57 @@
+goc-jsvm
+Copyright (c) 2026 qizhanchan
+
+goc-jsvm is under the MIT license (LICENSE). It has data, code and test data
+from other projects, which stay under their own licenses:
+
+1. Unicode and ICU
+   intl/data/*.bin, intl/lunar_gen.goc, intl/umalqura.goc and the tables of
+   unicodex/ are made from the data of the Unicode Character Database, CLDR,
+   ICU and ICU4X. Parts of intl/ and tools/genintl/ follow ICU's algorithms.
+   License: Unicode License V3 and those of ICU's components, in
+   intl/data/LICENSE.
+
+2. LLVM
+   Atan in crmath/trig.goc follows llvm-libc. wasm/testdata/wasi/*.wasm are
+   test programs linked with wasi-libc, libc++ and compiler-rt.
+   License: Apache License 2.0 with LLVM exceptions, in
+   LICENSES/Apache-2.0-LLVM-exception.txt. wasi-libc also has parts of musl
+   and others under the MIT and BSD licenses, see
+   https://github.com/WebAssembly/wasi-libc.
+
+3. WebAssembly test suite
+   wasm/testdata/spec/*.txt are recorded from the scripts of
+   https://github.com/WebAssembly/testsuite.
+   License: Apache License 2.0; the text is the one in
+   LICENSES/Apache-2.0-LLVM-exception.txt without the exceptions at its end.
+
+4. V8
+   Date.parse in vm/b_dateparse.goc follows the rules of V8's date parser.
+   License: BSD, as follows.
+
+Copyright 2006-2011, the V8 project authors. All rights reserved.
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+    * Redistributions of source code must retain the above copyright
+      notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above
+      copyright notice, this list of conditions and the following
+      disclaimer in the documentation and/or other materials provided
+      with the distribution.
+    * Neither the name of Google Inc. nor the names of its
+      contributors may be used to endorse or promote products derived
+      from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

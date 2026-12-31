@@ -1,0 +1,26 @@
+package asm
+
+import "testing"
+
+// The fallback for systems without memfd_create.
+func TestProtectMode(t *testing.T) {
+	m := mapProtect(1 << 20)
+	if m.base == 0 {
+		t.Fatal("no mapping")
+	}
+	s := newSpace(m, 1<<20, pageSize())
+	stressSpace(t, &s, 2)
+	big := mapProtect(DefaultSpace)
+	s2 := newSpace(big, DefaultSpace, pageSize())
+	patchWhileRunning(t, &s2)
+}
+
+// NewCodeSpace takes the two mappings where it can.
+func TestDualMode(t *testing.T) {
+	s := NewCodeSpace(1 << 16) ?? panic("no space")
+	if s.mode != modeDual {
+		t.Log("no memfd here: the fallback is in use")
+	} else if s.alias == 0 {
+		t.Error("one mapping only")
+	}
+}

@@ -1,0 +1,212 @@
+package wasm
+
+import (
+	"os"
+	"sync/atomic"
+)
+
+// Memories. A 32-bit memory reserves all addresses that an index and an offset
+// can reach, so that compiled code needs no bounds checks: what is not
+// committed faults, and the signal handler makes a trap of it. Growing changes
+// the protection in place; the base never moves.
+
+const (
+	guardReserve = 8<<30 + 65536
+	protNone     = 0
+	protRW       = 3
+)
+
+func reserve(n uint64) uintptr {
+	p := unsafe(cMmap(0, n, protNone, mapReserve, -1, 0))
+	if p == ^uintptr(0) {
+		return 0
+	}
+	return p
+}
+
+func commit(p uintptr, n uint64) bool {
+	return n == 0 || unsafe(cMprotect(p, n, protRW)) == 0
+}
+
+var guardState atomic.Uint32 // 0: not tried, 1: guards work, 2: they do not
+
+// guards reports whether 32-bit memories are guarded in this process:
+// GOCJS_WASM_BOUNDS=explicit, no signal handler or no address space say no.
+func guards() bool {
+	if s := guardState.Load(); s != 0 {
+		return s == 1
+	}
+	ok := os.Getenv("GOCJS_WASM_BOUNDS") != "explicit" && installHandler()
+	if ok {
+		p := reserve(guardReserve)
+		ok = p != 0
+		if ok {
+			_ = unsafe(cMunmap(p, guardReserve))
+		}
+	}
+	v := uint32(2)
+	if ok {
+		v = 1
+	}
+	_ = guardState.CompareAndSwap(0, v)
+	return guardState.Load() == 1
+}
+
+func atom32(a uintptr) *const atomic.Uint32 { return unsafe(unsafe.FromAddr[atomic.Uint32](a).Raw()) }
+func atom64(a uintptr) *const atomic.Uint64 { return unsafe(unsafe.FromAddr[atomic.Uint64](a).Raw()) }
+
+// newBacking returns the block of a memory, 0 if the system has no room.
+func newBacking(l limits) uintptr {
+	top := uint64(maxPages32)
+	if l.is64 {
+		top = maxPages64
+	}
+	if l.min > top {
+		return 0
+	}
+	pages := min(l.max, top)
+	size := pages * PageSize
+	var base uintptr
+	var mapped uint64
+	if !l.is64 && guards() {
+		mapped = guardReserve
+		base = reserve(mapped)
+	} else {
+		// Without guards what the memory may grow to is reserved, or as much
+		// of it as there is.
+		for {
+			mapped = size + PageSize
+			base = reserve(mapped)
+			if base != 0 || size <= l.min*PageSize {
+				break
+			}
+			size = max(size/2&^(PageSize-1), l.min*PageSize)
+		}
+	}
+	if base == 0 {
+		return 0
+	}
+	if !commit(base, l.min*PageSize) {
+		_ = unsafe(cMunmap(base, mapped))
+		return 0
+	}
+	b := alloc(bSize)
+	stp(b+bBase, base)
+	st64(b+bLen, l.min*PageSize)
+	st64(b+bMax, size)
+	st32(b+bRefs, 1)
+	flags := uint32(0)
+	if l.shared {
+		flags |= bfShared
+	}
+	if l.is64 {
+		flags |= bf64
+	}
+	st32(b+bFlags, flags)
+	stp(b+bMap, base)
+	st64(b+bMapLen, mapped)
+	st64(b+bLimit, l.max)
+	return b
+}
+
+func backingRelease(b uintptr) {
+	if atom32(b+bRefs).Add(^uint32(0)) == 0 {
+		_ = unsafe(cMunmap(ldp(b+bMap), ld64(b+bMapLen)))
+		release(b)
+	}
+}
+
+func backingLen(b uintptr) uint64 { return atom64(b + bLen).Load() }
+
+// backingGrow adds pages and returns the old number, or ^0.
+func backingGrow(b uintptr, delta uint64) uint64 {
+	for {
+		old := backingLen(b)
+		if delta > maxPages64 || old+delta*PageSize > ld64(b+bMax) {
+			return ^uint64(0)
+		}
+		if delta == 0 {
+			return old / PageSize
+		}
+		// Committing pages that another thread commits as well is harmless.
+		if !commit(ldp(b+bBase)+uintptr(old), delta*PageSize) {
+			return ^uint64(0)
+		}
+		if atom64(b+bLen).CompareAndSwap(old, old+delta*PageSize) {
+			return old / PageSize
+		}
+	}
+}
+
+// SharedMemory is a counted reference to the data of a shared memory, for
+// handing it to another thread. Every SharedMemory must be given back with
+// Release or turned into a memory of a store.
+type SharedMemory uintptr
+
+// Release gives the reference back.
+func (b SharedMemory) Release() { backingRelease(uintptr(b)) }
+
+// Buffer returns the address and the length of the data.
+func (b SharedMemory) Buffer() (uintptr, uint64) {
+	return ldp(uintptr(b) + bBase), backingLen(uintptr(b))
+}
+
+// Memory is a WebAssembly.Memory of a store.
+type Memory uintptr
+
+func (m Memory) data() uintptr { return ldp(uintptr(m) + mData) }
+
+// Buffer returns the address and the length in bytes of the data. The address
+// stays the same as long as the memory lives; growing changes the length, of
+// which Hooks.MemoryGrown tells.
+func (m Memory) Buffer() (uintptr, uint64) {
+	b := m.data()
+	return ldp(b + bBase), backingLen(b)
+}
+
+// Pages is the size in units of PageSize.
+func (m Memory) Pages() uint64 { return backingLen(m.data()) / PageSize }
+
+// Type returns the limits: Min is the current size.
+func (m Memory) Type() ExternType {
+	b := m.data()
+	var t ExternType
+	t.Min = m.Pages()
+	t.Max = ld64(b + bLimit)
+	t.HasMax = t.Max != ^uint64(0)
+	t.Shared = ld32(b+bFlags)&bfShared != 0
+	t.Is64 = ld32(b+bFlags)&bf64 != 0
+	return t
+}
+
+// Grow adds pages and returns the old size, or false if that is not possible.
+func (m Memory) Grow(pages uint64) (uint64, bool) {
+	old := backingGrow(m.data(), pages)
+	if old == ^uint64(0) {
+		return 0, false
+	}
+	if ld32(m.data()+bFlags)&bfShared == 0 {
+		if h := storeOf(uintptr(m)).data().hooks.MemoryGrown; !h.IsNil() {
+			unsafe(h(storeOf(uintptr(m)).data().hooks.Ctx, uintptr(m)))
+		}
+	}
+	return old, true
+}
+
+// Retain returns a reference to the data of any memory: an array buffer over it
+// keeps the data with it. Only that of a shared memory may go to another thread.
+func (m Memory) Retain() SharedMemory {
+	b := m.data()
+	_ = atom32(b + bRefs).Add(1)
+	return SharedMemory(b)
+}
+
+// Share returns a reference to the data of a shared memory for another thread.
+func (m Memory) Share() SharedMemory {
+	b := m.data()
+	if ld32(b+bFlags)&bfShared == 0 {
+		panic("wasm: Share of a memory that is not shared")
+	}
+	_ = atom32(b + bRefs).Add(1)
+	return SharedMemory(b)
+}

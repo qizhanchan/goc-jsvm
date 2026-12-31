@@ -1,0 +1,183 @@
+package vm
+
+import (
+	"github.com/qizhanchan/goc-jsvm/intl"
+	tmp "github.com/qizhanchan/goc-jsvm/temporal"
+)
+
+// The objects of Temporal in Intl.DateTimeFormat, and their toLocaleString.
+
+// pick keeps the letters of a skeleton or pattern that are in a set; text in
+// quotes goes.
+func pick(s, set string) string {
+	b := Vec[byte]{}
+	quote := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\'' {
+			quote = !quote
+		}
+		if quote {
+			continue
+		}
+		for j := 0; j < len(set); j++ {
+			if set[j] == c {
+				b = append(b, c)
+				break
+			}
+		}
+	}
+	return string(b)
+}
+
+const allFields = "EyMdBhHkKmsS"
+
+// formatFor makes the formatter for a class of Temporal's from the options; nil
+// if they have nothing it can show.
+func (st *dateState) formatFor(class int) ?*intl.DateFmt {
+	for i := 0; i < len(st.temporal); i++ {
+		if st.temporal[i].class == class {
+			return &st.temporal[i].f
+		}
+	}
+	needs, extra, def := allFields, "G", "yMdhms"
+	switch class {
+	case tcDate:
+		needs, def = "EyMd", "yMd"
+	case tcTime:
+		needs, extra, def = "BhHkKmsS", "", "hms"
+	case tcYearMonth:
+		needs, def = "yM", "yM"
+	case tcMonthDay:
+		needs, extra, def = "Md", "", "Md"
+	case tcInstant:
+		extra = "GzOv"
+	}
+	o := st.fmt.O
+	if class != tcInstant {
+		o.Zone = "UTC"
+	}
+	if st.date >= 0 || st.time >= 0 {
+		switch class {
+		case tcDate:
+			o.TimeStyle = -1
+			o.Hour = 0
+		case tcTime:
+			o.DateStyle = -1
+		}
+		if o.DateStyle < 0 && (o.TimeStyle < 0 || class == tcYearMonth || class == tcMonthDay) {
+			return nil
+		}
+		if class == tcYearMonth || class == tcMonthDay || class != tcInstant && o.TimeStyle >= 0 && o.TimeStyle < 2 {
+			// Something of the style does not belong here.
+			o.Skeleton = pick(intl.NewDateFmt(o).Pattern, needs+extra)
+			o.DateStyle, o.TimeStyle = -1, -1
+			if class == tcYearMonth || class == tcMonthDay {
+				o.Hour = 0
+			}
+		}
+	} else {
+		s := pick(st.raw, needs)
+		if s == "" {
+			if class != tcInstant && pick(st.raw, allFields) != "" {
+				return nil
+			}
+			for j := 0; j < len(def); j++ {
+				if def[j] == 'h' {
+					s += string([]const byte{st.hour})
+				} else {
+					s += def[j : j+1]
+				}
+			}
+		}
+		o.Skeleton = s + pick(st.raw, extra)
+		o.Hour = 0
+		if pick(s, "hHkK") != "" {
+			o.Hour = st.hour
+		}
+	}
+	st.temporal = append(st.temporal, temporalFmt{class, intl.NewDateFmt(o)})
+	return &st.temporal[len(st.temporal)-1].f
+}
+
+// temporalArg finds how a DateTimeFormat shows an object of Temporal's: the
+// formatter and the time; nil if it threw.
+func (vm VM) temporalArg(st *dateState, v Value) (?*intl.DateFmt, float64) {
+	class := tmpClass(v)
+	x := tmpAt(v)
+	if class == tcZoned {
+		_ = vm.throwType("A Temporal.ZonedDateTime has its own time zone; use its toLocaleString()")
+		return nil, 0
+	}
+	if class == tcDuration {
+		_, _ = vm.toNum(v) // throws
+		return nil, 0
+	}
+	if class != tcInstant && class != tcTime {
+		if c := x.cal.String(); c != st.fmt.O.Cal && (x.cal != tmp.ISO || class == tcYearMonth || class == tcMonthDay) {
+			_ = vm.throwRange("The calendar " + c + " is not that of the DateTimeFormat, " + st.fmt.O.Cal)
+			return nil, 0
+		}
+	}
+	f := st.formatFor(class)
+	if f == nil {
+		_ = vm.throwType("The options have no field for a Temporal." + tmpName(class))
+		return nil, 0
+	}
+	return f, tmpMs(class, x)
+}
+
+// tmpMs is the time that stands for an object.
+func tmpMs(class int, x *const tmpState) float64 {
+	if class == tcInstant || class == tcZoned {
+		return float64(tmp.EpochMs(x.ns))
+	}
+	d := x.dt
+	switch class {
+	case tcTime:
+		d.Date = tmp.Date{1970, 1, 1}
+	case tcDate, tcYearMonth, tcMonthDay:
+		d.T = tmp.Time{H: 12}
+	}
+	return float64(tmp.EpochMs(d.EpochNs()))
+}
+
+// tmpToLocale is toLocaleString of all but durations.
+func (vm VM) tmpToLocale(a Args, class int) Value {
+	x := vm.tmpThis(a, class, "toLocaleString")
+	if x == nil {
+		return Exc
+	}
+	required, defaults := dfAny, dfAny
+	switch class {
+	case tcDate, tcYearMonth, tcMonthDay:
+		required, defaults = dfDate, dfDate
+	case tcTime:
+		required, defaults = dfTime, dfTime
+	case tcZoned:
+		defaults = dfAny | dfZone
+	}
+	p := vm.makeDateIn(a.at(0), a.at(1), required, defaults, x.zone)
+	if p == 0 {
+		return Exc
+	}
+	st := unsafe(unsafe.FromAddr[dateState](p).Raw())
+	r := Exc
+	out := intl.Out{}
+	if class == tcZoned {
+		if c := x.cal.String(); c != st.fmt.O.Cal && x.cal != tmp.ISO {
+			_ = vm.throwRange("The calendar " + c + " is not that of the DateTimeFormat, " + st.fmt.O.Cal)
+		} else {
+			st.fmt.Append(&out, tmpMs(class, x))
+			r = vm.strUTF8(out.B[:]).v()
+		}
+	} else {
+		f, t := vm.temporalArg(st, a.this())
+		if f != nil {
+			f.Append(&out, t)
+			r = vm.strUTF8(out.B[:]).v()
+		}
+	}
+	freeAt[dateState](p)
+	return r
+}

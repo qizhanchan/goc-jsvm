@@ -1,0 +1,142 @@
+package regex
+
+import (
+	"fmt"
+	"strings"
+)
+
+// Op is the operation of an instruction.
+//
+// The machine has the subject s of n code units, the position pos, the
+// registers reg (32-bit) and the backtrack stack. Registers 2*g and 2*g+1 are
+// the start and end of group g, -1 when unset; the others are loop counters
+// and saved positions. Unless stated otherwise an instruction continues with
+// the next one.
+//
+// The backtrack stack holds frames of two 32-bit words (a, b):
+//
+//	a >= 0        choice: resume at instruction a with pos = b
+//	a = noteFrame a number b for the choice frame above it
+//	other a < 0   undo: reg[^a] = b
+//
+// "fail" pops frames: it applies undo frames and stops at the first choice
+// frame, where it resumes. A note never surfaces that way, because the
+// instruction that owns the choice above it pops it. "save r" pushes the undo
+// frame of register r. An attempt starts with the frame (0, start) on an empty
+// stack and all registers -1; instruction 0 is OpNoMatch, so running out of
+// frames ends the attempt with the registers restored.
+//
+// "next" is the unit s[pos] or the end of the subject. "In set X" for a unit
+// means the 256-bit map of Sets[X] or its BMP ranges.
+type Op uint8
+
+const (
+	OpNoMatch Op = iota // The attempt failed: go to the next start position.
+	OpMatch             // reg[1] = pos; success.
+	OpFail              // fail.
+	OpJmp               // goto X.
+	OpFork              // push (X, pos).
+	OpForkTo            // push (next instruction, pos); goto X.
+
+	// Dispatch on the next unit without consuming it. B != 0: the end of the
+	// subject counts as in the set, otherwise as not in it.
+	OpJmpNot // if next is not in set X goto Y.
+	OpForkIf // if next is not in set X goto Y, else push (Y, pos).
+	OpSwitch // t = Tables[X + min(next, 256)]; at the end or if t < 0 fail; goto t.
+	OpSearch // Tables[X:X+2*Y] has pairs (unit, target) sorted by unit: goto the target of next, or fail.
+
+	// Consuming. All fail at the end of the subject.
+	OpChar    // s[pos] == X; pos++.
+	OpMask    // s[pos] | Y == X; pos++.
+	OpSet     // s[pos] in set X; pos++.
+	OpAny     // pos++.
+	OpPoint   // the code point at pos in set X, astral ranges included; pos += its length.
+	OpStr     // Units[X:X+Y] equals s[pos:pos+Y]; pos += Y.
+	OpStrMask // for i < Y: s[pos+i] | Units[X+Y+i] == Units[X+i]; pos += Y.
+
+	// Moving back, for lookbehind.
+	OpBack      // fail if pos < X; pos -= X.
+	OpBackPoint // fail if pos == 0; pos -= the length of the code point before pos.
+
+	// Assertions.
+	OpAtStart   // fail unless pos == 0.
+	OpAtEnd     // fail unless pos == n.
+	OpLineStart // fail unless pos == 0 or s[pos-1] is a line terminator.
+	OpLineEnd   // fail unless pos == n or s[pos] is a line terminator.
+	OpWord      // fail unless exactly one of s[pos-1], s[pos] is a word character; B != 0: with U+017F and U+212A.
+	OpNotWord   // the opposite of OpWord.
+	OpNotNext   // fail if pos < n and s[pos] in set X.
+	OpNotPrev   // fail if pos > 0 and s[pos-1] in set X.
+
+	// Registers. Each saves the registers it changes.
+	OpSave    // reg[X] = pos.
+	OpClear   // reg[X … Y-1] = -1; only registers that are not -1 are saved.
+	OpZero    // reg[X] = 0.
+	OpInc     // reg[X]++.
+	OpJmpLess // if reg[X] < Y goto Z. Changes nothing.
+	OpEmpty   // fail if reg[X] == pos and (Y < 0 or reg[Y] > Z).
+
+	// Back references. An unset group matches the empty string. B&1: compare
+	// ignoring case (SimpleFold of code points if the program is unicode, else
+	// LegacyFold of units); B&2: match backwards, ending at pos.
+	OpBackRef // s at pos equals group X; move pos over it.
+
+	// Lookaround. X is the first of two registers.
+	OpLook    // save X, X+1; reg[X] = stack height (after saving); reg[X+1] = pos.
+	OpLookEnd // Positive: pos = reg[X+1]; remove choice and note frames above height reg[X], keeping undo frames in order.
+	OpLookNot // Negative, its body matched: pop to height reg[X], applying undo frames; then fail.
+
+	// Loops over one character. OpLoop and OpLazy are always followed by their
+	// OpLoopRetry or OpLazyRetry, which has the same operands and runs only
+	// when resumed; the loop itself continues two instructions further.
+	//
+	// B&loopWide: the set is matched against code points, as OpPoint; steps
+	// are code points. Otherwise units, as OpSet.
+	// B&loopAll: every unit is in the set.
+	// The filter is a necessary condition on "next" for what follows the loop:
+	// loopChar: next is the unit Y of the retry instruction; loopFollow: next
+	// is in the set Y of the retry instruction, or, with loopEnd, the end.
+	// loopAtomic: no filter and no frames, giving up characters cannot help.
+	OpLoop // X: set, Y: min, Z: max. Take as many as possible, at most Z; fail if fewer than Y.
+	//        lo = position after min. Give characters up while the filter fails; fail below lo.
+	//        If pos > lo push (noteFrame, lo), (retry, pos).
+	OpLoopRetry // pop lo; give up one character, then as OpLoop from "give".
+	OpLazy      // Take min characters or fail. Take more while the filter fails; fail if that is impossible.
+	//             If fewer than max taken push (noteFrame, how many more), (retry, pos). Z = -1 is no limit.
+	OpLazyRetry // pop the limit; take one character or fail, then as OpLazy from "Take more".
+
+	numOps
+)
+
+const (
+	loopWide = 1 << iota
+	loopAll
+	loopChar
+	loopFollow
+	loopEnd
+	loopAtomic
+)
+
+const noteFrame = int32(-0x80000000)
+
+const opNames = "nomatch match fail jmp fork forkto jmpnot forkif switch search " +
+	"char mask set any point str strmask back backpoint atstart atend linestart lineend word notword notnext notprev " +
+	"save clear zero inc jmpless empty backref look lookend looknot loop loopretry lazy lazyretry"
+
+// String returns a short name of the operation.
+func (op Op) String() string {
+	names := strings.Fields(opNames)
+	if int(op) < len(names) {
+		return names[op]
+	}
+	return "?"
+}
+
+// Dump lists the instructions, for debugging.
+func (p *const Prog) Dump() string {
+	b := strings.Builder{}
+	for i, in := range p.Code {
+		b.WriteString(fmt.Sprintf("%4d %-10s %d %d %d %d\n", i, in.Op.String(), int(in.B), int(in.X), int(in.Y), int(in.Z)))
+	}
+	return b.String()
+}

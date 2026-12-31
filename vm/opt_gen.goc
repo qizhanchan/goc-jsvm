@@ -1,0 +1,3934 @@
+package vm
+
+import (
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/qizhanchan/goc-jsvm/asm"
+)
+
+// Machine code of the second tier. X12 to X14 (D30, D31) take operands that
+// have no register, X15 (D29) such a result; X11 and X17 are for the code of
+// one node. The native frame: FP and LR, the saved registers, spill slots; SP
+// stays where it is but for calls out of line.
+
+const (
+	xA = asm.X12
+	xB = asm.X13
+	xC = asm.X14
+	xD = asm.X15
+	xT = asm.X11
+	xU = asm.X17
+	fA = asm.D30
+	fB = asm.D31
+	fD = asm.D29
+)
+
+type later struct {
+	id   int32
+	at   asm.Label
+	back asm.Label
+	kind uint8
+	reg  asm.Reg // lkBarrier: the cell
+	val  int8    // lkBarrier: register holding the stored value to check isCell, or -1
+}
+
+const (
+	lkNode    uint8 = iota // the slow way of the node
+	lkArr                  // an array with flags, or another object
+	lkBarrier              // a store of c or b into a
+	lkInt                  // oUntagD of an int32
+)
+
+type cg struct {
+	vm    VM
+	o     og
+	j     *jitState
+	as    uintptr
+	late  Vec[later]
+	saved Vec[int32] // registers to restore: 24… and 40…
+	size  int64
+	spill int64
+	exits [16]asm.Label // of calls that threw, by depth
+	exitOK [16]bool
+	throws Vec[later]
+	block int32
+	st    frState // what the frames of inlined functions hold here
+	pos   int32 // in the block
+	follow int32 // the node after this one in the block, or -1
+	marks Vec[mark] // see perfAsm
+	lives Vec[Vec[int32]] // by position / livesPer: the nodes in registers calls change
+}
+
+type mark struct{ at, id, kind int32 }
+
+func (o og) generate(vm VM, code *Code) uintptr {
+	j := vm.j()
+	if !o.assemble(vm, code, j.as) {
+		return 0
+	}
+	a := asmAt(j.as)
+	p := o.g().listed
+	if p == 0 {
+		p = j.space.Install(a)
+	}
+	o.g().listed = 0
+	a.Reset()
+	if p == 0 {
+		j.full = true
+	}
+	return p
+}
+
+// assemble emits ARM64 machine code into the assembler at as without touching
+// jitState.space, so it can run safely on a background worker thread.
+func (o og) assemble(vm VM, code *Code, as uintptr) bool {
+	g := o.g()
+	c := cg{vm: vm, o: o, j: vm.j()}
+	c.as = as
+	a := asmAt(c.as)
+	a.Reset()
+	_ = a.NewLabel() // 0 means none
+	for i := 0; i < len(g.order); i++ {
+		g.b[int(g.order[i])].lab = a.NewLabel()
+	}
+	for r := 23; r < 29; r++ {
+		if g.kept>>uint(r)&1 != 0 {
+			c.saved = append(c.saved, int32(r))
+		}
+	}
+	if len(c.saved)%2 != 0 {
+		c.saved = append(c.saved, -1)
+	}
+	for r := 40; r < 48; r++ {
+		if g.kept>>uint(r)&1 != 0 {
+			c.saved = append(c.saved, int32(r))
+		}
+	}
+	if len(c.saved)%2 != 0 {
+		c.saved = append(c.saved, -1)
+	}
+	c.spill = 16 + int64(len(c.saved))*8
+	c.size = (c.spill + int64(g.spills)*8 + 15) &^ 15
+	if c.size > 480 {
+		a.SubI(asm.SP, asm.SP, c.size)
+		a.Stp(asm.FP, asm.LR, asm.Ptr(asm.SP, 0))
+	} else {
+		a.Stp(asm.FP, asm.LR, asm.PreIdx(asm.SP, -c.size))
+	}
+	a.Mov(asm.FP, asm.SP)
+	c.saveRegs(false)
+	if code := unsafe(unsafe.FromAddr[Code](g.inl[0].code).Raw()); int(g.top) > int(code.nregs) || g.entry != 0 {
+		c.resetSP() // the caller has made room for nregs
+	}
+	c.clearFrame()
+	used := o.frameUse()
+	flow := o.frameFlow(&used)
+	for i := 0; i < len(g.order); i++ {
+		k := g.order[i]
+		if i > 0 && c.thread(k) != k {
+			continue
+		}
+		a.Bind(g.b[int(k)].lab)
+		c.block = k
+		c.st = flow[int(k)]
+		if !c.st.set {
+			c.st = noFrames()
+		}
+		next := int32(-1)
+		for q := i + 1; q < len(g.order); q++ {
+			if next = g.order[q]; c.thread(next) == next {
+				break
+			}
+		}
+		n := len(g.b[int(k)].n)
+		ended := false
+		for z := 0; z < n; z++ {
+			id := g.b[int(k)].n[z]
+			c.pos = o.at(id).pos
+			c.follow = -1
+			if z+1 < n {
+				c.follow = g.b[int(k)].n[z+1]
+			}
+			switch o.at(id).op {
+			case oPhi:
+			case oBr:
+				c.branch(id, next)
+				ended = true
+			case oDeopt, oSuspend, oRet, oRetLong:
+				c.node(id)
+				ended = true
+			default:
+				c.node(id)
+			}
+			if ended {
+				break
+			}
+			o.after(&c.st, &used, id)
+		}
+		if !ended {
+			c.pos = g.b[int(k)].to
+			t := g.b[int(k)].succ[0]
+			if t < 0 {
+				a.Brk(1)
+				continue
+			}
+			c.phis(k, t)
+			if t = c.thread(t); t != next {
+				a.B(g.b[int(t)].lab)
+			}
+		}
+		if o.failed() {
+			a.Reset()
+			return false
+		}
+	}
+	c.findLives()
+	for i := 0; i < len(c.late); i++ {
+		l := c.late[i]
+		c.pos = o.at(l.id).pos
+		c.mark(l.id, 1)
+		a.Bind(l.at)
+		c.slow(&l)
+		a.B(l.back)
+	}
+	c.mark(-1, 2)
+	for i := 0; i < len(c.throws); i++ {
+		l := c.throws[i]
+		a.Bind(l.at)
+		c.leave(l.id, 1, true)
+	}
+	for i := 0; i < len(g.fs); i++ {
+		if g.fs[i].lab != 0 {
+			a.Bind(g.fs[i].lab)
+			c.leave(int32(i), 0, true)
+		}
+	}
+	for d := 0; d < 16; d++ {
+		if c.exitOK[d] {
+			a.Bind(c.exits[d])
+			c.leaveDepth(int64(d), 1)
+		}
+	}
+	if o.failed() {
+		a.Reset()
+		return false
+	}
+	a.Finish()
+	if optTrace == "3" {
+		println_(asm.Disasm(a.Code(), 0))
+	}
+	if perfAsm {
+		list := strings.Split(asm.Disasm(a.Code(), 0), "\n")
+		p := c.j.space.Install(a)
+		c.list(p, list[:])
+		g.listed = p
+	}
+	return true
+}
+
+func (c *cg) mark(id, kind int32) {
+	if perfAsm {
+		c.marks = append(c.marks, mark{int32(asmAt(c.as).Pos()), id, kind})
+	}
+}
+
+func (c *const cg) list(p uintptr, lines []const string) {
+	e := os.Stderr()
+	k := 0
+	for i, l := range lines {
+		for k < len(c.marks) && int(c.marks[k].at) <= i {
+			m := c.marks[k]
+			k++
+			if m.id < 0 {
+				fmt.Fprintln(&e, "node exits")
+				continue
+			}
+			n := c.o.at(m.id)
+			w := "node"
+			if m.kind == 1 {
+				w = "node slow"
+			}
+			x := n.x
+			if n.op == oGen {
+				in := c.o.g().inl[int(c.o.g().fs[int(n.fs)].inl)]
+				x = ld64(unsafe(unsafe.FromAddr[Code](in.code).Raw()).ins+uintptr(n.x)*8) & 0xffff
+			}
+			fmt.Fprintln(&e, w, m.id, opNames[int(n.op)], n.a, n.b, n.c, "x", x, "loc", n.loc, "uses", n.uses)
+		}
+		fmt.Fprintln(&e, "asm", p+uintptr(i)*4, l)
+	}
+}
+
+func (c *const cg) saveRegs(load bool) {
+	a := asmAt(c.as)
+	for i := 0; i < len(c.saved); i += 2 {
+		p, q := c.saved[i], c.saved[i+1]
+		at := asm.Ptr(asm.FP, 16+int64(i)*8)
+		switch {
+		case p < 32 && q < 0:
+			if load {
+				a.Ldr(asm.XReg(int(p)), at)
+			} else {
+				a.Str(asm.XReg(int(p)), at)
+			}
+		case p < 32:
+			if load {
+				a.Ldp(asm.XReg(int(p)), asm.XReg(int(q)), at)
+			} else {
+				a.Stp(asm.XReg(int(p)), asm.XReg(int(q)), at)
+			}
+		case q < 0:
+			if load {
+				a.LdrF(asm.DReg(int(p-32)), at)
+			} else {
+				a.StrF(asm.DReg(int(p-32)), at)
+			}
+		default:
+			if load {
+				a.LdpF(asm.DReg(int(p-32)), asm.DReg(int(q-32)), at)
+			} else {
+				a.StpF(asm.DReg(int(p-32)), asm.DReg(int(q-32)), at)
+			}
+		}
+	}
+}
+
+// unframe drops the native frame.
+func (c *const cg) unframe() {
+	a := asmAt(c.as)
+	c.saveRegs(true)
+	if c.size > 480 {
+		a.Ldp(asm.FP, asm.LR, asm.Ptr(asm.SP, 0))
+		a.AddI(asm.SP, asm.SP, c.size)
+	} else {
+		a.Ldp(asm.FP, asm.LR, asm.PostIdx(asm.SP, c.size))
+	}
+}
+
+func (c *const cg) resetSP() {
+	a := asmAt(c.as)
+	g := c.o.g()
+	n := max(int64(g.top), int64(unsafe(unsafe.FromAddr[Code](g.inl[0].code).Raw()).nregs))
+	a.AddI(xU, xRegs, n*8)
+	a.Str(xU, asm.Ptr(xVM, osSP))
+}
+
+// --- places ---
+
+func (c *const cg) spillAt(l int32) asm.Mem { return asm.Ptr(asm.FP, c.spill+int64(l-locSpill)*8) }
+
+func (c *const cg) konst(d asm.Reg, n *const onode) {
+	if n.op == oInt {
+		asmAt(c.as).MovImm(d.W(), uint64(uint32(n.x)))
+	} else {
+		asmAt(c.as).LoadConst(d, n.x)
+	}
+}
+
+// use is the register an operand is in, or t after loading it there.
+func (c *const cg) use(id int32, t asm.Reg) asm.Reg {
+	n := c.o.at(id)
+	switch {
+	case n.loc == locConst:
+		c.konst(t, n)
+		return t
+	case n.loc >= locSpill:
+		asmAt(c.as).Ldr(t, c.spillAt(n.loc))
+		return t
+	case n.loc < 0:
+		c.o.fail("operand without a place: " + itoa(int(n.op)))
+		return t
+	default:
+		return asm.XReg(int(n.loc))
+	}
+}
+
+func (c *const cg) useF(id int32, t asm.FReg) asm.FReg {
+	n := c.o.at(id)
+	switch {
+	case n.loc == locConst:
+		asmAt(c.as).LoadFloat(t, f64frombits(n.x))
+		return t
+	case n.loc >= locSpill:
+		asmAt(c.as).LdrF(t, c.spillAt(n.loc))
+		return t
+	case n.loc < 32:
+		c.o.fail("operand without a place: " + itoa(int(n.op)))
+		return t
+	default:
+		return asm.DReg(int(n.loc - 32))
+	}
+}
+
+func (c *const cg) dst(id int32) asm.Reg {
+	if l := c.o.at(id).loc; l >= 0 && l < 32 {
+		return asm.XReg(int(l))
+	}
+	return xD
+}
+
+func (c *const cg) dstF(id int32) asm.FReg {
+	if l := c.o.at(id).loc; l >= 32 && l < 64 {
+		return asm.DReg(int(l - 32))
+	}
+	return fD
+}
+
+func (c *const cg) done(id int32) {
+	if l := c.o.at(id).loc; l >= locSpill {
+		if c.o.at(id).rep == repDbl {
+			asmAt(c.as).StrF(fD, c.spillAt(l))
+		} else {
+			asmAt(c.as).Str(xD, c.spillAt(l))
+		}
+	}
+}
+
+func (c *const cg) isInt(id int32) (int64, bool) {
+	n := c.o.at(id)
+	return int64(int32(n.x)), n.op == oInt
+}
+
+// --- moves ---
+
+type mov struct {
+	from, to int32 // places; from locConst: node k
+	k        int32
+}
+
+// moves does them all at once. xT, xU and fB are free for it.
+func (c *cg) moves(m *Vec[mov]) {
+	a := asmAt(c.as)
+	for len(m) > 0 {
+		moved := false
+		for i := 0; i < len(m); i++ {
+			t := m[i].to
+			if m[i].from == t {
+				m[i] = m[len(m)-1]
+				_ = m.Pop()
+				moved = true
+				break
+			}
+			blocked := false
+			for q := 0; q < len(m); q++ {
+				if q != i && m[q].from == t {
+					blocked = true
+					break
+				}
+			}
+			if blocked {
+				continue
+			}
+			c.move1(m[i])
+			m[i] = m[len(m)-1]
+			_ = m.Pop()
+			moved = true
+			break
+		}
+		if moved {
+			continue
+		}
+		// A cycle: put one operand aside. xU and fB hold it until its turn.
+		f := m[0].from
+		aside := int32(17)
+		if f >= 32 && f < 64 {
+			aside = 63
+			a.Fmov(fB, asm.DReg(int(f-32)))
+		} else if f >= locSpill {
+			a.Ldr(xU, c.spillAt(f))
+		} else {
+			a.Mov(xU, asm.XReg(int(f)))
+		}
+		for q := 0; q < len(m); q++ {
+			if m[q].from == f {
+				m[q].from = aside
+			}
+		}
+	}
+}
+
+func (c *const cg) move1(m mov) {
+	a := asmAt(c.as)
+	if m.from == locConst {
+		n := c.o.at(m.k)
+		if m.to >= 32 && m.to < 64 {
+			a.LoadFloat(asm.DReg(int(m.to-32)), f64frombits(n.x))
+			return
+		}
+		d := xT
+		if m.to < 32 {
+			d = asm.XReg(int(m.to))
+		}
+		c.konst(d, n)
+		if m.to >= locSpill {
+			a.Str(d, c.spillAt(m.to))
+		}
+		return
+	}
+	switch {
+	case m.from < 32 && m.to < 32:
+		a.Mov(asm.XReg(int(m.to)), asm.XReg(int(m.from)))
+	case m.from < 32:
+		a.Str(asm.XReg(int(m.from)), c.spillAt(m.to))
+	case m.from < 64 && m.to < 64:
+		a.Fmov(asm.DReg(int(m.to-32)), asm.DReg(int(m.from-32)))
+	case m.from < 64:
+		a.StrF(asm.DReg(int(m.from-32)), c.spillAt(m.to))
+	case m.to < 32:
+		a.Ldr(asm.XReg(int(m.to)), c.spillAt(m.from))
+	case m.to < 64:
+		a.LdrF(asm.DReg(int(m.to-32)), c.spillAt(m.from))
+	default:
+		a.Ldr(xT, c.spillAt(m.from))
+		a.Str(xT, c.spillAt(m.to))
+	}
+}
+
+// thread is where a jump to block t ends up: t, unless there is nothing to do.
+func (c *const cg) thread(t int32) int32 {
+	g := c.o.g()
+	for z := 0; z < 8; z++ {
+		to := g.b[int(t)].succ
+		if to[0] < 0 || to[1] >= 0 || to[0] == t {
+			return t
+		}
+		b := &g.b[int(t)]
+		for q := 0; q < len(b.n); q++ {
+			if n := c.o.at(b.n[q]); n.uses != 0 && n.loc != locConst {
+				return t
+			}
+		}
+		s := &g.b[int(to[0])]
+		at := 0
+		for s.preds[at] != t {
+			at++
+		}
+		for q := 0; q < len(s.n); q++ {
+			if n := c.o.at(s.n[q]); n.op == oPhi && n.uses != 0 && c.o.at(n.in[at]).loc != n.loc {
+				return t
+			}
+		}
+		t = to[0]
+	}
+	return t
+}
+
+func (c *cg) phis(k, t int32) {
+	g := c.o.g()
+	at := 0
+	for g.b[int(t)].preds[at] != k {
+		at++
+	}
+	var m Vec[mov]
+	for z := 0; z < len(g.b[int(t)].n); z++ {
+		n := c.o.at(g.b[int(t)].n[z])
+		if n.op != oPhi || n.uses == 0 {
+			continue
+		}
+		v := n.in[at]
+		if c.o.at(v).loc == locNone {
+			c.o.fail("phi operand without a place")
+			return
+		}
+		m = append(m, mov{c.o.at(v).loc, n.loc, v})
+	}
+	c.moves(&m)
+}
+
+// --- leaving ---
+
+func (c *const cg) exit(id int32) asm.Label {
+	s := &c.o.g().fs[int(c.o.at(id).fs)]
+	if s.lab == 0 {
+		s.lab = asmAt(c.as).NewLabel()
+	}
+	return s.lab
+}
+
+// boxed puts the Value of a node into a register: its own or t.
+func (c *const cg) boxed(id int32, t asm.Reg) asm.Reg {
+	a := asmAt(c.as)
+	n := c.o.at(id)
+	if n.loc == locConst {
+		v := Value(n.x)
+		if n.op == oInt {
+			v = intV(int32(n.x))
+		} else if n.op == oDbl {
+			v = numV(f64frombits(n.x))
+		}
+		a.LoadConst(t, uint64(v))
+		return t
+	}
+	switch n.rep {
+	case repInt:
+		a.Orr(t, c.use(id, t), xNum)
+		return t
+	case repBool:
+		a.AddI(t, c.use(id, t), int64(False))
+		return t
+	case repDbl:
+		c.boxF(t, c.useF(id, fA))
+		return t
+	default:
+		return c.use(id, t)
+	}
+}
+
+// boxF is numV; it uses xU and fB.
+func (c *const cg) boxF(d asm.Reg, f asm.FReg) {
+	a := asmAt(c.as)
+	dbl, end := a.NewLabel(), a.NewLabel()
+	a.Fcvtzs(xU.W(), f)
+	a.Scvtf(fB, xU.W())
+	a.Fcmp(fB, f)
+	a.Bcond(asm.NE, dbl)
+	a.Orr(d, xU, xNum)
+	a.Cbnz(xU.W(), end)
+	a.FmovToGP(xU, f)
+	a.Cbz(xU, end)
+	a.Bind(dbl)
+	a.FmovToGP(xU, f)
+	a.Movz(xT, 2, 48)
+	a.Add(d, xU, xT)
+	a.Fcmp(f, f)
+	a.Bcond(asm.VC, end)
+	a.LoadConst(d, uint64(nanValue))
+	a.Bind(end)
+}
+
+// clearFrame clears the places of the registers. Optimized code keeps values
+// elsewhere and may never write there, but the collector looks at all of them:
+// what an earlier call has left, at the same place each time, would keep alive
+// all it leads to. Once after each full collection is enough for that.
+func (c *const cg) clearFrame() {
+	a := asmAt(c.as)
+	g := c.o.g()
+	at := g.inl[0].code
+	code := unsafe(unsafe.FromAddr[Code](at).Raw())
+	from, to := int64(code.nparams), max(int64(g.top), int64(code.nregs))
+	if g.entry != 0 {
+		from = int64(code.nregs) // the others are in use
+	}
+	if to-from < 4 {
+		return
+	}
+	done := a.NewLabel()
+	a.LoadConst(asm.X10, uint64(at))
+	a.Ldrb(asm.W11, asm.Ptr(xVM, osColor))
+	a.Ldr(asm.W12, asm.Ptr(asm.X10, ocClear))
+	a.Cmp(asm.W11, asm.W12)
+	a.Bcond(asm.EQ, done)
+	a.Str(asm.W11, asm.Ptr(asm.X10, ocClear))
+	a.AddI(asm.X9, xRegs, from*8)
+	a.AddI(asm.X10, xRegs, to*8)
+	top := a.Here()
+	a.Str(asm.XZR, asm.PostIdx(asm.X9, 8))
+	a.Cmp(asm.X9, asm.X10)
+	a.Bcond(asm.LO, top)
+	a.Bind(done)
+}
+
+// framePair stores two words of a frame above the current one. The offset of a
+// pair does not reach far.
+func framePair(a *asm.Asm, x, y asm.Reg, off int64) {
+	if off <= 504 {
+		a.Stp(x, y, asm.Ptr(xFrame, off))
+		return
+	}
+	a.Str(x, asm.Ptr(xFrame, off))
+	a.Str(y, asm.Ptr(xFrame, off+8))
+}
+
+// frameConst writes two constants at offset off from the frame.
+func (c *const cg) frameConst(lo, hi uint64, off int64) {
+	a := asmAt(c.as)
+	a.LoadVec(fB.Q(), lo, hi)
+	a.StrF(fB.Q(), asm.Ptr(xFrame, off))
+}
+
+// frames writes the Frames of the inlined functions a state is in, and the
+// places where all of them go on; it returns the depth. It uses xT, xU, xA,
+// xB, fA, fB. If skip is set those stay that hold it already.
+func (c *const cg) frames(f int32, skip bool) int64 {
+	a := asmAt(c.as)
+	g := c.o.g()
+	s := g.fs[int(f)]
+	l := g.inl[int(s.inl)]
+	depth := int64(l.depth)
+	d := depth
+	in := s.inl
+	plain := false // fA has what is in the frame of a plain call
+	for {
+		off := d * frameSize
+		pc := c.o.pcOf(in, s.pc)
+		there := skip && c.st.pc[int(d)] == pc
+		if l.parent < 0 {
+			if !there {
+				a.LoadConst(xT, pc)
+				a.Str(xT, asm.Ptr(xFrame, ofPC))
+			}
+			return depth
+		}
+		if skip && c.st.id[int(d)] == in {
+			if !there {
+				a.LoadConst(xT, pc)
+				a.Str(xT, asm.Ptr(xFrame, off+ofPC))
+			}
+			s = g.fs[int(l.parentFs)]
+			in = l.parent
+			l = g.inl[int(in)]
+			d--
+			continue
+		}
+		if v := c.o.at(l.env); v.loc == locConst {
+			c.frameConst(pc, v.x, off+ofPC)
+		} else {
+			a.LoadConst(xT, pc)
+			env := c.use(l.env, xU)
+			framePair(a, xT, env, off+ofPC)
+		}
+		a.AddI(xT, xRegs, int64(l.base)*8)
+		if l.below == 0 {
+			framePair(a, xT, xT, off+ofRegs)
+		} else {
+			a.SubI(xU, xT, int64(l.below)*8)
+			framePair(a, xT, xU, off+ofRegs)
+		}
+		if v := c.o.at(l.fn); v.loc == locConst {
+			c.frameConst(v.x, uint64(l.code), off+ofFn)
+		} else {
+			fn := c.use(l.fn, xU)
+			a.LoadConst(xT, uint64(l.code))
+			framePair(a, fn, xT, off+ofFn)
+		}
+		flags := frInlined
+		if l.kept {
+			flags = 0
+		}
+		if l.noThis {
+			flags |= frNoThis
+		}
+		if l.isNew {
+			framePair(a, c.use(l.nt, xU), asm.XZR, off+ofNT)
+			flags |= frNew
+		} else {
+			if !plain {
+				a.LoadVec(fA.Q(), uint64(Undefined), 0)
+				plain = true
+			}
+			a.StrF(fA.Q(), asm.Ptr(xFrame, off+ofNT))
+		}
+		c.frameConst(uint64(uint32(l.argc))|uint64(uint32(l.dst))<<32, uint64(flags), off+ofArgc)
+		s = g.fs[int(l.parentFs)]
+		in = l.parent
+		l = g.inl[int(in)]
+		d--
+	}
+}
+
+// leave goes on in the first tier: all registers of the state go to the JS
+// stack. mode 1: an exception is pending.
+func (c *const cg) leave(f int32, mode uint64, regs bool) {
+	depth := c.frames(f, false)
+	if regs {
+		c.toStack(f)
+	}
+	c.leaveDepth(depth, mode)
+}
+
+// toStack writes the registers of a state to the JS stack.
+func (c *const cg) toStack(f int32) {
+	a := asmAt(c.as)
+	g := c.o.g()
+	first := f
+	for f >= 0 {
+		s := g.fs[int(f)]
+		l := g.inl[int(s.inl)]
+		if l.parent >= 0 {
+			// The callee and this are below the arguments.
+			x := c.boxed(l.fn, xA)
+			a.Str(x, asm.Ptr(xRegs, int64(l.base-l.below-2)*8))
+			if !isVirtual(c.o.at(c.o.real(l.this)).op) {
+				x = c.boxed(l.this, xA)
+				a.Str(x, asm.Ptr(xRegs, int64(l.base-l.below-1)*8))
+			}
+		}
+		for i := 0; i < int(s.n); i++ {
+			r, v := g.regs[int(s.at)+i*2], g.regs[int(s.at)+i*2+1]
+			if isVirtual(c.o.at(v).op) {
+				continue
+			}
+			x := c.boxed(v, xA)
+			a.Str(x, asm.Ptr(xRegs, int64(l.base+r)*8))
+		}
+		f = l.parentFs
+	}
+	c.remake(first)
+}
+
+func (c *const cg) leaveDepth(depth int64, mode uint64) {
+	a := asmAt(c.as)
+	a.Mov(asm.X1, xFrame)
+	a.MovImm(asm.X2, uint64(depth))
+	a.MovImm(asm.X3, mode)
+	callGo(a, rawFn(jLeave), 3)
+	a.Mov(asm.X9, asm.X0)
+	c.unframe()
+	_ = a.JumpCode(c.j.optOut)
+}
+
+// jLeave goes on where the second tier's code left: with the frames inlined
+// functions would have, innermost first, until only the outermost is left. It
+// returns where to go on in that one's first tier, or 0 if it is done: then
+// its frame is popped and jitState.val the result.
+func jLeave(vm VM, frame uintptr, depth, mode uint64) uintptr {
+	s := vm.s()
+	f := frameAt(frame + uintptr(depth)*frameSize)
+	s.frame = frame + uintptr(depth)*frameSize
+	threw := mode == 1
+	if mode == 0 {
+		vm.noteDeopt(unsafe(unsafe.FromAddr[Code](frameAt(frame).code).Raw()), f)
+	}
+	for {
+		f = frameAt(s.frame)
+		code := unsafe(unsafe.FromAddr[Code](f.code).Raw())
+		s.sp = f.regs + uintptr(code.nregs)*8
+		if threw && !vm.findHandler(f, code) {
+			if depth == 0 {
+				vm.j().val = vm.unwound(f, code)
+				return 0
+			}
+			vm.pop(f) // never a coroutine: those are not inlined
+			depth--
+			continue
+		}
+		threw = false
+		if depth == 0 {
+			return code.base + uintptr(ld32(code.osr+(f.pc-code.ins)/8*4))
+		}
+		dst := f.dst
+		r := vm.jitRunBase(f, code)
+		depth--
+		if r == Exc {
+			threw = true
+			continue
+		}
+		stv(frameAt(s.frame).regs+uintptr(dst)*8, r)
+	}
+}
+
+// --- branches ---
+
+func (c *cg) branch(id, next int32) {
+	a := asmAt(c.as)
+	g := c.o.g()
+	b := &g.b[int(c.block)]
+	yes, no := c.thread(b.succ[0]), c.thread(b.succ[1])
+	n := c.o.at(id)
+	// The blocks behind a branch have one edge in each, so no phis.
+	m := c.o.at(n.a)
+	ly, ln := g.b[int(yes)].lab, g.b[int(no)].lab
+	if m.loc == locConst {
+		if m.x != 0 {
+			a.B(ly)
+		} else {
+			a.B(ln)
+		}
+		return
+	}
+	if c.fused(n.a) && (m.op == oTruthy || m.op == oSEq) {
+		l := c.slowly(n.a, lkNode)
+		if m.op == oTruthy {
+			c.jumpTruthy(m, ly, ln, l.at)
+		} else {
+			c.jumpSEq(m, ly, ln, l.at)
+		}
+		// Only from the slow way.
+		a.Bind(l.back)
+		a.Cbnz(c.dst(n.a), ly)
+		if no != next {
+			a.B(ln)
+		}
+		return
+	}
+	if c.fused(n.a) {
+		cc := c.compareFlags(n.a)
+		if yes == next && (m.op != oCmpD || cc == asm.EQ || cc == asm.NE) {
+			a.Bcond(cc.Not(), ln)
+			return
+		}
+		a.Bcond(cc, ly)
+	} else if yes == next {
+		a.Cbz(c.use(n.a, xA), ln)
+		return
+	} else {
+		a.Cbnz(c.use(n.a, xA), ly)
+	}
+	if no != next {
+		a.B(ln)
+	}
+}
+
+// fused tells whether a condition is only needed as flags by its branch.
+func (c *const cg) fused(id int32) bool {
+	n := c.o.at(id)
+	if n.op != oCmpI && n.op != oCmpD && n.op != oSame && n.op != oHasShape && n.op != oTruthy && n.op != oSEq || n.uses != 1 {
+		return false
+	}
+	l := &c.o.g().b[int(c.block)].n
+	if len(l) < 2 || l[len(l)-2] != id {
+		return false // its operands may be gone when the branch comes
+	}
+	last := c.o.at(l[len(l)-1])
+	return last.op == oBr && last.a == id
+}
+
+// jumpTruthy goes to yes or no by the truth of a value, or to slow.
+func (c *const cg) jumpTruthy(n *const onode, yes, no, slow asm.Label) {
+	a := asmAt(c.as)
+	x := c.use(n.a, xA)
+	num, str := a.NewLabel(), a.NewLabel()
+	a.CmpI(x, int64(True))
+	a.Bcond(asm.EQ, yes)
+	a.CmpI(x, 0x20)
+	a.Bcond(asm.LO, no)
+	a.TstI(x, cellMask)
+	a.Bcond(asm.NE, num)
+	a.Ldrb(xU.W(), asm.Ptr(x, 4))
+	a.SubI(xT.W(), xU.W(), int64(KObject))
+	a.CmpI(xT.W(), int64(KArray-KObject))
+	a.Bcond(asm.LS, yes)
+	a.CmpI(xU.W(), int64(KStr))
+	a.Bcond(asm.EQ, str)
+	a.B(slow)
+	a.Bind(str)
+	a.Ldr(xU.W(), asm.Ptr(x, 8))
+	a.Cbnz(xU.W(), yes)
+	a.B(no)
+	a.Bind(num)
+	a.Cmp(x, xNum)
+	a.Bcond(asm.LO, slow)
+	a.Cbnz(x.W(), yes)
+	a.B(no)
+}
+
+// jumpSEq goes to yes or no by a === b, or to slow.
+func (c *cg) jumpSEq(n *const onode, yes, no, slow asm.Label) {
+	a := asmAt(c.as)
+	x := c.use(n.a, xA)
+	y := c.use(n.b, xB)
+	same := a.NewLabel()
+	a.Cmp(x, y)
+	a.Bcond(asm.EQ, same)
+	if _, ok := c.intConst(n.b); ok {
+		// Different bits: only a double can be the same number.
+		a.Cmp(x, xNum)
+		a.Bcond(asm.HS, no)
+		a.Tst(x, xNum)
+		a.Bcond(asm.EQ, no)
+		a.B(slow)
+		a.Bind(same)
+		a.B(yes)
+		return
+	}
+	a.CmpI(x, 0x20)
+	a.Bcond(asm.LO, no)
+	a.CmpI(y, 0x20)
+	a.Bcond(asm.LO, no)
+	nums := a.NewLabel()
+	a.Orr(xU, x, y)
+	a.Tst(xU, xNum)
+	a.Bcond(asm.NE, nums)
+	a.Ldrb(xU.W(), asm.Ptr(x, 4))
+	a.CmpI(xU.W(), int64(KObject))
+	a.Bcond(asm.HS, no)
+	a.CmpI(xU.W(), int64(KSym))
+	a.Bcond(asm.EQ, no)
+	a.CmpI(xU.W(), int64(KStr))
+	a.Bcond(asm.NE, slow)
+	a.Ldrb(xT.W(), asm.Ptr(y, 4))
+	a.Cmp(xU.W(), xT.W())
+	a.Bcond(asm.NE, no)
+	a.Ldr(xU.W(), asm.Ptr(x, 8))
+	a.Ldr(xT.W(), asm.Ptr(y, 8))
+	a.Cmp(xU.W(), xT.W())
+	a.Bcond(asm.NE, no) // of different lengths
+	a.Ldrb(xU.W(), asm.Ptr(x, 5))
+	a.Ldrb(xT.W(), asm.Ptr(y, 5))
+	a.And(xU.W(), xU.W(), xT.W())
+	a.TstI(xU.W(), uint64(SFAtom))
+	a.Bcond(asm.NE, no) // two atoms
+	a.B(slow)
+	a.Bind(nums)
+	a.And(xU, x, y)
+	a.Cmp(xU, xNum)
+	a.Bcond(asm.HS, no) // two int32
+	a.B(slow)
+	a.Bind(same)
+	a.Tst(x, xNum)
+	a.Bcond(asm.EQ, yes)
+	a.Cmp(x, xNum)
+	a.Bcond(asm.HS, yes)
+	a.B(slow) // a double: NaN is not NaN
+}
+
+func (c *cg) compareFlags(id int32) asm.Cond {
+	a := asmAt(c.as)
+	n := c.o.at(id)
+	switch n.op {
+	case oSame:
+		c.cmpSame(n)
+	case oHasShape:
+		x := c.use(n.a, xA)
+		if n.x < 4096 {
+			a.CmpI(x.W(), int64(n.x))
+		} else {
+			a.MovImm(xT.W(), n.x)
+			a.Cmp(x.W(), xT.W())
+		}
+		return asm.EQ
+	case oCmpI:
+		x := c.use(n.a, xA)
+		if v, ok := c.isInt(n.b); ok {
+			a.CmpI(x.W(), v)
+		} else {
+			y := c.use(n.b, xB)
+			a.Cmp(x.W(), y.W())
+		}
+	default:
+		x := c.useF(n.a, fA)
+		y := c.useF(n.b, fB)
+		a.Fcmp(x, y)
+	}
+	return asm.Cond(uint8(n.x))
+}
+
+func (c *const cg) cmpSame(n *const onode) {
+	a := asmAt(c.as)
+	x := c.use(n.a, xA)
+	if m := c.o.at(n.b); m.loc == locConst && m.x < 4096 {
+		a.CmpI(x, int64(m.x))
+	} else {
+		a.Cmp(x, c.use(n.b, xB))
+	}
+}
+
+// --- out of line ---
+
+func (c *cg) slowly(id int32, kind uint8) later {
+	a := asmAt(c.as)
+	l := later{id: id, at: a.NewLabel(), back: a.NewLabel(), kind: kind, val: -1}
+	c.late = append(c.late, l)
+	return l
+}
+
+// around saves the free registers that are needed behind the node around a
+// call; after must leave its result in xD or fD.
+const livesPer = 32
+
+func (c *cg) findLives() {
+	g := c.o.g()
+	for i := 0; i < len(g.n); i++ {
+		m := &g.n[i]
+		if m.loc < 0 || m.loc >= 64 || m.uses <= 0 || m.fl&nfDead != 0 || (gpFree|fpFree)>>uint(m.loc)&1 == 0 {
+			continue
+		}
+		for k := int(m.pos) / livesPer; k <= int(m.end)/livesPer; k++ {
+			for len(c.lives) <= k {
+				c.lives = append(c.lives, Vec[int32]{})
+			}
+			c.lives[k] = append(c.lives[k], int32(i))
+		}
+	}
+}
+
+func (c *const cg) keepLive(id int32, load bool) {
+	a := asmAt(c.as)
+	g := c.o.g()
+	p := c.o.at(id).pos
+	var regs [40]int32
+	n := 0
+	// The live ones: whatever has a register and spans p.
+	if k := int(p) / livesPer; k < len(c.lives) {
+		for _, i := range c.lives[k] {
+			if m := &g.n[int(i)]; m.pos < p && m.end > p {
+				regs[n] = m.loc
+				n++
+			}
+		}
+	}
+	if n == 0 {
+		return
+	}
+	size := int64((n*8 + 15) &^ 15)
+	if !load {
+		a.SubI(asm.SP, asm.SP, size)
+	}
+	for i := 0; i < n; i++ {
+		at := asm.Ptr(asm.SP, int64(i)*8)
+		r := int(regs[i])
+		switch {
+		case r < 32 && load:
+			a.Ldr(asm.XReg(r), at)
+		case r < 32:
+			a.Str(asm.XReg(r), at)
+		case load:
+			a.LdrF(asm.DReg(r-32), at)
+		default:
+			a.StrF(asm.DReg(r-32), at)
+		}
+	}
+	if load {
+		a.AddI(asm.SP, asm.SP, size)
+	}
+}
+
+func (c *cg) slow(l *const later) {
+	a := asmAt(c.as)
+	id := l.id
+	n := c.o.at(id)
+	if l.kind == lkInt {
+		a.Scvtf(c.dstF(id), c.use(n.a, xA).W())
+		return
+	}
+	if l.kind == lkArr {
+		out := c.exit(id)
+		a.Ubfx(xT.W(), xU.W(), 0, 8)
+		a.CmpI(xT.W(), int64(KObject))
+		a.Bcond(asm.LO, out)
+		bad := uint64(OFExotic | OFSparse)
+		if n.x != 0 {
+			bad |= uint64(OFFrozen)
+		}
+		a.MovImm(xT.W(), bad<<8)
+		a.Tst(xU.W(), xT.W())
+		a.Bcond(asm.NE, out)
+		return
+	}
+	if l.kind == lkBarrier {
+		if l.val >= 0 {
+			cell(a, asm.XReg(int(l.val)), l.back)
+		}
+		c.keepLive(id, false)
+		a.Mov(asm.X1, l.reg)
+		callGo(a, rawFn(jBarrier), 1)
+		c.keepLive(id, true)
+		return
+	}
+	c.keepLive(id, false)
+	x := func(k int32, to asm.Reg) {
+		if r := c.use(k, to); r != to {
+			a.Mov(to, r)
+		}
+	}
+	res := asm.X0
+	switch n.op {
+	case oTruthy:
+		x(n.a, asm.X0)
+		_ = a.CallCode(c.j.truthy)
+	case oSEq:
+		// Not to overwrite one with the other.
+		x(n.a, xA)
+		x(n.b, xB)
+		a.Mov(asm.X0, xA)
+		a.Mov(asm.X1, xB)
+		_ = a.CallCode(c.j.seq)
+	case oEqNull:
+		x(n.a, asm.X1)
+		callGo(a, rawFn(jUndetectable), 1)
+	case oTypeIs, oTypeof:
+		x(n.a, asm.X0)
+		_ = a.CallCode(c.j.typeof)
+		if n.op == oTypeIs {
+			a.LoadConst(xT, uint64(c.vm.nm([6]int{nNumber, nString, nBoolean, nUndefined, nFunction, nObject}[int(n.x)])))
+			a.Cmp(asm.X0, xT)
+			a.Cset(asm.X0, asm.EQ)
+		}
+	case oNewObj:
+		if int(n.y) != defaultInline || uint32(n.x) != c.o.g().rlm.objShape {
+			a.MovImm(asm.X1, n.x)
+			a.MovImm(asm.X2, n.y)
+			callGo(a, rawFn(jNewSized), 2)
+			break
+		}
+		callGo(a, rawFn(jNewPlain), 0)
+	case oNewArr:
+		callGo(a, rawFn(jNewArray), 0)
+	case oNewArrN:
+		a.MovImm(asm.X1, n.x)
+		callGo(a, rawFn(jNewArrN), 1)
+	case oClosure:
+		x(n.a, asm.X2)
+		a.LoadConst(asm.X1, n.x)
+		callGo(a, rawFn(jClosure), 2)
+	case oNewRe:
+		a.LoadConst(asm.X1, n.x)
+		a.MovImm(asm.X2, n.y)
+		callGo(a, rawFn(jCopyRe), 2)
+	case oAtom:
+		x(n.a, asm.X1)
+		callGo(a, rawFn(jIntern), 1)
+	case oCharCode:
+		x(n.a, xA)
+		x(n.b, xB)
+		a.Mov(asm.X1, xA)
+		a.Mov(asm.X2, xB)
+		if n.x != 0 {
+			callGo(a, rawFn(jCodePoint), 2)
+		} else {
+			callGo(a, rawFn(jCharCode), 2)
+		}
+		if n.rep == repInt {
+			a.Mov(xD, asm.X0)
+			c.keepLive(id, true)
+			a.Cmp(xD, xNum)
+			a.Bcond(asm.LO, c.exit(id))
+			a.Mov(c.dst(id).W(), xD.W())
+			return
+		}
+	case oPutElem:
+		x(n.a, xA)
+		x(n.b, xB)
+		x(n.c, xC)
+		a.Mov(asm.X1, xA)
+		a.Mov(asm.W2, xB.W())
+		a.Mov(asm.X3, xC)
+		callGo(a, rawFn(jPutElem), 3)
+		a.Mov(xD, asm.X0)
+		c.keepLive(id, true)
+		a.Cbz(xD, c.exit(id))
+		return
+	case oStPoly:
+		x(n.a, xA)
+		x(n.b, xB)
+		a.Mov(asm.X3, xU)
+		a.Mov(asm.X1, xA)
+		a.Mov(asm.X2, xB)
+		callGo(a, rawFn(jAddSlot), 3)
+		c.keepLive(id, true)
+		return
+	case oArrPush:
+		x(n.a, xA)
+		x(n.b, xB)
+		a.Mov(asm.X1, xA)
+		a.Mov(asm.X2, xB)
+		callGo(a, rawFn(jArrPush), 2)
+		c.keepLive(id, true)
+		return
+	case oNewEnv:
+		x(n.a, asm.X1)
+		a.MovImm(asm.X2, n.x)
+		callGo(a, rawFn(jNewEnv), 2)
+	case oInstOf:
+		x(n.a, xA)
+		x(n.b, xB)
+		a.Mov(asm.X0, xA)
+		a.Mov(asm.X1, xB)
+		_ = a.CallCode(c.j.instOf)
+	case oSloppy:
+		x(n.a, asm.X1)
+		callGo(a, rawFn(jSloppyThis), 1)
+	case oTruncT:
+		x(n.a, asm.X1)
+		a.Movz(xT, 2, 48)
+		a.Sub(asm.X1, asm.X1, xT)
+		callGo(a, rawFn(jTrunc), 1)
+	case oTrunc:
+		if f := c.useF(n.a, asm.D0); f != asm.D0 {
+			a.Fmov(asm.D0, f)
+		}
+		a.FmovToGP(asm.X1, asm.D0)
+		callGo(a, rawFn(jTrunc), 1)
+	case oDmod:
+		if f := c.useF(n.a, fA); f != fA {
+			a.Fmov(fA, f)
+		}
+		if f := c.useF(n.b, fB); f != fB {
+			a.Fmov(fB, f)
+		}
+		a.FmovToGP(asm.X1, fA)
+		a.FmovToGP(asm.X2, fB)
+		callGo(a, rawFn(jModD), 2)
+		a.FmovFromGP(fD, asm.X0)
+		c.keepLive(id, true)
+		a.Fmov(c.dstF(id), fD)
+		return
+	default:
+		c.o.fail("slow path")
+	}
+	a.Mov(xD, res)
+	c.keepLive(id, true)
+	if n.op == oInstOf {
+		a.CmpI(xD, 2)
+		a.Bcond(asm.EQ, c.exit(id))
+	}
+	if d := c.dst(id); d != xD {
+		a.Mov(d, xD)
+	}
+}
+
+func jUndetectable(vm VM, v Value) uint64 { return b2v(vm.isUndetectable(v)) }
+func jTrunc(vm VM, bits uint64) uint64    { return uint64(uint32(f2i32(f64frombits(bits)))) }
+
+func (c *cg) barrier(id int32, cellReg, v asm.Reg, known int32) {
+	a := asmAt(c.as)
+	m := c.o.at(known)
+	if m.op == oTagI || m.op == oTagD || m.op == oTagB || m.op == oVal && !Value(m.x).isCell() {
+		return
+	}
+	if c.o.at(id).fl&nfFresh != 0 {
+		return
+	}
+	l := c.slowly(id, lkBarrier)
+	c.late[len(c.late)-1].reg = cellReg
+	c.late[len(c.late)-1].val = int8(v.Num())
+	a.Ldrb(xU.W(), asm.Ptr(cellReg, 6))
+	a.TstI(xU.W(), 0xfe)
+	a.Bcond(asm.NE, l.at)
+	a.Bind(l.back)
+}
+
+// --- nodes ---
+
+func (c *cg) node(id int32) {
+	a := asmAt(c.as)
+	n := c.o.at(id)
+	c.mark(id, 0)
+	if n.loc == locConst || n.uses == 0 {
+		return
+	}
+	if c.fused(id) {
+		return
+	}
+	switch n.op {
+	case oInt, oDbl, oVal:
+		if n.rep == repDbl {
+			a.LoadFloat(c.dstF(id), f64frombits(n.x))
+		} else {
+			c.konst(c.dst(id), n)
+		}
+		c.done(id)
+	case oArg, oLdStk:
+		a.Ldr(c.dst(id), asm.Ptr(xRegs, int64(n.x)*8))
+		c.done(id)
+	case oFrame:
+		a.Ldr(c.dst(id), asm.Ptr(xFrame, int64(n.x)))
+		c.done(id)
+	case oThis:
+		a.Ldr(xU, asm.Ptr(xFrame, ofArgs))
+		a.Ldr(c.dst(id), asm.Ptr(xU, -8))
+		c.done(id)
+	case oStk:
+		a.Str(c.use(n.a, xA), asm.Ptr(xRegs, int64(n.x)*8))
+	case oIadd, oIsub, oImul, oImod, oIneg, oIand, oIor, oIxor, oIshl, oIsar, oIshr, oInot, oWadd, oWsub, oWmul:
+		c.intOp(id)
+	case oDadd, oDsub, oDmul, oDdiv, oDneg, oDabs, oDsqrt, oDround, oDmin, oDmax:
+		c.dblOp(id)
+	case oDmod:
+		c.dblMod(id)
+	case oDfun:
+		x := c.useF(n.a, fA)
+		if n.b >= 0 {
+			if x != fA {
+				a.Fmov(fA, x)
+				x = fA
+			}
+			if y := c.useF(n.b, fB); y != asm.D1 {
+				a.Fmov(asm.D1, y)
+			}
+		}
+		if x != asm.D0 {
+			a.Fmov(asm.D0, x)
+		}
+		a.CallAbs(uintptr(n.x))
+		if d := c.dstF(id); d != asm.D0 {
+			a.Fmov(d, asm.D0)
+		}
+		c.done(id)
+	case oCollNext:
+		c.args(n.a, n.b, -1)
+		_ = a.CallCode(c.j.collNext[int(n.x)])
+		if d := c.dst(id); d != asm.X0 {
+			a.Mov(d, asm.X0)
+		}
+		c.done(id)
+	case oIclz:
+		a.Clz(c.dst(id).W(), c.use(n.a, xA).W())
+		c.done(id)
+	case oCharCode:
+		s := c.use(n.a, xA)
+		i := c.use(n.b, xB)
+		l := c.slowly(id, lkNode)
+		two := a.NewLabel()
+		have := a.NewLabel()
+		a.Ldr(xT.W(), asm.Ptr(s, 8))
+		a.Cmp(i.W(), xT.W())
+		if n.rep == repInt {
+			a.Bcond(asm.HS, c.exit(id))
+		} else {
+			a.Bcond(asm.HS, l.at)
+		}
+		a.Ldr(xU, asm.Ptr(s, 0))
+		a.TstI(xU, uint64(SFRope|SFSlice)<<40)
+		a.Bcond(asm.NE, l.at)
+		a.AddI(xT, s, strData)
+		a.Tbnz(xU, 40, two) // SF2
+		a.Ldrb(xU.W(), asm.IdxExt(xT, i.W(), asm.UXTW, 0))
+		a.B(have)
+		a.Bind(two)
+		a.Ldrh(xU.W(), asm.IdxExt(xT, i.W(), asm.UXTW, 1))
+		if n.x != 0 {
+			// The two halves of a pair, 0xd800… and 0xdc00…, are one.
+			a.LsrI(xC.W(), xU.W(), 10)
+			a.CmpI(xC.W(), 0xd800>>10)
+			a.Bcond(asm.NE, have)
+			a.AddI(xC.W(), i.W(), 1)
+			a.Ldr(xD.W(), asm.Ptr(s, 8))
+			a.Cmp(xC.W(), xD.W())
+			a.Bcond(asm.HS, have)
+			a.Ldrh(xC.W(), asm.IdxExt(xT, xC.W(), asm.UXTW, 1))
+			a.LsrI(xD.W(), xC.W(), 10)
+			a.CmpI(xD.W(), 0xdc00>>10)
+			a.Bcond(asm.NE, have)
+			a.AddSh(xU.W(), xC.W(), xU.W(), asm.LSL, 10)
+			a.MovImm(xC, 0xd800<<10+0xdc00-0x10000)
+			a.Sub(xU.W(), xU.W(), xC.W())
+		}
+		a.Bind(have)
+		if n.rep == repInt {
+			a.Mov(c.dst(id).W(), xU.W())
+		} else {
+			a.Orr(c.dst(id), xU, xNum)
+		}
+		a.Bind(l.back)
+		c.done(id)
+	case oW2D:
+		a.Scvtf(c.dstF(id), c.use(n.a, xA))
+		c.done(id)
+	case oLow:
+		a.Mov(c.dst(id).W(), c.use(n.a, xA).W())
+		c.done(id)
+	case oElemMix:
+		c.elemMix(id)
+	case oMixSet:
+		c.mixSet(id)
+	case oDshr:
+		x := c.use(n.a, xA)
+		if k, ok := c.isInt(n.b); ok && k&31 == 0 {
+			a.Ucvtf(c.dstF(id), x.W())
+			c.done(id)
+			break
+		}
+		y := c.use(n.b, xB)
+		a.Lsr(xU.W(), x.W(), y.W())
+		a.Ucvtf(c.dstF(id), xU.W())
+		c.done(id)
+	case oI2D:
+		a.Scvtf(c.dstF(id), c.use(n.a, xA).W())
+		c.done(id)
+	case oD2I:
+		f := c.useF(n.a, fA)
+		a.Fcvtzs(xU.W(), f)
+		a.Scvtf(fB, xU.W())
+		a.Fcmp(fB, f)
+		a.Bcond(asm.NE, c.exit(id))
+		ok := a.NewLabel()
+		a.Cbnz(xU.W(), ok)
+		a.FmovToGP(xT, f)
+		a.Cbnz(xT, c.exit(id)) // -0
+		a.Bind(ok)
+		a.Mov(c.dst(id), xU)
+		c.done(id)
+	case oTrunc:
+		f := c.useF(n.a, fA)
+		l := c.slowly(id, lkNode)
+		a.Fcvtzs(xU, f)
+		a.AsrI(xT, xU, 62)
+		a.AddI(xT, xT, 1)
+		a.CmpI(xT, 1)
+		a.Bcond(asm.HI, l.at)
+		a.Mov(c.dst(id).W(), xU.W())
+		a.Bind(l.back)
+		c.done(id)
+	case oTyPtr:
+		a.Ldr(xT, asm.Ptr(c.use(n.a, xA), objFields+tyData*8))
+		a.Ubfx(c.dst(id), xT, 0, 49)
+		c.done(id)
+	case oTyLen:
+		a.Ldr(c.dst(id).W(), asm.Ptr(c.use(n.a, xA), objFields+tyLen*8))
+		if n.fs >= 0 {
+			a.Tbnz(c.dst(id).W(), 31, c.exit(id)) // more than an int32 holds
+		}
+		c.done(id)
+	case oDvAt:
+		a.AddExt(c.dst(id), c.use(n.a, xA), c.use(n.b, xB).W(), asm.UXTW, 0)
+		c.done(id)
+	case oTyGet:
+		c.typedGet(id)
+	case oTySet:
+		c.typedSet(id)
+	case oElemOr:
+		x := c.use(n.a, xA)
+		k := c.use(n.b, xB)
+		out := c.exit(id)
+		if n.fl&nfCell == 0 {
+			cell(a, x, out)
+		}
+		a.Ldr(xU, asm.Ptr(x, 0)) // shape, kind, flags
+		a.MovImm(xT.W(), uint64(c.o.g().rlm.arrShape))
+		a.Cmp(xU.W(), xT.W())
+		a.Bcond(asm.NE, out)
+		a.TstI(xU, uint64(OFExotic|OFSparse)<<40)
+		a.Bcond(asm.NE, out)
+		miss, end := a.NewLabel(), a.NewLabel()
+		a.Ldr(xT, asm.Ptr(x, objElems))
+		a.Ldr(xU.W(), asm.Ptr(xT, 8))
+		a.Cmp(k.W(), xU.W())
+		a.Bcond(asm.HS, miss)
+		a.AddI(xT, xT, valsHdr)
+		a.Ldr(xT, asm.IdxExt(xT, k.W(), asm.UXTW, 3))
+		a.Cbnz(xT, end)
+		a.Bind(miss)
+		a.Tbnz(k.W(), 31, out)
+		a.Ldr(xU.W(), asm.Ptr(xVM, osProto))
+		a.Cbnz(xU.W(), out)
+		a.MovImm(xT, uint64(Undefined))
+		a.Bind(end)
+		a.Mov(c.dst(id), xT)
+		c.done(id)
+	case oInstOf:
+		_ = c.exit(id)
+		l := c.slowly(id, lkNode)
+		a.B(l.at)
+		a.Bind(l.back)
+		c.done(id)
+	case oSloppy:
+		x := c.use(n.a, xA)
+		l := c.slowly(id, lkNode)
+		a.TstI(x, cellMask)
+		a.Bcond(asm.NE, l.at)
+		a.Cbz(x, l.at)
+		a.Ldrb(xU.W(), asm.Ptr(x, 4))
+		a.CmpI(xU.W(), int64(KObject))
+		a.Bcond(asm.LO, l.at)
+		a.Mov(c.dst(id), x)
+		a.Bind(l.back)
+		c.done(id)
+	case oTruncT:
+		x := c.use(n.a, xA)
+		l := c.slowly(id, lkNode)
+		num := a.NewLabel()
+		a.Tst(x, xNum)
+		a.Bcond(asm.NE, num)
+		// undefined, null and false are 0, true is 1: the lowest bit.
+		a.CmpI(x, 16)
+		a.Bcond(asm.HS, c.exit(id))
+		a.AndI(c.dst(id), x, 1)
+		a.B(l.back)
+		a.Bind(num)
+		a.Cmp(x, xNum)
+		a.Bcond(asm.LO, l.at)
+		a.Mov(c.dst(id).W(), x.W())
+		a.Bind(l.back)
+		c.done(id)
+	case oTagI:
+		a.Orr(c.dst(id), c.use(n.a, xA), xNum)
+		c.done(id)
+	case oTagD:
+		c.boxF(c.dst(id), c.useF(n.a, fA))
+		c.done(id)
+	case oTagB:
+		a.AddI(c.dst(id), c.use(n.a, xA), int64(False))
+		c.done(id)
+	case oUntagI:
+		x := c.use(n.a, xA)
+		a.Cmp(x, xNum)
+		a.Bcond(asm.LO, c.exit(id))
+		a.Mov(c.dst(id).W(), x.W())
+		c.done(id)
+	case oUntagD:
+		x := c.use(n.a, xA)
+		d := c.dstF(id)
+		l := c.slowly(id, lkInt) // out of the way: a jump less for a double
+		a.Cmp(x, xNum)
+		a.Bcond(asm.HS, l.at)
+		a.Tst(x, xNum)
+		a.Bcond(asm.EQ, c.exit(id))
+		a.Movz(xT, 2, 48)
+		a.Sub(xU, x, xT)
+		a.FmovFromGP(d, xU)
+		a.Bind(l.back)
+		c.done(id)
+	case oI2B:
+		a.CmpI(c.use(n.a, xA).W(), 0)
+		a.Cset(c.dst(id), asm.NE)
+		c.done(id)
+	case oD2B:
+		// Neither 0 nor NaN.
+		a.Fcmp0(c.useF(n.a, fA))
+		a.Cset(xU, asm.NE)
+		a.Csel(c.dst(id), asm.XZR, xU, asm.VS)
+		c.done(id)
+	case oTruthy:
+		x := c.use(n.a, xA)
+		l := c.slowly(id, lkNode)
+		d := c.dst(id)
+		no, ref, end := a.NewLabel(), a.NewLabel(), a.NewLabel()
+		a.CmpI(x, 0x20)
+		a.Bcond(asm.HS, ref)
+		a.CmpI(x, int64(True))
+		a.Cset(d, asm.EQ)
+		a.B(end)
+		a.Bind(ref)
+		a.TstI(x, cellMask)
+		a.Bcond(asm.NE, no)
+		a.Ldrb(xU.W(), asm.Ptr(x, 4))
+		a.CmpI(xU.W(), int64(KStr))
+		str := a.NewLabel()
+		a.Bcond(asm.EQ, str)
+		a.SubI(xU.W(), xU.W(), int64(KObject))
+		a.CmpI(xU.W(), int64(KArray-KObject))
+		a.Bcond(asm.HI, l.at)
+		a.MovImm(d, 1)
+		a.B(end)
+		a.Bind(no) // a number
+		a.Cmp(x, xNum)
+		a.Bcond(asm.LO, l.at)
+		a.CmpI(x.W(), 0)
+		a.Cset(d, asm.NE)
+		a.B(end)
+		a.Bind(str)
+		a.Ldr(xU.W(), asm.Ptr(x, 8))
+		a.CmpI(xU.W(), 0)
+		a.Cset(d, asm.NE)
+		a.Bind(end)
+		a.Bind(l.back)
+		c.done(id)
+	case oCmpI, oCmpD, oSame, oHasShape:
+		cc := c.compareFlags(id)
+		a.Cset(c.dst(id), cc)
+		c.done(id)
+	case oNot:
+		a.EorI(c.dst(id), c.use(n.a, xA), 1)
+		c.done(id)
+	case oSEq:
+		x := c.use(n.a, xA)
+		y := c.use(n.b, xB)
+		l := c.slowly(id, lkNode)
+		d := c.dst(id)
+		no, end := a.NewLabel(), a.NewLabel()
+		if v, ok := c.intConst(n.b); ok {
+			// The bits decide unless x is a double.
+			_ = v
+			a.Tst(x, xNum)
+			a.Bcond(asm.EQ, no)
+			a.Cmp(x, xNum)
+			a.Bcond(asm.LO, l.at)
+			a.Bind(no)
+			a.Cmp(x, y)
+			a.Cset(d, asm.EQ)
+			a.Bind(l.back)
+			c.done(id)
+			break
+		}
+		// Two int32, equal bits that are no double, or different ones where one
+		// is an object or neither number nor cell.
+		diff := a.NewLabel()
+		a.Cmp(x, y)
+		a.Cset(d, asm.EQ)
+		a.And(xU, x, y)
+		a.Cmp(xU, xNum)
+		a.Bcond(asm.HS, end)
+		a.Cbz(d, diff)
+		a.Tst(x, xNum)
+		a.Bcond(asm.EQ, end)
+		a.B(l.at)
+		a.Bind(diff)
+		a.Orr(xU, x, y)
+		a.Tst(xU, xNum)
+		a.Bcond(asm.NE, no)
+		a.CmpI(x, 0x20)
+		a.Bcond(asm.LO, end)
+		a.CmpI(y, 0x20)
+		a.Bcond(asm.LO, end)
+		a.Ldrb(xU.W(), asm.Ptr(x, 4))
+		a.CmpI(xU.W(), int64(KObject))
+		a.Bcond(asm.HS, end)
+		a.CmpI(xU.W(), int64(KSym))
+		a.Bcond(asm.EQ, end)
+		a.CmpI(xU.W(), int64(KStr))
+		a.Bcond(asm.NE, l.at)
+		a.Ldrb(xT.W(), asm.Ptr(y, 4))
+		a.Cmp(xU.W(), xT.W())
+		a.Bcond(asm.NE, end)
+		a.Ldrb(xU.W(), asm.Ptr(x, 5))
+		a.Ldrb(xT.W(), asm.Ptr(y, 5))
+		a.And(xU.W(), xU.W(), xT.W())
+		a.TstI(xU.W(), uint64(SFAtom))
+		a.Bcond(asm.NE, end) // two atoms
+		a.B(l.at)
+		a.Bind(no)
+		a.CmpI(x, 0x20)
+		a.Bcond(asm.LO, end)
+		a.CmpI(y, 0x20)
+		a.Bcond(asm.HS, l.at)
+		a.Bind(end)
+		a.Bind(l.back)
+		c.done(id)
+	case oNullish:
+		a.AndI(xU, c.use(n.a, xA), ^uint64(8))
+		a.CmpI(xU, int64(Null))
+		a.Cset(c.dst(id), asm.EQ)
+		c.done(id)
+	case oEqNull:
+		x := c.use(n.a, xA)
+		l := c.slowly(id, lkNode)
+		no, yes := a.NewLabel(), a.NewLabel()
+		a.AndI(xU, x, ^uint64(8))
+		a.CmpI(xU, int64(Null))
+		a.Bcond(asm.EQ, yes)
+		cell(a, x, no)
+		a.Ldrb(xU.W(), asm.Ptr(x, 4))
+		a.CmpI(xU.W(), int64(KFunc))
+		a.Bcond(asm.EQ, l.at)
+		a.CmpI(xU.W(), int64(KHost))
+		a.Bcond(asm.EQ, l.at)
+		a.CmpI(xU.W(), int64(KHostFunc))
+		a.Bcond(asm.EQ, l.at)
+		a.Bind(no)
+		a.MovImm(c.dst(id), 0)
+		a.B(l.back)
+		a.Bind(yes)
+		a.MovImm(c.dst(id), 1)
+		a.Bind(l.back)
+		c.done(id)
+	case oAtom:
+		x := c.use(n.a, xA)
+		l := c.slowly(id, lkNode)
+		as := a.NewLabel()
+		cell(a, x, as)
+		a.Ldrh(xU.W(), asm.Ptr(x, 4))
+		a.Uxtb(xT.W(), xU.W())
+		a.CmpI(xT.W(), int64(KStr))
+		a.Bcond(asm.NE, as)
+		a.TstI(xU.W(), uint64(SFAtom)<<8)
+		if lens := c.atomLens(id); lens != ^uint64(0) {
+			// No atom is looked for when none of that length is asked for.
+			a.Bcond(asm.NE, as)
+			a.Ldr(xU.W(), asm.Ptr(x, 8))
+			a.CmpI(xU.W(), 63)
+			a.Bcond(asm.HI, as)
+			a.LoadConst(xT, lens)
+			a.Lsr(xT, xT, xU)
+			a.Tbnz(xT, 0, l.at)
+		} else {
+			a.Bcond(asm.EQ, l.at)
+		}
+		a.Bind(as)
+		a.Mov(c.dst(id), x)
+		a.Bind(l.back)
+		c.done(id)
+	case oTypeof:
+		x := c.use(n.a, xA)
+		l := c.slowly(id, lkNode)
+		num, end := a.NewLabel(), a.NewLabel()
+		nm := func(n int) uint64 { return uint64(c.vm.nm(n)) }
+		a.Tst(x, xNum)
+		a.Bcond(asm.NE, num)
+		a.CmpI(x, 0x20)
+		a.Bcond(asm.LO, l.at)
+		a.Ldrb(xU.W(), asm.Ptr(x, 4))
+		a.LoadConst(xT, nm(nString))
+		a.CmpI(xU.W(), int64(KStr))
+		a.Bcond(asm.EQ, end)
+		a.SubI(xU.W(), xU.W(), int64(KObject))
+		a.CmpI(xU.W(), int64(KArray-KObject))
+		a.Bcond(asm.HI, l.at)
+		a.LoadConst(xT, nm(nObject))
+		a.B(end)
+		a.Bind(num)
+		a.LoadConst(xT, nm(nNumber))
+		a.Bind(end)
+		a.Mov(c.dst(id), xT)
+		a.Bind(l.back)
+		c.done(id)
+	case oTypeIs:
+		c.typeIs(id)
+	case oAssumeShape:
+	case oCkShape, oCkShapes, oCkFunc, oCkObj, oCkArr, oCkVal, oCkFull, oCkEqv, oCkNum, oCkEmpty, oCkEpoch, oCkIdx, oCkPacked, oCkTyped, oCkFn, oDeopt, oLoop:
+		c.check(id)
+	case oLd:
+		a.Ldr(c.dst(id), asm.Ptr(c.use(n.a, xA), int64(n.x)))
+		c.done(id)
+	case oLdInt:
+		a.Ldr(c.dst(id).W(), asm.Ptr(c.use(n.a, xA), int64(n.x)))
+		c.done(id)
+	case oLdPoly:
+		c.poly(id)
+	case oLen:
+		x := c.use(n.a, xA)
+		str, end := a.NewLabel(), a.NewLabel()
+		if n.fl&nfCell == 0 {
+			c.cell(x, n.a, c.exit(id))
+		}
+		a.Ldrb(xU.W(), asm.Ptr(x, 4))
+		a.CmpI(xU.W(), int64(KStr))
+		a.Bcond(asm.EQ, str)
+		typed := a.NewLabel()
+		a.CmpI(xU.W(), int64(KArray))
+		a.Bcond(asm.NE, typed)
+		a.Ldr(xU, asm.Ptr(x, objFields))
+		a.Cmp(xU, xNum)
+		a.Bcond(asm.LO, c.exit(id))
+		a.B(end)
+		// A typed array that keeps its length.
+		a.Bind(typed)
+		a.CmpI(xU.W(), int64(KTyped))
+		a.Bcond(asm.NE, c.exit(id))
+		a.Ldr(xU, asm.Ptr(x, objFields+tyFixed*8))
+		a.CmpI(xU, int64(Undefined))
+		a.Bcond(asm.EQ, c.exit(id))
+		a.Ldr(xU.W(), asm.Ptr(x, objFields+tyLen*8))
+		a.Tbnz(xU.W(), 31, c.exit(id))
+		a.B(end)
+		a.Bind(str)
+		a.Ldr(xU.W(), asm.Ptr(x, 8))
+		a.Bind(end)
+		a.Mov(c.dst(id).W(), xU.W())
+		c.done(id)
+	case oLdElem:
+		// A hole is 0, which no number is: the check that it is one will do.
+		d := xU
+		check := n.fl&nfWrap == 0
+		if check && c.follow >= 0 {
+			if m := c.o.at(c.follow); (m.op == oUntagD || m.op == oUntagI) && m.a == id && m.fs == n.fs && m.uses > 0 {
+				check = false
+			}
+		}
+		if !check || c.dst(id) != xD {
+			d = c.dst(id) // not a register of the state, which lives on until after this
+		}
+		e := c.use(n.a, xA)
+		if v, ok := c.isInt(n.b); ok && v >= 0 && v < 4000 {
+			a.Ldr(d, asm.Ptr(e, valsHdr+v*8))
+		} else {
+			i := c.use(n.b, xB)
+			a.AddI(xT, e, valsHdr)
+			a.Ldr(d, asm.IdxExt(xT, i.W(), asm.UXTW, 3))
+		}
+		if check {
+			a.Cbz(d, c.exit(id))
+			if d != c.dst(id) {
+				a.Mov(c.dst(id), d)
+			}
+		}
+		c.done(id)
+	case oSt:
+		o := c.use(n.a, xA)
+		v := c.use(n.b, xB)
+		a.Str(v, asm.Ptr(o, int64(n.x)))
+		c.barrier(id, o, v, n.b)
+	case oStPoly:
+		c.polySet(id)
+	case oPutElem:
+		c.putElem(id)
+	case oStShape:
+		// The shape is new to the collector as well.
+		o := c.use(n.a, xA)
+		a.LoadConst(xU, n.x)
+		a.Str(xU.W(), asm.Ptr(o, 0))
+		if n.fl&nfFresh != 0 {
+			break
+		}
+		l := c.slowly(id, lkBarrier)
+		c.late[len(c.late)-1].reg = o
+		a.Ldrb(xU.W(), asm.Ptr(o, 6))
+		a.TstI(xU.W(), 0xfe)
+		a.Bcond(asm.NE, l.at)
+		a.Bind(l.back)
+	case oStElem:
+		e := c.use(n.a, xA)
+		i := c.use(n.b, xB)
+		v := c.use(n.c, xC)
+		a.AddI(xT, e, valsHdr)
+		a.Str(v, asm.IdxExt(xT, i.W(), asm.UXTW, 3))
+		c.barrier(id, e, v, n.c)
+	case oNewObj, oNewArr, oNewEnv, oClosure:
+		c.newCell(id)
+	case oNewArrN:
+		c.newArrN(id)
+	case oNewRe:
+		l := c.slowly(id, lkNode)
+		a.B(l.at)
+		a.Bind(l.back)
+		c.done(id)
+	case oArrPush:
+		o := c.use(n.a, xA)
+		v := c.use(n.b, xB)
+		if n.x > 0 {
+			idx := int64(n.x - 1)
+			a.Ldr(xC, asm.Ptr(o, objElems))
+			a.Str(v, asm.Ptr(xC, valsHdr+idx*8))
+			if n.y != 0 {
+				a.MovImm(xT.W(), n.x)
+				a.Str(xT.W(), asm.Ptr(xC, 8))
+				a.Orr(xT, xT, xNum)
+				a.Str(xT, asm.Ptr(o, objFields))
+			}
+			c.barrier(id, xC, v, n.b)
+			break
+		}
+		l := c.slowly(id, lkNode)
+		// xC the elements, xT how many.
+		a.Ldr(xC, asm.Ptr(o, objElems))
+		a.Ldp(xT.W(), xU.W(), asm.Ptr(xC, 8))
+		a.Cmp(xT.W(), xU.W())
+		a.Bcond(asm.HS, l.at)
+		a.Ldr(xU.W(), asm.Ptr(o, objFields)) // holes at the end count only here
+		a.Cmp(xU.W(), xT.W())
+		a.Bcond(asm.NE, l.at)
+		a.AddI(xU, xC, valsHdr)
+		a.Str(v, asm.Idx(xU, xT, 3))
+		a.AddI(xT.W(), xT.W(), 1)
+		a.Str(xT.W(), asm.Ptr(xC, 8))
+		a.Orr(xT, xT, xNum)
+		a.Str(xT, asm.Ptr(o, objFields))
+		c.barrier(id, xC, v, n.b)
+		a.Bind(l.back)
+	case oRet:
+		if r := c.use(n.a, asm.X0); r != asm.X0 {
+			a.Mov(asm.X0, r)
+		}
+		c.unframe()
+		long := a.NewLabel()
+		a.Ldr(xU.W(), asm.Ptr(xFrame, ofFlags))
+		a.TstI(xU.W(), uint64(frNew|frRealm))
+		a.Bcond(asm.NE, long)
+		a.SubI(xFrame, xFrame, frameSize)
+		a.Str(xFrame, asm.Ptr(xVM, osFrame))
+		a.Ldr(xRegs, asm.Ptr(xFrame, ofRegs))
+		a.Ret()
+		a.Bind(long)
+		c.retLong()
+	case oSuspend:
+		c.toStack(n.fs)
+		s := c.o.g().fs[int(n.fs)]
+		ins := uint64(unsafe(unsafe.FromAddr[Code](c.o.g().inl[0].code).Raw()).ins)
+		bad, good := a.NewLabel(), a.NewLabel()
+		if iop(ld64(uintptr(ins)+uintptr(s.pc)*8)) == opYield {
+			a.LoadConst(asm.X1, ins+uint64(s.pc)*8)
+			_ = a.CallCode(c.j.yield)
+			a.Cbnz(asm.X0, good)
+		} else if iop(ld64(uintptr(ins)+uintptr(s.pc)*8)) == opAwait {
+			a.LoadConst(asm.X1, ins+uint64(s.pc)*8)
+			_ = a.CallCode(c.j.awaitOut)
+			a.Cbnz(asm.X0, good)
+		} else if w := ld64(uintptr(ins) + uintptr(s.pc)*8); iop(w) == opGenStart && w>>48 == 0 && unsafe(unsafe.FromAddr[Code](c.o.g().inl[0].code).Raw()).flags&cfAsync == 0 {
+			a.LoadConst(asm.X1, ins+uint64(s.pc)*8)
+			_ = a.CallCode(c.j.genStart)
+			a.Cbnz(asm.X0, good)
+		}
+		a.LoadConst(asm.X1, ins+uint64(s.pc)*8)
+		callGo(a, rawFn(jSuspend), 1)
+		a.CmpI(asm.X0, int64(NotFound))
+		a.Bcond(asm.EQ, bad)
+		a.Bind(good)
+		c.unframe()
+		a.SubI(xFrame, xFrame, frameSize)
+		a.Ldr(xRegs, asm.Ptr(xFrame, ofRegs))
+		a.Ret()
+		a.Bind(bad)
+		c.leaveDepth(0, 1)
+	case oRetLong:
+		if r := c.use(n.a, asm.X0); r != asm.X0 {
+			a.Mov(asm.X0, r)
+		}
+		c.unframe()
+		c.retLong()
+	default:
+		if isCall(n.op) || n.op == oNewThis {
+			c.call(id)
+			return
+		}
+		c.o.fail("no code for node " + itoa(int(n.op)))
+	}
+}
+
+func (c *const cg) retLong() {
+	a := asmAt(c.as)
+	a.Stp(asm.FP, asm.LR, asm.PreIdx(asm.SP, -16))
+	a.Mov(asm.FP, asm.SP)
+	_ = a.JumpCode(c.j.ret)
+}
+
+func (c *cg) intOp(id int32) {
+	a := asmAt(c.as)
+	n := c.o.at(id)
+	d := c.dst(id).W()
+	x := c.use(n.a, xA).W()
+	k, isK := int64(0), false
+	if n.b >= 0 {
+		k, isK = c.isInt(n.b)
+	}
+	y := asm.WZR
+	if n.b >= 0 && !(isK && (n.op == oIadd || n.op == oIsub || n.op == oIshl || n.op == oIsar || n.op == oIshr || n.op == oWadd || n.op == oWsub)) {
+		y = c.use(n.b, xB).W()
+	}
+	switch n.op {
+	case oWadd, oWsub:
+		if n.op == oWsub {
+			k = -k
+		}
+		switch {
+		case isK && k >= 0:
+			a.AddI(d, x, k)
+		case isK:
+			a.SubI(d, x, -k)
+		case n.op == oWadd:
+			a.Add(d, x, y)
+		default:
+			a.Sub(d, x, y)
+		}
+	case oWmul:
+		a.Mul(d, x, y)
+	case oIadd, oIsub:
+		if n.fl&nfWrap == 0 {
+			if n.op == oIsub {
+				k = -k
+			}
+			r := d
+			if n.twin >= 0 {
+				d = xD.W() // on overflow the old value is needed
+			}
+			switch {
+			case isK && k >= 0:
+				a.AddsI(d, x, k)
+			case isK:
+				a.SubsI(d, x, -k)
+			case n.op == oIadd:
+				a.Adds(d, x, y)
+			default:
+				a.Subs(d, x, y)
+			}
+			a.Bcond(asm.VS, c.exit(id))
+			if r != d {
+				a.Mov(r, d)
+			}
+		} else {
+			if isK {
+				y = xB.W()
+				a.MovImm(y, uint64(uint32(int32(k))))
+			}
+			if n.op == oIadd {
+				a.Add(d, x, y)
+			} else {
+				a.Sub(d, x, y)
+			}
+		}
+	case oImul:
+		if n.fl&nfWrap != 0 {
+			a.Mul(d, x, y)
+			break
+		}
+		a.Smull(xU, x, y)
+		a.CmpExt(xU, xU.W(), asm.SXTW, 0)
+		a.Bcond(asm.NE, c.exit(id))
+		ok := a.NewLabel()
+		a.Cbnz(xU.W(), ok)
+		a.Orr(xT.W(), x, y)
+		a.Tbnz(xT.W(), 31, c.exit(id))
+		a.Bind(ok)
+		a.Mov(d, xU.W())
+	case oImod:
+		// Negative operands could give -0.
+		a.Tbnz(x, 31, c.exit(id))
+		a.CmpI(y, 0)
+		a.Bcond(asm.LE, c.exit(id))
+		a.Udiv(xU.W(), x, y)
+		a.Msub(d, xU.W(), y, x)
+	case oIneg:
+		a.TstI(x, 0x7fffffff)
+		a.Bcond(asm.EQ, c.exit(id))
+		a.Neg(d, x)
+	case oIand:
+		a.And(d, x, y)
+	case oIor:
+		a.Orr(d, x, y)
+	case oIxor:
+		a.Eor(d, x, y)
+	case oIshl:
+		if isK {
+			a.LslI(d, x, uint(k&31))
+		} else {
+			a.Lsl(d, x, y)
+		}
+	case oIsar:
+		if isK {
+			a.AsrI(d, x, uint(k&31))
+		} else {
+			a.Asr(d, x, y)
+		}
+	case oIshr:
+		if isK {
+			a.LsrI(d, x, uint(k&31))
+		} else {
+			a.Lsr(d, x, y)
+		}
+		if (!isK || k&31 == 0) && n.fl&nfWrap == 0 {
+			a.Tbnz(d, 31, c.exit(id))
+		}
+	default:
+		a.Mvn(d, x)
+	}
+	c.done(id)
+}
+
+func jModD(vm VM, x, y uint64) uint64 { return f64bits(jsMod(f64frombits(x), f64frombits(y))) }
+
+// dblMod is x % y: |x|-q|y| with the sign of x, where q is the whole part of
+// |x|/|y|. That is exact as long as q is, even if the quotient was rounded up to
+// the next whole number: then the result is less than 0 by as much, and gets |y|
+// back.
+func (c *cg) dblMod(id int32) {
+	a := asmAt(c.as)
+	n := c.o.at(id)
+	x := c.useF(n.a, fA)
+	y := c.useF(n.b, fB)
+	l := c.slowly(id, lkNode)
+	a.FmovToGP(xU, x)
+	a.Fabs(fD, x)
+	a.Fabs(fB, y)
+	a.Fdiv(fA, fD, fB)
+	a.Frintz(fA, fA)
+	a.FmovToGP(xT, fA)
+	a.LsrI(xT, xT, 52)
+	a.CmpI(xT, 0x434) // 2^53, or not finite
+	a.Bcond(asm.HS, l.at)
+	a.Fmsub(fD, fA, fB, fD)
+	a.Fcmp0(fD)
+	a.Bcond(asm.VS, l.at)
+	ok, plus := a.NewLabel(), a.NewLabel()
+	a.Bcond(asm.GE, ok)
+	a.Fadd(fD, fD, fB)
+	a.Bind(ok)
+	a.CmpI(xU, 0)
+	a.Bcond(asm.GE, plus)
+	a.Fneg(fD, fD)
+	a.Bind(plus)
+	a.Fmov(c.dstF(id), fD)
+	a.Bind(l.back)
+	c.done(id)
+}
+
+func (c *cg) dblOp(id int32) {
+	a := asmAt(c.as)
+	n := c.o.at(id)
+	d := c.dstF(id)
+	x := c.useF(n.a, fA)
+	y := fB
+	if n.b >= 0 {
+		y = c.useF(n.b, fB)
+	}
+	switch n.op {
+	case oDadd:
+		a.Fadd(d, x, y)
+	case oDsub:
+		a.Fsub(d, x, y)
+	case oDmul:
+		a.Fmul(d, x, y)
+	case oDdiv:
+		a.Fdiv(d, x, y)
+	case oDneg:
+		a.Fneg(d, x)
+	case oDabs:
+		a.Fabs(d, x)
+	case oDsqrt:
+		a.Fsqrt(d, x)
+	case oDmin:
+		a.Fmin(d, x, y)
+	case oDmax:
+		a.Fmax(d, x, y)
+	default:
+		switch n.x {
+		case 0:
+			a.Frintm(d, x)
+		case 1:
+			a.Frintp(d, x)
+		case 3:
+			// The ceiling, or one less if that is more than a half away. -0 comes from Frintp.
+			down := a.NewLabel()
+			a.Frintp(fD, x)
+			a.LoadFloat(fB, 0.5)
+			a.Fsub(fB, fD, fB)
+			a.Fcmp(fB, x)
+			a.Bcond(asm.LE, down) // or not a number
+			a.LoadFloat(fB, 1)
+			a.Fsub(fD, fD, fB)
+			a.Bind(down)
+			a.Fmov(d, fD)
+		case 4:
+			a.Fcvt(asm.S30, x)
+			a.Fcvt(d, asm.S30)
+		default:
+			a.Frintz(d, x)
+		}
+	}
+	c.done(id)
+}
+
+// intConst is the int32 the node id always is.
+// atomLens tells how long the strings are that the oAtom id is compared with:
+// bit n is for n characters. All bits if it is used for something else too.
+func (c *const cg) atomLens(id int32) uint64 {
+	g := c.o.g()
+	lens := uint64(0)
+	found := int32(0)
+	for i := 0; i < len(g.n); i++ {
+		m := &g.n[i]
+		if m.fl&nfDead != 0 || m.op != oSame || m.a != id || m.x != 0 {
+			continue
+		}
+		k := c.o.at(m.b)
+		if k.op != oVal || !Value(k.x).isStr() || Str(k.x).len() > 63 {
+			return ^uint64(0)
+		}
+		lens |= 1 << uint(Str(k.x).len())
+		found++
+	}
+	if found != c.o.at(id).uses {
+		return ^uint64(0)
+	}
+	return lens
+}
+
+func (c *cg) intConst(id int32) (int32, bool) {
+	n := c.o.at(id)
+	switch {
+	case n.op == oInt:
+		return int32(n.x), true
+	case n.op == oVal && Value(n.x).isInt():
+		return Value(n.x).int(), true
+	case n.op == oTagI:
+		return c.intConst(n.a)
+	default:
+		return 0, false
+	}
+}
+
+// elemAt is the place of element b of the typed array elements a.
+func (c *cg) elemAt(n *const onode) asm.Mem {
+	k := int32(n.x)
+	p := c.use(n.a, xA)
+	i := c.use(n.b, xB)
+	return asm.IdxExt(p, i.W(), asm.UXTW, uint(elemShift[int(k)]))
+}
+
+// viewBits swaps the size bytes in xT unless le, an operand, is true.
+func (c *cg) viewBits(le int32, size int) {
+	a := asmAt(c.as)
+	if size == 1 {
+		return
+	}
+	swap := func(d asm.Reg) {
+		switch size {
+		case 2:
+			a.Rev16(d.W(), xT.W())
+		case 4:
+			a.Rev(d.W(), xT.W())
+		default:
+			a.Rev(d, xT)
+		}
+	}
+	if l := c.o.at(le); l.loc == locConst {
+		if l.x == 0 {
+			swap(xT)
+		}
+		return
+	}
+	r := c.use(le, xB)
+	swap(xU)
+	a.CmpI(r.W(), 0)
+	a.Csel(xT, xT, xU, asm.NE)
+}
+
+// viewGet is oTyGet of a DataView.
+func (c *cg) viewGet(id int32) {
+	a := asmAt(c.as)
+	n := c.o.at(id)
+	m := asm.Ptr(c.use(n.a, xA), 0)
+	k := int32(n.x & 0xff)
+	size := 1 << elemShift[int(k)]
+	switch size {
+	case 1:
+		a.Ldrb(xT.W(), m)
+	case 2:
+		a.Ldrh(xT.W(), m)
+	case 4:
+		a.Ldr(xT.W(), m)
+	default:
+		a.Ldr(xT, m)
+	}
+	c.viewBits(n.b, size)
+	switch k {
+	case etF32:
+		a.FmovFromGP(fA.S(), xT.W())
+		a.Fcvt(c.dstF(id), fA.S())
+	case etF64:
+		a.FmovFromGP(c.dstF(id), xT)
+	case etU32:
+		a.Ucvtf(c.dstF(id), xT.W())
+	case etI8:
+		a.Sxtb(c.dst(id).W(), xT.W())
+	case etI16:
+		a.Sxth(c.dst(id).W(), xT.W())
+	default:
+		a.Mov(c.dst(id).W(), xT.W())
+	}
+	c.done(id)
+}
+
+// viewSet is oTySet of a DataView.
+func (c *cg) viewSet(id int32) {
+	a := asmAt(c.as)
+	n := c.o.at(id)
+	k := int32(n.x & 0xff)
+	size := 1 << elemShift[int(k)]
+	switch k {
+	case etF32:
+		a.Fcvt(fB.S(), c.useF(n.c, fA))
+		a.FmovToGP(xT.W(), fB.S())
+	case etF64:
+		a.FmovToGP(xT, c.useF(n.c, fA))
+	default:
+		a.Mov(xT.W(), c.use(n.c, xC).W())
+	}
+	c.viewBits(n.b, size)
+	m := asm.Ptr(c.use(n.a, xA), 0)
+	switch size {
+	case 1:
+		a.Strb(xT.W(), m)
+	case 2:
+		a.Strh(xT.W(), m)
+	case 4:
+		a.Str(xT.W(), m)
+	default:
+		a.Str(xT, m)
+	}
+}
+
+func (c *cg) typedGet(id int32) {
+	a := asmAt(c.as)
+	n := c.o.at(id)
+	if n.x&dvMode != 0 {
+		c.viewGet(id)
+		return
+	}
+	m := c.elemAt(n)
+	switch k := int32(n.x); k {
+	case etF32:
+		a.LdrF(fA.S(), m) // a NaN may have any bits: see boxF
+		a.Fcvt(c.dstF(id), fA.S())
+	case etF64:
+		a.LdrF(c.dstF(id), m)
+	case etU32:
+		a.Ldr(xT.W(), m)
+		a.Ucvtf(c.dstF(id), xT.W())
+	case etI8:
+		a.Ldrsb(c.dst(id).W(), m)
+	case etU8, etU8C:
+		a.Ldrb(c.dst(id).W(), m)
+	case etI16:
+		a.Ldrsh(c.dst(id).W(), m)
+	case etU16:
+		a.Ldrh(c.dst(id).W(), m)
+	default:
+		a.Ldr(c.dst(id).W(), m)
+	}
+	c.done(id)
+}
+
+func (c *cg) typedSet(id int32) {
+	a := asmAt(c.as)
+	n := c.o.at(id)
+	if n.x&dvMode != 0 {
+		c.viewSet(id)
+		return
+	}
+	m := c.elemAt(n)
+	switch k := int32(n.x); k {
+	case etF32:
+		a.Fcvt(fB.S(), c.useF(n.c, fA))
+		a.StrF(fB.S(), m)
+	case etF64:
+		a.StrF(c.useF(n.c, fA), m)
+	case etU8C:
+		// To the nearest, even ones first; what is too large stays large.
+		a.Fcvtns(xT, c.useF(n.c, fA))
+		a.CmpI(xT, 0)
+		a.Csel(xT, xT, asm.XZR, asm.GT)
+		a.MovImm(xU, 255)
+		a.Cmp(xT, xU)
+		a.Csel(xT, xT, xU, asm.LT)
+		a.Strb(xT.W(), m)
+	case etI8, etU8:
+		a.Strb(c.use(n.c, xC).W(), m)
+	case etI16, etU16:
+		a.Strh(c.use(n.c, xC).W(), m)
+	default:
+		a.Str(c.use(n.c, xC).W(), m)
+	}
+}
+
+// mixedAt jumps to typed with the address of the elements in xT and k checked, if a is an array of node n's type. If it
+// is a plain one, xT is that of its first element after this.
+func (c *cg) mixedAt(id int32, x, k asm.Reg, bad uint64, typed asm.Label) {
+	a := asmAt(c.as)
+	n := c.o.at(id)
+	out := c.exit(id)
+	arr := a.NewLabel()
+	if n.fl&nfCell == 0 {
+		c.cell(x, n.a, out)
+	}
+	a.Ldrh(xU.W(), asm.Ptr(x, 4)) // kind, flags
+	a.Ubfx(xT.W(), xU.W(), 0, 8)
+	a.CmpI(xT.W(), int64(KTyped))
+	a.Bcond(asm.NE, arr)
+	a.Ldr(xT.W(), asm.Ptr(x, objFields+tyKind*8))
+	a.CmpI(xT.W(), int64(n.x))
+	a.Bcond(asm.NE, out)
+	a.Ldr(xT, asm.Ptr(x, objFields+tyFixed*8))
+	a.CmpI(xT, int64(Undefined))
+	a.Bcond(asm.EQ, out)
+	a.Ldr(xU.W(), asm.Ptr(x, objFields+tyLen*8))
+	a.Tbnz(xU.W(), 31, out)
+	a.Cmp(k.W(), xU.W())
+	a.Bcond(asm.HS, out)
+	a.Ldr(xT, asm.Ptr(x, objFields+tyData*8))
+	a.Ubfx(xT, xT, 0, 49)
+	a.B(typed)
+	a.Bind(arr)
+	a.CmpI(xT.W(), int64(KObject))
+	a.Bcond(asm.LO, out)
+	a.MovImm(xT.W(), bad<<8)
+	a.Tst(xU.W(), xT.W())
+	a.Bcond(asm.NE, out)
+	a.Ldr(xT, asm.Ptr(x, objElems))
+	a.Ldr(xU.W(), asm.Ptr(xT, 8))
+	a.Cmp(k.W(), xU.W())
+	a.Bcond(asm.HS, out)
+	a.AddI(xT, xT, valsHdr)
+}
+
+// elemMix is oElemMix. For uint32 the result is an integer of 48 bits: plain arrays beside those have int32s, and here
+// and there a larger number.
+func (c *cg) elemMix(id int32) {
+	a := asmAt(c.as)
+	n := c.o.at(id)
+	x := c.use(n.a, xA)
+	k := c.use(n.b, xB)
+	out := c.exit(id)
+	typed, end := a.NewLabel(), a.NewLabel()
+	c.mixedAt(id, x, k, uint64(OFExotic|OFSparse), typed)
+	a.Ldr(xU, asm.IdxExt(xT, k.W(), asm.UXTW, 3))
+	kind := int32(n.x)
+	m := asm.IdxExt(xT, k.W(), asm.UXTW, uint(elemShift[int(kind)]))
+	if kind > etU32 {
+		d := c.dstF(id)
+		dbl := a.NewLabel()
+		a.Cmp(xU, xNum)
+		a.Bcond(asm.LO, dbl)
+		a.Scvtf(d, xU.W())
+		a.B(end)
+		a.Bind(dbl)
+		a.Tst(xU, xNum)
+		a.Bcond(asm.EQ, out)
+		a.Movz(xT, 2, 48)
+		a.Sub(xU, xU, xT)
+		a.FmovFromGP(d, xU)
+		a.B(end)
+		a.Bind(typed)
+		if kind == etF32 {
+			a.LdrF(fA.S(), m)
+			a.Fcvt(d, fA.S())
+		} else {
+			a.LdrF(d, m)
+		}
+		a.Bind(end)
+		c.done(id)
+		return
+	}
+	d := c.dst(id)
+	a.Cmp(xU, xNum)
+	if kind == etU32 {
+		dbl := a.NewLabel()
+		a.Bcond(asm.LO, dbl)
+		a.Sxtw(d, xU.W())
+		a.B(end)
+		a.Bind(dbl)
+		a.Tst(xU, xNum)
+		a.Bcond(asm.EQ, out)
+		a.Movz(xT, 2, 48)
+		a.Sub(xU, xU, xT)
+		a.FmovFromGP(fA, xU)
+		a.Fcvtzs(xU, fA)
+		a.Scvtf(fB, xU)
+		a.Fcmp(fB, fA)
+		a.Bcond(asm.NE, out)
+		a.Cbz(xU, out) // -0, perhaps
+		a.Movz(xT, 0x8000, 32)
+		a.Add(xT, xU, xT)
+		a.LsrI(xT, xT, 48)
+		a.Cbnz(xT, out)
+		a.Mov(d, xU)
+	} else {
+		a.Bcond(asm.LO, out)
+		a.Mov(d.W(), xU.W())
+	}
+	a.B(end)
+	a.Bind(typed)
+	switch kind {
+	case etI8:
+		a.Ldrsb(d.W(), m)
+	case etU8, etU8C:
+		a.Ldrb(d.W(), m)
+	case etI16:
+		a.Ldrsh(d.W(), m)
+	case etU16:
+		a.Ldrh(d.W(), m)
+	default:
+		a.Ldr(d.W(), m)
+	}
+	a.Bind(end)
+	c.done(id)
+}
+
+func (c *cg) mixSet(id int32) {
+	a := asmAt(c.as)
+	n := c.o.at(id)
+	x := c.use(n.a, xA)
+	k := c.use(n.b, xB)
+	v := c.use(n.c, xC)
+	typed, end := a.NewLabel(), a.NewLabel()
+	c.mixedAt(id, x, k, uint64(OFExotic|OFSparse|OFFrozen), typed)
+	a.Ldr(xU, asm.IdxExt(xT, k.W(), asm.UXTW, 3))
+	a.Cbz(xU, c.exit(id)) // a hole
+	a.Mov(xU.W(), v.W())
+	a.Orr(xU, xU, xNum)
+	a.Str(xU, asm.IdxExt(xT, k.W(), asm.UXTW, 3))
+	a.B(end)
+	a.Bind(typed)
+	m := asm.IdxExt(xT, k.W(), asm.UXTW, uint(elemShift[int(n.x)]))
+	switch int32(n.x) {
+	case etI8, etU8:
+		a.Strb(v.W(), m)
+	case etI16, etU16:
+		a.Strh(v.W(), m)
+	default:
+		a.Str(v.W(), m)
+	}
+	a.Bind(end)
+}
+
+func (c *cg) typeIs(id int32) {
+	a := asmAt(c.as)
+	n := c.o.at(id)
+	x := c.use(n.a, xA)
+	d := c.dst(id)
+	switch int(n.x) {
+	case tiNum:
+		a.Tst(x, xNum)
+		a.Cset(d, asm.NE)
+	case tiBool:
+		a.AndI(xU, x, ^uint64(1))
+		a.CmpI(xU, int64(False))
+		a.Cset(d, asm.EQ)
+	case tiStr:
+		no := a.NewLabel()
+		a.MovImm(xU, 0)
+		cell(a, x, no)
+		a.Ldrb(xU.W(), asm.Ptr(x, 4))
+		a.CmpI(xU.W(), int64(KStr))
+		a.Cset(xU, asm.EQ)
+		a.Bind(no)
+		a.Mov(d, xU)
+	case tiNever:
+		a.MovImm(d, 0)
+	default:
+		l := c.slowly(id, lkNode)
+		no := a.NewLabel()
+		a.Cbz(x, l.at)
+		if int(n.x) == tiObj {
+			// Plain objects, arrays, null and what is no object here.
+			prim := a.NewLabel()
+			cell(a, x, prim)
+			a.Ldrb(xU.W(), asm.Ptr(x, 4))
+			a.SubsI(xU.W(), xU.W(), int64(KObject))
+			a.Bcond(asm.LO, no)
+			a.CmpI(xU.W(), int64(KArray-KObject))
+			a.Bcond(asm.HI, l.at)
+			a.MovImm(d, 1)
+			a.B(l.back)
+			a.Bind(no)
+			a.MovImm(d, 0)
+			a.B(l.back)
+			a.Bind(prim)
+			a.CmpI(x, int64(Null))
+			a.Cset(d, asm.EQ)
+			a.B(l.back)
+		} else if int(n.x) == tiFunc {
+			cell(a, x, no)
+			a.Ldrb(xU.W(), asm.Ptr(x, 4))
+			a.CmpI(xU.W(), int64(KArray))
+			a.Bcond(asm.HI, l.at)
+			a.Bind(no)
+			a.MovImm(d, 0)
+			a.B(l.back)
+		} else {
+			yes := a.NewLabel()
+			a.CmpI(x, int64(Undefined))
+			a.Bcond(asm.EQ, yes)
+			cell(a, x, no)
+			a.Ldrb(xU.W(), asm.Ptr(x, 4))
+			a.CmpI(xU.W(), int64(KArray))
+			a.Bcond(asm.HI, l.at)
+			a.Bind(no)
+			a.MovImm(d, 0)
+			a.B(l.back)
+			a.Bind(yes)
+			a.MovImm(d, 1)
+		}
+		a.Bind(l.back)
+	}
+	c.done(id)
+}
+
+// storeElem stores X3 at index X2 of X1 and goes to end, if that is a plain array
+// with a place for it; it leaves the three alone otherwise.
+func (c *cg) storeElem(end asm.Label) {
+	a := asmAt(c.as)
+	no, in, put := a.NewLabel(), a.NewLabel(), a.NewLabel()
+	cell(a, asm.X1, no)
+	a.Ldr(asm.X9, asm.Ptr(asm.X1, 0))
+	a.MovImm(asm.W10, uint64(c.o.g().rlm.arrShape))
+	a.Cmp(asm.W9, asm.W10)
+	a.Bcond(asm.NE, no)
+	a.LoadConst(asm.X10, uint64(ofSlowWrite)<<40)
+	a.Tst(asm.X9, asm.X10)
+	a.Bcond(asm.NE, no)
+	a.Cmp(asm.X2, xNum)
+	a.Bcond(asm.LO, no)
+	a.Tbnz(asm.W2, 31, no)
+	a.Ldr(asm.W9, asm.Ptr(xVM, osProto))
+	a.Cbnz(asm.W9, no)
+	a.Ldr(asm.X11, asm.Ptr(asm.X1, objElems))
+	a.Ldp(asm.W12, asm.W13, asm.Ptr(asm.X11, 8)) // elements, room
+	a.Cmp(asm.W2, asm.W12)
+	a.Bcond(asm.LO, in)
+	a.Bcond(asm.NE, no)
+	a.Cmp(asm.W12, asm.W13)
+	a.Bcond(asm.HS, no)
+	a.AddI(asm.W12, asm.W12, 1)
+	a.Str(asm.W12, asm.Ptr(asm.X11, 8))
+	a.Bind(in)
+	a.Ldr(asm.W10, asm.Ptr(asm.X1, objFields)) // the length
+	a.Cmp(asm.W2, asm.W10)
+	a.Bcond(asm.LO, put)
+	a.AddI(asm.W10, asm.W2, 1)
+	a.Orr(asm.X10, asm.X10, xNum)
+	a.Str(asm.X10, asm.Ptr(asm.X1, objFields))
+	a.Bind(put)
+	a.AddI(asm.X10, asm.X11, valsHdr)
+	a.AddExt(asm.X10, asm.X10, asm.W2, asm.UXTW, 3)
+	a.Str(asm.X3, asm.Ptr(asm.X10, 0))
+	a.Ldrb(asm.W9, asm.Ptr(asm.X11, 6))
+	a.CmpI(asm.W9, 2)
+	a.MovImm(asm.X0, 1)
+	a.Bcond(asm.LO, end)
+	cell(a, asm.X3, end)
+	a.Mov(asm.X1, asm.X11)
+	callGo(a, rawFn(jBarrier), 1)
+	a.MovImm(asm.X0, 1)
+	a.B(end)
+	a.Bind(no)
+}
+
+// cell branches to no unless x, the register of node v, is a cell. What a property or an element was read from cannot be
+// 0, and then one test less will do.
+func (c *cg) cell(x asm.Reg, v int32, no asm.Label) {
+	a := asmAt(c.as)
+	n := c.o.at(v)
+	switch n.op {
+	case oLdPoly, oArg, oCall, oGetIC, oGetElem:
+	case oLdElem:
+		if n.fl&nfWrap != 0 {
+			cell(a, x, no)
+			return
+		}
+	case oLd:
+		if n.mem != mField || n.rep != repTag {
+			cell(a, x, no)
+			return
+		}
+	default:
+		cell(a, x, no)
+		return
+	}
+	a.TstI(x, cellMask)
+	a.Bcond(asm.NE, no)
+}
+
+func (c *cg) check(id int32) {
+	a := asmAt(c.as)
+	n := c.o.at(id)
+	out := c.exit(id)
+	switch n.op {
+	case oCkShape:
+		x := c.use(n.a, xA)
+		if n.fl&nfCell == 0 {
+			c.cell(x, n.a, out)
+		}
+		a.Ldr(xU.W(), asm.Ptr(x, 0))
+		if n.x < 4096 {
+			a.CmpI(xU.W(), int64(n.x))
+		} else {
+			a.MovImm(xT.W(), n.x)
+			a.Cmp(xU.W(), xT.W())
+		}
+		a.Bcond(asm.NE, out)
+	case oCkShapes:
+		x := c.use(n.a, xA)
+		if n.fl&nfCell == 0 {
+			c.cell(x, n.a, out)
+		}
+		a.Ldr(xU.W(), asm.Ptr(x, 0))
+		ok := a.NewLabel()
+		shapes := [4]uint64{n.x & 0xffffffff, n.x >> 32, n.y & 0xffffffff, n.y >> 32}
+		for i := 0; i < 4 && shapes[i] != 0; i++ {
+			if shapes[i] < 4096 {
+				a.CmpI(xU.W(), int64(shapes[i]))
+			} else {
+				a.MovImm(xT.W(), shapes[i])
+				a.Cmp(xU.W(), xT.W())
+			}
+			if i == 3 || shapes[i+1] == 0 {
+				a.Bcond(asm.NE, out)
+			} else {
+				a.Bcond(asm.EQ, ok)
+			}
+		}
+		a.Bind(ok)
+	case oCkFunc:
+		x := c.use(n.a, xA)
+		c.cell(x, n.a, out)
+		a.Ldrb(xU.W(), asm.Ptr(x, 4))
+		a.CmpI(xU.W(), int64(KFunc))
+		a.Bcond(asm.NE, out)
+		a.Ldr(xU, asm.Ptr(x, objFields+fnInfo*8))
+		a.LoadConst(xT, n.x)
+		a.Cmp(xU, xT)
+		a.Bcond(asm.NE, out)
+	case oCkFn:
+		x := c.use(n.a, xA)
+		c.cell(x, n.a, out)
+		a.Ldrb(xU.W(), asm.Ptr(x, 4))
+		a.CmpI(xU.W(), int64(KFunc))
+		a.Bcond(asm.NE, out)
+	case oCkObj:
+		x := c.use(n.a, xA)
+		c.cell(x, n.a, out)
+		a.Ldrb(xU.W(), asm.Ptr(x, 4))
+		a.CmpI(xU.W(), int64(KObject))
+		a.Bcond(asm.LO, out)
+	case oCkArr:
+		x := c.use(n.a, xA)
+		if n.fl&nfCell == 0 {
+			c.cell(x, n.a, out)
+		}
+		a.Ldrh(xU.W(), asm.Ptr(x, 4))
+		l := c.slowly(id, lkArr)
+		a.CmpI(xU.W(), int64(KArray)) // and no flags: nearly always
+		a.Bcond(asm.NE, l.at)
+		a.Bind(l.back)
+	case oCkTyped:
+		x := c.use(n.a, xA)
+		if n.fl&nfCell == 0 {
+			c.cell(x, n.a, out)
+		}
+		a.Ldrb(xT.W(), asm.Ptr(x, 4))
+		if n.x == dvKind {
+			a.CmpI(xT.W(), int64(KDataView))
+		} else {
+			a.CmpI(xT.W(), int64(KTyped))
+		}
+		a.Bcond(asm.NE, out)
+		if n.x != anyKind && n.x != dvKind {
+			a.Ldr(xT.W(), asm.Ptr(x, objFields+tyKind*8))
+			a.CmpI(xT.W(), int64(n.x))
+			a.Bcond(asm.NE, out)
+		}
+		a.Ldr(xT, asm.Ptr(x, objFields+tyFixed*8))
+		a.CmpI(xT, int64(Undefined))
+		a.Bcond(asm.EQ, out)
+	case oCkVal:
+		a.LoadConst(xT, n.x)
+		a.Cmp(c.use(n.a, xA), xT)
+		a.Bcond(asm.NE, out)
+	case oCkNum:
+		a.Tst(c.use(n.a, xA), xNum)
+		a.Bcond(asm.EQ, out)
+	case oCkEqv:
+		// As sameClass has it, but for functions beside null.
+		x, y := c.use(n.a, xA), c.use(n.b, xB)
+		ok, prim, prim2 := a.NewLabel(), a.NewLabel(), a.NewLabel()
+		a.Cmp(x, y)
+		a.Bcond(asm.EQ, ok)
+		a.And(xU, x, y)
+		a.Cmp(xU, xNum)
+		a.Bcond(asm.HS, ok)
+		cell(a, x, prim)
+		cell(a, y, prim2)
+		a.Ldrb(xU.W(), asm.Ptr(x, 4))
+		a.Ldrb(xT.W(), asm.Ptr(y, 4))
+		a.Cmp(xU.W(), xT.W())
+		a.Bcond(asm.EQ, ok)
+		a.CmpI(xU.W(), int64(KObject))
+		a.Bcond(asm.LO, out)
+		a.CmpI(xT.W(), int64(KObject))
+		a.Bcond(asm.LO, out)
+		a.B(ok)
+		beside := func(a *asm.Asm, p, q asm.Reg, cellToo bool, out, ok asm.Label) {
+			// p is no cell, q is another value.
+			nullish := a.NewLabel()
+			a.AndI(xU, p, ^uint64(8))
+			a.CmpI(xU, int64(Null))
+			a.Bcond(asm.EQ, nullish)
+			a.Tst(p, xNum)
+			a.Bcond(asm.EQ, out) // a boolean
+			a.Tst(q, xNum)
+			a.Bcond(asm.EQ, out)
+			a.B(ok)
+			a.Bind(nullish)
+			if cellToo {
+				a.Ldrb(xU.W(), asm.Ptr(q, 4))
+				a.CmpI(xU.W(), int64(KFunc))
+				a.Bcond(asm.EQ, out)
+				a.CmpI(xU.W(), int64(KHost))
+				a.Bcond(asm.EQ, out)
+				a.CmpI(xU.W(), int64(KHostFunc))
+				a.Bcond(asm.EQ, out)
+			} else {
+				a.Tst(q, xNum)
+				a.Bcond(asm.EQ, out) // the other of null and undefined, or a boolean
+			}
+			a.B(ok)
+		}
+		a.Bind(prim2)
+		beside(a, y, x, true, out, ok)
+		a.Bind(prim)
+		both := a.NewLabel()
+		cell(a, y, both)
+		beside(a, x, y, true, out, ok)
+		a.Bind(both)
+		// Two that are neither cells nor numbers: fine with a boolean among them, no null beside undefined.
+		nums := a.NewLabel()
+		a.Orr(xU, x, y)
+		a.Tst(xU, xNum)
+		a.Bcond(asm.NE, nums)
+		a.TstI(xU, uint64(True&False&^Null))
+		a.Bcond(asm.NE, ok)
+		a.B(out)
+		a.Bind(nums)
+		// A number and a nullish value: either may be the one.
+		num1 := a.NewLabel()
+		a.Tst(x, xNum)
+		a.Bcond(asm.NE, num1)
+		beside(a, x, y, false, out, ok)
+		a.Bind(num1)
+		a.Tst(y, xNum)
+		a.Bcond(asm.NE, ok)
+		beside(a, y, x, false, out, ok)
+		a.Bind(ok)
+	case oCkFull:
+		a.Cbz(c.use(n.a, xA), out)
+	case oCkEmpty:
+		a.Cbnz(c.use(n.a, xA), out)
+	case oCkEpoch:
+		a.Ldr(xU.W(), asm.Ptr(xVM, osEpoch))
+		a.MovImm(xT.W(), n.x)
+		a.Cmp(xU.W(), xT.W())
+		a.Bcond(asm.NE, out)
+	case oCkIdx:
+		y := c.use(n.b, xB)
+		if n.x != 0 {
+			a.Cmp(c.use(n.a, xA).W(), y.W())
+			a.Bcond(asm.HI, out)
+			break
+		}
+		if v, ok := c.isInt(n.a); ok && v >= 0 {
+			a.CmpI(y.W(), v)
+			a.Bcond(asm.LS, out)
+		} else {
+			a.Cmp(c.use(n.a, xA).W(), y.W())
+			a.Bcond(asm.HS, out)
+		}
+	case oCkPacked:
+		a.Ldrb(xU.W(), asm.Ptr(c.use(n.a, xA), 5))
+		a.Tbnz(xU.W(), 4, out)
+	case oLoop:
+		a.Ldr(xU.W(), asm.Ptr(xVM, osIntr))
+		a.Cbnz(xU.W(), out)
+	default:
+		a.B(out)
+	}
+}
+
+func (c *cg) poly(id int32) {
+	a := asmAt(c.as)
+	g := c.o.g()
+	n := c.o.at(id)
+	x := c.use(n.a, xA)
+	out := c.exit(id)
+	if n.fl&nfCell == 0 {
+		cell(a, x, out)
+	}
+	if n.fl&nfWrap == 0 {
+		a.Ldr(xT.W(), asm.Ptr(x, 0))
+	}
+	d := c.dst(id)
+	end := a.NewLabel()
+	for i := 0; i < int(n.y); i++ {
+		e := &g.polys[int(n.x)+i]
+		next := out
+		last := i == int(n.y)-1
+		if !last {
+			next = a.NewLabel()
+		}
+		if n.fl&nfWrap == 0 { // else it is known to be this one
+			a.MovImm(xU.W(), uint64(e.shape))
+			a.Cmp(xT.W(), xU.W())
+			a.Bcond(asm.NE, next)
+		}
+		switch e.kind {
+		case icInline:
+			a.Ldr(d, asm.Ptr(x, int64(e.off)))
+		case icSlots:
+			a.Ldr(xU, asm.Ptr(x, objSlots))
+			a.Ldr(d, asm.Ptr(xU, int64(e.off)))
+		case icProtoInline:
+			a.LoadConst(xU, uint64(e.holder))
+			a.Ldr(d, asm.Ptr(xU, int64(e.off)))
+		case icProtoSlots:
+			a.LoadConst(xU, uint64(e.holder))
+			a.Ldr(xU, asm.Ptr(xU, objSlots))
+			a.Ldr(d, asm.Ptr(xU, int64(e.off)))
+		case icGetter:
+			a.LoadConst(d, uint64(e.holder))
+		default:
+			a.MovImm(d, uint64(Undefined))
+		}
+		if !last {
+			a.B(end)
+			a.Bind(next)
+		}
+	}
+	a.Bind(end)
+	c.done(id)
+}
+
+func (c *cg) polySet(id int32) {
+	a := asmAt(c.as)
+	g := c.o.g()
+	n := c.o.at(id)
+	x := c.use(n.a, xA)
+	v := c.use(n.b, xB)
+	out := c.exit(id)
+	cell(a, x, out)
+	a.Ldr(xT.W(), asm.Ptr(x, 0))
+	end := a.NewLabel()
+	grow := -1 // the slow way of those that add a slot, in late
+	back := a.NewLabel()
+	for i := 0; i < int(n.y); i++ {
+		e := &g.polys[int(n.x)+i]
+		next := out
+		last := i == int(n.y)-1
+		if !last {
+			next = a.NewLabel()
+		}
+		a.MovImm(xU.W(), uint64(e.shape))
+		a.Cmp(xT.W(), xU.W())
+		a.Bcond(asm.NE, next)
+		if e.kind == icAddSlots {
+			if grow < 0 {
+				l := c.slowly(id, lkNode)
+				grow = len(c.late) - 1
+				back = l.back
+			}
+			a.LoadConst(xU, uint64(e.newShape)|uint64(e.off)<<32)
+			a.B(c.late[grow].at)
+			if !last {
+				a.Bind(next)
+			}
+			continue
+		}
+		to := x
+		if e.kind == icSlots {
+			a.Ldr(xC, asm.Ptr(x, objSlots))
+			to = xC
+		} else {
+			a.Mov(xC, x)
+		}
+		a.Str(v, asm.Ptr(to, int64(e.off)))
+		if e.kind == icAddInline {
+			a.MovImm(xU.W(), uint64(e.newShape))
+			a.Str(xU.W(), asm.Ptr(x, 0))
+		}
+		if !last {
+			a.B(end)
+			a.Bind(next)
+		}
+	}
+	a.Bind(end)
+	hasAdd := false
+	for i := 0; i < int(n.y); i++ {
+		if g.polys[int(n.x)+i].kind == icAddInline {
+			hasAdd = true
+			break
+		}
+	}
+	if !hasAdd {
+		c.barrier(id, xC, v, n.b)
+	} else {
+		l := c.slowly(id, lkBarrier)
+		c.late[len(c.late)-1].reg = xC
+		a.Ldrb(xU.W(), asm.Ptr(xC, 6))
+		a.TstI(xU.W(), 0xfe)
+		a.Bcond(asm.NE, l.at)
+		a.Bind(l.back)
+	}
+	if grow >= 0 {
+		a.Bind(back)
+	}
+}
+
+func (c *cg) putElem(id int32) {
+	a := asmAt(c.as)
+	n := c.o.at(id)
+	x := c.use(n.a, xA)
+	i := c.use(n.b, xB)
+	l := c.slowly(id, lkNode)
+	put := a.NewLabel()
+	a.Ldr(xT, asm.Ptr(x, 0))
+	a.MovImm(xU.W(), uint64(c.o.g().rlm.arrShape))
+	a.Cmp(xT.W(), xU.W())
+	a.Bcond(asm.NE, l.at) // of a class derived from Array, perhaps
+	a.Ubfx(xU, xT, 40, 8)
+	a.TstI(xU.W(), uint64(ofSlowWrite))
+	a.Bcond(asm.NE, l.at)
+	a.Ldr(xU.W(), asm.Ptr(xVM, osProto))
+	a.Cbnz(xU.W(), l.at)
+	a.Ldr(xC, asm.Ptr(x, objElems))
+	a.Ldp(xT.W(), xU.W(), asm.Ptr(xC, 8)) // elements, room
+	a.Cmp(i.W(), xT.W())
+	a.Bcond(asm.LO, put) // the array is not shorter than its elements
+	a.Bcond(asm.NE, l.at)
+	a.Cmp(xT.W(), xU.W())
+	a.Bcond(asm.HS, l.at)
+	a.AddI(xT.W(), xT.W(), 1)
+	a.Str(xT.W(), asm.Ptr(xC, 8))
+	a.Ldr(xU.W(), asm.Ptr(x, objFields)) // the length
+	a.Cmp(i.W(), xU.W())
+	a.Bcond(asm.LO, put)
+	a.AddI(xU.W(), i.W(), 1)
+	a.Orr(xU, xU, xNum)
+	a.Str(xU, asm.Ptr(x, objFields))
+	a.Bind(put)
+	a.AddI(xT, xC, valsHdr)
+	a.AddExt(xT, xT, i.W(), asm.UXTW, 3)
+	v := c.use(n.c, xA)
+	a.Str(v, asm.Ptr(xT, 0))
+	c.barrier(id, xC, v, n.c)
+	a.Bind(l.back)
+}
+
+// newCell allocates in place.
+func (c *cg) newCell(id int32) {
+	a := asmAt(c.as)
+	n := c.o.at(id)
+	l := c.slowly(id, lkNode)
+	size, hdr := 0, uint64(0)
+	slots := 0
+	switch n.op {
+	case oNewObj:
+		slots = int(n.y)
+		size = objFields + slots*8
+		hdr = header(uint32(n.x), KObject, 0, uint8(slots))
+	case oNewArr:
+		size = objFields + 8
+		hdr = header(c.o.g().rlm.arrShape, KArray, 0, 1)
+		slots = 1
+	case oClosure:
+		size = objFields + fnCount*8
+		sh, fl := c.o.g().rlm.closureShape(uintptr(n.x))
+		hdr = header(sh.id(), KFunc, fl, uint8(fnCount))
+		if sh.flags()&SExotic != 0 {
+			hdr |= uint64(OFExotic) << 40
+		}
+		slots = fnCount
+	default:
+		slots = int(n.x)
+		size = envHdr + slots*8
+		hdr = header(uint32(slots), KEnv, 0, 0)
+	}
+	if size > 512 {
+		a.B(l.at)
+		a.Bind(l.back)
+		c.done(id)
+		return
+	}
+	cl := int64(osFree) + int64(c.vm.h().classOf[(size+15)>>4])*8
+	d := c.dst(id)
+	a.Ldr(xT, asm.Ptr(xVM, cl))
+	a.Cbz(xT, l.at)
+	a.Ldr(xU, asm.Ptr(xT, 8))
+	a.Str(xU, asm.Ptr(xVM, cl))
+	a.LoadConst(xU, hdr)
+	if n.op == oNewEnv {
+		a.Stp(xU, c.use(n.a, xA), asm.Ptr(xT, 0))
+		for i := 0; i < slots; i += 2 {
+			if i+1 < slots {
+				a.Stp(asm.XZR, asm.XZR, asm.Ptr(xT, int64(envHdr+i*8)))
+			} else {
+				a.Str(asm.XZR, asm.Ptr(xT, int64(envHdr+i*8)))
+			}
+		}
+	} else {
+		a.Stp(xU, asm.XZR, asm.Ptr(xT, 0))
+		a.Ldr(xU, asm.Ptr(xVM, osNoEl))
+		first := Undefined
+		if n.op == oNewArr {
+			first = intV(0)
+		}
+		a.LoadConst(xA, uint64(first))
+		a.Stp(xU, xA, asm.Ptr(xT, objElems))
+		for i := 1; i < slots; i++ {
+			a.Str(xA, asm.Ptr(xT, int64(objFields+i*8)))
+		}
+		if n.op == oClosure {
+			a.LoadConst(xU, n.x)
+			a.Str(xU, asm.Ptr(xT, objFields+fnInfo*8))
+			a.Str(c.use(n.a, xU), asm.Ptr(xT, objFields+fnEnv*8))
+		}
+	}
+	a.Mov(d, xT)
+	a.Bind(l.back)
+	c.done(id)
+}
+
+// newArrN makes an array and its elements, both in place.
+func (c *cg) newArrN(id int32) {
+	a := asmAt(c.as)
+	n := c.o.at(id)
+	l := c.slowly(id, lkNode)
+	of := func(size int) int64 { return int64(osFree) + int64(c.vm.h().classOf[(size+15)>>4])*8 }
+	c1, c2 := of(objFields+8), of(valsHdr+int(n.x)*8)
+	a.Ldr(xT, asm.Ptr(xVM, c1))
+	a.Cbz(xT, l.at)
+	if c1 == c2 {
+		a.Ldr(xC, asm.Ptr(xT, 8))
+	} else {
+		a.Ldr(xC, asm.Ptr(xVM, c2))
+	}
+	a.Cbz(xC, l.at)
+	if c1 != c2 {
+		a.Ldr(xU, asm.Ptr(xT, 8))
+		a.Str(xU, asm.Ptr(xVM, c1))
+	}
+	a.Ldr(xU, asm.Ptr(xC, 8))
+	a.Str(xU, asm.Ptr(xVM, c2))
+	a.LoadConst(xU, header(0, KVals, 0, 0))
+	a.LoadConst(xA, n.x<<32) // length 0, room for x
+	a.Stp(xU, xA, asm.Ptr(xC, 0))
+	a.LoadConst(xU, header(c.o.g().rlm.arrShape, KArray, 0, 1))
+	a.Stp(xU, asm.XZR, asm.Ptr(xT, 0))
+	a.LoadConst(xU, uint64(intV(0)))
+	a.Stp(xC, xU, asm.Ptr(xT, objElems))
+	a.Mov(c.dst(id), xT)
+	a.Bind(l.back)
+	c.done(id)
+}
+
+// --- calls ---
+
+// args puts operands into X1, X2, X3.
+func (c *cg) args(x, y, z int32) {
+	var m Vec[mov]
+	if x >= 0 {
+		m = append(m, mov{c.o.at(x).loc, 1, x})
+	}
+	if y >= 0 {
+		m = append(m, mov{c.o.at(y).loc, 2, y})
+	}
+	if z >= 0 {
+		m = append(m, mov{c.o.at(z).loc, 3, z})
+	}
+	c.moves(&m)
+}
+
+func (c *cg) call(id int32) {
+	a := asmAt(c.as)
+	n := c.o.at(id)
+	depth := int64(c.o.g().inl[int(c.o.g().fs[int(n.fs)].inl)].depth)
+	late := framesLate(n)
+	if !late {
+		c.enter(n.fs)
+	}
+	bad := Exc // the result that means an exception
+	test := true
+	high := false // osSP is right already
+	switch n.op {
+	case oRun:
+		c.args(n.a, n.b, -1)
+		callGo(a, uintptr(n.x), 1+b2i(n.b >= 0))
+	case oForNext:
+		c.args(n.a, -1, -1)
+		a.Mov(asm.X0, asm.X1)
+		_ = a.CallCode(c.j.forNext)
+		got := a.NewLabel()
+		a.Cbnz(asm.X0, got)
+		callGo(a, rawFn(jForNext), 1)
+		a.Bind(got)
+	case oCall:
+		if n.k != 0 && ldp(n.k+inNative) != 0 {
+			c.native(n, depth, late)
+			break
+		}
+		if n.k != 0 {
+			if c.direct(n) && !late && depth == 0 {
+				high = true
+			}
+			break
+		}
+		a.AddI(asm.X0, xRegs, int64(n.x)*8)
+		a.MovImm(asm.W1, n.y&0xffff)
+		if ic := n.y >> 16; ic != 0 {
+			a.LoadConst(asm.X2, ic)
+		} else {
+			a.MovImm(asm.X2, 0)
+		}
+		_ = a.CallCode(c.j.call)
+	case oCallArr:
+		a.AddI(asm.X0, xRegs, int64(n.x)*8)
+		if n.y >= 2 {
+			a.MovImm(asm.X3, n.y>>8)
+		}
+		_ = a.CallCode(c.j.callArr[int(n.y&3)])
+	case oIn:
+		c.args(n.a, n.b, -1)
+		slow, end := a.NewLabel(), a.NewLabel()
+		cell(a, asm.X2, slow)
+		a.LsrI(asm.X9, asm.X1, 48)
+		a.MovImm(asm.X10, 0xfffe)
+		a.Cmp(asm.X9, asm.X10)
+		a.Bcond(asm.NE, slow)
+		a.Ldrb(asm.W9, asm.Ptr(asm.X2, 4))
+		a.CmpI(asm.W9, int64(KArray))
+		a.Bcond(asm.NE, slow)
+		a.Ldrb(asm.W9, asm.Ptr(asm.X2, 5))
+		a.TstI(asm.W9, uint64(OFSparse|OFExotic))
+		a.Bcond(asm.NE, slow)
+		a.Ldr(asm.X9, asm.Ptr(asm.X2, objElems))
+		a.Ldr(asm.W10, asm.Ptr(asm.X9, 8))
+		a.Cmp(asm.W1, asm.W10)
+		a.Bcond(asm.HS, slow)
+		a.AddI(asm.X9, asm.X9, valsHdr)
+		a.Ldr(asm.X10, asm.IdxExt(asm.X9, asm.W1, asm.UXTW, 3))
+		a.MovImm(asm.X0, uint64(True))
+		a.Cbnz(asm.X10, end)
+		a.Bind(slow)
+		c.enter(n.fs)
+		callGo(a, rawFn(jIn), 2)
+		c.back(depth)
+		a.Bind(end)
+	case oNew:
+		a.AddI(asm.X0, xRegs, int64(n.x)*8)
+		a.MovImm(asm.W1, n.y&0xffff)
+		a.LoadConst(asm.X2, n.y>>16)
+		_ = a.CallCode(c.j.new_)
+	case oNewThis:
+		c.args(n.a, -1, -1)
+		callGo(a, rawFn(jNewThis), 1)
+	case oGen:
+		s := c.o.g().fs[int(n.fs)]
+		ins := uint64(unsafe(unsafe.FromAddr[Code](c.o.g().inl[int(s.inl)].code).Raw()).ins)
+		w := ld64(uintptr(ins) + uintptr(n.x)*8)
+		got := a.NewLabel()
+		if iop(w) == opIterNext {
+			c.genNext(w, ins+n.x*8, got)
+		}
+		a.LoadConst(asm.X1, ins+n.x*8)
+		callGo(a, rawFn(jSlowOpt), 1)
+		a.Bind(got)
+		bad = Empty
+	case oGetIC:
+		c.args(n.a, -1, -1)
+		a.Mov(asm.X0, asm.X1)
+		a.LoadConst(asm.X1, n.x)
+		a.Ldr(asm.X2, asm.Ptr(xFrame, ofPC))
+		_ = a.CallCode(c.j.getIC)
+	case oSetIC:
+		c.args(n.a, -1, n.b)
+		a.Mov(asm.X0, asm.X1)
+		a.LoadConst(asm.X1, n.x)
+		a.Ldr(asm.X2, asm.Ptr(xFrame, ofPC))
+		_ = a.CallCode(c.j.setIC)
+		bad = Empty
+	case oDefIC:
+		c.args(n.a, -1, n.b)
+		a.LoadConst(asm.X2, n.x)
+		callGo(a, rawFn(jDefField), 3)
+		test = false
+	case oGetElem:
+		// The stub leaves X2 alone, where the object is kept for later.
+		var m Vec[mov]
+		m = append(m, mov{c.o.at(n.a).loc, 0, n.a})
+		m = append(m, mov{c.o.at(n.a).loc, 2, n.a})
+		m = append(m, mov{c.o.at(n.b).loc, 1, n.b})
+		c.moves(&m)
+		_ = a.CallCode(c.j.getKey)
+		got := a.NewLabel()
+		a.Cbnz(asm.X0, got)
+		a.Mov(asm.X0, asm.X2)
+		a.Mov(asm.X2, asm.X1)
+		a.Mov(asm.X1, asm.X0)
+		c.enter(n.fs)
+		callGo(a, rawFn(jGetElem), 2)
+		c.back(depth)
+		a.Bind(got)
+	case oSetElem:
+		c.args(n.a, n.b, n.c)
+		end := a.NewLabel()
+		c.storeElem(end)
+		if n.x != 0 {
+			// Mostly it goes behind the last element: what push does.
+			slow := a.NewLabel()
+			cell(a, asm.X1, slow)
+			a.Ldrb(asm.W9, asm.Ptr(asm.X1, 4))
+			a.CmpI(asm.W9, int64(KArray))
+			a.Bcond(asm.NE, slow)
+			a.Ldr(asm.X9, asm.Ptr(asm.X1, objFields))
+			a.Cmp(asm.X9, asm.X2)
+			a.Bcond(asm.NE, slow)
+			a.Mov(asm.X0, asm.X1)
+			a.Mov(asm.X1, asm.X3)
+			a.Mov(asm.X4, asm.X2)
+			a.Mov(asm.X5, asm.X0)
+			_ = a.CallCode(c.j.push)
+			a.Cbnz(asm.X0, end)
+			a.Mov(asm.X3, asm.X1)
+			a.Mov(asm.X1, asm.X5)
+			a.Mov(asm.X2, asm.X4)
+			a.Bind(slow)
+		}
+		_ = a.CallCode(c.j.setKey)
+		a.Cbnz(asm.X0, end)
+		c.enter(n.fs)
+		callGo(a, rawFn(jSetElem), 3)
+		c.back(depth)
+		a.Bind(end)
+		bad = Empty
+	case oArith:
+		c.args(n.a, n.b, -1)
+		if iop(ld64(uintptr(n.x)-8)) == opAdd {
+			a.Mov(asm.X0, asm.X1)
+			a.Mov(asm.X1, asm.X2)
+			a.LoadConst(asm.X2, n.x)
+			_ = a.CallCode(c.j.add)
+			break
+		}
+		a.LoadConst(asm.X3, n.x)
+		callGo(a, rawFn(jArithOpt), 3)
+	case oCompare:
+		c.args(n.a, n.b, -1)
+		a.LoadConst(asm.X3, n.x)
+		a.MovImm(asm.X4, n.y)
+		callGo(a, rawFn(jCompare), 4)
+		bad = Value(2)
+	case oEq:
+		c.args(n.a, n.b, -1)
+		a.Mov(asm.X0, asm.X1)
+		a.Mov(asm.X1, asm.X2)
+		_ = a.CallCode(c.j.eqAny)
+		bad = Value(2)
+	case oToStr:
+		c.args(n.a, -1, -1)
+		is, no := a.NewLabel(), a.NewLabel()
+		cell(a, asm.X1, no)
+		a.Mov(asm.X0, asm.X1)
+		a.Ldrb(xU.W(), asm.Ptr(asm.X1, 4))
+		a.CmpI(xU.W(), int64(KStr))
+		a.Bcond(asm.EQ, is)
+		a.Bind(no)
+		a.MovImm(asm.X2, n.x)
+		c.enter(n.fs)
+		callGo(a, rawFn(jToStr), 2)
+		c.back(depth)
+		a.Bind(is)
+	case oConcat:
+		a.AddI(asm.X1, xRegs, int64(n.x)*8)
+		a.MovImm(asm.X2, n.y)
+		callGo(a, rawFn(jConcat), 2)
+	case oGetGlobal:
+		a.LoadConst(asm.X1, n.x)
+		callGo(a, rawFn(jGetGlobal), 1)
+	case oTypeofGlobal:
+		a.LoadConst(asm.X1, n.x)
+		callGo(a, rawFn(jTypeofGlobal), 1)
+	case oSetGlobal:
+		c.args(-1, n.a, -1)
+		a.LoadConst(asm.X1, n.x)
+		callGo(a, rawFn(jSetGlobal), 2)
+		bad = Empty
+	case oCtorRet:
+		c.args(n.a, n.b, -1)
+		callGo(a, rawFn(jCtorRet), 2)
+	case oWasmCall:
+		gPtr := uintptr(n.y)
+		np := wasmParamCount(gPtr)
+		in := [3]int32{n.a, n.b, n.c}
+		var m Vec[mov]
+		gi, fi := int32(0), int32(0)
+		for k := 0; k < np; k++ {
+			v := in[k]
+			switch wasmParamKind(gPtr, k) {
+			case 2, 3:
+				m = append(m, mov{c.o.at(v).loc, 32 + fi, v})
+				fi++
+			default:
+				m = append(m, mov{c.o.at(v).loc, gi, v})
+				gi++
+			}
+		}
+		c.moves(&m)
+		gi, fi = 0, 0
+		for k := 0; k < np; k++ {
+			switch wasmParamKind(gPtr, k) {
+			case 1:
+				r := asm.XReg(int(gi))
+				a.Mov(r.W(), r.W())
+				gi++
+			case 2:
+				fi++
+			case 3:
+				d := asm.DReg(int(fi))
+				a.Fcvt(d.S(), d)
+				fi++
+			default:
+				r := asm.XReg(int(gi))
+				a.CmpI(r, int64(Null))
+				a.Csel(r, asm.XZR, r, asm.EQ)
+				gi++
+			}
+		}
+		a.LoadConst(asm.X11, n.x)
+		a.Ldr(asm.X9, asm.Ptr(asm.X11, wasmOffCtx()))
+		a.Ldr(asm.X10, asm.Ptr(asm.X11, wasmOffCode()))
+		a.CallAbs(wasmEnterRegs())
+		ok := a.NewLabel()
+		a.Cbz(asm.W9, ok)
+		a.Mov(asm.W2, asm.W9)
+		a.Mov(asm.X1, xVM)
+		a.CallAbs(rawFn(wjFailed))
+		if !late {
+			c.back(depth)
+		}
+		a.B(c.thrown(n.fs, depth))
+		a.Bind(ok)
+		if !late {
+			c.back(depth)
+		}
+		if n.rep != repNone {
+			switch wasmResKind(gPtr) {
+			case 1:
+				a.Mov(c.dst(id).W(), asm.W0)
+			case 2:
+				if d := c.dstF(id); d != asm.D0 {
+					a.Fmov(d, asm.D0)
+				}
+			case 3:
+				a.Fcvt(c.dstF(id), asm.S0)
+			default:
+				a.MovImm(asm.X10, uint64(Null))
+				a.CmpI(asm.X0, 0)
+				a.Csel(c.dst(id), asm.X10, asm.X0, asm.EQ)
+			}
+			c.done(id)
+		}
+		return
+	default:
+		c.o.fail("call")
+		return
+	}
+	if !late {
+		c.back(depth)
+	}
+	if !high && (n.op == oCall || n.op == oNew || n.op == oGen) {
+		c.resetSP()
+	}
+	if test {
+		out := c.thrown(n.fs, depth)
+		if bad == Empty {
+			a.Cbz(asm.X0, out)
+		} else {
+			a.CmpI(asm.X0, int64(bad))
+			a.Bcond(asm.EQ, out)
+		}
+	}
+	if n.op == oGen {
+		// Whether it jumped.
+		s := c.o.g().fs[int(n.fs)]
+		ins := uint64(unsafe(unsafe.FromAddr[Code](c.o.g().inl[int(s.inl)].code).Raw()).ins)
+		a.LoadConst(xT, ins+uint64(s.pc)*8)
+		a.Cmp(asm.X0, xT)
+		a.Cset(asm.X0, asm.NE)
+	}
+	if n.rep != repNone {
+		if d := c.dst(id); d != asm.X0 {
+			a.Mov(d, asm.X0)
+		}
+		c.done(id)
+	}
+}
+
+// native calls a built-in function known to be the callee: its frame is made
+// here, and push is done by a stub.
+func (c *cg) native(n *const onode, depth int64, late bool) {
+	a := asmAt(c.as)
+	fn := ldp(n.k + inNative)
+	base := int64(n.x) * 8
+	argc := int64(n.y & 0xffff)
+	end := a.NewLabel()
+	if fn == rawFn(arrPush) && argc == 1 {
+		a.Ldr(asm.X0, asm.Ptr(xRegs, base+8))
+		a.Ldr(asm.X1, asm.Ptr(xRegs, base+16))
+		_ = a.CallCode(c.j.push)
+		a.Cbnz(asm.X0, end)
+	}
+	if fn == rawFn(arrPop) && argc == 0 {
+		no := a.NewLabel()
+		a.Ldr(asm.X1, asm.Ptr(xRegs, base+8))
+		cell(a, asm.X1, no)
+		a.Ldr(asm.X9, asm.Ptr(asm.X1, 0))
+		a.MovImm(asm.W10, uint64(c.o.g().rlm.arrShape))
+		a.Cmp(asm.W9, asm.W10)
+		a.Bcond(asm.NE, no)
+		a.LoadConst(asm.X10, uint64(ofSlowWrite)<<40)
+		a.Tst(asm.X9, asm.X10)
+		a.Bcond(asm.NE, no)
+		a.Ldr(asm.X11, asm.Ptr(asm.X1, objElems))
+		a.Ldr(asm.W12, asm.Ptr(asm.X11, 8))
+		a.Ldr(asm.W10, asm.Ptr(asm.X1, objFields))
+		a.Cmp(asm.W10, asm.W12)
+		a.Bcond(asm.NE, no)
+		a.Cbz(asm.W12, no)
+		a.SubI(asm.W12, asm.W12, 1)
+		a.AddI(asm.X13, asm.X11, valsHdr)
+		a.Ldr(asm.X0, asm.IdxExt(asm.X13, asm.W12, asm.UXTW, 3))
+		a.Cbz(asm.X0, no) // a hole
+		a.Str(asm.W12, asm.Ptr(asm.X11, 8))
+		a.Orr(asm.X12, asm.X12, xNum)
+		a.Str(asm.X12, asm.Ptr(asm.X1, objFields))
+		a.B(end)
+		a.Bind(no)
+	}
+	if fn == rawFn(arrayIsArray) && argc == 1 {
+		no, ask := a.NewLabel(), a.NewLabel()
+		a.Ldr(asm.X1, asm.Ptr(xRegs, base+16))
+		cell(a, asm.X1, no)
+		a.Ldrb(asm.W1, asm.Ptr(asm.X1, 4))
+		a.MovImm(asm.X0, uint64(True))
+		a.CmpI(asm.W1, int64(KArray))
+		a.Bcond(asm.EQ, end)
+		a.CmpI(asm.W1, int64(KProxy))
+		a.Bcond(asm.EQ, ask)
+		a.Bind(no)
+		a.MovImm(asm.X0, uint64(False))
+		a.B(end)
+		a.Bind(ask)
+	}
+	if (fn == rawFn(mapGet) || fn == rawFn(mapHas) || fn == rawFn(setHas)) && argc == 1 {
+		c.hashLook(fn, base, end)
+	}
+	if fn == rawFn(promiseResolveFn) && argc <= 1 {
+		a.Ldr(asm.X0, asm.Ptr(xRegs, base+8))
+		if argc == 1 {
+			a.Ldr(asm.X1, asm.Ptr(xRegs, base+16))
+		} else {
+			a.MovImm(asm.X1, uint64(Undefined))
+		}
+		_ = a.CallCode(c.j.promResolve)
+		a.Cbnz(asm.X0, end)
+	}
+	if fn == rawFn(promThen) && (argc == 1 || argc == 2) {
+		a.Ldr(asm.X0, asm.Ptr(xRegs, base+8))
+		a.Ldr(asm.X1, asm.Ptr(xRegs, base+16))
+		if argc == 2 {
+			a.Ldr(asm.X2, asm.Ptr(xRegs, base+24))
+		} else {
+			a.MovImm(asm.X2, uint64(Undefined))
+		}
+		_ = a.CallCode(c.j.promThen)
+		a.Cbnz(asm.X0, end)
+	}
+	if fn == rawFn(globalParseInt) && argc == 1 {
+		a.Ldr(asm.X0, asm.Ptr(xRegs, base+16))
+		a.Cmp(asm.X0, xNum)
+		a.Bcond(asm.HS, end)
+	}
+	if fn == rawFn(resolveFn) {
+		a.AddI(asm.X0, xRegs, int64(base))
+		a.MovImm(asm.W1, uint64(argc))
+		_ = a.CallCode(c.j.promSettle)
+		a.Cbnz(asm.X0, end)
+	}
+	if fn == rawFn(promCatch) && argc == 1 {
+		a.Ldr(asm.X0, asm.Ptr(xRegs, base+8))
+		a.MovImm(asm.X1, uint64(Undefined))
+		a.Ldr(asm.X2, asm.Ptr(xRegs, base+16))
+		_ = a.CallCode(c.j.promThen)
+		a.Cbnz(asm.X0, end)
+	}
+	if late {
+		c.enter(n.fs)
+	}
+	if fn == rawFn(strToLower) && argc == 0 {
+		a.Ldr(asm.X1, asm.Ptr(xRegs, base+8))
+		callGo(a, rawFn(jLower), 1)
+		a.Cbnz(asm.X0, end)
+	}
+	quick := uintptr(0)
+	switch fn {
+	case rawFn(mapGet):
+		quick = rawFn(jMapGet)
+	case rawFn(mapHas):
+		quick = rawFn(jMapHas)
+	case rawFn(setHas):
+		quick = rawFn(jSetHas)
+	case rawFn(reExecFn):
+		quick = rawFn(jExec)
+	case rawFn(reTest):
+		quick = rawFn(jTest)
+	case rawFn(strMatch):
+		quick = rawFn(jMatch)
+	default:
+	}
+	if quick != 0 && argc == 1 {
+		a.Ldr(asm.X1, asm.Ptr(xRegs, base+8))
+		a.Ldr(asm.X2, asm.Ptr(xRegs, base+16))
+		callGo(a, quick, 2)
+		a.Cbnz(asm.X0, end)
+	}
+	a.AddI(asm.X2, xFrame, frameSize)
+	a.AddI(asm.X10, xRegs, base+16)
+	a.Stp(asm.X10, asm.X10, asm.Ptr(asm.X2, ofRegs))
+	a.Ldr(asm.X9, asm.Ptr(xRegs, base))
+	a.Stp(asm.X9, asm.XZR, asm.Ptr(asm.X2, ofFn))
+	a.MovImm(asm.X11, uint64(Undefined))
+	a.Stp(asm.XZR, asm.X11, asm.Ptr(asm.X2, ofPC))
+	a.Stp(asm.X11, asm.XZR, asm.Ptr(asm.X2, ofNT))
+	a.MovImm(asm.X11, uint64(argc))
+	a.Str(asm.X11, asm.Ptr(asm.X2, ofArgc))
+	a.MovImm(asm.W11, uint64(frNative))
+	a.Str(asm.W11, asm.Ptr(asm.X2, ofFlags))
+	a.AddI(asm.X10, asm.X10, argc*8)
+	a.Str(asm.X10, asm.Ptr(xVM, osSP))
+	a.Str(asm.X2, asm.Ptr(xVM, osFrame))
+	a.MovImm(asm.X0, 0)
+	a.Mov(asm.X1, xVM)
+	a.CallAbs(fn)
+	a.Str(xFrame, asm.Ptr(xVM, osFrame))
+	a.LoadConst(xT, uint64(ldp(n.k+inRealm))) // some make another current
+	a.Str(xT, asm.Ptr(xVM, osRealm))
+	if late {
+		c.back(depth)
+	}
+	a.Bind(end)
+}
+
+// hashLook is get or has of a Map or a Set (with the receiver and the key at
+// base+8) for the keys that only the same bits are equal to, and for strings that
+// have their hash while the same string is the key in the table or no other with
+// that hash is in its bucket. Other keys go on behind it: doubles, BigInts.
+func (c *cg) hashLook(fn uintptr, base int64, end asm.Label) {
+	a := asmAt(c.as)
+	no, loop, miss, plain, found := a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel()
+	kind := KMap
+	if fn == rawFn(setHas) {
+		kind = KSet
+	}
+	a.Ldr(asm.X1, asm.Ptr(xRegs, base+8))
+	a.Ldr(asm.X2, asm.Ptr(xRegs, base+16))
+	cell(a, asm.X1, no)
+	a.Ldrb(asm.W9, asm.Ptr(asm.X1, 4))
+	a.CmpI(asm.W9, int64(kind))
+	a.Bcond(asm.NE, no)
+	a.Ldr(asm.X1, asm.Ptr(asm.X1, objFields))
+	// As hashKey does: X10 is what is hashed, W14 the hash of a string.
+	a.MovImm(asm.X14, 0)
+	a.Mov(asm.X10, asm.X2)
+	a.Cmp(asm.X2, xNum)
+	a.Bcond(asm.HS, plain)
+	a.Tst(asm.X2, xNum)
+	a.Bcond(asm.NE, no)
+	a.CmpI(asm.X2, 0x20)
+	a.Bcond(asm.LO, plain)
+	a.Ldrb(asm.W9, asm.Ptr(asm.X2, 4))
+	a.CmpI(asm.W9, int64(KBig))
+	a.Bcond(asm.EQ, no)
+	a.LsrI(asm.X10, asm.X2, 4)
+	a.CmpI(asm.W9, int64(KStr))
+	a.Bcond(asm.NE, plain)
+	a.Ldr(asm.W14, asm.Ptr(asm.X2, 12))
+	a.Cbz(asm.W14, no)
+	a.Mov(asm.X10, asm.X14)
+	a.Bind(plain)
+	a.LoadConst(asm.X9, 0x9E3779B97F4A7C15)
+	a.Mul(asm.X10, asm.X10, asm.X9)
+	a.LsrI(asm.X10, asm.X10, 32)
+	a.Ldr(asm.W11, asm.Ptr(asm.X1, hsBuckets))
+	a.SubI(asm.W12, asm.W11, 1)
+	a.And(asm.W10, asm.W10, asm.W12)
+	a.AddI(asm.X12, asm.X1, hsHdr)
+	a.Ldr(asm.W10, asm.IdxExt(asm.X12, asm.W10, asm.UXTW, 2))
+	// X12: one entry before the first, so that entry i-1 is at X12 + i*hsEntry.
+	a.LslI(asm.X11, asm.X11, 2)
+	a.AddI(asm.X11, asm.X11, 7)
+	a.AndI(asm.X11, asm.X11, ^uint64(7))
+	a.Add(asm.X12, asm.X12, asm.X11)
+	a.SubI(asm.X12, asm.X12, hsEntry)
+	a.MovImm(asm.X13, hsEntry)
+	a.Bind(loop)
+	a.Cbz(asm.W10, miss)
+	a.Madd(asm.X11, asm.X10, asm.X13, asm.X12)
+	a.Ldr(asm.X9, asm.Ptr(asm.X11, 0))
+	a.Ldr(asm.W10, asm.Ptr(asm.X11, 16))
+	a.Cmp(asm.X9, asm.X2)
+	a.Bcond(asm.EQ, found)
+	a.Cbz(asm.W14, loop)
+	cell(a, asm.X9, loop)
+	a.Ldrb(asm.W15, asm.Ptr(asm.X9, 4))
+	a.CmpI(asm.W15, int64(KStr))
+	a.Bcond(asm.NE, loop)
+	a.Ldr(asm.W15, asm.Ptr(asm.X9, 12))
+	a.Cmp(asm.W15, asm.W14)
+	a.Bcond(asm.NE, loop)
+	a.B(no) // strEq has to tell
+	a.Bind(found)
+	if fn == rawFn(mapGet) {
+		a.Ldr(asm.X0, asm.Ptr(asm.X11, 8))
+	} else {
+		a.MovImm(asm.X0, uint64(True))
+	}
+	a.B(end)
+	a.Bind(miss)
+	if fn == rawFn(mapGet) {
+		a.MovImm(asm.X0, uint64(Undefined))
+	} else {
+		a.MovImm(asm.X0, uint64(False))
+	}
+	a.B(end)
+	a.Bind(no)
+}
+
+// enter makes the frame of the function a call is in the current one, back the
+// outermost.
+func (c *const cg) enter(fs int32) {
+	a := asmAt(c.as)
+	if depth := c.frames(fs, true); depth > 0 {
+		a.AddI(xFrame, xFrame, depth*frameSize)
+		a.Str(xFrame, asm.Ptr(xVM, osFrame))
+	}
+}
+
+func (c *const cg) back(depth int64) {
+	a := asmAt(c.as)
+	if depth > 0 {
+		a.SubI(xFrame, xFrame, depth*frameSize)
+		a.Str(xFrame, asm.Ptr(xVM, osFrame))
+		a.Ldr(xRegs, asm.Ptr(xFrame, ofRegs))
+	}
+}
+
+// direct is callStub for a callee that is expected, of which most is known.
+func (c *cg) direct(n *const onode) (high bool) {
+	a := asmAt(c.as)
+	at := ldp(n.k + inCode)
+	code := unsafe(unsafe.FromAddr[Code](at).Raw())
+	base := int64(n.x) * 8
+	argc, params := int64(n.y&0xffff), int64(code.nparams)
+	extras := code.flags&cfExtras != 0
+	slow, end := a.NewLabel(), a.NewLabel()
+	// The callee leaves as the top of the stack its own or, if it ends in the
+	// interpreter, what our nregs make: neither is lower than what we need.
+	top := uint64(c.o.g().top)
+	high = n.x+2+uint64(code.nregs) >= top && top <= uint64(unsafe(unsafe.FromAddr[Code](c.o.g().inl[0].code).Raw()).nregs)
+	fn := Value(0)
+	if n.fl&nfWrap != 0 && n.a >= 0 {
+		fn = Value(c.o.at(n.a).x)
+		a.LoadConst(asm.X9, uint64(fn))
+	} else {
+		a.Ldr(asm.X9, asm.Ptr(xRegs, base))
+	}
+	if n.fl&nfWrap == 0 {
+		cell(a, asm.X9, slow)
+		a.Ldrb(asm.W10, asm.Ptr(asm.X9, 4))
+		a.Ldr(asm.X11, asm.Ptr(asm.X9, objFields+fnInfo*8))
+		a.CmpI(asm.W10, int64(KFunc))
+		a.Bcond(asm.NE, slow)
+		a.LoadConst(asm.X12, uint64(n.k))
+		a.Cmp(asm.X11, asm.X12)
+		a.Bcond(asm.NE, slow)
+	}
+	a.LoadConst(asm.X12, uint64(at))
+	a.Ldr(asm.X13, asm.Ptr(asm.X12, ocEntry))
+	a.Cbz(asm.X13, slow)
+	if argc > params && !extras {
+		a.Ldr(asm.W10, asm.Ptr(xVM, osKeep)) // for f.arguments
+		a.Cbnz(asm.W10, slow)
+	}
+	a.AddI(asm.X3, xRegs, base+16)
+	regs := asm.X3
+	if extras && argc > 0 {
+		regs = asm.X10
+		a.AddI(regs, asm.X3, argc*8)
+	}
+	a.AddI(asm.X14, regs, int64(code.nregs)*8)
+	a.Ldr(asm.X11, asm.Ptr(xVM, osSPLim))
+	a.Ldp(asm.X15, asm.X17, asm.Ptr(xVM, osFrEnd)) // and osLow
+	a.Cmp(asm.X14, asm.X11)
+	a.Bcond(asm.HI, slow)
+	a.Cmp(xFrame, asm.X15)
+	a.Bcond(asm.HS, slow)
+	a.Mov(asm.X11, asm.SP)
+	a.Cmp(asm.X11, asm.X17)
+	a.Bcond(asm.LO, slow)
+	if regs != asm.X3 {
+		for i := int64(0); i < min(argc, params); i++ {
+			a.Ldr(asm.X4, asm.Ptr(asm.X3, i*8))
+			a.Str(asm.X4, asm.Ptr(regs, i*8))
+		}
+	}
+	a.MovImm(asm.X11, uint64(Undefined))
+	for i := argc; i < params; i++ {
+		a.Str(asm.X11, asm.Ptr(regs, i*8))
+	}
+	a.AddI(xFrame, xFrame, frameSize)
+	a.Stp(regs, asm.X3, asm.Ptr(xFrame, ofRegs))
+	a.Stp(asm.X9, asm.X12, asm.Ptr(xFrame, ofFn))
+	if fn != 0 {
+		a.LoadConst(asm.X9, uint64(Obj(fn).f(fnEnv)))
+	} else {
+		a.Ldr(asm.X9, asm.Ptr(asm.X9, objFields+fnEnv*8))
+	}
+	a.LoadConst(asm.X17, uint64(code.ins))
+	a.Stp(asm.X17, asm.X9, asm.Ptr(xFrame, ofPC))
+	a.Stp(asm.X11, asm.XZR, asm.Ptr(xFrame, ofNT))
+	a.MovImm(asm.W1, uint64(argc))
+	a.Stp(asm.X1, asm.XZR, asm.Ptr(xFrame, ofArgc)) // dst and flags too
+	a.Str(asm.X14, asm.Ptr(xVM, osSP))
+	a.Str(xFrame, asm.Ptr(xVM, osFrame))
+	a.Mov(xRegs, regs)
+	a.Blr(asm.X13)
+	a.B(end)
+	a.Bind(slow)
+	a.AddI(asm.X0, xRegs, base)
+	a.MovImm(asm.W1, uint64(argc))
+	if ic := n.y >> 16; ic != 0 {
+		a.LoadConst(asm.X2, ic)
+	} else {
+		a.MovImm(asm.X2, 0)
+	}
+	_ = a.CallCode(c.j.call)
+	if high {
+		c.resetSP()
+	}
+	a.Bind(end)
+	return high
+}
+
+// thrown is where a call goes that ended with an exception.
+func (c *cg) thrown(fs int32, depth int64) asm.Label {
+	a := asmAt(c.as)
+	if c.o.handled(fs) {
+		l := later{id: fs, at: a.NewLabel()}
+		c.throws = append(c.throws, l)
+		return l.at
+	}
+	d := int(depth)
+	if !c.exitOK[d] {
+		c.exitOK[d] = true
+		c.exits[d] = a.NewLabel()
+	}
+	return c.exits[d]
+}
+
+func jNewThis(vm VM, f Value) Value { return vm.newThis(Obj(f), Obj(f).info(), f) }
+
+// jSlowOpt runs an instruction as the interpreter does and returns where it
+// goes on, 0 if it threw.
+func jSlowOpt(vm VM, pc uintptr) uintptr {
+	f := frameAt(vm.s().frame)
+	// The instructions of yield* come here each time: they do what rareOp does,
+	// without the way through two large functions.
+	switch w := ld64(pc); iop(w) {
+	case opGetIter:
+		x := ldv(f.regs + uintptr(iB(w))*8)
+		if iC(w) != 0 || !vm.arrayIterPlain(x) {
+			orProf(unsafe(unsafe.FromAddr[Code](f.code).Raw()), pc+8, pfOther)
+		}
+		f.pc = pc + 8
+		if !vm.getIter(x, f.regs+uintptr(iA(w))*8, iC(w) == 0) {
+			return 0
+		}
+		return pc + 8
+	case opIterStep:
+		base := f.regs + uintptr(iB(w))*8
+		if in := ldv(base); in.isKind(KGenerator) && ldv(base+8) == vm.in(rGenNext) && vm.s().jitOn >= 0 && !vm.stackLowNow() {
+			v := Undefined
+			if c := iC(w); c != noReg {
+				v = ldv(f.regs + uintptr(c)*8)
+			}
+			ra := f.regs + uintptr(iA(w))*8
+			f.pc = pc + 8
+			stv(uintptr(in)+objFields+coQueue*8, True) // for stack traces: called by next
+			r := vm.genResume(in, v, 0, "next")
+			stv(uintptr(in)+objFields+coQueue*8, Undefined)
+			if r == Exc {
+				return 0
+			}
+			stv(ra, r)
+			return pc + 8
+		}
+	case opIterResult:
+		// A result as iterResult makes them.
+		if o := ldv(f.regs + uintptr(iB(w))*8); o.isObj() && Obj(o).shapeID() == Shape(vm.in(rIterResultShape)).id() && ldv(uintptr(o)+objFields+8).isBool() {
+			c := iC(w)
+			done := ldv(uintptr(o)+objFields+8) == True
+			f.pc = pc + 16
+			if c == 2 || !done || c == 1 {
+				stv(f.regs+uintptr(iA(w))*8, ldv(uintptr(o)+objFields))
+			}
+			if c != 2 && done {
+				return pc + 16 + uintptr(int64(iBC(ld64(pc+8)))*8)
+			}
+			return pc + 16
+		}
+	default:
+	}
+	at := pc + 8
+	if !vm.slowOp(f, unsafe(unsafe.FromAddr[Code](f.code).Raw()), ld64(pc), &at) {
+		return 0
+	}
+	return at
+}

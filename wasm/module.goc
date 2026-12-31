@@ -1,0 +1,318 @@
+package wasm
+
+import (
+	"strconv"
+	"sync"
+	"sync/atomic"
+)
+
+// Implementation limits, those of V8.
+const (
+	PageSize = 65536
+
+	maxTypes      = 1000000
+	maxFuncs      = 1000000
+	maxImports    = 1000000
+	maxExports    = 1000000
+	maxGlobals    = 1000000
+	maxTags       = 1000000
+	maxDataSegs   = 100000
+	maxModuleSize = 1 << 30
+	maxFuncSize   = 7654321
+	maxLocals     = 50000
+	maxParams     = 1000
+	maxBrTable    = 65520
+	maxTableSize  = 10000000
+	maxTables     = 100000
+	maxMemories   = 100000
+	maxFields     = 10000
+	maxSubDepth   = 63
+
+	// Pages a memory can have.
+	maxPages32 = 65536
+	maxPages64 = 262144
+)
+
+// ExternKind is what an import or export is.
+type ExternKind uint8
+
+const (
+	KindFunc ExternKind = iota
+	KindTable
+	KindMemory
+	KindGlobal
+	KindTag
+)
+
+// String is the word of the JS API: "function", "table", …
+func (k ExternKind) String() string {
+	switch k {
+	case KindFunc:
+		return "function"
+	case KindTable:
+		return "table"
+	case KindMemory:
+		return "memory"
+	case KindGlobal:
+		return "global"
+	}
+	return "tag"
+}
+
+type limits struct {
+	min, max uint64 // max: ^0 if there is none
+	hasMax   bool
+	shared   bool
+	is64     bool
+}
+
+type funcDecl struct {
+	typ      uint32
+	start    uint32 // of the body, after its size; 0 for an import
+	end      uint32
+	declared bool // ref.func may name it
+}
+
+type tableDecl struct {
+	elem    ValType
+	lim     limits
+	init    constExpr
+}
+
+type memDecl struct {
+	lim limits
+}
+
+type globalDecl struct {
+	t      ValType
+	mut    bool
+	boxed  bool // imported or exported: reached through a pointer
+	init   constExpr
+	off    uint32 // in the instance: of the value, or of the pointer
+}
+
+// constExpr is a constant expression in the module's bytes, its end included.
+type constExpr struct{ start, end uint32 }
+
+type segMode uint8
+
+const (
+	segActive segMode = iota
+	segPassive
+	segDeclarative
+)
+
+type elemSeg struct {
+	mode   segMode
+	exprs  bool // entries are expressions, not function indices
+	table  uint32
+	offset constExpr
+	t      ValType
+	count  uint32
+	pos    uint32 // of the entries
+}
+
+type dataSeg struct {
+	mode   segMode
+	mem    uint32
+	offset constExpr
+	pos    uint32
+	size   uint32
+}
+
+type importDecl struct {
+	module, name string
+	kind         ExternKind
+	index        uint32 // in the index space of its kind
+	pos          uint32 // of the entry
+	builtin      bool   // see Options
+}
+
+type exportDecl struct {
+	name  string
+	kind  ExternKind
+	index uint32
+}
+
+type customSec struct {
+	name      string
+	pos, size uint32
+}
+
+// Module is a compiled module: immutable, apart from machine code that is
+// added when a function first runs. ModuleRef is how it is shared, also
+// between threads.
+type Module struct {
+	bytes   Vec[byte]
+	types   Vec[typeDef]
+	imports Vec[importDecl]
+	funcs   Vec[funcDecl]
+	tables  Vec[tableDecl]
+	mems    Vec[memDecl]
+	globals Vec[globalDecl]
+	tags    Vec[uint32] // types
+	exports Vec[exportDecl]
+	elems   Vec[elemSeg]
+	datas   Vec[dataSeg]
+	customs Vec[customSec]
+	// How many of each index space are imported.
+	impFuncs, impTables, impMems, impGlobals, impTags int
+	start    int // function index, -1: none
+	dataCount int // -1: no such section
+	nameSec  int // index in customs, -1: none
+
+	refs    Vec[int32] // function index to its place among the references of an instance, -1: never referred to
+	refCount int
+	layout  instLayout
+	code    codeState
+	tailsOut atomic.Bool // some tail call may leave the instance
+	id      uint64
+}
+
+// ModuleRef is a counted reference to a module.
+type ModuleRef = sync.Ref[Module]
+
+var moduleIDs atomic.Uint64
+
+func (m *const Module) sigOf(f uint32) *const FuncType {
+	return &m.types[int(m.funcs[int(f)].typ)].sig
+}
+
+func (m *const Module) canonOf(t uint32) uint32 { return m.types[int(t)].canon }
+
+// Name returns the name of a function from the name section, "" if it has
+// none.
+func (m *const Module) FuncName(index int) string {
+	if m.nameSec < 0 {
+		return ""
+	}
+	c := &m.customs[m.nameSec]
+	r := reader{base: addrOf(m.bytes[:]), pos: int(c.pos), end: int(c.pos + c.size)}
+	for r.more() {
+		kind := r.u8()
+		size := int(r.u32("name payload length"))
+		if !r.avail(size) {
+			return ""
+		}
+		stop := r.pos + size
+		if kind != 1 {
+			r.pos = stop
+			continue
+		}
+		n := r.u32("count")
+		for range int(n) {
+			i := r.u32("function index")
+			l := int(r.u32("length"))
+			if !r.avail(l) {
+				return ""
+			}
+			if int(i) == index {
+				return string(m.bytes[r.pos : r.pos+l])
+			}
+			r.pos += l
+			if r.pos >= stop {
+				return ""
+			}
+		}
+		return ""
+	}
+	return ""
+}
+
+// CompileError is why bytes are not a valid module. Error gives V8's text
+// without the name of the API function in front.
+type CompileError struct {
+	Msg    string
+	Offset int
+	Func   int // -1 outside a function body
+}
+
+func (e *const CompileError) Error() string {
+	return e.Msg + " @+" + strconv.Itoa(e.Offset)
+}
+
+// ImportDesc and ExportDesc list what a module wants and gives.
+type ImportDesc struct {
+	Module string
+	Name   string
+	Kind   ExternKind
+	Type   ExternType
+	Builtin bool // Options made it a function or string of the embedder
+}
+
+type ExportDesc struct {
+	Name string
+	Kind ExternKind
+	Type ExternType
+}
+
+// ExternType is the type of an import or export; which fields count depends on
+// the kind. The types in it are canonical (see Func.Type).
+type ExternType struct {
+	Sig     FuncType // functions, tags
+	Val     ValType  // globals; elements of tables
+	Mutable bool     // globals
+	Min     uint64   // memories in pages, tables in elements
+	Max     uint64
+	HasMax  bool
+	Shared  bool
+	Is64    bool
+}
+
+func (m *const Module) externType(kind ExternKind, i int) ExternType {
+	var t ExternType
+	switch kind {
+	case KindFunc:
+		t.Sig = canonSig(m.types[:], m.sigOf(uint32(i)))
+	case KindTag:
+		t.Sig = canonSig(m.types[:], &m.types[int(m.tags[i])].sig)
+	case KindGlobal:
+		t.Val = canonizeType(m.types[:], m.globals[i].t)
+		t.Mutable = m.globals[i].mut
+	case KindTable:
+		t.Val = canonizeType(m.types[:], m.tables[i].elem)
+		setLimits(&t, m.tables[i].lim)
+	case KindMemory:
+		setLimits(&t, m.mems[i].lim)
+	}
+	return t
+}
+
+func setLimits(t *ExternType, l limits) {
+	t.Min, t.Max, t.HasMax, t.Shared, t.Is64 = l.min, l.max, l.hasMax, l.shared, l.is64
+}
+
+func (m *const Module) Imports() Vec[ImportDesc] {
+	var r Vec[ImportDesc]
+	for _, d := range m.imports {
+		r = append(r, ImportDesc{Module: d.module, Name: d.name, Kind: d.kind, Type: m.externType(d.kind, int(d.index)), Builtin: d.builtin})
+	}
+	return r
+}
+
+func (m *const Module) Exports() Vec[ExportDesc] {
+	var r Vec[ExportDesc]
+	for _, d := range m.exports {
+		r = append(r, ExportDesc{Name: d.name, Kind: d.kind, Type: m.externType(d.kind, int(d.index))})
+	}
+	return r
+}
+
+// CustomSections returns the contents of the custom sections of a name.
+func (m *const Module) CustomSections(name string) Vec[Vec[byte]] {
+	var r Vec[Vec[byte]]
+	for _, c := range m.customs {
+		if c.name == name {
+			var b Vec[byte]
+			b = append(b, m.bytes[int(c.pos):int(c.pos+c.size)]...)
+			r = append(r, move b)
+		}
+	}
+	return r
+}
+
+// Bytes returns the bytes the module was made from.
+func (m *const Module) Bytes() []const byte { return m.bytes[:] }
+
+// NumFuncs counts the functions, imported ones first.
+func (m *const Module) NumFuncs() int { return len(m.funcs) }

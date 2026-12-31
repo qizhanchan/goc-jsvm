@@ -1,0 +1,1407 @@
+package vm
+
+import (
+	"math"
+	"math/bits"
+	"strconv"
+)
+
+// Conversions and operators (ECMA-262 §7, §13).
+
+func (vm VM) truthy(v Value) bool {
+	if v.isBool() {
+		return v == True
+	}
+	if v.isInt() {
+		return v.int() != 0
+	}
+	if v.isNum() {
+		f := v.dbl()
+		return f != 0 && f == f
+	}
+	if v.isNullish() {
+		return false
+	}
+	switch kindOf(uintptr(v)) {
+	case KStr:
+		return Str(v).len() != 0
+	case KBig:
+		return ld32(uintptr(v)+8) != 0
+	case KHost:
+		return !vm.isUndetectable(v)
+	case KFunc:
+		return infoFlags(Obj(v).info())&ifUndetectable == 0
+	default:
+		return true
+	}
+}
+
+const (
+	hintDefault = iota
+	hintNumber
+	hintString
+)
+
+func (vm VM) toPrim(v Value, hint int) Value {
+	if !v.isObj() {
+		return v
+	}
+	o := Obj(v)
+	m := vm.get(o, vm.sy(syToPrimitive), v)
+	if m == Exc {
+		return Exc
+	}
+	if !m.isNullish() {
+		if !isCallable(m) {
+			return vm.throwNotFunction(m)
+		}
+		h := vm.nm(nDefault)
+		if hint == hintNumber {
+			h = vm.nm(nNumber)
+		} else if hint == hintString {
+			h = vm.nm(nString)
+		}
+		r := vm.call(m, v, Value(h))
+		if r == Exc || !r.isObj() {
+			return r
+		}
+		return vm.throwType("Cannot convert object to primitive value")
+	}
+	return vm.ordinaryToPrim(o, hint)
+}
+
+func (vm VM) ordinaryToPrim(o Obj, hint int) Value {
+	names := [2]int{nValueOf, nToString}
+	if hint == hintString {
+		names = [2]int{nToString, nValueOf}
+	}
+	for i := 0; i < 2; i++ {
+		f := vm.getN(o, names[i])
+		if f == Exc {
+			return Exc
+		}
+		if isCallable(f) {
+			r := vm.call(f, o.v())
+			if r == Exc || !r.isObj() {
+				return r
+			}
+		}
+	}
+	return vm.throwType("Cannot convert object to primitive value")
+}
+
+// toNumeric gives a number or a BigInt.
+func (vm VM) toNumeric(v Value) Value {
+	if v.isNum() {
+		return v
+	}
+	if v.isObj() {
+		v = vm.toPrim(v, hintNumber)
+		if v == Exc {
+			return Exc
+		}
+	}
+	if v.isBig() {
+		return v
+	}
+	return vm.toNumber(v)
+}
+
+// toNumber is ToNumber as a value.
+func (vm VM) toNumber(v Value) Value {
+	if v.isNum() {
+		return v
+	}
+	switch v {
+	case Undefined:
+		return nanValue
+	case Null, False:
+		return intV(0)
+	case True:
+		return intV(1)
+	case Exc:
+		return Exc
+	default:
+	}
+	switch kindOf(uintptr(v)) {
+	case KStr:
+		t := vm.textOf(Str(v))
+		return numV(textToNum(&t))
+	case KSym:
+		return vm.throwType("Cannot convert a Symbol value to a number")
+	case KBig:
+		return vm.throwType("Cannot convert a BigInt value to a number")
+	default:
+		p := vm.toPrim(v, hintNumber)
+		if p == Exc {
+			return Exc
+		}
+		return vm.toNumber(p)
+	}
+}
+
+func (vm VM) toNum(v Value) (float64, bool) {
+	if v.isNum() {
+		return v.num(), true
+	}
+	n := vm.toNumber(v)
+	if n == Exc {
+		return 0, false
+	}
+	return n.num(), true
+}
+
+// toInteger is ToIntegerOrInfinity.
+func (vm VM) toInteger(v Value) (float64, bool) {
+	if v.isInt() {
+		return float64(v.int()), true
+	}
+	f, ok := vm.toNum(v)
+	if !ok {
+		return 0, false
+	}
+	return truncInt(f), true
+}
+
+func truncInt(f float64) float64 {
+	if f != f {
+		return 0
+	}
+	return math.Trunc(f) + 0
+}
+
+func f2i32(f float64) int32 {
+	i := int32(f)
+	if float64(i) == f {
+		return i
+	}
+	return int32(f2u32slow(f))
+}
+
+func f2u32slow(f float64) uint32 {
+	b := math.Float64bits(f)
+	e := int(b>>52&0x7ff) - 1023
+	if e < 0 || e > 83 {
+		return 0
+	}
+	m := b&(1<<52-1) | 1<<52
+	var r uint32
+	if e <= 52 {
+		r = uint32(m >> uint(52-e))
+	} else {
+		r = uint32(m << uint(e-52))
+	}
+	if b>>63 != 0 {
+		return -r
+	}
+	return r
+}
+
+func (vm VM) toInt32(v Value) (int32, bool) {
+	if v.isInt() {
+		return v.int(), true
+	}
+	f, ok := vm.toNum(v)
+	if !ok {
+		return 0, false
+	}
+	return f2i32(f), true
+}
+
+func (vm VM) toUint32(v Value) (uint32, bool) {
+	i, ok := vm.toInt32(v)
+	return uint32(i), ok
+}
+
+const maxSafe = 1<<53 - 1
+
+func (vm VM) toLength(v Value) (int64, bool) {
+	if v.isInt() {
+		return int64(max(v.int(), 0)), true
+	}
+	f, ok := vm.toInteger(v)
+	if !ok {
+		return 0, false
+	}
+	if f <= 0 {
+		return 0, true
+	}
+	if f > maxSafe {
+		return maxSafe, true
+	}
+	return int64(f), true
+}
+
+// lenOf is LengthOfArrayLike.
+func (vm VM) lenOf(o Obj) (int64, bool) {
+	if o.kind() == KArray {
+		return int64(o.arrLen()), true
+	}
+	v := vm.getN(o, nLength)
+	if v == Exc {
+		return 0, false
+	}
+	return vm.toLength(v)
+}
+
+// primText is a value for an error, not converted by script.
+func (vm VM) primText(v Value) string {
+	if v.isSym() || v.isObj() {
+		return vm.describe(v)
+	}
+	return vm.goStr(Str(vm.toStr(v)))
+}
+
+// toIndex is ToIndex; what names the thing in the error.
+func (vm VM) toIndex(v Value, what string) (int64, bool) {
+	if v == Undefined {
+		return 0, true
+	}
+	f, ok := vm.toInteger(v)
+	if !ok {
+		return 0, false
+	}
+	if f < 0 || f > maxSafe {
+		_ = vm.throwRange("Invalid " + what)
+		return 0, false
+	}
+	return int64(f), true
+}
+
+// relIndex resolves a relative index argument against a length.
+func (vm VM) relIndex(v Value, n, def int64) (int64, bool) {
+	if v == Undefined {
+		return def, true
+	}
+	if v.isInt() {
+		i := int64(v.int())
+		if i < 0 {
+			return max(i+n, 0), true
+		}
+		return min(i, n), true
+	}
+	return vm.relIndexSlow(v, n)
+}
+
+func (vm VM) relIndexSlow(v Value, n int64) (int64, bool) {
+	f, ok := vm.toInteger(v)
+	if !ok {
+		return 0, false
+	}
+	if f < 0 {
+		f += float64(n)
+		if f < 0 {
+			return 0, true
+		}
+		return int64(f), true
+	}
+	if f > float64(n) {
+		return n, true
+	}
+	return int64(f), true
+}
+
+// toStr is ToString; the result is a string or Exc.
+func (vm VM) toStr(v Value) Value {
+	if v.isStr() {
+		return v
+	}
+	if v.isNum() {
+		return vm.primStr(v)
+	}
+	return vm.toStrSlow(v)
+}
+
+func (vm VM) toStrSlow(v Value) Value {
+	if v.isCell() {
+		switch kindOf(uintptr(v)) {
+		case KStr:
+			return v
+		case KSym:
+			return vm.throwType("Cannot convert a Symbol value to a string")
+		case KBig:
+			return vm.bigToStr(v, 10).v()
+		default:
+			p := vm.toPrim(v, hintString)
+			if p == Exc {
+				return Exc
+			}
+			return vm.toStr(p)
+		}
+	}
+	return vm.primStr(v)
+}
+
+func (vm VM) primStr(v Value) Value {
+	if v.isNum() {
+		// The strings of numbers are asked for again and again: keys, labels.
+		e := &vm.x().numStrs[int((uint64(v)*0x9E3779B97F4A7C15)>>56)]
+		if e.key == v {
+			return Value(e.s)
+		}
+		r := Str(0)
+		if v.isInt() {
+			r = vm.intStr(v.int())
+		} else {
+			r = vm.numToStr(v.dbl())
+		}
+		e.key = v
+		e.s = uintptr(r)
+		return r.v()
+	}
+	switch v {
+	case Undefined:
+		return Value(vm.nm(nUndefined))
+	case Null:
+		return Value(vm.nm(nNull))
+	case True:
+		return Value(vm.nm(nTrue))
+	case False:
+		return Value(vm.nm(nFalse))
+	default:
+		return Exc
+	}
+}
+
+// numStr is an entry of the cache of primStr; a collection empties it.
+type numStr struct {
+	key Value
+	s   uintptr
+}
+
+func (vm VM) intStr(i int32) Str {
+	if i >= 0 {
+		return vm.u32Str(uint32(i))
+	}
+	var b [12]byte
+	n := 12
+	u := uint32(-int64(i))
+	for u > 0 {
+		n--
+		b[n] = byte('0' + u%10)
+		u /= 10
+	}
+	n--
+	b[n] = '-'
+	return vm.strFrom8(b[n:])
+}
+
+func (vm VM) numToStr(f float64) Str {
+	i := int32(f)
+	if float64(i) == f {
+		return vm.intStr(i)
+	}
+	var d [32]byte
+	n := fmtNumTo(f, &d)
+	return vm.strFrom8(d[:n])
+}
+
+// shortNum gives the digits of a as m/10^k if it has at most 6 places and 15
+// digits: those are different numbers for each spelling, so that the shortest
+// that gives a is the one.
+func shortNum(a float64) (m uint64, k int, ok bool) {
+	if !(a < 1e9 && a >= 1e-3) {
+		return 0, 0, false
+	}
+	// With six places or fewer it is some m/10^6, and the zeros at the end of m
+	// are the places it does not need.
+	x := math.Round(a * 1e6)
+	if x/1e6 != a {
+		return 0, 0, false
+	}
+	m = uint64(x)
+	k = 6
+	for k > 0 && m%10 == 0 {
+		m /= 10
+		k--
+	}
+	return m, k, true
+}
+
+const digitPairs = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
+var pow10u = [20]uint64{1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19}
+
+// decLen is the number of decimal digits of m > 0.
+func decLen(m uint64) int {
+	t := bits.Len64(m) * 1233 >> 12
+	if m < pow10u[t] {
+		return t
+	}
+	return t + 1
+}
+
+// putDigits writes the last n decimal digits of m at p.
+func putDigits(p uintptr, m uint64, n int) {
+	for n >= 2 {
+		r := int(m % 100)
+		m /= 100
+		n -= 2
+		st8(p+uintptr(n), digitPairs[r*2])
+		st8(p+uintptr(n)+1, digitPairs[r*2+1])
+	}
+	if n == 1 {
+		st8(p, byte('0'+m%10))
+	}
+}
+
+// fmtNum is Number::toString(f, 10).
+func fmtNum(f float64) string {
+	var d [32]byte
+	n := fmtNumTo(f, &d)
+	return string(d[:n])
+}
+
+func putText(out *[32]byte, s string) int {
+	for i := 0; i < len(s); i++ {
+		out[i] = s[i]
+	}
+	return len(s)
+}
+
+// roundOdd is the first 64 bits of g*c, g of 128 bits, with a one at the end if
+// any of the rest is set.
+func roundOdd(gh, gl, c uint64) uint64 {
+	x1, _ := bits.Mul64(gl, c)
+	y1, y0 := bits.Mul64(gh, c)
+	y0 += x1
+	if y0 < x1 {
+		y1++
+	}
+	if y0 > 1 {
+		y1 |= 1
+	}
+	return y1
+}
+
+// shortDigits gives the shortest d, and k, with d*10^k nearer to f than to any
+// other float64, for a finite f > 0: Schubfach, by Raffaello Giulietti. d may
+// end in zeros.
+func shortDigits(f float64) (uint64, int) {
+	b := math.Float64bits(f)
+	sig := b & (1<<52 - 1)
+	ex := int(b >> 52 & 0x7ff)
+	c, q := sig, -1074
+	if ex != 0 {
+		c |= 1 << 52
+		q = ex - 1075
+		if q <= 0 && q > -53 && c&(1<<uint(-q)-1) == 0 {
+			return c >> uint(-q), 0 // an integer
+		}
+	}
+	// The interval of the numbers that round to f, times four; its ends belong
+	// to it if c is even.
+	odd := c & 1
+	lowNear := uint64(0) // the float64 below is half as far
+	k := (q * 1262611) >> 22
+	if sig == 0 && ex > 1 {
+		lowNear = 1
+		k = (q*1262611 - 524031) >> 22
+	}
+	h := uint(q + (-k*1741647)>>19 + 1)
+	t := (-k - pow10Min) * 2
+	gh, gl := pow10Tab[t], pow10Tab[t+1]
+	lower := roundOdd(gh, gl, (4*c-2+lowNear)<<h) + odd
+	v := roundOdd(gh, gl, (4*c)<<h)
+	upper := roundOdd(gh, gl, (4*c+2)<<h) - odd
+	s := v / 4
+	if s >= 10 {
+		// One digit less, if only one such number is inside.
+		sp := s / 10
+		below := lower <= 40*sp
+		above := 40*sp+40 <= upper
+		if below != above {
+			if above {
+				sp++
+			}
+			return sp, k + 1
+		}
+	}
+	below := lower <= 4*s
+	above := 4*s+4 <= upper
+	if below != above {
+		if above {
+			s++
+		}
+		return s, k
+	}
+	// Both or none: the nearer one, the even one of two.
+	if mid := 4*s + 2; v > mid || v == mid && s&1 != 0 {
+		s++
+	}
+	return s, k
+}
+
+// fmtNumTo writes Number::toString(f, 10) to out and returns the length.
+func fmtNumTo(f float64, out *[32]byte) int {
+	if f != f {
+		return putText(out, "NaN")
+	}
+	if f == 0 {
+		return putText(out, "0")
+	}
+	if math.IsInf(f, 1) {
+		return putText(out, "Infinity")
+	}
+	if math.IsInf(f, -1) {
+		return putText(out, "-Infinity")
+	}
+	o := unsafe.Of(&out[0]).Addr()
+	n := 0
+	if f < 0 {
+		st8(o, '-')
+		o++
+		n = 1
+		f = -f
+	}
+	m, k, ok := shortNum(f)
+	if ok {
+		k = -k
+	} else {
+		m, k = shortDigits(f)
+		for m%10 == 0 {
+			m /= 10
+			k++
+		}
+	}
+	nd := decLen(m)
+	p := nd + k // the decimal point's place
+	switch {
+	case nd <= p && p <= 21:
+		putDigits(o, m, nd)
+		for j := nd; j < p; j++ {
+			st8(o+uintptr(j), '0')
+		}
+		return n + p
+	case 0 < p && p <= 21:
+		t := pow10u[nd-p]
+		putDigits(o, m/t, p)
+		st8(o+uintptr(p), '.')
+		putDigits(o+uintptr(p)+1, m%t, nd-p)
+		return n + nd + 1
+	case -6 < p && p <= 0:
+		st8(o, '0')
+		st8(o+1, '.')
+		o += 2
+		for j := p; j < 0; j++ {
+			st8(o, '0')
+			o++
+		}
+		putDigits(o, m, nd)
+		return n + 2 - p + nd
+	default:
+	}
+	t := pow10u[nd-1]
+	st8(o, byte('0'+m/t))
+	o++
+	n++
+	if nd > 1 {
+		st8(o, '.')
+		putDigits(o+1, m%t, nd-1)
+		o += uintptr(nd)
+		n += nd
+	}
+	st8(o, 'e')
+	q := p - 1
+	if q < 0 {
+		st8(o+1, '-')
+		q = -q
+	} else {
+		st8(o+1, '+')
+	}
+	o += 2
+	n += 2
+	w := decLen(uint64(q))
+	putDigits(o, uint64(q), w)
+	return n + w
+}
+
+func isSpace(c uint16) bool {
+	switch {
+	case c == ' ', c >= 9 && c <= 13, c == 0xa0, c == 0xfeff, c == 0x1680, c >= 0x2000 && c <= 0x200a,
+		c == 0x2028, c == 0x2029, c == 0x202f, c == 0x205f, c == 0x3000:
+		return true
+	default:
+		return false
+	}
+}
+
+func (t *const text) trim(left, right bool) text {
+	i, j := 0, t.n
+	if left {
+		for i < j && isSpace(t.at(i)) {
+			i++
+		}
+	}
+	if right {
+		for j > i && isSpace(t.at(j-1)) {
+			j--
+		}
+	}
+	return t.sub(i, j)
+}
+
+// textToNum is StringToNumber.
+func textToNum(t *const text) float64 {
+	s := t.trim(true, true)
+	if s.n == 0 {
+		return 0
+	}
+	if s.n > 2 && s.at(0) == '0' {
+		radix := 0
+		switch s.at(1) {
+		case 'x', 'X':
+			radix = 16
+		case 'o', 'O':
+			radix = 8
+		case 'b', 'B':
+			radix = 2
+		default:
+		}
+		if radix != 0 {
+			d := s.sub(2, s.n)
+			f, n := digitsToNum(&d, radix)
+			if n != d.n {
+				return math.NaN()
+			}
+			return f
+		}
+	}
+	f, n := decPrefix(&s)
+	if n != s.n {
+		return math.NaN()
+	}
+	return f
+}
+
+func digitVal(c uint16) int {
+	switch {
+	case c >= '0' && c <= '9':
+		return int(c - '0')
+	case c >= 'a' && c <= 'z':
+		return int(c-'a') + 10
+	case c >= 'A' && c <= 'Z':
+		return int(c-'A') + 10
+	default:
+		return 99
+	}
+}
+
+// digitsToNum reads digits of a radix as far as they go. Powers of two are
+// rounded correctly.
+func digitsToNum(t *const text, radix int) (float64, int) {
+	i := 0
+	for i < t.n && digitVal(t.at(i)) < radix {
+		i++
+	}
+	if i == 0 {
+		return math.NaN(), 0
+	}
+	if radix == 10 {
+		f, _ := decPrefix(&t.sub(0, i))
+		return f, i
+	}
+	if radix&(radix-1) != 0 || i <= 10 {
+		f := 0.0
+		if i <= 10 {
+			n := uint64(0)
+			for j := 0; j < i; j++ {
+				n = n*uint64(radix) + uint64(digitVal(t.at(j)))
+			}
+			return float64(n), i
+		}
+		for j := 0; j < i; j++ {
+			f = f*float64(radix) + float64(digitVal(t.at(j)))
+		}
+		return f, i
+	}
+	shift := bits.TrailingZeros(uint(radix))
+	m := uint64(0)
+	exp := 0
+	sticky := false
+	for j := 0; j < i; j++ {
+		d := uint64(digitVal(t.at(j)))
+		for b := shift - 1; b >= 0; b-- {
+			bit := d >> uint(b) & 1
+			if m>>62 != 0 {
+				exp++
+				if bit != 0 {
+					sticky = true
+				}
+			} else {
+				m = m<<1 | bit
+			}
+		}
+	}
+	if sticky {
+		m |= 1
+	}
+	return math.Ldexp(float64(m), exp), i
+}
+
+// decPrefix reads the longest StrDecimalLiteral; 0 characters gives NaN.
+func decPrefix(t *const text) (float64, int) {
+	i := 0
+	neg := false
+	if i < t.n && (t.at(i) == '+' || t.at(i) == '-') {
+		neg = t.at(i) == '-'
+		i++
+	}
+	inf := "Infinity"
+	if i+8 <= t.n && t.at(i) == 'I' {
+		j := 0
+		for j < 8 && t.at(i+j) == uint16(inf[j]) {
+			j++
+		}
+		if j == 8 {
+			if neg {
+				return math.Inf(-1), i + 8
+			}
+			return math.Inf(1), i + 8
+		}
+		return math.NaN(), 0
+	}
+	start := i
+	m := uint64(0)
+	digits := 0
+	for i < t.n && t.at(i) >= '0' && t.at(i) <= '9' {
+		if digits < 19 {
+			m = m*10 + uint64(t.at(i)-'0')
+		}
+		if m != 0 {
+			digits++
+		}
+		i++
+	}
+	intEnd := i
+	frac := 0
+	if i < t.n && t.at(i) == '.' {
+		j := i + 1
+		for j < t.n && t.at(j) >= '0' && t.at(j) <= '9' {
+			j++
+		}
+		if j > i+1 || intEnd > start {
+			for q := i + 1; q < j; q++ {
+				if digits < 19 {
+					m = m*10 + uint64(t.at(q)-'0')
+				}
+				if m != 0 {
+					digits++
+				}
+			}
+			frac = j - i - 1
+			i = j
+		}
+	}
+	if i == start {
+		return math.NaN(), 0
+	}
+	exp := false
+	if i < t.n && (t.at(i) == 'e' || t.at(i) == 'E') {
+		j := i + 1
+		if j < t.n && (t.at(j) == '+' || t.at(j) == '-') {
+			j++
+		}
+		k := j
+		for k < t.n && t.at(k) >= '0' && t.at(k) <= '9' {
+			k++
+		}
+		if k > j {
+			i = k
+			exp = true
+		}
+	}
+	f := 0.0
+	if !exp && digits <= 15 && frac <= 22 {
+		f = float64(m)
+		if frac > 0 {
+			f /= pow10tab[frac]
+		}
+	} else {
+		var b Vec[byte]
+		for j := start; j < i; j++ {
+			b = append(b, byte(t.at(j)))
+		}
+		g, _ := strconv.ParseFloat(string(b), 64)
+		f = g
+	}
+	if neg {
+		f = -f
+	}
+	return f, i
+}
+
+var pow10tab = [23]float64{1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22}
+
+// toKey is ToPropertyKey.
+func (vm VM) toKey(v Value) (Key, bool) {
+	if v.isInt() && v.int() >= 0 {
+		return idxKey(uint32(v.int())), true
+	}
+	if v.isCell() {
+		switch kindOf(uintptr(v)) {
+		case KStr:
+			return vm.keyOfStr(Str(v)), true
+		case KSym:
+			return Key(v), true
+		case KBig:
+		default:
+			p := vm.toPrim(v, hintString)
+			if p == Exc {
+				return 0, false
+			}
+			return vm.toKey(p)
+		}
+	}
+	s := vm.toStr(v)
+	if s == Exc {
+		return 0, false
+	}
+	return vm.keyOfStr(Str(s)), true
+}
+
+// toObj is ToObject.
+func (vm VM) toObj(v Value) Value {
+	if v.isObj() {
+		return v
+	}
+	switch {
+	case v.isNum():
+		return vm.newWrapper(KNumberObj, rNumberProto, v)
+	case v.isBool():
+		return vm.newWrapper(KBooleanObj, rBooleanProto, v)
+	case v.isStr():
+		return vm.newStringObj(Str(v), vm.in(rStringProto))
+	case v.isSym():
+		return vm.newWrapper(KSymbolObj, rSymbolProto, v)
+	case v.isBig():
+		return vm.newWrapper(KBigIntObj, rBigIntProto, v)
+	default:
+		return vm.throwType("Cannot convert undefined or null to object")
+	}
+}
+
+func (vm VM) newWrapper(kind uint8, proto int, v Value) Value {
+	o := vm.newObj(kind, vm.in(proto), 1)
+	stv(uintptr(o)+objFields, v)
+	return o.v()
+}
+
+func (vm VM) newStringObj(s Str, proto Value) Value {
+	o := vm.newExotic(KStringObj, proto, 1)
+	stv(uintptr(o)+objFields, s.v())
+	return o.v()
+}
+
+func (vm VM) typeOf(v Value) Value {
+	n := nObject
+	switch {
+	case v.isNum():
+		n = nNumber
+	case v.isBool():
+		n = nBoolean
+	case v == Undefined:
+		n = nUndefined
+	case v == Null:
+		n = nObject
+	default:
+		switch k := kindOf(uintptr(v)); k {
+		case KStr:
+			n = nString
+		case KSym:
+			n = nSymbol
+		case KBig:
+			n = nBigint
+		default:
+			if (k == KHost || k == KFunc) && vm.isUndetectable(v) {
+				n = nUndefined
+			} else if Obj(v).has(OFCallable) {
+				n = nFunction
+			}
+		}
+	}
+	return Value(vm.nm(n))
+}
+
+// --- equality and order ---
+
+func sameNum(a, b Value) bool { return a.num() == b.num() }
+
+func (vm VM) strictEq(a, b Value) bool {
+	if a == b {
+		return a != nanValue
+	}
+	if a.isNum() {
+		return b.isNum() && a.num() == b.num()
+	}
+	if !a.isCell() || !b.isCell() {
+		return false
+	}
+	k := kindOf(uintptr(a))
+	if k == KStr {
+		return kindOf(uintptr(b)) == KStr && vm.strEq(Str(a), Str(b))
+	}
+	if k == KBig {
+		return kindOf(uintptr(b)) == KBig && bigEq(a, b)
+	}
+	return false
+}
+
+func sameValue(a, b Value) bool {
+	if a == b {
+		return true
+	}
+	if a.isNum() && b.isNum() {
+		x, y := a.num(), b.num()
+		if x != x && y != y {
+			return true
+		}
+		return x == y && (x != 0 || math.Signbit(x) == math.Signbit(y))
+	}
+	return sameCell(a, b)
+}
+
+func sameCell(a, b Value) bool {
+	if a.isStr() && b.isStr() {
+		// Without a VM a rope cannot be made flat, so compare pieces.
+		return strEqPlain(Str(a), Str(b))
+	}
+	return a.isBig() && b.isBig() && bigEq(a, b)
+}
+
+func strEqPlain(a, b Str) bool {
+	if a.len() != b.len() {
+		return false
+	}
+	if a.flags()&b.flags()&SFAtom != 0 {
+		return a == b
+	}
+	x := plainText(a)
+	y := plainText(b)
+	return x.t.equal(&y.t)
+}
+
+type ownText struct {
+	t   text
+	buf Vec[uint16]
+}
+
+func plainText(s Str) ownText {
+	if s.flags()&SFRope == 0 {
+		return ownText{text{s.chars(), s.len(), s.two()}, Vec[uint16]{}}
+	}
+	b := make(Vec[uint16], s.len()+1)
+	p := unsafe.Of(&b[0]).Addr()
+	VM(0).copyRope(p, true, s)
+	return ownText{text{p, s.len(), true}, move b}
+}
+
+func sameValueZero(a, b Value) bool {
+	if a == b {
+		return true
+	}
+	if a.isNum() && b.isNum() {
+		x, y := a.num(), b.num()
+		return x == y || x != x && y != y
+	}
+	return sameCell(a, b)
+}
+
+// looseEq is ==; ok is false when it threw.
+func (vm VM) looseEq(a, b Value) (eq, ok bool) {
+	for {
+		if a.isNum() && b.isNum() {
+			return a.num() == b.num(), true
+		}
+		if a.isNullish() || b.isNullish() {
+			if a.isNullish() && b.isNullish() {
+				return true, true
+			}
+			if a.isNullish() {
+				return vm.isUndetectable(b), true
+			}
+			return vm.isUndetectable(a), true
+		}
+		if a.isBool() && b.isBool() {
+			return a == b, true
+		}
+		if a.isObj() && b.isObj() {
+			return a == b, true
+		}
+		if a.isStr() && b.isStr() || a.isSym() && b.isSym() || a.isBig() && b.isBig() {
+			return vm.strictEq(a, b), true
+		}
+		if a.isBool() {
+			a = intV(int32(a & 1))
+			continue
+		}
+		if b.isBool() {
+			b = intV(int32(b & 1))
+			continue
+		}
+		if a.isObj() {
+			a = vm.toPrim(a, hintDefault)
+			if a == Exc {
+				return false, false
+			}
+			continue
+		}
+		if b.isObj() {
+			b = vm.toPrim(b, hintDefault)
+			if b == Exc {
+				return false, false
+			}
+			continue
+		}
+		if a.isSym() || b.isSym() {
+			return false, true
+		}
+		if a.isBig() || b.isBig() {
+			if b.isBig() {
+				a, b = b, a
+			}
+			if b.isStr() {
+				t := vm.textOf(Str(b))
+				c := vm.textToBig(&t)
+				return c != Undefined && bigEq(a, c), true
+			}
+			return bigCmpNum(a, b.num()) == 0, true
+		}
+		a = vm.toNumber(a)
+		b = vm.toNumber(b)
+	}
+}
+
+func (vm VM) isUndetectable(v Value) bool {
+	return (v.isKind(KHost) || v.isKind(KFunc)) && vm.hostUndetectable(Obj(v))
+}
+
+// less compares for <, >, <=, >=: 1 true, 0 false, 2 undefined (NaN), -1
+// threw. With leftFirst false the right operand is converted first.
+func (vm VM) less(a, b Value, leftFirst bool) int {
+	if a.isNum() && b.isNum() {
+		return numLess(a.num(), b.num())
+	}
+	if leftFirst {
+		a = vm.toPrim(a, hintNumber)
+		if a == Exc {
+			return -1
+		}
+		b = vm.toPrim(b, hintNumber)
+	} else {
+		b = vm.toPrim(b, hintNumber)
+		if b == Exc {
+			return -1
+		}
+		a = vm.toPrim(a, hintNumber)
+	}
+	if a == Exc || b == Exc {
+		return -1
+	}
+	if a.isStr() && b.isStr() {
+		if vm.strCmp(Str(a), Str(b)) < 0 {
+			return 1
+		}
+		return 0
+	}
+	if a.isBig() && b.isStr() {
+		t := vm.textOf(Str(b))
+		c := vm.textToBig(&t)
+		if c == Undefined {
+			return 2
+		}
+		return b2i(vm.bigCmp(a, c) < 0)
+	}
+	if a.isStr() && b.isBig() {
+		t := vm.textOf(Str(a))
+		c := vm.textToBig(&t)
+		if c == Undefined {
+			return 2
+		}
+		return b2i(vm.bigCmp(c, b) < 0)
+	}
+	a = vm.toNumeric(a)
+	if a == Exc {
+		return -1
+	}
+	b = vm.toNumeric(b)
+	if b == Exc {
+		return -1
+	}
+	if a.isBig() {
+		if b.isBig() {
+			return b2i(vm.bigCmp(a, b) < 0)
+		}
+		f := b.num()
+		if f != f {
+			return 2
+		}
+		return b2i(bigCmpNum(a, f) < 0)
+	}
+	if b.isBig() {
+		f := a.num()
+		if f != f {
+			return 2
+		}
+		return b2i(bigCmpNum(b, f) > 0)
+	}
+	return numLess(a.num(), b.num())
+}
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func numLess(x, y float64) int {
+	if x < y {
+		return 1
+	}
+	if x != x || y != y {
+		return 2
+	}
+	return 0
+}
+
+// --- arithmetic ---
+
+func (vm VM) opAdd(a, b Value) Value {
+	if a.isNum() && b.isNum() {
+		return numV(a.num() + b.num())
+	}
+	if a.isStr() {
+		if b.isStr() {
+			return vm.concat(Str(a), Str(b))
+		}
+		if b.isNum() {
+			return vm.concatNum(Str(a), b, false)
+		}
+	} else if b.isStr() && a.isNum() {
+		return vm.concatNum(Str(b), a, true)
+	}
+	a = vm.toPrim(a, hintDefault)
+	if a == Exc {
+		return Exc
+	}
+	b = vm.toPrim(b, hintDefault)
+	if b == Exc {
+		return Exc
+	}
+	if a.isStr() || b.isStr() {
+		a = vm.toStr(a)
+		if a == Exc {
+			return Exc
+		}
+		b = vm.toStr(b)
+		if b == Exc {
+			return Exc
+		}
+		return vm.concat(Str(a), Str(b))
+	}
+	return vm.arith(opAdd, a, b)
+}
+
+// concatNum is s + v, or v + s if first, for a number v. A short result is
+// written at once, without the number's own string.
+func (vm VM) concatNum(s Str, v Value, first bool) Value {
+	ls := s.len()
+	if v.isInt() && ls > 0 && ls < minRope-11 && s.flags()&(SF2|SFRope) == 0 {
+		var d [12]byte
+		n := 12
+		i := v.int()
+		u := uint32(i)
+		if i < 0 {
+			u = uint32(-int64(i))
+		}
+		for {
+			n--
+			d[n] = byte('0' + u%10)
+			u /= 10
+			if u == 0 {
+				break
+			}
+		}
+		if i < 0 {
+			n--
+			d[n] = '-'
+		}
+		nd := 12 - n
+		r := vm.newStr(ls+nd, false)
+		p := uintptr(r) + strData
+		if first {
+			for j := 0; j < nd; j++ {
+				st8(p+uintptr(j), d[n+j])
+			}
+			copyFew(p+uintptr(nd), s.chars(), ls)
+		} else {
+			copyFew(p, s.chars(), ls)
+			p += uintptr(ls)
+			for j := 0; j < nd; j++ {
+				st8(p+uintptr(j), d[n+j])
+			}
+		}
+		return r.v()
+	}
+	t := Str(vm.primStr(v))
+	if first {
+		return vm.concat(t, s)
+	}
+	return vm.concat(s, t)
+}
+
+// arith is a binary operator other than + on strings, by its bytecode.
+func (vm VM) arith(op int, a, b Value) Value {
+	if a.isBig() && b.isBig() {
+		return vm.bigArith(op, a, b)
+	}
+	a = vm.toNumeric(a)
+	if a == Exc {
+		return Exc
+	}
+	b = vm.toNumeric(b)
+	if b == Exc {
+		return Exc
+	}
+	if a.isBig() || b.isBig() {
+		if !a.isBig() || !b.isBig() {
+			return vm.throwType("Cannot mix BigInt and other types, use explicit conversions")
+		}
+		return vm.bigArith(op, a, b)
+	}
+	x, y := a.num(), b.num()
+	switch op {
+	case opAdd:
+		return numV(x + y)
+	case opSub:
+		return numV(x - y)
+	case opMul:
+		return numV(x * y)
+	case opDiv:
+		return numV(x / y)
+	case opMod:
+		return numV(jsMod(x, y))
+	case opExp:
+		return numV(jsPow(x, y))
+	case opAnd:
+		return intV(f2i32(x) & f2i32(y))
+	case opOr:
+		return intV(f2i32(x) | f2i32(y))
+	case opXor:
+		return intV(f2i32(x) ^ f2i32(y))
+	case opShl:
+		return intV(f2i32(x) << (uint32(f2i32(y)) & 31))
+	case opSar:
+		return intV(f2i32(x) >> (uint32(f2i32(y)) & 31))
+	case opShr:
+		return u32V(uint32(f2i32(x)) >> (uint32(f2i32(y)) & 31))
+	default:
+		panic("arith")
+	}
+}
+
+unsafe @extern("fmod")
+func cFmod(x, y float64) float64
+
+unsafe @extern("pow")
+func cPow(x, y float64) float64
+
+func jsMod(x, y float64) float64 {
+	if y != 0 && x >= 0 && !math.Signbit(x) && x <= maxSafe && y >= 1 && y <= maxSafe {
+		i, j := int64(x), int64(y)
+		if float64(i) == x && float64(j) == y {
+			return float64(i % j)
+		}
+	}
+	return cFmod(x, y)
+}
+
+func jsPow(x, y float64) float64 {
+	if y != y || (x == 1 || x == -1) && math.IsInf(y, 0) {
+		return math.NaN()
+	}
+	if y == 2 {
+		return x * x
+	}
+	if y == 0.5 && x >= 0 && !math.IsInf(x, 0) {
+		return math.Sqrt(x + 0)
+	}
+	return cPow(x, y)
+}
+
+// maxProxies is how many proxies on a prototype chain or in each other V8 looks
+// at before it says that the stack is full.
+const maxProxies = 100 << 10
+
+// instanceOf: 1, 0, or -1 when it threw.
+func (vm VM) instanceOf(v, c Value) int {
+	if !c.isObj() {
+		_ = vm.throwType("Right-hand side of 'instanceof' is not an object")
+		return -1
+	}
+	if vm.stackLowNow() {
+		_ = vm.throwOverflow() // bound functions of bound functions
+		return -1
+	}
+	h := vm.get(Obj(c), vm.sy(syHasInstance), c)
+	if h == Exc {
+		return -1
+	}
+	if !h.isNullish() && h != vm.in(rFuncHasInstance) {
+		if !isCallable(h) {
+			_ = vm.throwNotFunction(h)
+			return -1
+		}
+		r := vm.call(h, c, v)
+		if r == Exc {
+			return -1
+		}
+		return b2i(vm.truthy(r))
+	}
+	if !isCallable(c) && h.isNullish() {
+		_ = vm.throwType("Right-hand side of 'instanceof' is not callable")
+		return -1
+	}
+	return vm.ordinaryInstanceOf(v, c)
+}
+
+func (vm VM) ordinaryInstanceOf(v, c Value) int {
+	if !isCallable(c) {
+		return 0
+	}
+	if Obj(c).kind() == KBound {
+		return vm.instanceOf(v, Obj(c).f(boundTarget))
+	}
+	if !v.isObj() {
+		return 0
+	}
+	p := vm.getN(Obj(c), nPrototype)
+	if p == Exc {
+		return -1
+	}
+	if !p.isObj() {
+		_ = vm.throwTypeK("Function has non-object prototype '%v' in instanceof check", 0, p)
+		return -1
+	}
+	o := v
+	for n := 0; ; {
+		if o.isKind(KProxy) {
+			n++
+			if n > maxProxies {
+				_ = vm.throwOverflow()
+				return -1
+			}
+		}
+		o = vm.getProto(Obj(o))
+		if o == Exc {
+			return -1
+		}
+		if o == Null {
+			return 0
+		}
+		if o == p {
+			return 1
+		}
+	}
+}

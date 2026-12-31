@@ -1,0 +1,9 @@
+#function* e(){} function* one(){yield 1} function* inf(){let i=0;while(true)yield i++} function* cnt(k){for(let i=0;i<k;i++)yield i}
+#class C{constructor(){this.m=new Map([["a",1],["b",2]])}*ls(){yield 1}} const c=new C;
+create: let c=0;for(let i=0;i<n;i++)if(e())c++
+createnext: let c=0;for(let i=0;i<n;i++)if(one().next().done)c++
+foempty: let c=0;for(let i=0;i<n;i++)for(const x of e())c+=x
+foone: let c=0;for(let i=0;i<n;i++)for(const x of one())c+=x
+fohundred: let c=0;for(let i=0;i<n/10;i++)for(const x of cnt(100))c+=x
+nexthundred: const g=inf();let c=0;for(let i=0;i<n;i++)c+=g.next().value
+method: let q=0;for(let i=0;i<n;i++)for(const x of c.ls())q+=x

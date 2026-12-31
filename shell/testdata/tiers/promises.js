@@ -1,0 +1,10 @@
+// The order of jobs, with and without the built-in then, constructor and species being what they were.
+var log=[]; async function tick(n,l){ for(var i=0;i<n;i++){ await null; log.push(l+i) } }
+async function ret(v){ return v } async function thrower(){ await 1; throw new Error("e") }
+function round(name){ log=[]; var p=Promise.resolve(1), d; return Promise.all([tick(9,"t"),p.then(()=>Promise.resolve(2)).then(v=>log.push("a"+v)),ret(ret(3)).then(v=>log.push("b"+v)),new Promise(r=>r(new Promise(q=>q(4)))).then(v=>log.push("c"+v)),
+ new Promise(r=>{ d=r }).then(v=>log.push("d"+v)),ret(thrower()).catch(e=>log.push("f"+e.message)),ret({then(r){ log.push("then"); r(6); r(7) }}).then(v=>log.push("g"+v)),(d(Promise.resolve(5)),0),(async()=>{ log.push("h"+await p,"i"+await ret(8)) })()]).then(()=>print(name,log.join(" "))) }
+class My extends Promise{} var orig=Promise.prototype.then;
+round("plain").then(()=>{ for(var i=0;i<3000;i++) ret(ret(i)); return round("again") }).then(()=>{ var q=My.resolve(1); print(q.then(()=>1) instanceof My,Promise.resolve(q)===q,Promise.resolve(Promise.resolve(q))===q); return new Promise(r=>r(q)).then(v=>print("my",v)) })
+.then(()=>{ var n=0; Promise.prototype.then=function(a,b){ n++; return orig.call(this,a,b) }; return orig.call(round("patched"),()=>{ Promise.prototype.then=orig; print("calls",n) }) }).then(()=>{ var p=Promise.resolve(1); p.then=function(a){ a("own") }; return ret(p).then(v=>print(v)) })
+.then(()=>{ var p=Promise.resolve(2); p.constructor={[Symbol.species]:My}; print(p.then(()=>1) instanceof My); Object.defineProperty(Promise,Symbol.species,{get(){ return My },configurable:true}); print(Promise.resolve(1).then(()=>1) instanceof My); return round("species") }).catch(e=>print("ERR",e));
+function* g(a,b){ var x=yield a; var o={v:x}; for(var i=0;i<3;i++){ var y=[o,yield b+i]; o={v:y[0].v+y[1]} } return o.v } var gs=[]; for(var i=0;i<4000;i++){ var it=g(i,1); it.next(); gs.push(it) } if(typeof gc=="function") gc(); var tot=0; for(var it of gs){ it.next(1); it.next(2); it.next(3); tot+=it.next(4).value } print(tot);

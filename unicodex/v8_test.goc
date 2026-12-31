@@ -1,0 +1,277 @@
+package unicodex
+
+import (
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+type fnv struct{ h uint32 }
+
+func (f *fnv) add(u uint32) {
+	f.h = (f.h ^ u&0xff) * 0x01000193
+	f.h = (f.h ^ u>>8) * 0x01000193
+}
+
+func hashAll(f func(dst *Vec[uint16], s []const uint16)) string {
+	h := fnv{0x811c9dc5}
+	src := Vec[uint16]{}
+	dst := Vec[uint16]{}
+	for c := rune(0); c < 0x110000; c++ {
+		src.Clear()
+		dst.Clear()
+		appendRune(&src, c)
+		f(&dst, src)
+		for _, u := range dst {
+			h.add(uint32(u))
+		}
+		h.add(0)
+	}
+	return strconv.FormatUint(uint64(h.h), 16)
+}
+
+// TestV8 compares with hashes recorded by tools/genunicode/golden.js.
+func TestV8(t *testing.T) {
+	text, err := os.ReadFileString("testdata/v8.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	forms := []const string{"NFC", "NFKC", "NFD", "NFKD"}
+	before := []const uint16{'a', 0x327, 0x315}
+	after := []const uint16{0x301, 0x323, 0x11a8, 0x3099}
+	n := 0
+	for _, line := range strings.Split(text, "\n") {
+		name, want, ok := strings.Cut(line, " ")
+		if !ok {
+			continue
+		}
+		n++
+		got := ""
+		form := -1
+		for i, f := range forms {
+			if strings.TrimSuffix(name, "+") == f {
+				form = i
+			}
+		}
+		if name == "upper" {
+			got = hashAll(func(d *Vec[uint16], s []const uint16) { AppendUpper(d, s) })
+		} else if name == "lower" {
+			got = hashAll(func(d *Vec[uint16], s []const uint16) { AppendLower(d, s) })
+		} else if form >= 0 && !strings.HasSuffix(name, "+") {
+			got = hashAll(func(d *Vec[uint16], s []const uint16) { AppendNormalized(d, s, Form(form)) })
+		} else if form >= 0 {
+			b := Vec[uint16]{}
+			got = hashAll(func(d *Vec[uint16], s []const uint16) {
+				b.Clear()
+				b = append(b, before...)
+				b = append(b, s...)
+				b = append(b, after...)
+				AppendNormalized(d, b, Form(form))
+			})
+		} else {
+			key, value, two := strings.Cut(name, "=")
+			p := LookupProperty(name, true)
+			if two {
+				p = LookupPropertyValue(key, value)
+			}
+			if p == nil {
+				t.Errorf("%s: not found", name)
+				continue
+			}
+			h := fnv{0x811c9dc5}
+			rs := Vec[Range]{}
+			p.AppendRanges(&rs)
+			for _, r := range rs {
+				for c := r.Lo; c <= r.Hi; c++ {
+					h.add(uint32(c) & 0xffff)
+					h.add(uint32(c) >> 16)
+				}
+			}
+			got = strconv.FormatUint(uint64(h.h), 16)
+		}
+		if got != want {
+			t.Errorf("%s: %s, want %s", name, got, want)
+		}
+	}
+	if n < 900 {
+		t.Errorf("only %d goldens", n)
+	}
+}
+
+func units(s string) Vec[uint16] {
+	out := Vec[uint16]{}
+	for _, r := range s {
+		appendRune(&out, r)
+	}
+	return out
+}
+
+func text(u []const uint16) string {
+	b := Vec[rune]{}
+	for i := 0; i < len(u); {
+		r, n := decode(u, i)
+		b = append(b, r)
+		i += n
+	}
+	return string(b)
+}
+
+func TestCase(t *testing.T) {
+	for _, c := range []const [2]string{
+		{"ΑΣ", "ας"}, {"Σ", "σ"}, {"ΑΣΑ", "ασα"}, {"Α.Σ. Β", "α.ς. β"}, {"ΑΣ'Β", "ασ'β"}, {"İX", "i̇x"}, {"𐐀Σ", "𐐨ς"},
+	} {
+		d := Vec[uint16]{}
+		AppendLower(&d, units(c[0]))
+		if text(d) != c[1] {
+			t.Errorf("lower %q = %q, want %q", c[0], text(d), c[1])
+		}
+	}
+	for c := 0; c < 256; c++ {
+		s := [1]uint8{uint8(c)}
+		w := Vec[uint16]{}
+		AppendLower(&w, s[:])
+		if len(w) != 1 || w[0] != uint16(Lower8(uint8(c))) {
+			t.Errorf("Lower8(%x)", c)
+		}
+		w.Clear()
+		n := Vec[uint8]{}
+		AppendUpper(&w, s[:])
+		ok := AppendUpper8(&n, s[:])
+		if ok != (w[0] < 256) {
+			t.Errorf("AppendUpper8(%x) = %v", c, ok)
+		} else if ok {
+			for i, x := range n {
+				if uint16(x) != w[i] {
+					t.Errorf("AppendUpper8(%x)", c)
+				}
+			}
+		}
+	}
+}
+
+// TestEquivalents checks AppendEquivalents against the folding functions.
+func TestEquivalents(t *testing.T) {
+	for _, u := range []const bool{false, true} {
+		limit := rune(0x10000)
+		if u {
+			limit = 0x20000
+		}
+		fold := func(c rune) rune {
+			if u {
+				return SimpleFold(c)
+			}
+			return rune(LegacyFold(uint16(c)))
+		}
+		class := map[rune]int{}
+		for c := rune(0); c < limit; c++ {
+			class[fold(c)] += 1
+		}
+		rs := Vec[Range]{}
+		for c := rune(0); c < limit; c++ {
+			rs.Clear()
+			AppendEquivalents(&rs, c, c, u)
+			if len(rs) != class[fold(c)]-1 {
+				t.Errorf("%x (%v): %d equivalents, want %d", c, u, len(rs), class[fold(c)]-1)
+			}
+			for _, r := range rs {
+				if r.Lo != r.Hi || r.Lo == c || fold(r.Lo) != fold(c) {
+					t.Errorf("%x (%v): bad equivalent %x", c, u, r.Lo)
+				}
+			}
+		}
+		// Whole ranges give the union.
+		for lo := rune(0x40); lo < 0x600; lo += 7 {
+			seen := map[rune]bool{}
+			for c := lo; c < lo+40; c++ {
+				rs.Clear()
+				AppendEquivalents(&rs, c, c, u)
+				for _, r := range rs {
+					seen[r.Lo] = true
+				}
+			}
+			rs.Clear()
+			AppendEquivalents(&rs, lo, lo+39, u)
+			got := map[rune]bool{}
+			for _, r := range rs {
+				for c := r.Lo; c <= r.Hi; c++ {
+					got[c] = true
+					if !seen[c] {
+						t.Errorf("range %x: extra %x", lo, c)
+					}
+				}
+			}
+			if len(got) != len(seen) {
+				t.Errorf("range %x: %d, want %d", lo, len(got), len(seen))
+			}
+		}
+	}
+}
+
+// TestNormalizationTest runs Unicode's own file, NormalizationTest.txt, if
+// $NORMALIZATION_TEST says where it is.
+func TestNormalizationTest(t *testing.T) {
+	text, err := os.ReadFileString(os.Getenv("NORMALIZATION_TEST"))
+	if err != nil {
+		t.Skip("no NormalizationTest.txt")
+	}
+	n := 0
+	for _, line := range strings.Split(text, "\n") {
+		if len(line) == 0 || line[0] == '#' || line[0] == '@' {
+			continue
+		}
+		f := strings.Split(line, ";")
+		var col [5]Vec[uint16]
+		for i := 0; i < 5; i++ {
+			for _, h := range strings.Fields(f[i]) {
+				v, _ := strconv.ParseUint(h, 16, 32)
+				appendRune(&col[i], rune(v))
+			}
+		}
+		check := func(form Form, want, lo, hi int) {
+			for i := lo; i <= hi; i++ {
+				d := Vec[uint16]{}
+				AppendNormalized(&d, col[i], form)
+				same := len(d) == len(col[want])
+				for k := 0; same && k < len(d); k++ {
+					same = d[k] == col[want][k]
+				}
+				if !same {
+					t.Errorf("form %d of column %d: %s", int(form), i+1, line)
+				}
+			}
+		}
+		check(NFC, 1, 0, 2)
+		check(NFC, 3, 3, 4)
+		check(NFD, 2, 0, 2)
+		check(NFD, 4, 3, 4)
+		check(NFKC, 3, 0, 4)
+		check(NFKD, 4, 0, 4)
+		n++
+	}
+	t.Logf("%d lines", n)
+}
+
+func TestLookup(t *testing.T) {
+	for _, n := range []const string{"lu", "Hyphen", "Script", "", "Latin", "InCB", "L&", "RGI_Emoji"} {
+		if LookupProperty(n, false) != nil {
+			t.Errorf("%q found", n)
+		}
+	}
+	if LookupPropertyValue("Script", "latin") != nil || LookupPropertyValue("script", "Latin") != nil {
+		t.Error("loose match")
+	}
+	p := LookupProperty("RGI_Emoji", true)
+	if p == nil || !p.IsStrings() {
+		t.Fatal("RGI_Emoji")
+	}
+	s := Vec[rune]{}
+	p.AppendStrings(&s)
+	n := 0
+	for i := 0; i < len(s); i += int(s[i]) + 1 {
+		n++
+	}
+	if n < 2000 {
+		t.Errorf("%d sequences", n)
+	}
+}

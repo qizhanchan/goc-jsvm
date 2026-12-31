@@ -1,0 +1,233 @@
+package vm
+
+import "github.com/qizhanchan/goc-jsvm/asm"
+
+// Iterating over maps and sets in optimized code: opGetIter makes the built-in
+// iterator with jCollIter, opIterNext takes the next entry with a stub.
+
+// collIterOK tells whether maps (or sets), and their iterators, without
+// properties of their own iterate as they were made to.
+func (vm VM) collIterOK(set bool) bool {
+	x := &vm.x().extra
+	s := vm.s()
+	if x.collEpoch != s.epoch || x.collRealm != s.realm {
+		for i := 0; i < 2; i++ {
+			p, ip, next, iter := Obj(vm.in(rMapProto)), Obj(vm.in(rMapIterProto)), rMapIterNext, rawFn(mapEntries)
+			if i == 1 {
+				p, ip, next, iter = Obj(vm.in(rSetProto)), Obj(vm.in(rSetIterProto)), rSetIterNext, rawFn(setValues)
+			}
+			own := func(o Obj, k Key, f uintptr) bool {
+				v := vm.plainGet(o, k)
+				return v.isKind(KFunc) && ldp(Obj(v).info()+inNative) == f && ldp(Obj(v).info()+inRealm) == vm.s().realm
+			}
+			x.collOK[i] = own(p, vm.sy(syIterator), iter) && own(ip, vm.sy(syIterator), rawFn(returnThis)) &&
+				vm.plainGet(ip, vm.nm(nNext)) == vm.in(next) && vm.plainGet(ip, vm.nm(nReturn)) == Undefined
+			// From here on another function there is another epoch.
+			for q := ip; ; {
+				if !q.has(OFProto) {
+					vm.markAsProto(q)
+				}
+				vm.holdFuncs(q)
+				if q == p {
+					break
+				}
+				v := q.shape(vm).proto()
+				if !v.isObj() {
+					v = p.v()
+				}
+				q = Obj(v)
+			}
+		}
+		x.collEpoch = s.epoch
+		x.collRealm = s.realm
+	}
+	return x.collOK[b2i(set)]
+}
+
+// collProf is what the profile says of an opGetIter of v, which is no array.
+func (vm VM) collProf(v Value) uint8 {
+	if vm.genPlain(v) {
+		return pfMap | pfSet
+	}
+	if vm.collPlain(v) == 0 {
+		return pfOther
+	}
+	if k := kindOf(uintptr(v)); k == KSet || k == KSetIter {
+		return pfSet
+	}
+	return pfMap
+}
+
+// collPlain is 1 for a map or set and 2 for an iterator of one, 0 if v is
+// something else or has been changed.
+func (vm VM) collPlain(v Value) int {
+	if !v.isObj() {
+		return 0
+	}
+	o := Obj(v)
+	k := o.kind()
+	r, p := 1, rMapProto
+	switch k {
+	case KMap:
+	case KSet:
+		p = rSetProto
+	case KMapIter:
+		r, p = 2, rMapIterProto
+	case KSetIter:
+		r, p = 2, rSetIterProto
+	default:
+		return 0
+	}
+	s := o.shape(vm)
+	if o.has(OFExotic) || s.proto() != vm.in(p) || s.count() != 0 || !vm.collIterOK(k == KSet || k == KSetIter) {
+		return 0
+	}
+	return r
+}
+
+// plainMethod is methodOf without running anything: what is there if it is no
+// getter.
+func (vm VM) plainMethod(o Obj, k Key) Value {
+	id := o.shapeID()
+	e := &vm.x().methods[int((id*31^uint32(uint64(k)>>5)^uint32(uint64(k)>>13))&255)]
+	if e.key == uint64(id)<<32|uint64(vm.s().epoch) && e.name == k && !o.has(OFExotic) {
+		return e.f
+	}
+	f := vm.plainGet(o, k)
+	if f.isKind(KFunc) {
+		vm.noteMethod(o, k, f)
+	}
+	return f
+}
+
+// genPlain: v is a generator that has the built-in methods.
+func (vm VM) genPlain(v Value) bool {
+	if !v.isKind(KGenerator) || vm.plainMethod(Obj(v), vm.nm(nNext)) != vm.in(rGenNext) {
+		return false
+	}
+	m := vm.plainMethod(Obj(v), vm.sy(syIterator))
+	return m.isKind(KFunc) && ldp(Obj(m).info()+inNative) == rawFn(returnThis)
+}
+
+// jCollIter is the iterator of v, or Empty with nothing done.
+func jCollIter(vm VM, v Value) Value {
+	if v.isKind(KGenerator) {
+		if vm.genPlain(v) {
+			return v
+		}
+		return Empty
+	}
+	switch vm.collPlain(v) {
+	case 1:
+		if v.isKind(KSet) {
+			return vm.collIter(Obj(v), KSetIter, rSetIterProto, 0)
+		}
+		return vm.collIter(Obj(v), KMapIter, rMapIterProto, 2)
+	case 2:
+		return v
+	default:
+		return Empty
+	}
+}
+
+// jCollStep is the slow way of the stub: the end, or a table that is another
+// one now. It neither throws nor collects.
+func jCollStep(vm VM, it Obj, entries uint64) uint64 {
+	e := vm.collEntry(it)
+	if e == 0 {
+		return uint64(NotFound)
+	}
+	if entries != 0 {
+		return uint64(e)
+	}
+	if it.f(1) == intV(1) && it.kind() == KMapIter {
+		return uint64(ldv(e + 8))
+	}
+	return uint64(ldv(e))
+}
+
+// collNextStub: X1 the iterator, X2 its method next. With entries X0 is the
+// address of the next entry (of a map iterator that gives entries), otherwise
+// the next key or value; NotFound at the end, Empty if it is none of these.
+func (j *jitState) collNextStub(entries bool) {
+	a := asmAt(j.as)
+	const F = objFields
+	no, slow, set, known, found, key := a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel()
+	cell(a, asm.X1, no)
+	a.Ldr(asm.X15, asm.Ptr(xVM, osRealm))
+	a.Ldrb(asm.W9, asm.Ptr(asm.X1, 4))
+	a.CmpI(asm.W9, int64(KMapIter))
+	a.Bcond(asm.NE, set)
+	a.Ldr(asm.X10, asm.Ptr(asm.X15, int64(valsHdr+rMapIterNext*8)))
+	a.B(known)
+	a.Bind(set)
+	if entries {
+		a.B(no)
+	} else {
+		a.CmpI(asm.W9, int64(KSetIter))
+		a.Bcond(asm.NE, no)
+		a.Ldr(asm.X10, asm.Ptr(asm.X15, int64(valsHdr+rSetIterNext*8)))
+	}
+	a.Bind(known)
+	a.Cmp(asm.X2, asm.X10)
+	a.Bcond(asm.NE, no)
+	a.Ldp(asm.X3, asm.X14, asm.Ptr(asm.X1, F)) // the collection, what it gives
+	a.LoadConst(asm.X10, uint64(intV(2)))
+	a.Cmp(asm.X14, asm.X10)
+	if entries {
+		a.Bcond(asm.NE, no)
+	} else {
+		a.Bcond(asm.EQ, no)
+	}
+	a.Ldp(asm.X4, asm.X5, asm.Ptr(asm.X1, F+3*8)) // the table, the position
+	a.CmpI(asm.X3, int64(Undefined))
+	a.Bcond(asm.EQ, slow)
+	a.Ldr(asm.X3, asm.Ptr(asm.X3, F))
+	a.Cmp(asm.X3, asm.X4)
+	a.Bcond(asm.NE, slow)
+	a.Ldr(asm.W6, asm.Ptr(asm.X3, hsUsed))
+	a.Ldr(asm.W7, asm.Ptr(asm.X3, hsBuckets))
+	a.Mov(asm.W5, asm.W5)
+	// See hsEntryAt.
+	a.LslI(asm.X7, asm.X7, 2)
+	a.AddI(asm.X7, asm.X7, 7)
+	a.AndI(asm.X7, asm.X7, ^uint64(7))
+	a.AddI(asm.X7, asm.X7, hsHdr)
+	a.Add(asm.X7, asm.X7, asm.X3)
+	a.MovImm(asm.X8, hsEntry)
+	a.Madd(asm.X0, asm.X5, asm.X8, asm.X7)
+	loop := a.Here()
+	a.Cmp(asm.W5, asm.W6)
+	a.Bcond(asm.HS, slow)
+	a.AddI(asm.W5, asm.W5, 1)
+	a.Ldr(asm.X9, asm.Ptr(asm.X0, 0))
+	a.Cbnz(asm.X9, found)
+	a.AddI(asm.X0, asm.X0, hsEntry) // a deleted one
+	a.B(loop)
+	a.Bind(found)
+	a.Ldr(asm.W10, asm.Ptr(asm.X0, 20))
+	a.AddI(asm.W10, asm.W10, 1)
+	a.Orr(asm.X10, asm.X10, xNum)
+	a.Orr(asm.X5, asm.X5, xNum)
+	a.Str(asm.X10, asm.Ptr(asm.X1, F+2*8))
+	a.Str(asm.X5, asm.Ptr(asm.X1, F+4*8))
+	if !entries {
+		a.LoadConst(asm.X10, uint64(intV(1)))
+		a.Cmp(asm.X14, asm.X10)
+		a.Bcond(asm.NE, key)
+		a.Ldrb(asm.W10, asm.Ptr(asm.X1, 4))
+		a.CmpI(asm.W10, int64(KMapIter))
+		a.Bcond(asm.NE, key)
+		a.Ldr(asm.X9, asm.Ptr(asm.X0, 8))
+		a.Bind(key)
+		a.Mov(asm.X0, asm.X9)
+	}
+	a.Ret()
+	a.Bind(slow)
+	a.MovImm(asm.X2, uint64(b2i(entries)))
+	j.tail(rawFn(jCollStep), 2)
+	a.Bind(no)
+	a.MovImm(asm.X0, 0)
+	a.Ret()
+	j.collNext[b2i(entries)] = j.install()
+}

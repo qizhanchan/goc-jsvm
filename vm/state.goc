@@ -1,0 +1,355 @@
+package vm
+
+import (
+	"time"
+)
+
+// VM is a handle of an engine instance: one heap, its realms, one thread.
+type VM uintptr
+
+// State is the part of a VM that compiled code and the hot paths reach into;
+// its layout is C's, and the JITs use the offsets.
+type State struct {
+	exc       Value // the pending exception when something returned Exc
+	interrupt uint32 // nonzero: something to do at the next check (int… bits)
+	protoElems uint32 // some prototype has elements: a hole must ask it
+	epoch     uint32 // changes whenever a prototype's layout does
+	color     uint8
+	pad0      uint8
+	pad1      uint16
+	shapeTab  uintptr
+	noElems   uintptr
+	realm     uintptr
+	// The JS stack.
+	sp        uintptr // the first free word
+	spLimit   uintptr
+	frame     uintptr // the current *Frame
+	frameEnd  uintptr
+	stackLow  uintptr // native stack limit
+	// The heap.
+	free      [numClasses]uintptr
+	budget    int64
+	gcOff     int32
+	keepArgs  uint32 // some text mentions the arguments or caller of functions
+	heapBase  uintptr
+	heapEnd   uintptr
+	heapMap   uintptr
+	stackHigh uintptr
+	jsStack   uintptr
+	frames    uintptr
+	chars     uintptr // the 256 one-character strings
+	names     uintptr // the engine's own atoms
+	empty     Str
+	lenRO     Key
+	noExtKey  Key
+	undefWord Value
+	depth     int32 // nested runs of the interpreter
+	jitOn     int32 // 2: compile at once
+	stubCache uintptr
+	instCache uintptr // see instFast
+	bigTmp    uintptr // room for bigDivMod
+	bigTop    uint64  // the last divisor's first limb, and its recip
+	bigInv    uint64
+	ext       uintptr
+	allocOut  uintptr // allocMore, called so that it is not inlined
+}
+
+// Ext is the rest, in ordinary types.
+type Ext struct {
+	heap    heap
+	atoms   atomTable
+	evals   evalCache
+	methods  [256]methodMemo
+	numStrs  [256]numStr // see primStr
+	assignShape, assignProto, plainShape uint32 // see noSetters
+	spreadArr, spreadObj uint32 // see plainSpread
+	rootMemo [16]rootMemo
+	trees    treeCache
+	genRet  Value // what the generator returned that genStep found at its end
+	genRaw  Value // see genRawV
+	awaitV  Value // the value for awaitInStub
+	shapes  shapeTable
+	retired Vec[uint32]
+	roots   Vec[Value] // values goc code keeps, by the lists below
+	freeRoots Vec[int32]
+	lists   Vec[uintptr] // temporary lists of values, see List
+	realms  Vec[Value]
+	codes   Vec[uintptr] // every live KInfo with code
+	jobs    jobQueue
+	opts    Options
+	registry map[string]Value // Symbol.for
+	host    ?Box[Host]
+	hostState hostState
+	finRegs Vec[Value]
+	weakAlive Vec[Value] // WeakRef targets kept until the job ends
+	onCollect Vec[uintptr]
+	random  [2]uint64
+	timeOrigin int64
+	extra   extraState
+	jit     uintptr // *jitState
+	wasm    uintptr // *wasmState, 0 until it is needed
+	enums   [enumEntries]enumEntry
+}
+
+// Options configures a VM.
+type Options struct {
+	MaxHeap  int // bytes; 0 is 4 GiB
+	MaxStack int // native stack, bytes; 0 takes the thread's
+	Stress   int // collect every n-th refill of a free list
+	Verify   bool // check the heap after each collection
+	NoJIT    bool
+	NoOpt    bool
+	EagerOpt bool // the second tier after a few rounds
+	Eager    bool // machine code from the first call on, for tests
+	BgOpt    bool // with EagerOpt: made on the helper thread all the same, for tests
+	MarkAll  bool // the marking helpers take part in every collection, for tests
+}
+
+func (vm VM) s() *State { return unsafe(unsafe.FromAddr[State](uintptr(vm)).Raw()) }
+func (vm VM) x() *Ext   { return unsafe(unsafe.FromAddr[Ext](vm.s().ext).Raw()) }
+func (vm VM) h() *heap  { return &vm.x().heap }
+
+// in is an intrinsic of the current realm.
+func (vm VM) in(i int) Value { return ldv(vm.s().realm + valsHdr + uintptr(i)*8) }
+
+func (vm VM) setIn(i int, v Value) { vm.valsSet(vm.s().realm, i, v) }
+
+// nm is one of the engine's own names; the constants are in names.goc.
+func (vm VM) nm(i int) Key { return Key(ld64(vm.s().names + uintptr(i)*8)) }
+
+// sy is a well-known symbol.
+func (vm VM) sy(i int) Key { return Key(ld64(vm.s().names + uintptr(nameCount+i)*8)) }
+
+func nanotime() int64 { return time.Now().UnixNano() }
+
+const (
+	jsStackBytes = 8 << 20
+	maxFrames    = 1 << 16
+)
+
+// New makes a VM on the calling thread, which it then belongs to.
+func New(opts Options) VM {
+	st := unsafe.Leak(Box(State{}))
+	vm := VM(st.Addr())
+	vm.s().ext = unsafe.Leak(Box(Ext{opts: opts})).Addr()
+	s := vm.s()
+	s.gcOff = 1
+	s.allocOut = rawFn(allocMore)
+	maxHeap := opts.MaxHeap
+	if maxHeap == 0 {
+		maxHeap = 4 << 30
+	}
+	vm.heapInit(maxHeap)
+	vm.h().stress = opts.Stress
+	lo, hi := stackBounds()
+	s.stackHigh = hi
+	size := int(hi - lo)
+	if opts.MaxStack > 0 && opts.MaxStack < size {
+		size = opts.MaxStack
+	}
+	s.stackLow = hi - uintptr(size) + uintptr(min(256<<10, size/4))
+	s.jsStack = unsafe(cMmap(0, jsStackBytes, 3, mapReserve, -1, 0))
+	s.sp = s.jsStack
+	s.spLimit = s.jsStack + jsStackBytes - 1<<20
+	s.frames = unsafe(cMmap(0, uint64(maxFrames)*frameSize, 3, mapReserve, -1, 0))
+	s.frame = s.frames
+	s.frameEnd = s.frames + uintptr(maxFrames-64)*frameSize
+	vm.shapeInit()
+	vm.atomInit()
+	s.noElems = vm.newVals(0, 0, Empty)
+	s.chars = unsafe(cMalloc(256 * 8))
+	c := vm.alloc(32, header(shpStr, KStr, 0, 0))
+	st64(c+8, 0)
+	s.empty = Str(c)
+	for i := uintptr(0); i < 256; i++ {
+		x := vm.newStr(1, false)
+		st8(uintptr(x)+strData, uint8(i))
+		stp(s.chars+i*8, uintptr(vm.intern(x)))
+	}
+	_ = vm.intern(s.empty)
+	vm.initNames()
+	s.lenRO = Key(vm.newSymbol(Undefined, symPrivate))
+	s.noExtKey = Key(vm.newSymbol(Undefined, symPrivate))
+	s.stubCache = unsafe(cCalloc(stubEntries, stubSize))
+	s.instCache = unsafe(cCalloc(instEntries, instSize))
+	s.bigTmp = unsafe(cCalloc(bigRoom, 8))
+	vm.x().random = [2]uint64{uint64(nanotime()) * 0x9E3779B97F4A7C15, uint64(uintptr(vm)) ^ 0xD1B54A32D192ED03}
+	vm.x().timeOrigin = nanotime()
+	vm.initRegex()
+	vm.jitInit()
+	s.gcOff = 0
+	return vm
+}
+
+// Close frees everything. No frame of the VM may be active.
+func (vm VM) Close() {
+	s := vm.s()
+	vm.forgetWaits()
+	if vm.x().jit != 0 {
+		vm.bgOptClose()
+	}
+	vm.finishSweep()
+	vm.heapFree()
+	vm.wasmClose()
+	vm.hostClosed()
+	_ = unsafe(cMunmap(s.jsStack, jsStackBytes))
+	_ = unsafe(cMunmap(s.frames, uint64(maxFrames)*frameSize))
+	unsafe(cFree(s.shapeTab))
+	unsafe(cFree(s.chars))
+	unsafe(cFree(s.names))
+	unsafe(cFree(s.stubCache))
+	unsafe(cFree(s.instCache))
+	unsafe(cFree(s.bigTmp))
+	vm.jitClose()
+	for len(vm.x().trees.e) > 0 {
+		vm.dropTree(0)
+	}
+	{
+		x := unsafe(unsafe.Adopt(unsafe.FromAddr[Ext](s.ext)))
+		_ = len(x.realms)
+	}
+	b := unsafe(unsafe.Adopt(unsafe.FromAddr[State](uintptr(vm))))
+	b.exc = Undefined
+}
+
+// --- roots ---
+
+// keep holds a value for the host until drop.
+func (vm VM) keep(v Value) int32 {
+	x := vm.x()
+	if f := x.freeRoots.Pop(); f != nil {
+		x.roots[int(f)] = v
+		return f
+	}
+	x.roots = append(x.roots, v)
+	return int32(len(x.roots) - 1)
+}
+
+func (vm VM) kept(i int32) Value { return vm.x().roots[int(i)] }
+
+func (vm VM) drop(i int32) {
+	x := vm.x()
+	x.roots[int(i)] = Empty
+	x.freeRoots = append(x.freeRoots, i)
+}
+
+// List is a growable list of values the collector sees, for built-ins. It must
+// be closed in the reverse order of making (use defer).
+type List struct {
+	vm VM
+	v  Vec[Value]
+}
+
+// newList returns the list boxed: the VM keeps its address.
+func (vm VM) newList() Box[List] {
+	l := Box(List{vm: vm})
+	x := vm.x()
+	x.lists = append(x.lists, unsafe.Of(&l).Addr())
+	return l
+}
+
+func (l *List) drop() {
+	x := l.vm.x()
+	// Usually the last one.
+	me := unsafe.Of(l).Addr()
+	for i := len(x.lists) - 1; i >= 0; i-- {
+		if x.lists[i] == me {
+			_ = x.lists.Remove(i)
+			return
+		}
+	}
+}
+
+func (l *List) add(v Value)             { l.v = append(l.v, v) }
+func (l *const List) len() int          { return len(l.v) }
+func (l *const List) at_(i int) Value   { return l.v[i] }
+
+unsafe @asm
+unsafe func saveRegs(buf uintptr) uintptr
+
+func (vm VM) markRoots(full bool) {
+	s := vm.s()
+	x := vm.x()
+	var regs [20]uint64
+	sp := unsafe(saveRegs(unsafe.Of(&regs[0]).Addr()))
+	if !x.hostState.precise {
+		vm.markWords(sp, s.stackHigh)
+		vm.markWords(s.jsStack, s.sp+64)
+	}
+	vm.wasmRoots(sp, full, x.hostState.precise)
+	vm.markOptRoots()
+	for f := s.frames; f <= s.frame; f += frameSize {
+		fr := frameAt(f)
+		vm.markWord(fr.fn)
+		vm.markV(fr.env)
+		vm.markV(fr.newTarget)
+		vm.markV(fr.co)
+		if fr.realm != 0 {
+			vm.mark(fr.realm)
+		}
+	}
+	vm.markV(s.exc)
+	vm.mark(s.noElems)
+	vm.mark(uintptr(s.empty))
+	if s.realm != 0 {
+		vm.mark(s.realm)
+	}
+	for i := uintptr(0); i < 256; i++ {
+		vm.mark(ldp(s.chars + i*8))
+	}
+	for i := uintptr(0); i < uintptr(nameCount+symCount); i++ {
+		vm.mark(ldp(s.names + i*8))
+	}
+	vm.mark(uintptr(s.lenRO))
+	vm.mark(uintptr(s.noExtKey))
+	for _, v := range x.roots {
+		vm.markV(v)
+	}
+	for _, v := range x.realms {
+		vm.markV(v)
+	}
+	for _, v := range x.weakAlive {
+		vm.markV(v)
+	}
+	for _, v := range x.registry {
+		vm.markV(v)
+	}
+	for _, l := range x.lists {
+		p := unsafe(unsafe.FromAddr[List](l).Raw())
+		for _, v := range p.v {
+			vm.markV(v)
+		}
+	}
+	vm.markEvals(full)
+	vm.markJobs()
+	vm.markExtra()
+	vm.markHostRoots(full)
+	if !full {
+		// Young atoms and shapes stay until a full collection, so that their
+		// tables need not be searched now.
+		for _, a := range x.atoms.young {
+			vm.mark(a)
+		}
+		for _, id := range x.shapes.young {
+			if p := vm.shapeAt(id); p != 0 {
+				vm.mark(p)
+			}
+		}
+	}
+}
+
+// finishWeak decides about what is held weakly; it may mark more.
+func (vm VM) finishWeak(full bool) {
+	vm.ephemerons()
+	vm.weakRefs()
+	x := vm.x()
+	if full {
+		vm.wasmSweep()
+		vm.sweepAtoms()
+		vm.sweepShapes()
+	}
+	x.atoms.young.Clear()
+	x.shapes.young.Clear()
+	vm.sweepCodes(full)
+	x.heap.weaks.Clear()
+}

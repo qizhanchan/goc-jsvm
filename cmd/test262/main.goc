@@ -1,0 +1,199 @@
+// Command test262 runs the conformance tests.
+//
+//	test262 [-j n] [-v] [-list file] [-failures file] [path…]
+//
+// Paths are directories or files below test/ of the checkout (default: the
+// language, built-ins and annexB directories), which is $TEST262, by default
+// 3rd_party/test262 (scripts/get-test262.sh). Tests run in worker processes,
+// so a crash costs one test. -failures writes the sorted list of failing tests.
+package main
+
+import (
+	"fmt"
+	"mem"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"thread"
+	"time"
+)
+
+func root() string {
+	if r := os.Getenv("TEST262"); r != "" {
+		return filepath.Clean(r) // modules are told apart by their paths
+	}
+	return "3rd_party/test262"
+}
+
+type results struct {
+	files   Vec[string]
+	next    int
+	pass    int
+	skip    int
+	fails   Vec[string] // path: message
+	crashes int
+}
+
+func main() {
+	args := os.Args()
+	if len(args) > 1 && args[1] == "-worker" {
+		worker()
+		return
+	}
+	paths := Vec[string]{}
+	jobs := 8
+	verbose := false
+	failures := ""
+	for i := 1; i < len(args); i++ {
+		switch args[i] {
+		case "-j":
+			i++
+			n, _ := strconv.Atoi(args[i])
+			jobs = n
+		case "-v":
+			verbose = true
+		case "-failures":
+			i++
+			failures = args[i]
+		case "-list":
+			i++
+			b, err := os.ReadFile(args[i])
+			if err != nil {
+				fmt.Println(err)
+				os.Exit(1)
+			}
+			for _, l := range strings.Split(string(b), "\n") {
+				if l != "" {
+					paths = append(paths, strings.Split(l, ":")[0])
+				}
+			}
+		default:
+			paths = append(paths, args[i])
+		}
+	}
+	if len(paths) == 0 {
+		paths = append(paths, "language", "built-ins", "annexB")
+	}
+	files := Vec[string]{}
+	for _, p := range paths {
+		collect(p, &files)
+	}
+	start := time.Now()
+	res := sync.NewMutex(results{})
+	res.With(func(r *results) { r.files = mem.Take(&files) })
+	self := args[0]
+	thread.Parallel(jobs, func(w int) { drive(self, &res) })
+	code := 0
+	res.With(func(r *results) {
+		slices.Sort(r.fails[:])
+		if verbose || len(r.fails) <= 40 {
+			for _, f := range r.fails {
+				fmt.Println(f)
+			}
+		}
+		if failures != "" {
+			var out Vec[byte]
+			for _, f := range r.fails {
+				out = append(out, f...)
+				out = append(out, '\n')
+			}
+			_ = os.WriteFile(failures, string(out), 0o644)
+		}
+		fmt.Printf("%d tests: %d passed, %d failed (%d crashes or timeouts), %d skipped, %v\n", len(r.files), r.pass, len(r.fails), r.crashes, r.skip, time.Since(start))
+		if len(r.fails) > 0 {
+			code = 1
+		}
+	})
+	os.Exit(code)
+}
+
+func collect(path string, out *Vec[string]) {
+	path = strings.TrimPrefix(path, root()+"/test/")
+	if strings.HasSuffix(path, ".js") {
+		*out = append(*out, path)
+		return
+	}
+	list, err := os.ReadDir(root() + "/test/" + path)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	for _, e := range list {
+		name := string(e.Name())
+		if e.IsDir() {
+			collect(path+"/"+name, out)
+		} else if strings.HasSuffix(name, ".js") && !strings.Contains(name, "_FIXTURE") {
+			*out = append(*out, path+"/"+name)
+		}
+	}
+}
+
+const chunk = 16
+
+// drive feeds one worker process at a time with the next files.
+func drive(self string, res *const sync.Mutex[results]) {
+	for {
+		var files Vec[string]
+		res.With(func(r *results) {
+			for i := 0; i < chunk && r.next < len(r.files); i++ {
+				files = append(files, r.files[r.next])
+				r.next++
+			}
+		})
+		if len(files) == 0 {
+			return
+		}
+		at := 0
+		end := len(files)
+		for at < end {
+			// The worker prints a line before and after each test, so we know
+			// which one killed it.
+			cmd := exec.Command(self, "-worker")
+			cmd.MergeStderr()
+			for i := at; i < end; i++ {
+				cmd.Arg(files[i])
+			}
+			out, _ := cmd.OutputString()
+			got := 0
+			res.With(func(r *results) {
+				for _, l := range strings.Split(out, "\n") {
+					if !strings.HasPrefix(l, "@@") {
+						continue
+					}
+					l = l[2:]
+					if l == "pass" {
+						r.pass++
+					} else if l == "skip" {
+						r.skip++
+					} else if at+got < end {
+						r.fails = append(r.fails, files[at+got]+": "+l)
+					}
+					got++
+				}
+			})
+			at += got
+			if at < end {
+				why := "crash"
+				lines := strings.Split(out, "\n")
+				for _, l := range lines {
+					if strings.Contains(l, "TIMEOUT") {
+						why = "timeout"
+					}
+					if strings.HasPrefix(l, "panic:") || strings.HasPrefix(l, "fatal:") {
+						why = "crash " + l
+					}
+				}
+				f := files[at] + ": " + why
+				res.With(func(r *results) {
+					r.fails = append(r.fails, f)
+					r.crashes++
+				})
+				at++
+			}
+		}
+	}
+}

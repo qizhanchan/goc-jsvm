@@ -1,0 +1,574 @@
+package temporal
+
+import "github.com/qizhanchan/goc-jsvm/intl"
+
+// The strings of Temporal: ISO 8601 and RFC 9557.
+
+// Parsed is what a string has.
+type Parsed struct {
+	DateTime
+	HasDate   bool // a whole one
+	HasYear   bool // of a year and month, or a whole date
+	HasTime   bool
+	Z         bool
+	HasOffset bool
+	Offset    int64 // ns
+	Seconds   bool  // the offset is finer than minutes
+	Zone      string // the annotation, "" for none
+	Cal       string // "" for none
+}
+
+type scanner struct {
+	s string
+	i int
+}
+
+func (p *const scanner) at(k int) byte {
+	if p.i+k < len(p.s) {
+		return p.s[p.i+k]
+	}
+	return 0
+}
+
+func (p *const scanner) end() bool { return p.i >= len(p.s) }
+
+func digit(c byte) bool { return c >= '0' && c <= '9' }
+
+// num reads exactly n digits, -1 if there are less.
+func (p *scanner) num(n int) int {
+	v := 0
+	for k := 0; k < n; k++ {
+		c := p.at(k)
+		if !digit(c) {
+			return -1
+		}
+		v = v*10 + int(c-'0')
+	}
+	p.i += n
+	return v
+}
+
+func (p *scanner) eat(c byte) bool {
+	if p.at(0) == c && !p.end() {
+		p.i++
+		return true
+	}
+	return false
+}
+
+// year reads yyyy or ±yyyyyy.
+func (p *scanner) year() (int, bool) {
+	neg := p.at(0) == '-'
+	if neg || p.at(0) == '+' {
+		p.i++
+		y := p.num(6)
+		if y < 0 || y == 0 && neg {
+			return 0, false
+		}
+		if neg {
+			y = -y
+		}
+		return y, true
+	}
+	y := p.num(4)
+	return y, y >= 0
+}
+
+func (p *scanner) date(o *Parsed) bool {
+	y, ok := p.year()
+	if !ok {
+		return false
+	}
+	dash := p.eat('-')
+	m := p.num(2)
+	if dash && !p.eat('-') {
+		return false
+	}
+	d := p.num(2)
+	o.Date = Date{y, m, d}
+	o.HasDate = true
+	o.HasYear = true
+	return m > 0 && d > 0 && o.Date.Valid()
+}
+
+// fraction reads up to nine digits of a second.
+func (p *scanner) fraction() (int, bool) {
+	if p.at(0) != '.' && p.at(0) != ',' {
+		return 0, true
+	}
+	if !digit(p.at(1)) {
+		return 0, false
+	}
+	p.i++
+	v, k := 0, 0
+	for ; digit(p.at(0)); k++ {
+		v = v*10 + int(p.at(0)-'0')
+		p.i++
+		if k == 9 {
+			return 0, false
+		}
+	}
+	for ; k < 9; k++ {
+		v *= 10
+	}
+	return v, true
+}
+
+// clock reads hh[:mm[:ss[.f]]]; secs is false for an offset that must do without
+// seconds.
+func (p *scanner) clock(o *Time, secs *bool) bool {
+	*o = Time{}
+	o.H = p.num(2)
+	if o.H < 0 || o.H > 23 {
+		return false
+	}
+	colon := p.at(0) == ':'
+	if colon {
+		p.i++
+	} else if !digit(p.at(0)) {
+		return true
+	}
+	o.Mi = p.num(2)
+	if o.Mi < 0 || o.Mi > 59 {
+		return false
+	}
+	if colon {
+		if !p.eat(':') {
+			return true
+		}
+	} else if !digit(p.at(0)) {
+		return true
+	}
+	o.S = p.num(2)
+	if o.S < 0 || o.S > 60 {
+		return false
+	}
+	*secs = true
+	f, ok := p.fraction()
+	o.Ms, o.Us, o.Ns = f/1000000, f/1000%1000, f%1000
+	return ok
+}
+
+func (p *scanner) time(o *Parsed) bool {
+	secs := false
+	if !p.clock(&o.T, &secs) {
+		return false
+	}
+	o.T.S = min(o.T.S, 59)
+	o.HasTime = true
+	return true
+}
+
+// offset reads ±hh[:mm[:ss[.f]]].
+func (p *scanner) offset(secs *bool) (int64, bool) {
+	neg := p.at(0) == '-'
+	if !neg && p.at(0) != '+' {
+		return 0, false
+	}
+	p.i++
+	var t Time
+	if !p.clock(&t, secs) || t.S > 59 {
+		return 0, false
+	}
+	if neg {
+		return -t.Ns1(), true
+	}
+	return t.Ns1(), true
+}
+
+func (p *scanner) zone(o *Parsed) bool {
+	if p.eat('Z') || p.eat('z') {
+		o.Z = true
+		return true
+	}
+	if c := p.at(0); c != '+' && c != '-' {
+		return true
+	}
+	n, ok := p.offset(&o.Seconds)
+	o.Offset = n
+	o.HasOffset = true
+	return ok
+}
+
+func alpha(c byte) bool { return c|32 >= 'a' && c|32 <= 'z' }
+
+// zoneName checks the form of a time zone's name.
+func zoneName(s string) bool {
+	if s == "" {
+		return false
+	}
+	start := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if start {
+			if !alpha(c) && c != '.' && c != '_' {
+				return false
+			}
+			start = false
+			continue
+		}
+		if c == '/' {
+			start = true
+			continue
+		}
+		if !alpha(c) && !digit(c) && c != '.' && c != '_' && c != '-' && c != '+' {
+			return false
+		}
+	}
+	return !start
+}
+
+// offsetName tells whether a name is an offset of hours and minutes.
+func offsetName(s string) bool {
+	p := scanner{s: s}
+	secs := false
+	_, ok := p.offset(&secs)
+	return ok && p.end() && !secs
+}
+
+// notes reads the annotations up to the end.
+func (p *scanner) notes(o *Parsed, zone bool) bool {
+	first := true
+	cals := 0
+	critical := false
+	for p.eat('[') {
+		flag := p.eat('!')
+		from := p.i
+		for !p.end() && p.at(0) != ']' {
+			p.i++
+		}
+		body := p.s[from:p.i]
+		if !p.eat(']') {
+			return false
+		}
+		eq := -1
+		for i := 0; i < len(body); i++ {
+			if body[i] == '=' {
+				eq = i
+				break
+			}
+		}
+		if eq < 0 {
+			if !first || !zone || !zoneName(body) && !offsetName(body) {
+				return false
+			}
+			o.Zone = body
+			first = false
+			continue
+		}
+		first = false
+		key, val := body[:eq], body[eq+1:]
+		for i := 0; i < len(key); i++ {
+			c := key[i]
+			if !(c >= 'a' && c <= 'z' || c == '_' || i > 0 && (digit(c) || c == '-')) {
+				return false
+			}
+		}
+		if key == "" || val == "" {
+			return false
+		}
+		last := byte('-')
+		for i := 0; i < len(val); i++ {
+			c := val[i]
+			if !alpha(c) && !digit(c) && (c != '-' || last == '-') {
+				return false
+			}
+			last = c
+		}
+		if last == '-' {
+			return false
+		}
+		if key == "u-ca" {
+			cals++
+			critical = critical || flag
+			if cals == 1 {
+				o.Cal = val
+			} else if critical {
+				return false
+			}
+		} else if flag {
+			return false
+		}
+	}
+	return p.end()
+}
+
+// ParseDateTime reads a date with whatever may follow it.
+func ParseDateTime(s string) (Parsed, bool) {
+	var o Parsed
+	p := scanner{s: s}
+	if !p.date(&o) {
+		return o, false
+	}
+	if c := p.at(0); c == 'T' || c == 't' || c == ' ' {
+		p.i++
+		if !p.time(&o) || !p.zone(&o) {
+			return o, false
+		}
+	}
+	ok2 := p.notes(&o, true)
+	return o, ok2
+}
+
+// parseMonth reads yyyy-mm or yyyymm.
+func parseMonth(s string) (Parsed, bool) {
+	var o Parsed
+	p := scanner{s: s}
+	y, ok := p.year()
+	if !ok {
+		return o, false
+	}
+	_ = p.eat('-')
+	m := p.num(2)
+	o.Date = Date{y, m, 1}
+	o.HasYear = true
+	ok2 := m >= 1 && m <= 12 && p.notes(&o, true)
+	return o, ok2
+}
+
+// parseDay reads mm-dd, mmdd or either behind two hyphens.
+func parseDay(s string) (Parsed, bool) {
+	var o Parsed
+	p := scanner{s: s}
+	if p.at(0) == '-' {
+		if p.at(1) != '-' {
+			return o, false
+		}
+		p.i += 2
+	}
+	m := p.num(2)
+	_ = p.eat('-')
+	d := p.num(2)
+	o.Date = Date{1972, m, d}
+	ok2 := m > 0 && d > 0 && o.Date.Valid() && p.notes(&o, true)
+	return o, ok2
+}
+
+func (o *const Parsed) iso() bool {
+	if o.Cal == "" {
+		return true
+	}
+	c, ok := CalOf(o.Cal)
+	return ok && c == ISO
+}
+
+// ParseYearMonth is for PlainYearMonth: a month or a date.
+func ParseYearMonth(s string) (Parsed, bool) {
+	if o, ok := ParseDateTime(s); ok {
+		return o, true
+	}
+	o, ok := parseMonth(s)
+	return o, ok && o.iso()
+}
+
+func ParseMonthDay(s string) (Parsed, bool) {
+	if o, ok := ParseDateTime(s); ok {
+		return o, true
+	}
+	o, ok := parseDay(s)
+	return o, ok && o.iso()
+}
+
+// ParseTime is for PlainTime: a time or a date with one.
+func ParseTime(s string) (Parsed, bool) {
+	if o, ok := ParseDateTime(s); ok {
+		return o, o.HasTime
+	}
+	return parseClock(s)
+}
+
+func parseClock(s string) (Parsed, bool) {
+	var o Parsed
+	p := scanner{s: s}
+	t := p.eat('T') || p.eat('t')
+	if !p.time(&o) || !p.zone(&o) || !p.notes(&o, true) {
+		return o, false
+	}
+	if !t {
+		// It could mean a month or a day as well.
+		if _, ok := parseMonth(s); ok {
+			return o, false
+		}
+		if _, ok := parseDay(s); ok {
+			return o, false
+		}
+	}
+	return o, true
+}
+
+// ParseAny reads every kind of string but a duration.
+func ParseAny(s string) (Parsed, bool) {
+	if o, ok := ParseDateTime(s); ok {
+		return o, true
+	}
+	if o, ok := parseClock(s); ok {
+		return o, true
+	}
+	if o, ok := parseMonth(s); ok {
+		return o, true
+	}
+	return parseDay(s)
+}
+
+// ParseOffset reads an offset by itself, in nanoseconds.
+func ParseOffset(s string) (int64, bool) {
+	p := scanner{s: s}
+	secs := false
+	n, ok := p.offset(&secs)
+	return n, ok && p.end()
+}
+
+// ZoneOf is ToTemporalTimeZoneIdentifier of a string.
+func ZoneOf(s string) (string, bool) {
+	if zoneName(s) || offsetName(s) {
+		return known(s)
+	}
+	o, ok := ParseAny(s)
+	if !ok {
+		return "", false
+	}
+	return o.ZoneID()
+}
+
+// ZoneID is the zone a string names, by any means.
+func (o *const Parsed) ZoneID() (string, bool) {
+	if o.Zone != "" {
+		return known(o.Zone)
+	}
+	if o.Z {
+		return "UTC", true
+	}
+	if !o.HasOffset || o.Seconds {
+		return "", false
+	}
+	return intl.OffsetText(int32(o.Offset/nsSec), false), true
+}
+
+func known(s string) (string, bool) {
+	id := intl.TzID(s)
+	return id, id != ""
+}
+
+// CalendarIn is ToTemporalCalendarIdentifier of a string.
+func CalendarIn(s string) (Cal, bool) {
+	if c, ok := CalOf(s); ok {
+		return c, true
+	}
+	o, ok := ParseAny(s)
+	if !ok {
+		return ISO, false
+	}
+	return o.Calendar()
+}
+
+func (o *const Parsed) Calendar() (Cal, bool) {
+	if o.Cal == "" {
+		return ISO, true
+	}
+	return CalOf(o.Cal)
+}
+
+// ParseDuration reads an ISO 8601 duration.
+func ParseDuration(s string) (Dur, bool) {
+	var d Dur
+	p := scanner{s: s}
+	neg := p.eat('-')
+	if !neg {
+		_ = p.eat('+')
+	}
+	if !p.eat('P') && !p.eat('p') {
+		return d, false
+	}
+	time := false
+	last := -1
+	var frac Int
+	for !p.end() {
+		if !time && (p.eat('T') || p.eat('t')) {
+			time = true
+			if p.end() {
+				return d, false
+			}
+		}
+		from := p.i
+		v := 0.0
+		for digit(p.at(0)) {
+			p.i++
+		}
+		if p.i == from {
+			return d, false
+		}
+		v = decimal(p.s[from:p.i])
+		has := p.at(0) == '.' || p.at(0) == ','
+		f, ok := p.fraction()
+		if !ok || p.end() {
+			return d, false
+		}
+		u := -1
+		switch c := p.at(0) | 32; {
+		case !time && c == 'y':
+			u = Year
+		case !time && c == 'm':
+			u = Month
+		case !time && c == 'w':
+			u = Week
+		case !time && c == 'd':
+			u = Day
+		case time && c == 'h':
+			u = Hour
+		case time && c == 'm':
+			u = Minute
+		case time && c == 's':
+			u = Second
+		}
+		p.i++
+		if u <= last || has && u < Hour {
+			return d, false
+		}
+		last = u
+		d[u] = v
+		if has {
+			if !p.end() {
+				return d, false
+			}
+			frac = I(int64(f)).MulI(unitNs[u] / nsSec)
+			break
+		}
+	}
+	if last < 0 {
+		return d, false
+	}
+	n := frac
+	for u := max(last+1, Minute); u < 10 && n.Sign() != 0; u++ {
+		q, r := n.DivMod(I(unitNs[u]))
+		d[u] = q.Float()
+		n = r
+	}
+	if neg {
+		d = d.Neg()
+	}
+	return d, d.Valid()
+}
+
+// decimal is the double nearest to a row of digits.
+func decimal(s string) float64 {
+	var n Int
+	i := 0
+	for i < len(s) && s[i] == '0' {
+		i++
+	}
+	if len(s)-i > 36 {
+		return 1e36 // out of range anyway
+	}
+	for ; i < len(s); i++ {
+		n = n.MulI(10).Add(I(int64(s[i] - '0')))
+	}
+	return n.Float()
+}
+
+// ZoneNamed is the zone with an identifier, nothing else.
+func ZoneNamed(s string) (string, bool) {
+	if zoneName(s) || offsetName(s) {
+		return known(s)
+	}
+	return "", false
+}

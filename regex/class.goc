@@ -1,0 +1,756 @@
+package regex
+
+import (
+	"slices"
+
+	"github.com/qizhanchan/goc-jsvm/unicodex"
+)
+
+// ---- range lists -----------------------------------------------------------
+
+// normalize sorts rs and joins ranges that touch.
+func normalize(rs *Vec[Range]) {
+	sorted := true
+	for i := 1; i < len(*rs); i++ {
+		if (*rs)[i].Lo <= (*rs)[i-1].Hi+1 {
+			sorted = false
+			break
+		}
+	}
+	if sorted {
+		return
+	}
+	slices.SortFunc((*rs)[:], func(a, b Range) int { return int(a.Lo - b.Lo) })
+	n := 0
+	for i := 1; i < len(*rs); i++ {
+		r := (*rs)[i]
+		if r.Lo <= (*rs)[n].Hi+1 {
+			if r.Hi > (*rs)[n].Hi {
+				(*rs)[n].Hi = r.Hi
+			}
+			continue
+		}
+		n++
+		(*rs)[n] = r
+	}
+	rs.Truncate(n + 1)
+}
+
+// complement of a normalized list.
+func complement(rs []const Range) Vec[Range] {
+	out := Vec[Range]{}
+	lo := rune(0)
+	for _, r := range rs {
+		if r.Lo > lo {
+			out = append(out, Range{lo, r.Lo - 1})
+		}
+		lo = r.Hi + 1
+	}
+	if lo <= 0x10ffff {
+		out = append(out, Range{lo, 0x10ffff})
+	}
+	return out
+}
+
+func intersect(a, b []const Range) Vec[Range] {
+	out := Vec[Range]{}
+	i, j := 0, 0
+	for i < len(a) && j < len(b) {
+		lo, hi := max(a[i].Lo, b[j].Lo), min(a[i].Hi, b[j].Hi)
+		if lo <= hi {
+			out = append(out, Range{lo, hi})
+		}
+		if a[i].Hi < b[j].Hi {
+			i++
+		} else {
+			j++
+		}
+	}
+	return out
+}
+
+// closeOver adds everything equal, ignoring case, to a member.
+func closeOver(rs *Vec[Range], unicode bool) {
+	eq := Vec[Range]{}
+	for _, r := range *rs {
+		unicodex.AppendEquivalents(&eq, r.Lo, r.Hi, unicode)
+	}
+	*rs = append(*rs, eq...)
+	normalize(rs)
+}
+
+// ---- classes ---------------------------------------------------------------
+
+// classValue is the value of a class or an operand: characters and, with v,
+// strings. When only validating both stay empty and mayStrings is all there is.
+type classValue struct {
+	ranges     Vec[Range]
+	strs       Vec[Vec[rune]] // not of length one; case folded with i
+	mayStrings bool
+}
+
+func (p *const parser) classEscape(c rune, dst *Vec[Range]) {
+	if p.check {
+		return
+	}
+	rs := Vec[Range]{}
+	switch c | 0x20 {
+	case 'd':
+		rs = append(rs, Range{'0', '9'})
+	case 's':
+		rs = append(rs, Range{9, 13}, Range{' ', ' '}, Range{0xa0, 0xa0}, Range{0x1680, 0x1680}, Range{0x2000, 0x200a},
+			Range{0x2028, 0x2029}, Range{0x202f, 0x202f}, Range{0x205f, 0x205f}, Range{0x3000, 0x3000}, Range{0xfeff, 0xfeff})
+	case 'w':
+		rs = append(rs, Range{'0', '9'}, Range{'A', 'Z'}, Range{'_', '_'}, Range{'a', 'z'})
+		if p.uni && p.flags&IgnoreCase != 0 {
+			rs = append(rs, Range{0x17f, 0x17f}, Range{0x212a, 0x212a})
+		}
+	}
+	if c < 'a' {
+		rs = complement(rs)
+	}
+	*dst = append(*dst, rs...)
+}
+
+// property parses \p{…} or \P{…} from the backslash and adds it to v.
+func (p *parser) property(v *classValue, inClass bool) {
+	msg := msgPropertyName
+	if inClass {
+		msg = msgClassProperty
+	}
+	negate := p.peek() == 'P'
+	p.skip(2)
+	name, value := "", ""
+	two := false
+	ok := p.cur == '{'
+	if ok {
+		p.advance()
+		start := p.pos()
+		for p.cur < 128 && (isDigit(p.cur) || uint32(p.cur|0x20)-'a' < 26 || p.cur == '_') {
+			p.advance()
+		}
+		name = p.ascii(start)
+		if p.cur == '=' {
+			two = true
+			p.advance()
+			start = p.pos()
+			for p.cur < 128 && (isDigit(p.cur) || uint32(p.cur|0x20)-'a' < 26 || p.cur == '_') {
+				p.advance()
+			}
+			value = p.ascii(start)
+		}
+		ok = p.cur == '}'
+	}
+	if !ok {
+		p.fail(msg)
+		return
+	}
+	p.advance()
+	prop := unicodex.LookupProperty(name, p.vmode)
+	if two {
+		prop = unicodex.LookupPropertyValue(name, value)
+	}
+	if prop == nil || negate && prop.IsStrings() {
+		p.fail(msg)
+		return
+	}
+	v.mayStrings = prop.IsStrings()
+	if p.check {
+		return
+	}
+	rs := Vec[Range]{}
+	prop.AppendRanges(&rs)
+	if p.vmode && p.ignoreCase() {
+		closeOver(&rs, true)
+	}
+	if negate {
+		rs = complement(rs)
+	}
+	v.ranges = append(v.ranges, rs...)
+	if prop.IsStrings() {
+		all := Vec[rune]{}
+		prop.AppendStrings(&all)
+		for i := 0; i < len(all); {
+			n := int(all[i])
+			s := Vec[rune]{}
+			for k := 1; k <= n; k++ {
+				s = append(s, p.fold(all[i+k]))
+			}
+			v.strs = append(v.strs, move s)
+			i += n + 1
+		}
+	}
+}
+
+func (p *const parser) fold(c rune) rune {
+	if p.flags&IgnoreCase != 0 {
+		return unicodex.SimpleFold(c)
+	}
+	return c
+}
+
+func (p *const parser) ascii(start int) string {
+	b := Vec[byte]{}
+	for i := start; i < p.pos(); i++ {
+		b = append(b, byte(p.src[i]))
+	}
+	return string(b)
+}
+
+// class parses a character class from '[' through ']'.
+func (p *parser) class() int32 {
+	if p.vmode {
+		v := p.classSet()
+		if p.failed() || p.check {
+			return 0
+		}
+		return p.classNode(&v)
+	}
+	p.advance()
+	negate := p.cur == '^'
+	if negate {
+		p.advance()
+	}
+	rs := Vec[Range]{}
+	p.classRanges(&rs)
+	if !p.failed() && p.cur != ']' {
+		p.fail(msgUnterminatedClass)
+	}
+	if p.failed() {
+		return 0
+	}
+	p.advance()
+	if p.check {
+		return 0
+	}
+	normalize(&rs)
+	if p.ignoreCase() {
+		closeOver(&rs, p.uni)
+	}
+	if negate {
+		rs = complement(rs)
+	}
+	return p.set(&rs)
+}
+
+func (p *parser) classRanges(rs *Vec[Range]) {
+	for p.more && p.cur != ']' {
+		a, setA := p.classAtom(rs)
+		if p.failed() {
+			return
+		}
+		if p.cur != '-' {
+			if !setA {
+				p.addRange(rs, a, a)
+			}
+			continue
+		}
+		p.advance()
+		if !p.more {
+			return
+		}
+		if p.cur == ']' {
+			if !setA {
+				p.addRange(rs, a, a)
+			}
+			p.addRange(rs, '-', '-')
+			return
+		}
+		b, setB := p.classAtom(rs)
+		if p.failed() {
+			return
+		}
+		if setA || setB {
+			if p.uni {
+				p.fail(msgClass)
+				return
+			}
+			if !setA {
+				p.addRange(rs, a, a)
+			}
+			p.addRange(rs, '-', '-')
+			if !setB {
+				p.addRange(rs, b, b)
+			}
+			continue
+		}
+		if a > b {
+			p.fail(msgClassOrder)
+			return
+		}
+		p.addRange(rs, a, b)
+	}
+}
+
+func (p *const parser) addRange(rs *Vec[Range], lo, hi rune) {
+	if !p.check {
+		*rs = append(*rs, Range{lo, hi})
+	}
+}
+
+// classAtom parses one ClassAtom of a class without v. A set is added to rs
+// and reported as true.
+func (p *parser) classAtom(rs *Vec[Range]) (rune, bool) {
+	c := p.cur
+	if c != '\\' {
+		p.advance()
+		return c, false
+	}
+	switch e := p.peek(); e {
+	case 'b':
+		p.skip(2)
+		return 8, false
+	case '-':
+		if p.uni {
+			p.skip(2)
+			return e, false
+		}
+	case endMark:
+		p.fail(msgEscapeAtEnd)
+		return 0, false
+	case 'd', 'D', 's', 'S', 'w', 'W':
+		p.skip(2)
+		p.classEscape(e, rs)
+		return 0, true
+	case 'p', 'P':
+		if p.uni {
+			v := classValue{}
+			p.property(&v, true)
+			*rs = append(*rs, v.ranges...)
+			return 0, true
+		}
+	}
+	return p.characterEscape(true), false
+}
+
+// ---- classes with v --------------------------------------------------------
+
+func isReservedPunctuator(c rune) bool {
+	switch c {
+	case '&', '-', '!', '#', '%', ',', ':', ';', '<', '=', '>', '@', '`', '~':
+		return true
+	}
+	return false
+}
+
+func isDoublePunctuator(c rune) bool {
+	switch c {
+	case '&', '!', '#', '$', '%', '*', '+', ',', '.', ':', ';', '<', '=', '>', '?', '@', '^', '`', '~':
+		return true
+	}
+	return false
+}
+
+func (p *parser) addFolded(v *classValue, lo, hi rune) {
+	if p.check {
+		return
+	}
+	v.ranges = append(v.ranges, Range{lo, hi})
+	if p.ignoreCase() {
+		unicodex.AppendEquivalents(&v.ranges, lo, hi, true)
+	}
+}
+
+type operandKind uint8
+
+const (
+	oChar operandKind = iota
+	oRange
+	oOther
+)
+
+// operand parses one ClassSetOperand. A single character is returned, not
+// added to v.
+func (p *parser) operand(v *classValue) (operandKind, rune) {
+	if p.cur == '[' {
+		p.depth++
+		if p.depth > maxDepth {
+			p.fail(msgTooLarge)
+			return oOther, 0
+		}
+		w := p.classSet()
+		p.depth--
+		*v = move w
+		return oOther, 0
+	}
+	if p.cur == '\\' {
+		switch e := p.peek(); e {
+		case 'q':
+			p.classStrings(v)
+			return oOther, 0
+		case 'd', 'D', 's', 'S', 'w', 'W':
+			p.skip(2)
+			p.classEscape(e, &v.ranges)
+			return oOther, 0
+		case 'p', 'P':
+			p.property(v, true)
+			return oOther, 0
+		}
+	}
+	return oChar, p.setCharacter()
+}
+
+func (p *parser) setCharacter() rune {
+	c := p.cur
+	switch c {
+	case '\\':
+		if p.peek() == 'b' {
+			p.skip(2)
+			return 8
+		}
+		return p.characterEscape(true)
+	case '(', ')', '[', ']', '{', '}', '/', '-', '|':
+		p.fail(msgClassCharacter)
+		return 0
+	}
+	if isDoublePunctuator(c) && p.peek() == c {
+		p.fail(msgSetOperation)
+		return 0
+	}
+	p.advance()
+	return c
+}
+
+// classStrings parses \q{…}.
+func (p *parser) classStrings(v *classValue) {
+	p.skip(2)
+	if p.cur != '{' {
+		p.fail(msgEscape)
+		return
+	}
+	p.advance()
+	s := Vec[rune]{}
+	n := 0
+	for {
+		if !p.more || p.cur == '}' || p.cur == '|' {
+			if n != 1 {
+				v.mayStrings = true
+			}
+			if n == 1 && !p.check {
+				p.addFolded(v, s[0], s[0])
+				s.Clear()
+			} else if !p.check {
+				v.strs = append(v.strs, move s)
+				s = Vec[rune]{}
+			}
+			n = 0
+			if p.cur != '|' {
+				break
+			}
+			p.advance()
+			continue
+		}
+		c := p.setCharacter()
+		if p.failed() {
+			return
+		}
+		n++
+		if !p.check {
+			s = append(s, p.fold(c))
+		}
+	}
+	p.advance()
+}
+
+func hasString(strs []const Vec[rune], s []const rune) bool {
+	for _, t := range strs {
+		if compareStrings(t, s) == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func compareStrings(a, b []const rune) int {
+	for i, c := range a {
+		if i >= len(b) {
+			return 1
+		}
+		if c != b[i] {
+			return int(c - b[i])
+		}
+	}
+	if len(a) < len(b) {
+		return -1
+	}
+	return 0
+}
+
+func sortStrings(strs *Vec[Vec[rune]]) {
+	slices.SortFunc((*strs)[:], func(a, b Vec[rune]) int { return compareStrings(a, b) })
+}
+
+// filterStrings keeps the strings of a that are in b, or with keep false those
+// that are not. It sorts b.
+func filterStrings(a, b *Vec[Vec[rune]], keep bool) {
+	sortStrings(b)
+	out := Vec[Vec[rune]]{}
+	for _, s := range *a {
+		lo, hi := 0, len(*b)
+		for lo < hi {
+			m := (lo + hi) / 2
+			if compareStrings((*b)[m], s) < 0 {
+				lo = m + 1
+			} else {
+				hi = m
+			}
+		}
+		if (lo < len(*b) && compareStrings((*b)[lo], s) == 0) == keep {
+			out = append(out, slices.Clone(s))
+		}
+	}
+	*a = move out
+}
+
+// classSet parses a class with v from '[' through ']'.
+func (p *parser) classSet() classValue {
+	v := classValue{}
+	p.advance()
+	negate := p.cur == '^'
+	if negate {
+		p.advance()
+	}
+	if p.cur == ']' {
+		p.advance()
+		if negate && !p.check {
+			v.ranges = append(v.ranges, Range{0, 0x10ffff})
+		}
+		return v
+	}
+	if !p.more {
+		p.fail(msgUnterminatedClass)
+		return v
+	}
+	kind, c := p.operand(&v)
+	if p.failed() {
+		return v
+	}
+	if (p.cur == '-' || p.cur == '&') && p.peek() == p.cur {
+		if kind == oChar {
+			p.addFolded(&v, c, c)
+		}
+		normalize(&v.ranges)
+		op := p.cur
+		if op == '-' && negate && v.mayStrings {
+			p.fail(msgNegatedWithStrings)
+			return v
+		}
+		for p.more && p.cur != ']' {
+			if p.cur != op || p.peek() != op {
+				p.fail(msgSetOperation)
+				return v
+			}
+			p.skip(2)
+			if op == '&' && p.cur == '&' {
+				p.fail(msgClassCharacter)
+				return v
+			}
+			if !p.more {
+				break
+			}
+			w := classValue{}
+			k, d := p.operand(&w)
+			if p.failed() {
+				return v
+			}
+			if k == oChar {
+				p.addFolded(&w, d, d)
+			}
+			normalize(&w.ranges)
+			if op == '&' {
+				v.mayStrings = v.mayStrings && w.mayStrings
+				v.ranges = intersect(v.ranges, w.ranges)
+				filterStrings(&v.strs, &w.strs, true)
+			} else {
+				v.ranges = intersect(v.ranges, complement(w.ranges))
+				filterStrings(&v.strs, &w.strs, false)
+			}
+		}
+	} else {
+		for {
+			if p.cur == '-' {
+				if p.peek() == '-' {
+					p.fail(msgSetOperation)
+					return v
+				}
+				p.advance()
+				if !p.more {
+					break
+				}
+				if kind != oChar {
+					p.fail(msgClass)
+					return v
+				}
+				w := classValue{}
+				k, d := p.operand(&w)
+				if p.failed() {
+					return v
+				}
+				if k != oChar {
+					p.fail(msgClass)
+					return v
+				}
+				if c > d {
+					p.fail(msgClassOrder)
+					return v
+				}
+				p.addFolded(&v, c, d)
+				kind = oRange
+			} else if kind == oChar {
+				p.addFolded(&v, c, c)
+				kind = oRange
+			}
+			if !p.more || p.cur == ']' {
+				break
+			}
+			if p.cur == '-' {
+				continue
+			}
+			w := classValue{}
+			kind, c = p.operand(&w)
+			if p.failed() {
+				return v
+			}
+			v.mayStrings = v.mayStrings || w.mayStrings
+			v.ranges = append(v.ranges, w.ranges...)
+			for _, s := range w.strs {
+				v.strs = append(v.strs, slices.Clone(s))
+			}
+			if p.cur != '-' && kind == oChar {
+				p.addFolded(&v, c, c)
+				kind = oRange
+			}
+		}
+	}
+	if !p.more {
+		p.fail(msgUnterminatedClass)
+		return v
+	}
+	if negate && v.mayStrings {
+		p.fail(msgNegatedWithStrings)
+		return v
+	}
+	p.advance()
+	if !p.check {
+		normalize(&v.ranges)
+		if negate {
+			v.ranges = complement(v.ranges)
+		}
+	}
+	return v
+}
+
+// classNode returns the node of a class. Longer strings are tried first, then
+// single characters, then the empty string.
+func (p *parser) classNode(v *classValue) int32 {
+	normalize(&v.ranges)
+	if len(v.strs) == 0 {
+		return p.addSet(v.ranges, 0)
+	}
+	// The strings become a trie, over code units where possible: a string of
+	// whole code points cannot match in the middle of a pair.
+	units := true
+	for _, s := range v.strs {
+		for _, c := range s {
+			if c&^0x7ff == 0xd800 || c >= 0x10000 && p.ignoreCase() {
+				units = false
+			}
+		}
+	}
+	syms := Vec[Vec[rune]]{}
+	empty := false
+	for _, s := range v.strs {
+		t := Vec[rune]{}
+		for _, c := range s {
+			if units && c >= 0x10000 {
+				t = append(t, 0xd800+(c-0x10000)>>10, 0xdc00+(c-0x10000)&0x3ff)
+			} else {
+				t = append(t, c)
+			}
+		}
+		if len(t) == 0 {
+			empty = true
+			continue
+		}
+		if p.behind {
+			slices.Reverse(t[:])
+		}
+		syms = append(syms, move t)
+	}
+	sortStrings(&syms)
+	alts := Vec[int32]{}
+	if len(syms) > 0 {
+		alts = append(alts, p.trie(syms, 0, units))
+	}
+	if len(v.ranges) > 0 {
+		alts = append(alts, p.addSet(v.ranges, 0))
+	}
+	if empty {
+		alts = append(alts, p.add(node{}))
+	}
+	return p.list(nAlt, alts)
+}
+
+func (p *parser) symbol(c rune, units bool) int32 {
+	if units && c&^0x7ff == 0xd800 {
+		return p.add(node{kind: nChar, x: c, minLen: 1, maxLen: 1})
+	}
+	return p.char(c)
+}
+
+// trie builds the node for sorted strings that share their first at symbols.
+func (p *parser) trie(strs []const Vec[rune], at int, units bool) int32 {
+	branches := Vec[int32]{}
+	leaves := Vec[Range]{} // symbols that end a string and lead nowhere else
+	empty := false
+	for i := 0; i < len(strs); {
+		if len(strs[i]) == at {
+			empty = true
+			i++
+			continue
+		}
+		c := strs[i][at]
+		j := i + 1
+		for j < len(strs) && strs[j][at] == c {
+			j++
+		}
+		// What all of them share after c.
+		same := at + 1
+		for same < len(strs[i]) && len(strs[j-1]) > same && strs[i][same] == strs[j-1][same] {
+			same++
+		}
+		if len(strs[j-1]) == at+1 {
+			leaves = append(leaves, Range{c, c})
+			i = j
+			continue
+		}
+		seq := Vec[int32]{}
+		for k := at; k < same; k++ {
+			seq = append(seq, p.symbol(strs[i][k], units))
+		}
+		if len(strs[j-1]) > same {
+			rest := p.trie(strs[i:j], same, units)
+			p.push(&seq, rest)
+		}
+		if p.behind {
+			slices.Reverse(seq[:])
+		}
+		branches = append(branches, p.list(nSeq, seq))
+		i = j
+	}
+	if len(leaves) > 0 {
+		if p.ignoreCase() {
+			closeOver(&leaves, true)
+		}
+		normalize(&leaves)
+		flags := uint8(0)
+		if units {
+			flags = fRaw
+		}
+		branches = append(branches, p.addSet(leaves, flags))
+	}
+	if empty {
+		branches = append(branches, p.add(node{}))
+	}
+	return p.list(nAlt, branches)
+}

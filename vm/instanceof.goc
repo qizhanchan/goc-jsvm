@@ -1,0 +1,162 @@
+package vm
+
+import "github.com/qizhanchan/goc-jsvm/asm"
+
+// instanceof without the property lookups: for a function that inherits
+// Function.prototype[Symbol.hasInstance], where its prototype property is.
+// The table is emptied by each collection.
+//
+//	0 the function    8 u32 its shape, u32 State.epoch
+//	16 u32 offset, u32 1: in its slots, not the function itself
+const (
+	instEntries = 256
+	instSize    = 24
+)
+
+// instFast is 0 or 1, or 2 if it takes instanceOf to tell. It runs no script.
+func (vm VM) instFast(v, c Value) uint64 {
+	if !c.isKind(KFunc) {
+		return 2
+	}
+	s := vm.s()
+	f := uintptr(c)
+	e := s.instCache + (f>>4^f>>12)&(instEntries-1)*instSize
+	if ldp(e) != f || ld32(e+8) != ld32(f) || ld32(e+12) != s.epoch {
+		if !vm.instFill(e, Obj(c)) {
+			return 2
+		}
+	}
+	if ld32(e+20) != 0 {
+		f = ldp(f + objSlots)
+	}
+	p := ldv(f + uintptr(ld32(e+16)))
+	if !p.isObj() {
+		return 2
+	}
+	if !v.isObj() {
+		return 0
+	}
+	o := v
+	for {
+		if k := kindOf(uintptr(o)); k == KProxy || k == KHost || k == KGlobal {
+			return 2
+		}
+		o = Obj(o).shape(vm).proto()
+		if o == p {
+			return 1
+		}
+		if o == Null {
+			return 0
+		}
+	}
+	return 2
+}
+
+func (vm VM) instFill(e uintptr, f Obj) bool {
+	if f.shape(vm).flags()&SLazy != 0 {
+		vm.fillFunc(f)
+	}
+	k := vm.sy(syHasInstance)
+	o := f
+	for {
+		if kd := o.kind(); kd != KFunc && kd != KObject || o.has(OFExotic) {
+			return false
+		}
+		s := o.shape(vm)
+		if i := s.find(k); i >= 0 {
+			if prAttrs(s.props(), i)&AA != 0 || o.slot(s, prSlot(s.props(), i)) != vm.in(rFuncHasInstance) {
+				return false
+			}
+			break
+		}
+		if s.proto() == Null {
+			return false
+		}
+		o = Obj(s.proto())
+		vm.markAsProto(o) // now changes to it count in State.epoch
+	}
+	s := f.shape(vm)
+	i := s.find(vm.nm(nPrototype))
+	if i < 0 || prAttrs(s.props(), i)&AA != 0 {
+		return false
+	}
+	inl, off := slotPlace(s, prSlot(s.props(), i))
+	stp(e, uintptr(f))
+	st32(e+8, s.id())
+	st32(e+12, vm.s().epoch)
+	st32(e+16, uint32(off))
+	st32(e+20, uint32(b2i(!inl)))
+	return true
+}
+
+func jInstOf(vm VM, v, c Value) uint64 { return vm.instFast(v, c) }
+
+// instStub is instFast, X0 = X0 instanceof X1.
+func (j *jitState) instStub(vm VM) {
+	a := asmAt(j.as)
+	slow, no, inl, bad := a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel()
+	cell(a, asm.X1, bad)
+	a.LsrI(asm.X9, asm.X1, 4)
+	a.EorSh(asm.X9, asm.X9, asm.X1, asm.LSR, 12)
+	a.Ubfx(asm.X9, asm.X9, 0, 8)
+	a.AddSh(asm.X9, asm.X9, asm.X9, asm.LSL, 1)
+	a.LoadConst(asm.X10, uint64(vm.s().instCache))
+	a.AddSh(asm.X9, asm.X10, asm.X9, asm.LSL, 3) // · 24
+	a.Ldp(asm.X10, asm.X11, asm.Ptr(asm.X9, 0))
+	a.Cmp(asm.X10, asm.X1)
+	a.Bcond(asm.NE, slow)
+	a.Ldr(asm.W12, asm.Ptr(asm.X1, 0))
+	a.Cmp(asm.W11, asm.W12)
+	a.Bcond(asm.NE, slow)
+	a.LsrI(asm.X11, asm.X11, 32)
+	a.Ldr(asm.W12, asm.Ptr(xVM, osEpoch))
+	a.Cmp(asm.W11, asm.W12)
+	a.Bcond(asm.NE, slow)
+	a.Ldp(asm.W11, asm.W12, asm.Ptr(asm.X9, 16))
+	a.Mov(asm.X13, asm.X1)
+	a.Cbz(asm.W12, inl)
+	a.Ldr(asm.X13, asm.Ptr(asm.X1, objSlots))
+	a.Bind(inl)
+	a.Ldr(asm.X10, asm.Idx(asm.X13, asm.X11, 0)) // the prototype
+	cell(a, asm.X10, bad)
+	a.Ldrb(asm.W9, asm.Ptr(asm.X10, 4))
+	a.CmpI(asm.W9, int64(KObject))
+	a.Bcond(asm.LO, bad)
+	cell(a, asm.X0, no)
+	a.Ldr(asm.X12, asm.Ptr(xVM, osShapes))
+	a.Mov(asm.X13, asm.X0)
+	a.Ldr(asm.X9, asm.Ptr(asm.X13, 0))
+	a.Ubfx(asm.X11, asm.X9, 32, 8)
+	a.CmpI(asm.W11, int64(KObject))
+	a.Bcond(asm.LO, no)
+	top := a.Here()
+	for _, k := range [3]uint8{KProxy, KHost, KGlobal} {
+		a.CmpI(asm.W11, int64(k))
+		a.Bcond(asm.EQ, slow)
+	}
+	a.Mov(asm.W9, asm.W9)
+	a.Ldr(asm.X13, asm.Idx(asm.X12, asm.X9, 3))
+	a.Ldr(asm.X13, asm.Ptr(asm.X13, shProto))
+	yes := a.NewLabel()
+	a.Cmp(asm.X13, asm.X10)
+	a.Bcond(asm.EQ, yes)
+	a.CmpI(asm.X13, int64(Null))
+	a.Bcond(asm.EQ, no)
+	a.Ldr(asm.X9, asm.Ptr(asm.X13, 0))
+	a.Ubfx(asm.X11, asm.X9, 32, 8)
+	a.B(top)
+	a.Bind(yes)
+	a.MovImm(asm.X0, 1)
+	a.Ret()
+	a.Bind(no)
+	a.MovImm(asm.X0, 0)
+	a.Ret()
+	a.Bind(bad)
+	a.MovImm(asm.X0, 2)
+	a.Ret()
+	a.Bind(slow)
+	a.Mov(asm.X2, asm.X1)
+	a.Mov(asm.X1, asm.X0)
+	j.tail(rawFn(jInstOf), 2)
+	j.instOf = j.install()
+}

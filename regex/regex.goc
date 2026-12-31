@@ -1,0 +1,171 @@
+// Package regex implements ECMAScript regular expressions: a parser with all
+// early errors, a compiler to a flat instruction array and a backtracking
+// matcher over Latin-1 and UTF-16 strings.
+package regex
+
+import "github.com/qizhanchan/goc-jsvm/unicodex"
+
+// Flags is the set of flags of a regular expression.
+type Flags uint16
+
+const (
+	HasIndices  Flags = 1 << iota // d
+	Global                        // g
+	IgnoreCase                    // i
+	Multiline                     // m
+	DotAll                        // s
+	Unicode                       // u
+	UnicodeSets                   // v
+	Sticky                        // y
+)
+
+// ParseFlags parses the flags of a literal or of the RegExp constructor. It
+// fails for unknown and repeated flags and for u together with v.
+func ParseFlags(s []const uint16) (Flags, bool) {
+	f := Flags(0)
+	for _, c := range s {
+		b := Flags(0)
+		switch c {
+		case 'd':
+			b = HasIndices
+		case 'g':
+			b = Global
+		case 'i':
+			b = IgnoreCase
+		case 'm':
+			b = Multiline
+		case 's':
+			b = DotAll
+		case 'u':
+			b = Unicode
+		case 'v':
+			b = UnicodeSets
+		case 'y':
+			b = Sticky
+		default:
+			return f, false
+		}
+		if f&b != 0 {
+			return f, false
+		}
+		f |= b
+	}
+	return f, f&(Unicode|UnicodeSets) != Unicode|UnicodeSets
+}
+
+// String returns the flags in the order of RegExp.prototype.flags.
+func (f Flags) String() string {
+	s := ""
+	for i, c := range "dgimsuvy" {
+		if f>>i&1 != 0 {
+			s += string(c)
+		}
+	}
+	return s
+}
+
+// Error is an early error of a pattern. Msg is V8's text after "Invalid
+// regular expression: /…/: "; Pos is the offset in the pattern where the
+// parser noticed it.
+type Error struct {
+	Msg string
+	Pos int
+}
+
+// Error returns the message.
+func (e *const Error) Error() string { return e.Msg }
+
+// GroupName is a named capture group. With duplicate names several groups have
+// the same name.
+type GroupName struct {
+	Name  Vec[uint16]
+	Index int
+}
+
+// Inst is one instruction; op.goc describes them.
+type Inst struct {
+	Op      Op
+	B       uint8
+	X, Y, Z int32
+}
+
+// SetInfo is a set of code points of a program. Bits covers code points below
+// 256. R16 is the offset in Prog.Ranges of N16 sorted (lo, hi) pairs for the
+// rest of the BMP, R32 the offset of N32 pairs above it.
+type SetInfo struct {
+	Bits     [4]uint64
+	R16, N16 int32
+	R32, N32 int32
+}
+
+// Prog is a compiled regular expression. The exported fields are what a code
+// generator needs; only this package writes them.
+type Prog struct {
+	Code   Vec[Inst]
+	Sets   Vec[SetInfo]
+	Ranges Vec[uint32]
+	Units  Vec[uint16] // literals of the string instructions
+	Tables Vec[int32]  // jump tables
+	NumReg int         // registers, the first 2*(groups+1) are the captures
+
+	Scan Scan // how to find the next start position
+
+	// TooLarge: V8 says so when it is first run; it would work here.
+	TooLarge bool
+
+	narrow ?Box[Prog] // for Latin-1 subjects, if that can be simpler
+	groups int
+	flags  Flags
+	names  Vec[GroupName]
+	jit    ?Box[jitCode]
+}
+
+// NumGroups is the number of capture groups, without the whole match.
+func (p *const Prog) NumGroups() int { return p.groups }
+
+// Flags returns the flags p was compiled with.
+func (p *const Prog) Flags() Flags { return p.flags }
+
+// Names returns the named groups in source order.
+func (p *const Prog) Names() []const GroupName { return p.names[:] }
+
+// Unicode reports whether p matches code points: u or v.
+func (p *const Prog) Unicode() bool { return p.flags&(Unicode|UnicodeSets) != 0 }
+
+// Compile parses and compiles a pattern.
+func Compile(pattern []const uint16, flags Flags) (Prog, ?Error) {
+	ps := newParser(pattern, flags, false)
+	root := ps.parse()
+	if e := ps.failure(); e != nil {
+		return Prog{}, e
+	}
+	c := newCompiler(&ps)
+	if !c.program(root) {
+		return Prog{}, Error{msgTooLarge, 0}
+	}
+	c.out.TooLarge = ps.tooLong(root)
+	out := c.finish()
+	if ps.high() {
+		var small Prog
+		if ps.prune(root) {
+			d := newCompiler(&ps)
+			_ = d.program(root)
+			small = d.finish()
+		} else {
+			d := newCompiler(&ps)
+			d.nothing()
+			small = d.finish()
+		}
+		out.narrow = Box(move small)
+	}
+	return move out, nil
+}
+
+// Validate reports the early error Compile would, without building anything.
+func Validate(pattern []const uint16, flags Flags) ?Error {
+	ps := newParser(pattern, flags, true)
+	ps.parse()
+	return ps.failure()
+}
+
+type Range = unicodex.Range

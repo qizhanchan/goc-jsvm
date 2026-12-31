@@ -1,0 +1,35 @@
+1 module - AGFzbQEAAAABEQRgAAF/YAAAYAF+AX5gAAF+AwcGAAEAAQIDBQMBBAAHVwYMbG9hZF9hdF96ZXJvAAANc3RvcmVfYXRfemVybwABEWxvYWRfYXRfcGFnZV9zaXplAAISc3RvcmVfYXRfcGFnZV9zaXplAAMEZ3JvdwAEBHNpemUABQo1BgcAQgAoAgALCQBCAEECNgIACwkAQoCABCgCAAsLAEKAgARBAzYCAAsGACAAQAALBAA/AAs=
+14 return invoke - =73697a65 |  | i64:0
+15 trap invoke - =73746f72655f61745f7a65726f |  | out of bounds memory access
+16 trap invoke - =6c6f61645f61745f7a65726f |  | out of bounds memory access
+17 trap invoke - =73746f72655f61745f706167655f73697a65 |  | out of bounds memory access
+18 trap invoke - =6c6f61645f61745f706167655f73697a65 |  | out of bounds memory access
+19 return invoke - =67726f77 | i64:1 | i64:0
+20 return invoke - =73697a65 |  | i64:1
+21 return invoke - =6c6f61645f61745f7a65726f |  | i32:0
+22 return invoke - =73746f72655f61745f7a65726f |  | 
+23 return invoke - =6c6f61645f61745f7a65726f |  | i32:2
+24 trap invoke - =73746f72655f61745f706167655f73697a65 |  | out of bounds memory access
+25 trap invoke - =6c6f61645f61745f706167655f73697a65 |  | out of bounds memory access
+26 return invoke - =67726f77 | i64:4 | i64:1
+27 return invoke - =73697a65 |  | i64:5
+28 return invoke - =6c6f61645f61745f7a65726f |  | i32:2
+29 return invoke - =73746f72655f61745f7a65726f |  | 
+30 return invoke - =6c6f61645f61745f7a65726f |  | i32:2
+31 return invoke - =6c6f61645f61745f706167655f73697a65 |  | i32:0
+32 return invoke - =73746f72655f61745f706167655f73697a65 |  | 
+33 return invoke - =6c6f61645f61745f706167655f73697a65 |  | i32:3
+36 module - AGFzbQEAAAABBgFgAX4BfgMCAQAFAwEEAAcIAQRncm93AAAKCAEGACAAQAAL
+41 return invoke - =67726f77 | i64:0 | i64:0
+42 return invoke - =67726f77 | i64:1 | i64:0
+43 return invoke - =67726f77 | i64:0 | i64:1
+44 return invoke - =67726f77 | i64:2 | i64:1
+45 return invoke - =67726f77 | i64:10000 | i64:3
+47 module - AGFzbQEAAAABBgFgAX4BfgMCAQAFBAEFAAoHCAEEZ3JvdwAACggBBgAgAEAACw==
+52 return invoke - =67726f77 | i64:0 | i64:0
+53 return invoke - =67726f77 | i64:1 | i64:0
+54 return invoke - =67726f77 | i64:1 | i64:1
+55 return invoke - =67726f77 | i64:2 | i64:2
+56 return invoke - =67726f77 | i64:6 | i64:4
+57 return invoke - =67726f77 | i64:0 | i64:10
+58 return invoke - =67726f77 | i64:1 | i64:18446744073709551615

@@ -1,0 +1,264 @@
+package vm
+
+// DisposableStack and AsyncDisposableStack.
+
+// Fields of a KDisposable.
+const (
+	dsStack    = iota // the record of a using scope, or undefined
+	dsAsync           // true for AsyncDisposableStack
+	dsDisposed        // true at the end
+	dsCount
+)
+
+func (vm VM) setupDisposables() {
+	op := vm.in(rObjectProto)
+	p := vm.protoObj(rDisposableStackProto, op)
+	_ = vm.ctorG("DisposableStack", 0, dispStackCtor, p.v())
+	_ = vm.fn(p, "use", 1, dsUse)
+	d := vm.fn(p, "dispose", 0, dsDispose)
+	_ = vm.fn(p, "adopt", 2, dsAdopt)
+	_ = vm.fn(p, "defer", 1, dsDefer)
+	_ = vm.fn(p, "move", 0, dsMove)
+	_ = vm.getter(p, "disposed", dsGetDisposed)
+	vm.putA(p, vm.sy(syDispose), d.v(), AWC)
+	vm.tag(p, "DisposableStack")
+
+	q := vm.protoObj(rAsyncDisposableStackProto, op)
+	_ = vm.ctorG("AsyncDisposableStack", 0, asyncStackCtor, q.v())
+	_ = vm.fn(q, "use", 1, asUse)
+	d = vm.fn(q, "disposeAsync", 0, asDispose)
+	_ = vm.fn(q, "adopt", 2, asAdopt)
+	_ = vm.fn(q, "defer", 1, asDefer)
+	_ = vm.fn(q, "move", 0, asMove)
+	_ = vm.getter(q, "disposed", asGetDisposed)
+	vm.putA(q, vm.sy(syAsyncDispose), d.v(), AWC)
+	vm.tag(q, "AsyncDisposableStack")
+
+	m := vm.protoObj(rModuleSourceProto, op)
+	vm.setIn(rModuleSource, vm.ctor("AbstractModuleSource", 0, moduleSourceCtor, m.v()).v())
+	_ = vm.getterSym(m, syToStringTag, "[Symbol.toStringTag]", moduleSourceTag)
+}
+
+func moduleSourceCtor(vm VM, a Args) Value { return vm.throwType("Illegal constructor") }
+func moduleSourceTag(vm VM, a Args) Value  { return Undefined }
+
+// ModuleSourceClass is %AbstractModuleSource%, which no global names.
+func (vm VM) ModuleSourceClass() Value { return vm.in(rModuleSource) }
+
+func (vm VM) makeStack(proto Value, isAsync bool) Obj {
+	o := vm.newObj(KDisposable, proto, dsCount)
+	o.setF(vm, dsStack, vm.newRec2())
+	o.setF(vm, dsAsync, boolV(isAsync))
+	o.setF(vm, dsDisposed, False)
+	return o
+}
+
+func dispStackCtor(vm VM, a Args) Value {
+	if !a.isNew() {
+		return vm.throwType("Constructor DisposableStack requires 'new'")
+	}
+	p := vm.protoFrom(a.newTarget(), rDisposableStackProto)
+	if p == Exc {
+		return Exc
+	}
+	return vm.makeStack(p, false).v()
+}
+
+func asyncStackCtor(vm VM, a Args) Value {
+	if !a.isNew() {
+		return vm.throwType("Constructor AsyncDisposableStack requires 'new'")
+	}
+	p := vm.protoFrom(a.newTarget(), rAsyncDisposableStackProto)
+	if p == Exc {
+		return Exc
+	}
+	return vm.makeStack(p, true).v()
+}
+
+// dsThis checks the receiver; with live it must not be disposed yet.
+func (vm VM) dsThis(a Args, isAsync, live bool, name string) Obj {
+	cls := "DisposableStack"
+	if isAsync {
+		cls = "AsyncDisposableStack"
+	}
+	t := a.this()
+	if !t.isKind(KDisposable) || Obj(t).f(dsAsync) != boolV(isAsync) {
+		_ = vm.throwReceiver(cls+".prototype."+name, t)
+		return 0
+	}
+	if live && Obj(t).f(dsDisposed) == True {
+		_ = vm.throw(vm.newError(rReferenceErrorProto, "Cannot call "+cls+".prototype."+name+" on an already-disposed DisposableStack").v())
+		return 0
+	}
+	return Obj(t)
+}
+
+func (vm VM) dsPush(o Obj, v, m Value, kind int32) {
+	l := Obj(recAt(uintptr(o.f(dsStack)), 0))
+	vm.push(l, v)
+	vm.push(l, m)
+	vm.push(l, intV(kind))
+}
+
+func (vm VM) stackUse(a Args, isAsync bool) Value {
+	o := vm.dsThis(a, isAsync, true, "use")
+	if o == 0 {
+		return Exc
+	}
+	v := a.at(0)
+	if v.isNullish() {
+		if isAsync {
+			vm.dsPush(o, Undefined, Undefined, 1)
+		}
+		return v
+	}
+	m, kind, ok := vm.disposeMethod(v, isAsync)
+	if !ok {
+		return Exc
+	}
+	vm.dsPush(o, v, m, kind)
+	return v
+}
+
+func dsUse(vm VM, a Args) Value { return vm.stackUse(a, false) }
+func asUse(vm VM, a Args) Value { return vm.stackUse(a, true) }
+
+func adoptThunk(vm VM, a Args) Value { return vm.call(closed(a, 0), Undefined, closed(a, 1)) }
+
+func (vm VM) stackAdopt(a Args, isAsync bool) Value {
+	o := vm.dsThis(a, isAsync, true, "adopt")
+	if o == 0 {
+		return Exc
+	}
+	if !isCallable(a.at(1)) {
+		return vm.throwNotFunction(a.at(1))
+	}
+	f := vm.closure(adoptThunk, 0, a.at(1), a.at(0))
+	vm.dsPush(o, Undefined, f.v(), b2i32(isAsync))
+	return a.at(0)
+}
+
+func dsAdopt(vm VM, a Args) Value { return vm.stackAdopt(a, false) }
+func asAdopt(vm VM, a Args) Value { return vm.stackAdopt(a, true) }
+
+func (vm VM) stackDefer(a Args, isAsync bool) Value {
+	o := vm.dsThis(a, isAsync, true, "defer")
+	if o == 0 {
+		return Exc
+	}
+	if !isCallable(a.at(0)) {
+		return vm.throwNotFunction(a.at(0))
+	}
+	vm.dsPush(o, Undefined, a.at(0), b2i32(isAsync))
+	return Undefined
+}
+
+func dsDefer(vm VM, a Args) Value { return vm.stackDefer(a, false) }
+func asDefer(vm VM, a Args) Value { return vm.stackDefer(a, true) }
+
+func b2i32(b bool) int32 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func (vm VM) stackMove(a Args, isAsync bool) Value {
+	o := vm.dsThis(a, isAsync, true, "move")
+	if o == 0 {
+		return Exc
+	}
+	p := vm.in(rDisposableStackProto)
+	if isAsync {
+		p = vm.in(rAsyncDisposableStackProto)
+	}
+	n := vm.makeStack(p, isAsync)
+	n.setF(vm, dsStack, o.f(dsStack))
+	o.setF(vm, dsStack, vm.newRec2())
+	o.setF(vm, dsDisposed, True)
+	return n.v()
+}
+
+func dsMove(vm VM, a Args) Value { return vm.stackMove(a, false) }
+func asMove(vm VM, a Args) Value { return vm.stackMove(a, true) }
+
+func dsGetDisposed(vm VM, a Args) Value {
+	o := vm.dsThis(a, false, false, "disposed")
+	if o == 0 {
+		return Exc
+	}
+	return o.f(dsDisposed)
+}
+
+func asGetDisposed(vm VM, a Args) Value {
+	o := vm.dsThis(a, true, false, "disposed")
+	if o == 0 {
+		return Exc
+	}
+	return o.f(dsDisposed)
+}
+
+func dsDispose(vm VM, a Args) Value {
+	o := vm.dsThis(a, false, false, "dispose")
+	if o == 0 {
+		return Exc
+	}
+	if o.f(dsDisposed) == True {
+		return Undefined
+	}
+	o.setF(vm, dsDisposed, True)
+	st := [1]Value{o.f(dsStack)}
+	comp := [2]Value{intV(0), Undefined}
+	if vm.disposeStep(unsafe.Of(&st[0]).Addr(), unsafe.Of(&comp[0]).Addr()) == Exc {
+		return Exc
+	}
+	if comp[0] == intV(1) {
+		return vm.throw(comp[1])
+	}
+	return Undefined
+}
+
+func asDispose(vm VM, a Args) Value {
+	p := vm.newPromise(vm.in(rPromiseProto))
+	o := vm.dsThis(a, true, false, "disposeAsync")
+	if o == 0 {
+		vm.settle(p, vm.takeExc(), false)
+		return p.v()
+	}
+	if o.f(dsDisposed) == True {
+		vm.settle(p, Undefined, true)
+		return p.v()
+	}
+	o.setF(vm, dsDisposed, True)
+	vm.disposeAsyncGo(vm.newRec(intV(ncStack), p.v(), o.f(dsStack)))
+	return p.v()
+}
+
+// disposeAsyncGo disposes until something has to be awaited. The record is
+// ncStack, the promise, the stack.
+func (vm VM) disposeAsyncGo(r uintptr) {
+	p := Obj(recAt(r, 1))
+	st := [1]Value{recAt(r, 2)}
+	comp := [2]Value{intV(0), Undefined}
+	for {
+		v := vm.disposeStep(unsafe.Of(&st[0]).Addr(), unsafe.Of(&comp[0]).Addr())
+		if v == Exc {
+			return
+		}
+		if v == Undefined {
+			if comp[0] == intV(1) {
+				vm.settle(p, comp[1], false)
+			} else {
+				vm.settle(p, Undefined, true)
+			}
+			return
+		}
+		q := vm.promiseResolve(v)
+		if q == Exc {
+			vm.noteDisposeError(uintptr(st[0]), vm.takeExc())
+			continue
+		}
+		vm.addReaction(Obj(q), rcNative, Value(r), Undefined, Undefined)
+		return
+	}
+}

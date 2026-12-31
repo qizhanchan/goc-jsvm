@@ -1,0 +1,118 @@
+package temporal
+
+import (
+	"testing"
+
+	"github.com/qizhanchan/goc-jsvm/intl"
+)
+
+func TestInt(t *testing.T) {
+	a := I(-86400000000000).MulI(100000000)
+	if a.String() != "-8640000000000000000000" {
+		t.Error(a.String())
+	}
+	for _, x := range [4][2]int64{{7, 3}, {-7, 3}, {7, -3}, {-7, -3}} {
+		q, r := I(x[0]).DivMod(I(x[1]))
+		if q.Small() != x[0]/x[1] || r.Small() != x[0]%x[1] {
+			t.Error(x[0], x[1], q.Small(), r.Small())
+		}
+	}
+	q, r := a.Sub(I(1)).FloorDiv(I(86400000000000))
+	if q.Small() != -100000001 || r.Small() != 86399999999999 {
+		t.Error(q.Small(), r.Small())
+	}
+	if f := Ratio(I(1), I(3)); f != 1.0/3.0 {
+		t.Error(f)
+	}
+	hi, lo, neg := a.Words()
+	if FromWords(hi, lo, neg).Cmp(a) != 0 || FromFloat(a.Float()).Cmp(a) != 0 {
+		t.Error("words")
+	}
+}
+
+func TestRound(t *testing.T) {
+	// 25 to tens, 35, -25, 21, -21, in the order of the modes.
+	want := [9][5]int64{{30, 40, -20, 30, -20}, {20, 30, -30, 20, -30}, {30, 40, -30, 30, -30}, {20, 30, -20, 20, -20}, {30, 40, -20, 20, -20}, {20, 30, -30, 20, -20}, {30, 40, -30, 20, -20}, {20, 30, -20, 20, -20}, {20, 40, -20, 20, -20}}
+	in := [5]int64{25, 35, -25, 21, -21}
+	for m := 0; m < 9; m++ {
+		for i := 0; i < 5; i++ {
+			if g := I(in[i]).Round(I(10), m).Small(); g != want[m][i] {
+				t.Error(m, in[i], g)
+			}
+		}
+	}
+}
+
+// Every calendar goes from day to day without gaps, and its fields give the day
+// back.
+func TestCalendars(t *testing.T) {
+	for c := ISO; c <= Dangi; c++ {
+		for _, y := range [9]int{-200, 600, 1299, 1599, 1872, 1911, 1999, 2099, 2170} {
+			d := Date{y, 1, 1}
+			p := c.Of(d)
+			for i := 0; i < 1200; i++ {
+				d = d.AddDays(1)
+				f := c.Of(d)
+				if f.Day != p.Day+1 && !(f.Day == 1 && p.Day == p.DaysInMonth()) {
+					t.Fatal(c.String(), d.Text(ISO, ShowNever), p.Day, f.Day)
+				}
+				if f.Day == 1 && f.Month != p.Month+1 && !(f.Month == 1 && p.Month == p.MonthsInYear() && f.Year == p.Year+1) {
+					t.Fatal(c.String(), d.Text(ISO, ShowNever), "month", p.Month, f.Month)
+				}
+				b := Bag{}
+				b.Has = FYear | FMonth | FDay
+				b.Year, b.Month, b.Day = float64(f.Year), float64(f.Month), float64(f.Day)
+				if g, e := c.ToDate(&b, true); e != Good || g.Cmp(d) != 0 {
+					t.Fatal(c.String(), d.Text(ISO, ShowNever), "not back", e)
+				}
+				if f.Era != "" {
+					b = Bag{}
+					b.Has = FEra | FEraYear | FCode | FDay
+					b.Era, b.EraYear, b.Code, b.Day = f.Era, float64(f.EraYear), f.Code, float64(f.Day)
+					if g, e := c.ToDate(&b, true); e != Good || g.Cmp(d) != 0 {
+						t.Fatal(c.String(), d.Text(ISO, ShowNever), "not back by era", e)
+					}
+				}
+				p = f
+			}
+		}
+	}
+}
+
+func TestParse(t *testing.T) {
+	for _, s := range [6]string{"2024-02-30", "2024-13-01", "-000000-01-01", "2024-01-01T25", "2024-01-01[u-ca=iso8601][!u-ca=iso8601]", "2024-01-01[!x=y]"} {
+		if _, ok := ParseDateTime(s); ok {
+			t.Error(s)
+		}
+	}
+	p, ok := ParseDateTime("+002024-02-29T23:59:60.123456789+05:30[Asia/Kolkata][u-ca=hebrew]")
+	if !ok || p.Zone != "Asia/Kolkata" || p.Offset != 19800000000000 || p.DateTime.T.S != 59 {
+		t.Error("full string")
+	}
+	if c, ok2 := p.Calendar(); !ok2 || c.String() != "hebrew" {
+		t.Error("calendar")
+	}
+	d, ok3 := ParseDuration("-P1Y2M3W4DT5H6M7.008009001S")
+	if !ok3 || d.Text(DigitsAuto) != "-P1Y2M3W4DT5H6M7.008009001S" {
+		t.Error(d.Text(DigitsAuto))
+	}
+}
+
+func TestZone(t *testing.T) {
+	z := intl.SharedZone("America/New_York")
+	gap := DateTime{Date{2024, 3, 10}, Time{H: 2, Mi: 30}}
+	for how, want := range [3]int{3, 1, 3} {
+		n, ok := EpochFor(z, gap, how)
+		if !ok || Local(z, n).T.H != want {
+			t.Error("gap", how)
+		}
+	}
+	if _, ok := EpochFor(z, gap, Reject); ok {
+		t.Error("gap must be rejected")
+	}
+	a, _ := EpochFor(z, DateTime{Date{2024, 11, 3}, Time{H: 1}}, Earlier)
+	b, _ := EpochFor(z, DateTime{Date{2024, 11, 3}, Time{H: 1}}, Later)
+	if b.Sub(a).Small() != UnitNs(Hour) {
+		t.Error("overlap")
+	}
+}

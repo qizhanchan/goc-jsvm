@@ -1,0 +1,36 @@
+package vm
+
+// Functions of the global object, and what the other files still owe.
+
+func (vm VM) setupGlobal() {
+	g := Obj(vm.in(rGlobal))
+	vm.global("globalThis", vm.in(rGlobalThis))
+	vm.putA(g, vm.atomKey("undefined"), Undefined, 0)
+	vm.putA(g, vm.atomKey("NaN"), nanValue, 0)
+	vm.putA(g, vm.atomKey("Infinity"), dblV(inf), 0)
+	vm.setIn(rEval, vm.fn(g, "eval", 1, indirectEval).v())
+}
+
+func (vm VM) userReaction(r uintptr, v Value, ok bool) {
+	if recAt(r, 0).int() >= ncWasmInst {
+		vm.wasmReaction(r, v, ok)
+		return
+	}
+	vm.libReaction(r, v, ok)
+}
+
+// setupMore adds the built-ins of the other files.
+func (vm VM) setupMore() {
+	vm.setupArray()
+	vm.setupTyped()
+	vm.setupAtomics()
+	vm.setupIterHelpers()
+	vm.setupString()
+	vm.setupNumber()
+	vm.setupRegExp()
+	vm.setupJSON()
+	vm.setupDate()
+	vm.setupDisposables()
+	vm.setupIntl()
+	vm.setupTemporal()
+}

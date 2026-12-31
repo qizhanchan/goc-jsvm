@@ -1,0 +1,70 @@
+package temporal
+
+// The rounding modes, in the order of Intl's.
+const (
+	Ceil = iota
+	Floor
+	Expand
+	Trunc
+	HalfCeil
+	HalfFloor
+	HalfExpand
+	HalfTrunc
+	HalfEven
+)
+
+// Opposite is the mode for a negated number.
+func Opposite(mode int) int {
+	switch mode {
+	case Ceil:
+		return Floor
+	case Floor:
+		return Ceil
+	case HalfCeil:
+		return HalfFloor
+	case HalfFloor:
+		return HalfCeil
+	}
+	return mode
+}
+
+// up tells whether a number between two multiples goes to the one farther from
+// zero: half compares its distance from the nearer one with the middle.
+func up(mode int, half int, odd bool) bool {
+	switch mode {
+	case Ceil, Expand:
+		return true
+	case Floor, Trunc:
+		return false
+	}
+	if half != 0 {
+		return half > 0
+	}
+	switch mode {
+	case HalfCeil, HalfExpand:
+		return true
+	case HalfFloor, HalfTrunc:
+		return false
+	}
+	return odd
+}
+
+// Round rounds to a multiple of a positive number.
+func (a Int) Round(inc Int, mode int) Int {
+	if a.hi < 0 {
+		return a.Neg().Round(inc, Opposite(mode)).Neg()
+	}
+	return a.RoundUp(inc, mode)
+}
+
+// RoundUp rounds as if the number were positive: towards zero is down.
+func (a Int) RoundUp(inc Int, mode int) Int {
+	q, r := a.FloorDiv(inc)
+	if r.Sign() == 0 {
+		return a
+	}
+	if up(mode, r.Add(r).Cmp(inc), q.lo&1 != 0) {
+		q = q.Add(I(1))
+	}
+	return q.Mul(inc)
+}

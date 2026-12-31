@@ -1,0 +1,719 @@
+package vm
+
+import (
+	"os"
+	"strconv"
+	"sync"
+	"thread"
+
+	"github.com/qizhanchan/goc-jsvm/wasm"
+)
+
+// Tracing what is marked. The loop is marker.run: it needs nothing but the
+// heap itself, so that several threads can be in it, each with a stack of its
+// own. The script's thread is one of them, and stands still otherwise: nothing
+// changes in the heap meanwhile but gc bytes and pgLive.
+//
+// Two threads may mark the same cell at once. Then both trace it, which costs
+// a little, and its bytes count twice in h.live, which only sets budgets.
+//
+// A thread with nothing to do waits for a chunk: another one, when it sees
+// that mkHungry is set, takes half of its stack, from the bottom, where the
+// larger parts of a tree are, and leaves it in the pool. What run does not know
+// how to trace, cells with lists or tables of the vm's behind them, goes back
+// to the script's thread, by way of mkBack.
+
+// What the threads share, outside the heap. All but the atomic words belongs
+// to who holds mkLock.
+const (
+	mkLock   = 0  // u32, atomic
+	mkHungry = 4  // u32, atomic: threads without work, less the chunks there are; or mkStop
+	mkChunks = 8  // u32, atomic: chunks in the pool
+	mkIdle   = 12 // u32, atomic: helpers in take
+	mkIn     = 16 // u32, atomic: helpers that take part
+	mkOpen   = 20 // u32, atomic: there is something to take part in
+	mkBackN  = 24 // u32, atomic: entries in mkBack
+	mkMain   = 28 // u32: the script's thread has nothing to do
+	mkColor  = 32 // u32
+	mkQuit   = 36 // u32, atomic
+	mkGone   = 40 // u32, atomic: helpers that have ended
+	mkCount  = 44 // u32: helpers there are
+	mkBase   = 48
+	mkSpan   = 56
+	mkTab    = 64
+	mkBack   = 72 // entries for the script's thread
+	mkBackC  = 80 // u64: room in mkBack
+	mkLive   = 88 // u64: bytes the helpers marked
+	mkGates  = 128 // for each helper: u32 wake, u32 armed, sync.WaitGroup
+	mkGateSz = 128
+	mkLens   = mkGates + maxMarkers*mkGateSz // [mkSlots]u32: the length of each chunk
+	mkSlots  = 16
+	mkRoom   = mkLens + mkSlots*4 // [mkSlots][mkChunk]u64
+	mkChunk  = 256
+	mkBytes  = mkRoom + mkSlots*mkChunk*8
+
+	mkStop = 1 << 30
+)
+
+const (
+	maxWork   = 1 << 62
+	longRange = 1 << 16 // so many values are marked in one go
+	maxHash   = 1 << 12 // and so many entries of a hash
+)
+
+const (
+	maxMarkers = 7
+	// markAlone is how many bytes the script's thread marks before it wakes
+	// the others: most small collections have no more.
+	markAlone = 256 << 10
+	// shareStep is how many bytes a thread marks at least between two chunks.
+	shareStep = 4 << 10
+	// waitedLong is how many ns the script's thread may wait for the others without a thought.
+	waitedLong = 100000
+)
+
+// GOCJS_MARK is the number of helpers, 0 for none. With "wait" there are three,
+// they are woken for every collection, however small, and it does not begin
+// without them, for tests.
+var markMode = os.Getenv("GOCJS_MARK")
+
+var markHelpers = markSetting()
+
+func markSetting() int {
+	switch markMode {
+	case "":
+		return min(3, max(0, thread.NumCPU()-1))
+	case "wait":
+		return 3
+	}
+	n, err := strconv.Atoi(markMode)
+	if err != nil {
+		return 0
+	}
+	return min(maxMarkers, max(0, n))
+}
+
+func (vm VM) markTogether() bool { return vm.x().opts.MarkAll || markMode == "wait" }
+
+// marker is what one thread has.
+type marker struct {
+	base, span uintptr
+	tab        uintptr // State.shapeTab
+	pool       uintptr
+	color      uint8
+	live       int
+	// Entries are cells to trace; with bit 0 set the rest of a long one, from
+	// the value longRange times the upper 16 bits on.
+	stack, end uintptr
+	bot, top   uintptr // what is in use of it
+	// Cells for the script's thread.
+	slow, slowTop, slowEnd uintptr
+}
+
+func (w *marker) ready() {
+	w.stack = unsafe(cMalloc(4096 * 8))
+	w.end = w.stack + 4096*8
+	w.bot, w.top = w.stack, w.stack
+	w.slow = unsafe(cMalloc(256 * 8))
+	w.slowEnd = w.slow + 256*8
+	w.slowTop = w.slow
+}
+
+func (w *marker) free() {
+	unsafe(cFree(w.stack))
+	unsafe(cFree(w.slow))
+}
+
+// room makes the stack large enough for n more entries.
+func (w *marker) room(n int) {
+	if w.bot != w.stack {
+		moveMem(w.stack, w.bot, int(w.top-w.bot))
+		w.top -= w.bot - w.stack
+		w.bot = w.stack
+	}
+	used := w.top - w.stack
+	if need := used + uintptr(n)*8; need > w.end-w.stack {
+		size := max(need, (w.end-w.stack)*2)
+		w.stack = unsafe(cRealloc(w.stack, uint64(size)))
+		w.end = w.stack + size
+		w.bot = w.stack
+		w.top = w.stack + used
+	}
+}
+
+func (w *marker) setAside(c uintptr) {
+	if w.slowTop == w.slowEnd {
+		n := w.slowEnd - w.slow
+		w.slow = unsafe(cRealloc(w.slow, uint64(n)*2))
+		w.slowTop = w.slow + n
+		w.slowEnd = w.slow + n*2
+	}
+	stp(w.slowTop, c)
+	w.slowTop += 8
+}
+
+// The kinds of objects vm.trace has more to do for.
+const slowTrace = uint64(1)<<(KWeakRef&63) | 1<<(KFinReg&63) | 1<<(KBuffer&63) | 1<<(KShared&63) | 1<<(KHost&63) | 1<<(KGlobal&63) | 1<<(KWasm&63) | 1<<(KWObj&63)
+
+// run traces what is on the stack until nothing is left. It stops, with false,
+// when limit bytes were marked, or when another thread wants all to stop.
+func (w *marker) run(limit int) bool {
+	color := w.color
+	base := w.base
+	span := w.span
+	tab := w.tab
+	hungry := w.pool + mkHungry
+	sp := w.top
+	bot := w.bot
+	lim := w.end
+	live := w.live
+	next := live       // when to share again
+	shape := uint32(0) // the last one marked
+	for sp != bot {
+		if live >= limit {
+			w.bot, w.top, w.live = bot, sp, live
+			return false
+		}
+		// A plain load: when it is seen does not matter, and ordered ones cost.
+		if want := ld32(hungry); want != 0 {
+			if want >= mkStop {
+				w.bot, w.top, w.live = bot, sp, live
+				return false
+			}
+			// Not too often: a list has little to share, and says so each time.
+			if sp-bot >= 4*8 && live >= next {
+				bot += w.share(bot, sp)
+				next = live + shareStep
+			}
+		}
+		sp -= 8
+		c := ldp(sp)
+		from := 0
+		if c&1 != 0 {
+			from = int(c>>48) * longRange
+			c = c << 16 >> 16 &^ 1
+		}
+		h := ld64(c)
+		k := uint8(h >> 32)
+		a := uintptr(0) // values to mark
+		n := 0
+		switch {
+		case k >= KObject && slowTrace>>(k&63)&1 == 0:
+			if id := uint32(h); id != shape {
+				shape = id
+				sp = edge(uint64(ldp(tab+uintptr(id)*8)), base, span, color, sp, &live)
+			}
+			sp = edge(ld64(c+8), base, span, color, sp, &live)
+			sp = edge(ld64(c+16), base, span, color, sp, &live)
+			a, n = c+objFields, int(uint8(h>>56))
+		case k == KVals && uint8(h>>40)&(vfTrimmed|vfInner|vfRegs) == 0:
+			a, n = c+valsHdr, int(ld32(c+8))
+		case k == KEnv:
+			sp = edge(ld64(c+8), base, span, color, sp, &live)
+			a, n = c+envHdr, int(uint32(h))
+		case k == KStr:
+			a = c + 16
+			if uint8(h>>40)&SFRope != 0 {
+				n = 2
+			} else if uint8(h>>40)&SFSlice != 0 {
+				n = 1
+			}
+		case k == KCell:
+			a, n = c+8, int(uint8(h>>56))
+		case k == KAccessor:
+			a, n = c+8, 2
+		case k == KRef || k == KSym:
+			a, n = c+8, 1
+		case k == KHash && ld32(c+hsUsed) <= maxHash:
+			// Not in a, which has no holes.
+			used := int(ld32(c + hsUsed))
+			if uintptr(2*used+8)*8 > lim-sp {
+				w.bot, w.top = bot, sp
+				w.room(2*used + 8)
+				bot, sp, lim = w.bot, w.top, w.end
+			}
+			e := hsEntryAt(c, 0)
+			for ; used > 0; used-- {
+				sp = edge(ld64(e), base, span, color, sp, &live)
+				sp = edge(ld64(e+8), base, span, color, sp, &live)
+				e += hsEntry
+			}
+		case k == KWObj:
+			sp = edge(uint64(ldp(tab+uintptr(uint32(h))*8)), base, span, color, sp, &live)
+			if ldp(c+objSlots) == 0 {
+				break // not finished
+			}
+			m, at, offs, objects := wasm.GCEdges(c)
+			if offs == 0 && !objects {
+				a, n = c+at, m
+				break
+			}
+			if uintptr(m+8)*8 > lim-sp {
+				w.bot, w.top = bot, sp
+				w.room(m + 8)
+				bot, sp, lim = w.bot, w.top, w.end
+			}
+			for i := 0; i < m && !objects; i++ {
+				o := uintptr(ld32(offs + uintptr(i)*4))
+				if o&wasm.EdgeObject == 0 {
+					sp = edge(ld64(c+o), base, span, color, sp, &live)
+				} else if ldp(c+o&^wasm.EdgeObject) != 0 {
+					objects = true // trace does all of it again, which does no harm
+				}
+			}
+			if objects {
+				w.setAside(c)
+			}
+		default:
+			w.setAside(c)
+		}
+		if n > longRange {
+			n -= from
+			if n < 0 {
+				n = 0 // it shrank
+			}
+			a += uintptr(from) * 8
+			if n > longRange {
+				n = longRange
+				stp(sp, c|1|uintptr(from/longRange+1)<<48)
+				sp += 8
+				live += longRange * 8
+			}
+		} else if from != 0 {
+			continue
+		}
+		if uintptr(n+8)*8 > lim-sp {
+			w.bot, w.top = bot, sp
+			w.room(n + 8)
+			bot, sp, lim = w.bot, w.top, w.end
+		}
+		for end := a + uintptr(n)*8; a < end; a += 8 {
+			sp = edge(ld64(a), base, span, color, sp, &live)
+		}
+	}
+	w.bot, w.top, w.live = w.stack, w.stack, live
+	return true
+}
+
+// edge marks the cell v refers to, if it is one, and puts it on the stack if
+// there is something in it.
+func edge(v uint64, base, span uintptr, color uint8, sp uintptr, live *int) uintptr {
+	c := uintptr(v)
+	if c-base >= span {
+		return sp
+	}
+	w := ld64(c)
+	if uint8(w>>48) == color {
+		return sp
+	}
+	st8(c+6, color)
+	k := uint8(w >> 32)
+	f := uint8(w >> 40)
+	if k != KVals || f&vfInner == 0 {
+		pg := c &^ (pageSize - 1)
+		if n := ld32(pg + pgSize); n != 0 {
+			st8(pg+pgLive, 1)
+			*live += int(n)
+		} else {
+			*live += int(ld64(pg + pgBytes))
+		}
+	}
+	if k == KStr && f&(SFRope|SFSlice) == 0 || k == KRaw || k == KBig {
+		return sp
+	}
+	stp(sp, c)
+	return sp + 8
+}
+
+func mkEnter(p uintptr) {
+	l := atom32(p + mkLock)
+	for n := 0; !l.CompareAndSwap(0, 1); n++ {
+		if n > 100 {
+			_ = unsafe(cYield())
+		}
+	}
+}
+
+func mkLeave(p uintptr) { atom32(p + mkLock).Store(0) }
+
+// mkCountUp sets mkHungry from the rest, with the lock held.
+func mkCountUp(p uintptr) {
+	h := atom32(p + mkHungry)
+	if h.Load() >= mkStop {
+		return
+	}
+	n := int(ld32(p+mkCount)) - int(atom32(p+mkIn).Load()) + int(atom32(p+mkIdle).Load()) + int(ld32(p+mkMain)) - int(atom32(p+mkChunks).Load())
+	h.Store(uint32(max(0, n)))
+}
+
+// share leaves half of the stack to who has nothing. It returns how many bytes
+// that is.
+func (w *marker) share(bot, sp uintptr) uintptr {
+	p := w.pool
+	mkEnter(p)
+	i := atom32(p + mkChunks).Load()
+	size := uintptr(0)
+	if h := atom32(p + mkHungry).Load(); h != 0 && h < mkStop && i < mkSlots {
+		n := min(int(sp-bot)/16, mkChunk)
+		size = uintptr(n) * 8
+		copyMem(p+mkRoom+uintptr(i)*mkChunk*8, bot, int(size))
+		st32(p+mkLens+uintptr(i)*4, uint32(n))
+		atom32(p + mkChunks).Store(i + 1)
+		mkCountUp(p)
+	}
+	mkLeave(p)
+	return size
+}
+
+// fetch puts a chunk of the pool on the empty stack, with the lock held.
+func (w *marker) fetch() {
+	p := w.pool
+	i := atom32(p+mkChunks).Load() - 1
+	n := int(ld32(p + mkLens + uintptr(i)*4))
+	w.room(n)
+	copyMem(w.top, p+mkRoom+uintptr(i)*mkChunk*8, n*8)
+	w.top += uintptr(n) * 8
+	atom32(p + mkChunks).Store(i)
+}
+
+// take waits until there is a chunk and puts it on the stack, or returns false
+// when it is over.
+func (w *marker) take() bool {
+	p := w.pool
+	idle := atom32(p + mkIdle)
+	mkEnter(p)
+	idle.Store(idle.Load() + 1)
+	mkCountUp(p)
+	for n := 0; ; {
+		over := atom32(p+mkOpen).Load() == 0
+		if over || atom32(p+mkChunks).Load() != 0 {
+			if !over {
+				w.fetch()
+			}
+			idle.Store(idle.Load() - 1)
+			mkCountUp(p)
+			mkLeave(p)
+			return !over
+		}
+		mkLeave(p)
+		for atom32(p+mkOpen).Load() != 0 && atom32(p+mkChunks).Load() == 0 {
+			if n++; n > 1000 {
+				_ = unsafe(cYield())
+			}
+		}
+		mkEnter(p)
+	}
+}
+
+// giveBack hands the script's thread the cells set aside, and what is on the
+// stack if this thread had to stop.
+func (w *marker) giveBack() {
+	a := int(w.slowTop - w.slow)
+	b := int(w.top - w.bot)
+	if a+b == 0 {
+		return
+	}
+	p := w.pool
+	mkEnter(p)
+	n := int(atom32(p+mkBackN).Load())
+	if need := uint64(n*8 + a + b); need > ld64(p+mkBackC) {
+		st64(p+mkBackC, need*2)
+		stp(p+mkBack, unsafe(cRealloc(ldp(p+mkBack), need*2)))
+	}
+	at := ldp(p+mkBack) + uintptr(n)*8
+	copyMem(at, w.slow, a)
+	copyMem(at+uintptr(a), w.bot, b)
+	atom32(p + mkBackN).Store(uint32(n + (a+b)/8))
+	mkLeave(p)
+	w.slowTop = w.slow
+	w.bot, w.top = w.stack, w.stack
+}
+
+func markGate(g uintptr) *const sync.WaitGroup {
+	return unsafe(unsafe.FromAddr[sync.WaitGroup](g + 8).Raw())
+}
+
+// markWake wakes helper i, as sweepWake does the sweeping one.
+func markWake(p uintptr, i int) {
+	g := p + mkGates + uintptr(i)*mkGateSz
+	atom32(g).Store(1)
+	if atom32(g+4).CompareAndSwap(1, 0) {
+		markGate(g).Done()
+	}
+}
+
+// markAway is helper thread i.
+func markAway(p uintptr, i int) {
+	g := p + mkGates + uintptr(i)*mkGateSz
+	gate := markGate(g)
+	var w marker
+	w.pool = p
+	w.ready()
+	for {
+		gate.Wait()
+		gate.Add(1)
+		atom32(g + 4).Store(1)
+		if atom32(g).Swap(0) == 0 {
+			continue
+		}
+		if atom32(p+mkQuit).Load() != 0 {
+			break
+		}
+		in := atom32(p + mkIn)
+		mkEnter(p)
+		if atom32(p+mkOpen).Load() == 0 {
+			mkLeave(p)
+			continue // too late
+		}
+		in.Store(in.Load() + 1)
+		mkCountUp(p)
+		w.base = ldp(p + mkBase)
+		w.span = ldp(p + mkSpan)
+		w.tab = ldp(p + mkTab)
+		w.color = uint8(ld32(p + mkColor))
+		w.live = 0
+		mkLeave(p)
+		for w.take() {
+			_ = w.run(maxWork)
+			w.giveBack()
+		}
+		mkEnter(p)
+		st64(p+mkLive, ld64(p+mkLive)+uint64(w.live))
+		in.Store(in.Load() - 1)
+		mkLeave(p)
+	}
+	w.free()
+	atom32(p + mkGone).Add(1)
+}
+
+// traceSlow is for what run set aside: it is traced here, and what that marked
+// goes on the stack.
+func (vm VM) traceSlow() {
+	h := vm.h()
+	for a := h.marker.slow; a < h.marker.slowTop; a += 8 {
+		vm.trace(ldp(a))
+	}
+	h.marker.slowTop = h.marker.slow
+	if len(h.marks) == 0 {
+		return
+	}
+	vm.traceLater(h.marks[:])
+	h.marks.Clear()
+}
+
+func (vm VM) markReady() {
+	h := vm.h()
+	if h.marker.pool == 0 {
+		h.marker.pool = unsafe(cCalloc(1, mkBytes))
+		h.marker.ready()
+	}
+}
+
+// traceLater puts marked cells on the stack, to be traced again by drain.
+func (vm VM) traceLater(cells []uintptr) {
+	h := vm.h()
+	vm.markReady()
+	h.marker.room(len(cells))
+	at := h.marker.top
+	for i, c := range cells {
+		stp(at+uintptr(i)*8, c)
+	}
+	h.marker.top = at + uintptr(len(cells))*8
+}
+
+// drain traces what is marked until nothing is left. It stops, with false, when
+// cells of about work bytes were marked.
+func (vm VM) drain(work int) bool {
+	h := vm.h()
+	s := vm.s()
+	vm.markReady()
+	h.marker.base = s.heapBase
+	h.marker.span = s.heapEnd - s.heapBase
+	h.marker.tab = s.shapeTab
+	h.marker.color = s.color
+	h.marker.live = 0
+	alone := work
+	if markHelpers > 0 || vm.markTogether() {
+		alone = min(work, markAlone)
+		if vm.markTogether() {
+			alone = 0
+		}
+	}
+	done := false
+	for {
+		vm.traceSlow()
+		if h.marker.top == h.marker.bot {
+			done = true
+			break
+		}
+		if h.marker.live >= alone {
+			break
+		}
+		_ = h.marker.run(alone)
+	}
+	if !done && alone < work {
+		if h.lone > 0 && !vm.markTogether() {
+			h.lone--
+			for !done && h.marker.live < work {
+				_ = h.marker.run(work)
+				vm.traceSlow()
+				done = h.marker.top == h.marker.bot
+			}
+		} else {
+			done = vm.drainShared(work)
+		}
+	}
+	h.live += h.marker.live
+	return done
+}
+
+// drainShared goes on with the helpers.
+func (vm VM) drainShared(work int) bool {
+	h := vm.h()
+	p := h.marker.pool
+	n := max(markHelpers, 1)
+	if ld32(p+mkCount) == 0 {
+		st32(p+mkCount, uint32(n))
+		for i := 0; i < n; i++ {
+			t := thread.SpawnStack(256<<10, Box(move func() { markAway(p, i) }))
+			t.Detach()
+		}
+	}
+	h.shared = true
+	t0 := nanotime()
+	waited := int64(0)
+	stp(p+mkBase, h.marker.base)
+	stp(p+mkSpan, h.marker.span)
+	stp(p+mkTab, h.marker.tab)
+	st32(p+mkColor, uint32(h.marker.color))
+	st64(p+mkLive, 0)
+	st32(p+mkMain, 0)
+	open := atom32(p + mkOpen)
+	hungry := atom32(p + mkHungry)
+	chunks := atom32(p + mkChunks)
+	idle := atom32(p + mkIdle)
+	in := atom32(p + mkIn)
+	back := atom32(p + mkBackN)
+	mkEnter(p)
+	open.Store(1)
+	hungry.Store(0)
+	mkCountUp(p)
+	mkLeave(p)
+	for i := 0; i < n; i++ {
+		markWake(p, i)
+	}
+	if vm.markTogether() {
+		for in.Load() != uint32(n) {
+			_ = unsafe(cYield())
+		}
+	}
+	// The others mark as much as this thread, about.
+	limit := work
+	if work != maxWork {
+		limit = h.marker.live + (work-h.marker.live)/2
+	}
+	done := false
+	for {
+		full := !h.marker.run(limit)
+		vm.traceSlow()
+		if full {
+			break
+		}
+		if h.marker.top != h.marker.bot {
+			continue
+		}
+		mkEnter(p)
+		if back.Load() != 0 {
+			vm.takeBack()
+		} else if chunks.Load() != 0 {
+			h.marker.fetch()
+			mkCountUp(p)
+		} else if idle.Load() == in.Load() {
+			done = true
+			open.Store(0)
+		} else {
+			st32(p+mkMain, 1)
+			mkCountUp(p)
+			mkLeave(p)
+			t := nanotime()
+			for n := 0; back.Load() == 0 && chunks.Load() == 0 && idle.Load() != in.Load(); {
+				if n++; n > 1000 {
+					_ = unsafe(cYield())
+				}
+			}
+			waited += nanotime() - t
+			mkEnter(p)
+			st32(p+mkMain, 0)
+			mkCountUp(p)
+		}
+		mkLeave(p)
+		if done {
+			break
+		}
+	}
+	if !done {
+		mkEnter(p)
+		open.Store(0)
+		hungry.Store(mkStop)
+		mkLeave(p)
+	}
+	t := nanotime()
+	for n := 0; in.Load() != 0; {
+		if n++; n > 1000 {
+			_ = unsafe(cYield())
+		}
+	}
+	// The last one may be in mkLeave still.
+	mkEnter(p)
+	hungry.Store(0)
+	for chunks.Load() != 0 {
+		h.marker.fetch()
+	}
+	vm.takeBack()
+	h.marker.live += int(ld64(p + mkLive))
+	mkLeave(p)
+	// Mostly waiting: the system has other work for the processors and has put a helper aside that had something, or
+	// what is traced is one long list. The next times go without them, twice as many each time it is so again.
+	now := nanotime()
+	waited += now - t
+	if waited > waitedLong && waited > (now-t0)/2 {
+		h.loneRun = min(max(2*h.loneRun, 2), 32)
+		h.lone = h.loneRun
+	} else {
+		h.loneRun = 0
+	}
+	return done
+}
+
+// takeBack puts what the helpers left for this thread on its stack, with the
+// lock held.
+func (vm VM) takeBack() {
+	h := vm.h()
+	p := h.marker.pool
+	n := int(atom32(p + mkBackN).Load())
+	h.marker.room(n)
+	copyMem(h.marker.top, ldp(p+mkBack), n*8)
+	h.marker.top += uintptr(n) * 8
+	atom32(p + mkBackN).Store(0)
+}
+
+// markEnd ends the helpers.
+func (vm VM) markEnd() {
+	h := vm.h()
+	p := h.marker.pool
+	if p == 0 {
+		return
+	}
+	n := ld32(p + mkCount)
+	atom32(p + mkQuit).Store(1)
+	for i := 0; i < int(n); i++ {
+		markWake(p, i)
+	}
+	for atom32(p+mkGone).Load() != n {
+		_ = unsafe(cYield())
+	}
+	h.marker.free()
+	unsafe(cFree(ldp(p + mkBack)))
+	unsafe(cFree(p))
+	h.marker.pool = 0
+}

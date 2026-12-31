@@ -1,0 +1,270 @@
+package intl
+
+import "math"
+
+// Plural rules (UTS 35 part 3 §5).
+
+// The plural categories, in the order of data tables.
+const (
+	PlZero = iota
+	PlOne
+	PlTwo
+	PlFew
+	PlMany
+	PlOther
+	plCount
+)
+
+var pluralNames = [plCount]string{"zero", "one", "two", "few", "many", "other"}
+
+func PluralName(p int) string { return pluralNames[p] }
+
+func pluralOf(s string) int {
+	for i := 0; i < plCount; i++ {
+		if pluralNames[i] == s {
+			return i
+		}
+	}
+	return PlOther
+}
+
+// operands of a formatted number.
+type operands struct {
+	n          float64
+	i, f, t    int64
+	v, w, e    int
+	odd        bool // NaN or infinite
+}
+
+type pluralRange struct {
+	lo, hi float64
+}
+
+type relation struct {
+	op     byte // the operand
+	mod    int64
+	not    bool
+	or     bool // starts an alternative
+	ranges Vec[pluralRange]
+}
+
+type pluralRule struct {
+	cat  int
+	rels Vec[relation]
+}
+
+type PluralRules struct {
+	rules Vec[pluralRule]
+	lang  string
+}
+
+func isSpace(c byte) bool { return c == ' ' }
+
+type ruleLexer struct {
+	s string
+	i int
+}
+
+func (l *ruleLexer) next() string {
+	for l.i < len(l.s) && l.s[l.i] == ' ' {
+		l.i++
+	}
+	if l.i == len(l.s) {
+		return ""
+	}
+	j := l.i
+	c := l.s[j]
+	if isDigit(c) || isAlpha(c) {
+		for l.i < len(l.s) && (isDigit(l.s[l.i]) && isDigit(c) || isAlpha(l.s[l.i]) && isAlpha(c)) {
+			l.i++
+		}
+	} else if c == '!' || c == '.' {
+		l.i += 2
+	} else {
+		l.i++
+	}
+	return l.s[j:l.i]
+}
+
+func (l *ruleLexer) peek() string {
+	i := l.i
+	t := l.next()
+	l.i = i
+	return t
+}
+
+func parseRule(s string) Vec[relation] {
+	o := Vec[relation]{}
+	l := ruleLexer{s: s}
+	or := true
+	for {
+		t := l.next()
+		if t == "" {
+			return o
+		}
+		r := relation{op: t[0], or: or}
+		t = l.next()
+		if t == "%" {
+			r.mod = int64(atoi(l.next()))
+			t = l.next()
+		}
+		r.not = t == "!="
+		for {
+			a := float64(atoi(l.next()))
+			b := a
+			if l.peek() == ".." {
+				_ = l.next()
+				b = float64(atoi(l.next()))
+			}
+			r.ranges = append(r.ranges, pluralRange{a, b})
+			if l.peek() != "," {
+				break
+			}
+			_ = l.next()
+		}
+		o = append(o, move r)
+		or = l.next() == "or"
+	}
+}
+
+// NewPluralRules returns the rules of a locale; ordinal selects first, second…
+func NewPluralRules(l Loc, ordinal bool) PluralRules {
+	var r PluralRules
+	p := "pc/"
+	if ordinal {
+		p = "po/"
+	}
+	name := l.Name()
+	for name != "" {
+		if t := supp(p + name); t != nil {
+			r.lang = name
+			for _, s := range split(t, ';') {
+				for i := 0; i < len(s); i++ {
+					if s[i] == ':' {
+						r.rules = append(r.rules, pluralRule{pluralOf(s[:i]), parseRule(s[i+1:])})
+						break
+					}
+				}
+			}
+			break
+		}
+		i := len(name) - 1
+		for i > 0 && name[i] != '_' {
+			i--
+		}
+		name = name[:max(i, 0)]
+	}
+	return r
+}
+
+func (o *const operands) get(c byte) float64 {
+	switch c {
+	case 'n':
+		return o.n
+	case 'i':
+		return float64(o.i)
+	case 'f':
+		return float64(o.f)
+	case 't':
+		return float64(o.t)
+	case 'v':
+		return float64(o.v)
+	case 'w':
+		return float64(o.w)
+	}
+	return float64(o.e)
+}
+
+func (r *const relation) holds(o *const operands) bool {
+	v := 0.0
+	if r.mod != 0 {
+		switch r.op {
+		case 'i':
+			v = float64(o.i % r.mod)
+		case 'f':
+			v = float64(o.f % r.mod)
+		case 't':
+			v = float64(o.t % r.mod)
+		default:
+			v = math.Mod(o.get(r.op), float64(r.mod))
+			if r.op == 'n' && o.t == 0 {
+				v = float64(o.i % r.mod)
+			}
+		}
+	} else {
+		v = o.get(r.op)
+	}
+	in := false
+	if v == math.Trunc(v) {
+		for _, x := range r.ranges {
+			if v >= x.lo && v <= x.hi {
+				in = true
+				break
+			}
+		}
+	}
+	return in != r.not
+}
+
+func (p *const PluralRules) selectOps(o *const operands) int {
+	if o.odd {
+		return PlOther
+	}
+	for i := 0; i < len(p.rules); i++ {
+		ok := false
+		rs := &p.rules[i].rels
+		for j := 0; j < len(rs); j++ {
+			if rs[j].or {
+				if ok {
+					break
+				}
+				ok = true
+			}
+			if ok && !rs[j].holds(o) {
+				ok = false
+			}
+		}
+		if ok {
+			return p.rules[i].cat
+		}
+	}
+	return PlOther
+}
+
+// Categories lists the categories in use, in their order.
+func (p *const PluralRules) Categories() Vec[int] {
+	o := Vec[int]{}
+	for _, k := range []const int{PlZero, PlOne, PlTwo, PlFew, PlMany} {
+		for i := 0; i < len(p.rules); i++ {
+			if p.rules[i].cat == k {
+				o = append(o, k)
+			}
+		}
+	}
+	return append(o, PlOther)
+}
+
+// Range is the category of a range of numbers with these categories.
+func (p *const PluralRules) Range(a, b int) int {
+	lang := p.lang
+	for {
+		if t := supp("pr/" + lang); t != nil {
+			x, y := pluralNames[a], pluralNames[b]
+			for _, s := range split(t, ';') {
+				f := split(s, ',')
+				if f[0] == x && f[1] == y {
+					return pluralOf(f[2])
+				}
+			}
+			return PlOther
+		}
+		i := len(lang) - 1
+		for i > 0 && lang[i] != '_' {
+			i--
+		}
+		if i <= 0 {
+			return PlOther
+		}
+		lang = lang[:i]
+	}
+}

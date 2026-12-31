@@ -1,0 +1,530 @@
+package vm
+
+import (
+	"mem"
+	"shared"
+
+	"github.com/qizhanchan/goc-jsvm/syntax"
+)
+
+// Script is a source text and what is known about it.
+type Script struct {
+	id        int
+	url       string
+	sourceURL string // from //# sourceURL
+	mapURL    string
+	src       Vec[byte]
+	line      int // the position of the text in its resource
+	col       int
+	lines     shared.Var[lineTable]   // made when needed
+	module    bool
+	dynamic   bool // from eval or new Function
+	noCors    bool
+	host      uint64
+	base      string
+	hidden    bool // see Source
+	skip      int // lines the engine put before the text
+	// A text from eval or new Function: the code that ran it.
+	evalFrom ?shared.Ptr[Script]
+	evalName string
+	evalPos  uint32
+	lib       bool // optLib: what it calls are instructions, and its frames look like built-in ones
+}
+
+// importBase is the URL imports are resolved against.
+func (s *const Script) importBase() string {
+	if s.base != "" {
+		return s.base
+	}
+	return s.url
+}
+
+func (s *const Script) name() string {
+	if s.sourceURL != "" {
+		return s.sourceURL
+	}
+	return s.url
+}
+
+// A KInfo is what all closures of one function share:
+//
+//	8  *Code, 0 until compiled
+//	16 name
+//	24 native function, or 0
+//	32 u32 flags if…, u32 length
+//	40 realm
+//	48 *infoData for a script function; a number for native ones
+//	56 inline slots for objects it constructs, as an int value: see slotsOf
+const (
+	inCode   = 8
+	inName   = 16
+	inNative = 24
+	inFlags  = 32
+	inLength = 36
+	inRealm  = 40
+	inData   = 48
+	inSlots  = 56
+	infoSize = 64
+)
+
+const (
+	ifCtor uint32 = 1 << iota
+	ifClass
+	ifAsync
+	ifGen
+	ifArrow
+	ifStrict
+	ifDerived
+	ifHasFields
+	ifProto // has a prototype property made on demand
+	ifGetter
+	ifSetter
+	ifDefault // a class without a constructor
+	ifNative
+	ifHost
+	ifUndetectable // like document.all
+	ifFields // made by fieldInit; stack traces leave it out
+)
+
+type infoData struct {
+	script    shared.Ptr[Script]
+	outer     ?shared.Ptr[SScope]
+	paramsPos uint32
+	pos, end  uint32
+	fnFlags   uint32
+	exprName  string // of a named function expression
+	idle      int32  // flushes survived without running
+	tree      uint32 // the tree it is function fn of, see keepTree
+	fn        int32
+}
+
+func infoFlags(i uintptr) uint32 { return ld32(i + inFlags) }
+
+func (vm VM) allocInfo(name Value, flags uint32, length int32) uintptr {
+	c := vm.alloc(infoSize, header(0, KInfo, 0, 0))
+	stp(c+inCode, 0)
+	stv(c+inName, name)
+	stp(c+inNative, 0)
+	st32(c+inFlags, flags)
+	st32(c+inLength, uint32(length))
+	stp(c+inRealm, vm.s().realm)
+	st64(c+inData, 0)
+	stv(c+inSlots, intV(defaultInline))
+	return c
+}
+
+func (vm VM) infoData(i uintptr) *infoData {
+	return unsafe(unsafe.FromAddr[infoData](ldp(i + inData)).Raw())
+}
+
+func flagsOfFunc(fl uint32) uint32 {
+	f := uint32(0)
+	if fl&syntax.FnArrow != 0 {
+		f |= ifArrow
+	}
+	if fl&syntax.FnAsync != 0 {
+		f |= ifAsync
+	}
+	if fl&syntax.FnGenerator != 0 {
+		f |= ifGen | ifProto
+	}
+	if fl&syntax.FnStrict != 0 {
+		f |= ifStrict
+	}
+	if fl&syntax.FnGetter != 0 {
+		f |= ifGetter
+	}
+	if fl&syntax.FnSetter != 0 {
+		f |= ifSetter
+	}
+	if fl&syntax.FnCtor != 0 {
+		f |= ifCtor | ifClass
+		if fl&syntax.FnDerived != 0 {
+			f |= ifDerived
+		}
+	} else if fl&(syntax.FnArrow|syntax.FnMethod|syntax.FnGetter|syntax.FnSetter|syntax.FnAsync|syntax.FnGenerator|syntax.FnFieldInit|syntax.FnStaticBlock) == 0 {
+		f |= ifCtor | ifProto
+	}
+	return f
+}
+
+// newInfo makes the info of a function inside the one c compiles. Small trees
+// and functions called at once are compiled now, others on the first call.
+func (vm VM) newInfo(c *fnc, f syntax.FuncID) uintptr {
+	fn := c.t.Funcs[int(f)]
+	name := c.atom(fn.Name)
+	i := vm.allocInfo(name, flagsOfFunc(fn.Flags), fn.Length)
+	exprName := ""
+	if fn.NameScope != 0 {
+		s := c.t.Scopes[int(fn.NameScope)]
+		if s.N > 0 {
+			exprName = c.text(c.t.Vars[int(c.t.ScopeVars[int(s.L)])].Name)
+		}
+	}
+	outer := c.static()
+	d := infoData{script: *c.script, outer: outer, paramsPos: fn.ParamsPos, pos: fn.Pos, end: fn.End, fnFlags: fn.Flags, exprName: exprName, tree: c.ts.id, fn: int32(f)}
+	stp(i+inData, unsafe.Leak(Box(move d)).Addr())
+	if !c.lazyOK || fn.Flags&(syntax.FnFieldInit|syntax.FnStaticBlock) != 0 {
+		o := compileOpts{outer: outer, eager: !c.lazyOK}
+		_ = vm.compileFunc(c.t, c.ts, c.script, f, &o, i)
+	}
+	return i
+}
+
+func (vm VM) newClassInfo(c *fnc, n *const syntax.Node, hasFields bool) uintptr {
+	name := c.atom(n.Str)
+	i := uintptr(0)
+	extra := uint32(0)
+	if hasFields {
+		extra = ifHasFields
+	}
+	if n.C != 0 {
+		fn := c.t.Funcs[int(n.C)]
+		i = vm.allocInfo(name, flagsOfFunc(fn.Flags)|extra|ifStrict, fn.Length)
+		outer := c.static()
+		d := infoData{script: *c.script, outer: outer, paramsPos: fn.ParamsPos, pos: n.Pos, end: n.End, fnFlags: fn.Flags}
+		stp(i+inData, unsafe.Leak(Box(move d)).Addr())
+		o := compileOpts{outer: outer, hasFields: hasFields, eager: !c.lazyOK}
+		_ = vm.compileFunc(c.t, c.ts, c.script, n.C, &o, i)
+		return i
+	}
+	fl := ifCtor | ifClass | ifStrict | ifDefault | extra
+	if n.B != 0 {
+		fl |= ifDerived
+	}
+	i = vm.allocInfo(name, fl, 0)
+	d := infoData{script: *c.script, paramsPos: n.Pos, pos: n.Pos, end: n.End}
+	stp(i+inData, unsafe.Leak(Box(move d)).Addr())
+	vm.defaultCtor(i, n.B != 0, hasFields, n.Pos)
+	return i
+}
+
+// defaultCtor writes the code of constructor(...args) { super(...args); }.
+func (vm VM) defaultCtor(info uintptr, derived, fields bool, pos uint32) {
+	c := fnc2{consts: vm.newArray(0)}
+	flags := cfStrict | cfClassCtor
+	if derived {
+		flags |= cfDerived | cfExtras
+		c.ins = append(c.ins,
+			ins(opFunc, 0, 0, 0),
+			ins(opNewTarget, 1, 0, 0),
+			ins(opCheckSuper, 0, 0, 0),
+			ins(opRest, 2, 0, 0),
+			ins(opSuperSpread, 0, 0, 3))
+		if fields {
+			// The registers of what is called begin behind its this: nothing
+			// that is still needed may be there.
+			c.ins = append(c.ins, ins(opMove, 0, 3, 0), ins(opFunc, 1, 0, 0), ins(opFieldsOf, 1, 1, 0), ins(opMove, 2, 3, 0), ins(opCall, 1, 0, 1), ins(opExt, 0, 0, 0),
+				ins(opRet, 0, 0, 0))
+		} else {
+			c.ins = append(c.ins, ins(opRet, 3, 0, 0))
+		}
+	} else {
+		flags |= cfCtorBase
+		if fields {
+			c.ins = append(c.ins, ins(opFunc, 0, 0, 0), ins(opFieldsOf, 0, 0, 0), ins(opThis, 1, 0, 0), ins(opCall, 0, 0, 0), ins(opExt, 0, 0, 0))
+		}
+		c.ins = append(c.ins, ins(opRetUndef, 0, 0, 0))
+	}
+	data := CodeData{thisReg: -1}
+	data.pos = append(data.pos, posEntry{0, pos})
+	vm.installCode(info, c.ins[:], c.consts, []const icInit{{Undefined, 1}}, 4, 0, flags, move data)
+}
+
+type fnc2 struct {
+	ins    Vec[uint64]
+	consts Obj
+}
+
+func (vm VM) install(info uintptr, c *fnc) {
+	d := mem.Take(&c.data)
+	d.thisReg = c.thisReg
+	vm.installCode(info, c.ins[:], c.consts, c.ics[:], int(c.max)+1, int(c.paramRegs()), c.flags, move d)
+	if c.thisProps > 0 {
+		needSlots(info, int(c.thisProps)+1)
+	}
+}
+
+func (c *const fnc) paramRegs() int32 {
+	n := c.fn.NParams
+	if n > 0 && c.t.Nodes[int(c.t.Lists[int(c.fn.Params+n)-1])].Kind == syntax.KRest {
+		n--
+	}
+	return n
+}
+
+func restOf(code []const uint64) int32 {
+	at := int32(-1)
+	for i := 0; i < len(code); i++ {
+		switch iop(code[i]) {
+		case opArgs:
+			return -1
+		case opRest:
+			if at >= 0 {
+				return -1
+			}
+			at = int32(i)
+		default:
+		}
+	}
+	return at
+}
+
+func argsOf(code []const uint64) int32 {
+	at := int32(-1)
+	for i := 0; i < len(code); i++ {
+		if op := iop(code[i]); op == opRest || op == opArgs && (at >= 0 || iB(code[i]) != 0) {
+			return -1
+		} else if op == opArgs {
+			at = int32(i)
+		}
+	}
+	return at
+}
+
+func (vm VM) installCode(info uintptr, code []const uint64, consts Obj, ics []const icInit, nregs, nparams int, flags uint32, move data CodeData) {
+	n := len(code)
+	k := int(consts.arrLen())
+	kv := vm.newVals(k, k, Undefined)
+	for i := 0; i < k; i++ {
+		stv(kv+valsHdr+uintptr(i)*8, valsAt(consts.elems(), i))
+	}
+	mem_ := unsafe(cMalloc(uint64(n)*8 + uint64(len(ics))*icSize + uint64(n)))
+	cd := Code{ins: mem_, consts: kv, ics: mem_ + uintptr(n)*8, prof: mem_ + uintptr(n)*8 + uintptr(len(ics))*icSize,
+		nins: uint32(n), nregs: uint32(nregs), nparams: uint32(nparams), flags: flags, nics: uint32(len(ics)), heat: heatStart, info: info}
+	for i := 0; i < n; i++ {
+		st64(mem_+uintptr(i)*8, code[i])
+	}
+	zeroMem(cd.ics, len(ics)*icSize+n)
+	for i := 0; i < len(ics); i++ {
+		icAt(cd.ics + uintptr(i)*icSize).key = ics[i].key
+	}
+	vm.h().ext += n*9 + len(ics)*icSize
+	data.restAt = restOf(code)
+	data.argsAt = argsOf(code)
+	cd.data = unsafe.Leak(Box(move data)).Addr()
+	stp(info+inCode, unsafe.Leak(Box(cd)).Addr())
+	vm.barrier(info)
+	x := vm.x()
+	x.codes = append(x.codes, info)
+	if vm.s().jitOn < 0 {
+		vm.debugCode(codeOf(info))
+	}
+}
+
+const heatStart = 2000
+
+func codeOf(info uintptr) *Code { return unsafe(unsafe.FromAddr[Code](ldp(info + inCode)).Raw()) }
+
+func (c *const Code) dataRef() *CodeData {
+	return unsafe(unsafe.FromAddr[CodeData](c.data).Raw())
+}
+
+// ensureCode compiles a function on its first call.
+func (vm VM) ensureCode(info uintptr) bool {
+	if ldp(info+inCode) != 0 {
+		return true
+	}
+	if done, ok := vm.fromTree(info); done {
+		return ok
+	}
+	d := vm.infoData(info)
+	cx := syntax.Context{Strict: d.fnFlags&syntax.FnStrict != 0, Flags: d.fnFlags, InFunction: true, Name: d.exprName}
+	cx.InMethod = d.fnFlags&syntax.FnUsesSuper != 0
+	cx.InDerived = d.fnFlags&syntax.FnSuperCall != 0
+	cx.Module = d.script.module
+	outer := d.outer
+	if o := outer; o != nil && d.fnFlags&syntax.FnArrow != 0 {
+		// About the function directly around it.
+		cx.InAsync = o.flags&(syntax.FnAsync|syntax.FnHasAwait) != 0
+		cx.InGenerator = o.flags&syntax.FnGenerator != 0
+	}
+	s := outer
+	for s != nil {
+		if s.kind == ssWith || s.kind == ssEvalVars {
+			cx.Dynamic = true
+		}
+		for _, v := range s.vars {
+			if v.flags&svPrivate != 0 {
+				cx.Private = append(cx.Private, v.name[1:])
+			}
+		}
+		s = parentOf(s)
+	}
+	script := d.script
+	tree, err := syntax.ParseFunction(script.src[:], d.paramsPos, d.end, &cx)
+	if err != nil {
+		panic("goc-jsvm: parsing a function again failed: " + err.Msg)
+	}
+	ts := treeState{id: vm.newTreeID(), loc: make(Vec[vloc], len(tree.Vars))}
+	o := compileOpts{outer: outer, hasFields: infoFlags(info)&ifHasFields != 0}
+	ok := vm.compileFunc(&tree, &ts, &script, 1, &o, info)
+	vm.keepTree(move tree, move ts)
+	return ok
+}
+
+func (vm VM) traceInfo(c uintptr) {
+	vm.markV(ldv(c + inName))
+	if r := ldp(c + inRealm); r != 0 {
+		vm.mark(r)
+	}
+	if ldp(c+inCode) != 0 {
+		code := codeOf(c)
+		vm.mark(code.consts)
+		for _, c := range code.dataRef().kept {
+			vm.mark(c)
+		}
+		if !vm.h().full {
+			// Between full collections the caches keep what they refer to.
+			vm.traceICs(code)
+		}
+	}
+}
+
+func (vm VM) dropCode(info uintptr) {
+	p := ldp(info + inCode)
+	if p == 0 {
+		return
+	}
+	stp(info+inCode, 0)
+	c := unsafe(unsafe.Adopt(unsafe.FromAddr[Code](p)))
+	if vm.s().jitOn < 0 {
+		vm.debugForget(&c)
+	}
+	vm.dropPoly(&c)
+	vm.dropMachine(&c)
+	vm.h().ext -= int(c.nins)*9 + int(c.nics)*icSize
+	unsafe(cFree(c.ins))
+	d := unsafe(unsafe.Adopt(unsafe.FromAddr[CodeData](c.data)))
+	d.thisReg = 0
+}
+
+func (vm VM) finalizeInfo(info uintptr) {
+	vm.dropCode(info)
+	if infoFlags(info)&ifHost != 0 {
+		vm.finalizeHostInfo(info)
+		return
+	}
+	if infoFlags(info)&(ifNative|ifHost) == 0 && ldp(info+inData) != 0 {
+		d := unsafe(unsafe.Adopt(unsafe.FromAddr[infoData](ldp(info + inData))))
+		d.idle = 0
+	}
+}
+
+// --- positions ---
+
+func (vm VM) scriptOf(info uintptr) shared.Ptr[Script] {
+	d := vm.infoData(info)
+	return d.script
+}
+
+// posOf is the source offset of an instruction.
+func (d *const CodeData) posOf(pc uint32) uint32 {
+	lo, hi := 0, len(d.pos)
+	for lo < hi {
+		m := (lo + hi) / 2
+		if d.pos[m].pc <= pc {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	if lo == 0 {
+		return 0
+	}
+	return d.pos[lo-1].pos
+}
+
+// lineTable says where the lines of a text start and, for text that is not
+// all ASCII, how many UTF-16 units less than bytes there are before each block
+// of lineBlock bytes.
+type lineTable struct {
+	starts Vec[uint32]
+	less   Vec[uint32]
+}
+
+const lineBlock = 1024
+
+// unitsLess is how many UTF-16 units less than bytes some text has.
+func unitsLess(src []const byte) uint32 {
+	n := uint32(0)
+	for _, c := range src {
+		if c&0xc0 == 0x80 {
+			n++
+		}
+		if c >= 0xf0 {
+			n--
+		}
+	}
+	return n
+}
+
+// column counts the units from one place to another.
+func (t *const lineTable) column(src []const byte, from, to int) int {
+	if len(t.less) == 0 {
+		return to - from
+	}
+	if to-from < lineBlock {
+		return to - from - int(int32(unitsLess(src[from:to])))
+	}
+	less := func(at int) uint32 {
+		b := at / lineBlock
+		return t.less[b] + unitsLess(src[b*lineBlock:at])
+	}
+	return to - from - int(int32(less(to)-less(from)))
+}
+
+func (t *lineTable) fill(src []const byte) {
+	n := uint32(0)
+	for i := 0; i <= len(src); i += lineBlock {
+		t.less = append(t.less, n)
+		n += unitsLess(src[i:min(i+lineBlock, len(src))])
+	}
+	if n == 0 { // no text has as many characters beyond the BMP as trailing bytes
+		t.less = Vec[uint32]{}
+	}
+	noteLines(&t.starts, src)
+}
+
+// noteLines finds where the lines of a text start.
+func noteLines(l *Vec[uint32], src []const byte) {
+	*l = append(*l, 0)
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		if c == '\n' || c == '\r' && !(i+1 < len(src) && src[i+1] == '\n') {
+			*l = append(*l, uint32(i+1))
+		} else if c == 0xe2 && i+2 < len(src) && src[i+1] == 0x80 && src[i+2]&0xfe == 0xa8 {
+			*l = append(*l, uint32(i+3))
+		}
+	}
+}
+
+// place converts an offset to a line and column, from 0; columns count UTF-16
+// units.
+func (s *const Script) place(pos uint32) (int, int) {
+	src := s.src[:]
+	n := min(int(pos), len(src))
+	line, col := 0, 0
+	s.lines.With(func(t *lineTable) {
+		if len(t.starts) == 0 {
+			t.fill(src)
+		}
+		l := &t.starts
+		lo, hi := 0, len(l)
+		for hi-lo > 1 {
+			m := (lo + hi) / 2
+			if int(l[m]) <= n {
+				lo = m
+			} else {
+				hi = m
+			}
+		}
+		line = lo
+		start := int(l[lo])
+		col = t.column(src, start, n)
+	})
+	if line == s.skip {
+		col += s.col
+	}
+	return line + s.line, col
+}

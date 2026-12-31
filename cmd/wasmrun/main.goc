@@ -1,0 +1,168 @@
+// Command wasmrun runs a WASI command: wasmrun file.wasm args...
+//
+// It has what programs need that compute and print: standard streams, the
+// arguments, clocks and exit. There are no files.
+package main
+
+import (
+	"fmt"
+	"github.com/qizhanchan/goc-jsvm/wasm"
+	"os"
+	"time"
+)
+
+type host struct {
+	s    wasm.Store
+	mem  wasm.Memory
+	args Vec[string]
+	seed uint64
+}
+
+const (
+	badf  = 8
+	nosys = 52
+)
+
+func at(h *const host, p uint64) uintptr {
+	base, _ := h.mem.Buffer()
+	return base + uintptr(uint32(p))
+}
+
+func get32(p uintptr) uint32    { return unsafe(unsafe.FromAddr[uint32](p).Load()) }
+func put32(p uintptr, v uint32) { unsafe(unsafe.FromAddr[uint32](p).Store(v)) }
+func put64(p uintptr, v uint64) { unsafe(unsafe.FromAddr[uint64](p).Store(v)) }
+func put8(p uintptr, v byte)    { unsafe(unsafe.FromAddr[byte](p).Store(v)) }
+
+func call(ctx uintptr, id uint64, args, results unsafe.Ptr[uint64]) uint32 {
+	h := unsafe(unsafe.FromAddr[host](ctx).Raw())
+	var a [6]uint64
+	n := [9]int{4, 4, 2, 2, 1, 3, 2, 0, 1}[int(id)]
+	for i := range n {
+		a[i] = unsafe(args.Add(i).Load())
+	}
+	r := uint32(0)
+	switch id {
+	case 0: // fd_write
+		fd := uint32(a[0])
+		if fd != 1 && fd != 2 {
+			r = badf
+			break
+		}
+		total := uint32(0)
+		for i := range uint64(uint32(a[2])) {
+			v := at(h, a[1]+i*8)
+			p, size := get32(v), get32(v+4)
+			var b Vec[byte]
+			for k := range uintptr(size) {
+				b = append(b, unsafe(unsafe.FromAddr[byte](at(h, uint64(p))+k).Load()))
+			}
+			out := os.Stdout()
+			if fd == 2 {
+				out = os.Stderr()
+			}
+			_, _ = out.Write(b[:])
+			total += size
+		}
+		put32(at(h, a[3]), total)
+	case 1: // fd_read: always at the end
+		put32(at(h, a[3]), 0)
+	case 2: // args_sizes_get
+		size := 0
+		for _, s := range h.args {
+			size += len(s) + 1
+		}
+		put32(at(h, a[0]), uint32(len(h.args)))
+		put32(at(h, a[1]), uint32(size))
+	case 3: // args_get
+		p := a[1]
+		for i, s := range h.args {
+			put32(at(h, a[0]+uint64(i)*4), uint32(p))
+			for k := range len(s) {
+				put8(at(h, p), s[k])
+				p++
+			}
+			put8(at(h, p), 0)
+			p++
+		}
+	case 4: // proc_exit
+		return h.s.Abort(uint64(uint32(a[0])))
+	case 5: // clock_time_get
+		put64(at(h, a[2]), uint64(time.Now().UnixNano()))
+	case 6: // random_get
+		for i := range uint64(uint32(a[1])) {
+			h.seed = h.seed*6364136223846793005 + 1442695040888963407
+			put8(at(h, a[0]+i), byte(h.seed>>56))
+		}
+	case 7: // anything else
+		r = nosys
+	case 8: // fd_close, fd_fdstat_get, ...
+		r = badf
+		if uint32(a[0]) < 3 {
+			r = 0
+		}
+	}
+	unsafe(results.Store(uint64(r)))
+	return 0
+}
+
+func main() {
+	if len(os.Args()) < 2 {
+		fmt.Println("usage: wasmrun file.wasm args...")
+		os.Exit(2)
+	}
+	b, err := os.ReadFile(os.Args()[1])
+	if err != nil {
+		fmt.Println(err.Error())
+		os.Exit(1)
+	}
+	mr, e2 := wasm.Compile(move b)
+	if e2 != nil {
+		fmt.Println(e2.Error())
+		os.Exit(1)
+	}
+	s := wasm.NewStore(wasm.StoreConfig{})
+	h := Box(host{s: s, mem: 0, seed: 1})
+	for _, a := range os.Args()[1:] {
+		h.args = append(h.args, a)
+	}
+	ctx := unsafe.Leak(move h).Addr()
+	ids := map[string]uint64{"fd_write": 0, "fd_read": 1, "args_sizes_get": 2, "args_get": 3, "proc_exit": 4, "clock_time_get": 5, "random_get": 6, "fd_close": 8}
+	var im Vec[wasm.Object]
+	for n, d := range mr.Get().Imports() {
+		if d.Kind != wasm.KindFunc {
+			fmt.Println("unsupported import " + d.Module + "." + d.Name)
+			os.Exit(1)
+		}
+		id := uint64(7)
+		if k := ids[d.Name]; k != 0 || d.Name == "fd_write" {
+			id = k
+		}
+		im = append(im, wasm.Object(s.NewImportFunc(mr.Get(), n, unsafe.FuncOf(call), ctx, id)))
+	}
+	i, e3 := s.Instantiate(&mr, im[:])
+	if e3 != nil {
+		fmt.Println(e3.Error())
+		os.Exit(1)
+	}
+	unsafe(unsafe.FromAddr[host](ctx).Raw()).mem = wasm.Memory(uintptr(i.Lookup("memory")))
+	st := i.Start()
+	if st == wasm.OK {
+		st = wasm.Func(uintptr(i.Lookup("_start"))).Call(0, 0)
+	}
+	code := 0
+	switch st {
+	case wasm.Aborted:
+		code = int(s.HostValue())
+	case wasm.Trapped:
+		fmt.Println("trap: " + s.TrapMessage())
+		for _, f := range s.Trace() {
+			fmt.Println("    at " + f.String())
+		}
+		code = 134
+	case wasm.Thrown:
+		fmt.Println("uncaught exception")
+		code = 1
+	}
+	s.Close()
+	os.Exit(code)
+}

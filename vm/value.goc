@@ -1,0 +1,193 @@
+// Package vm is the engine: values, the heap, objects, the bytecode compiler,
+// the interpreter, the built-ins and the JITs. Embedders use package jsvm.
+package vm
+
+import "math"
+
+// Value is any JavaScript value, NaN-boxed (docs/design.md §2):
+//
+//	0x0000 pppp pppp pppp   a heap cell; 0 is Empty
+//	0x0002…0xFFFC           a float64, its bits plus 2^49
+//	0xFFFE 0000 iiii iiii   an int32
+//	small numbers with bit 1 set: undefined, null, booleans, Exc
+type Value uint64
+
+const (
+	Empty     Value = 0 // an array hole, an uninitialized binding, "no such property"
+	Null      Value = 0x02
+	False     Value = 0x06
+	True      Value = 0x07
+	Undefined Value = 0x0a
+	// Exc says that an operation threw: State.exc has the exception.
+	Exc Value = 0x0e
+	// NotFound is an internal answer of interceptors and iterators.
+	NotFound Value = 0x12
+
+	numTag    Value = 0xfffe << 48
+	dblOffset       = 1 << 49
+	notCell   Value = numTag | 2
+	// cellMask is a single ARM64 logical immediate (bits 48..63 and 0..1) that is
+	// zero iff a non-zero Value is a 16-byte aligned 48-bit heap cell pointer.
+	cellMask uint64 = uint64(0xffff)<<48 | 3
+
+	nanValue Value = 0x7ff8<<48 + dblOffset
+	negZero  Value = 0x8000<<48 + dblOffset
+)
+
+func intV(i int32) Value { return numTag | Value(uint32(i)) }
+
+func boolV(b bool) Value {
+	if b {
+		return True
+	}
+	return False
+}
+
+// numV makes a number, an int32 when it is one (not -0).
+func numV(f float64) Value {
+	i := int32(f)
+	if float64(i) == f && (i != 0 || math.Float64bits(f) == 0) {
+		return intV(i)
+	}
+	return dblV(f)
+}
+
+// dblV boxes f as a float64 even if it is integral.
+func dblV(f float64) Value {
+	if f != f {
+		return nanValue
+	}
+	return Value(math.Float64bits(f) + dblOffset)
+}
+
+func intN(i int) Value {
+	if i >= -1<<31 && i < 1<<31 {
+		return intV(int32(i))
+	}
+	return dblV(float64(i))
+}
+
+func u32V(u uint32) Value { return intN(int(u)) }
+
+func cellV(p uintptr) Value { return Value(p) }
+
+func (v Value) isInt() bool    { return v >= numTag }
+func (v Value) isNum() bool    { return v&numTag != 0 }
+func (v Value) isDbl() bool    { return v&numTag != 0 && v < numTag }
+func (v Value) isCell() bool   { return v&notCell == 0 && v != 0 }
+func (v Value) isNullish() bool { return v&^8 == 2 }
+func (v Value) isBool() bool   { return v&^1 == 6 }
+func (v Value) int() int32     { return int32(uint32(v)) }
+func (v Value) dbl() float64   { return math.Float64frombits(uint64(v) - dblOffset) }
+
+// num is the number of a value for which isNum holds.
+func (v Value) num() float64 {
+	if v >= numTag {
+		return float64(int32(uint32(v)))
+	}
+	return math.Float64frombits(uint64(v) - dblOffset)
+}
+
+func (v Value) ptr() uintptr { return uintptr(v) }
+
+func (v Value) isObj() bool { return v&notCell == 0 && v != 0 && kindOf(uintptr(v)) >= KObject }
+func (v Value) isStr() bool { return v&notCell == 0 && v != 0 && kindOf(uintptr(v)) == KStr }
+func (v Value) isSym() bool { return v&notCell == 0 && v != 0 && kindOf(uintptr(v)) == KSym }
+func (v Value) isBig() bool { return v&notCell == 0 && v != 0 && kindOf(uintptr(v)) == KBig }
+
+func (v Value) isKind(k uint8) bool {
+	return v&notCell == 0 && v != 0 && kindOf(uintptr(v)) == k
+}
+
+func (v Value) obj() Obj { return Obj(v) }
+func (v Value) str() Str { return Str(v) }
+
+// --- cells ---
+
+// A cell starts with 8 bytes: shape u32 | kind u8 | flags u8 | gc u8 | aux u8.
+
+func kindOf(p uintptr) uint8         { return ld8(p + 4) }
+func flagsOf(p uintptr) uint8        { return ld8(p + 5) }
+func setFlags(p uintptr, f uint8)    { st8(p+5, f) }
+func addFlags(p uintptr, f uint8)    { st8(p+5, ld8(p+5)|f) }
+func clearFlags(p uintptr, f uint8)  { st8(p+5, ld8(p+5)&^f) }
+func gcOf(p uintptr) uint8           { return ld8(p + 6) }
+func auxOf(p uintptr) uint8          { return ld8(p + 7) }
+
+func header(shape uint32, kind, flags, aux uint8) uint64 {
+	return uint64(shape) | uint64(kind)<<32 | uint64(flags)<<40 | uint64(aux)<<56
+}
+
+const (
+	KFree uint8 = iota
+	KStr
+	KSym
+	KBig
+	KShape
+	KProps  // a shape's table of keys
+	KTrans  // a shape's transitions
+	KVals   // an array of values: slots, elements, saved registers
+	KRaw    // bytes the collector does not look at
+	KEnv    // the variables a closure captured
+	KRef    // one variable: a script's let, a module's export
+	KAccessor
+	KInfo   // what the closures of one function share
+	KSparse // elements by index, with attributes
+	KHash   // the table of a Map or Set
+	KEphemeron // the table of a WeakMap or WeakSet
+	KModule
+	KScript
+	KCell // a small internal record of values
+
+	// Objects from here on.
+	KObject uint8 = 32 + iota - KCell - 1
+	KArray
+	KFunc
+	KBound
+	KError
+	KBooleanObj
+	KNumberObj
+	KStringObj
+	KSymbolObj
+	KBigIntObj
+	KDate
+	KRegExp
+	KMap
+	KSet
+	KWeakMap
+	KWeakSet
+	KWeakRef
+	KFinReg
+	KPromise
+	KProxy
+	KArguments
+	KBuffer
+	KShared
+	KTyped
+	KDataView
+	KGenerator
+	KAsyncGenerator
+	KArrayIter
+	KMapIter
+	KSetIter
+	KStringIter
+	KRegExpIter
+	KIterHelper
+	KIterWrap
+	KAsyncFromSync
+	KForIn
+	KNamespace
+	KGlobal
+	KHost
+	KHostFunc
+	KDisposable
+	KIntl
+	KWasm
+	KRawJSON
+	KShadowRealm
+	kindCount
+
+	// A struct or array of wasm, see b_wasm_gc.goc. The number is wasm.GCKind;
+	// its low six bits are no other object's.
+	KWObj uint8 = 94
+)

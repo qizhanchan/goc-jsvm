@@ -1,0 +1,728 @@
+package vm
+
+import (
+	"math"
+	"queue"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Atomics (ECMA-262 §25.4). The memory of a SharedArrayBuffer may be shared by
+// VMs on several threads; the operations are the processor's, those on 8 and 16
+// bits are built from the ones on the 32 bits around them.
+
+func (vm VM) setupAtomics() {
+	o := vm.newObj(KObject, vm.in(rObjectProto), 0)
+	vm.global("Atomics", o.v())
+	_ = vm.fn(o, "load", 2, atLoad)
+	_ = vm.fn(o, "store", 3, atStore)
+	_ = vm.fn(o, "add", 3, atAdd)
+	_ = vm.fn(o, "sub", 3, atSub)
+	_ = vm.fn(o, "and", 3, atAnd)
+	_ = vm.fn(o, "or", 3, atOr)
+	_ = vm.fn(o, "xor", 3, atXor)
+	_ = vm.fn(o, "exchange", 3, atExchange)
+	_ = vm.fn(o, "compareExchange", 4, atCompareExchange)
+	_ = vm.fn(o, "isLockFree", 1, atIsLockFree)
+	_ = vm.fn(o, "wait", 4, atWait)
+	_ = vm.fn(o, "waitAsync", 4, atWaitAsync)
+	_ = vm.fn(o, "notify", 3, atNotify)
+	_ = vm.fn(o, "pause", 0, atPause)
+	vm.tag(o, "Atomics")
+}
+
+// atomicPlace validates the array and the index; it returns the index, -1 if it
+// threw. waitable asks for one Atomics.wait takes.
+func (vm VM) atomicPlace(ta, index Value, waitable, write bool) int64 {
+	n := vm.atomicArray(ta, waitable, write)
+	if n < 0 {
+		return -1
+	}
+	return vm.atomicIndex(index, n)
+}
+
+func (vm VM) atomicArray(ta Value, waitable, write bool) int64 {
+	good := ta.isKind(KTyped)
+	if good {
+		k := Obj(ta).elemKind()
+		if waitable {
+			good = k == etI32 || k == etI64
+		} else {
+			good = k != etU8C && (k < etF16 || k > etF64)
+		}
+	}
+	if !good {
+		if waitable {
+			_ = vm.throwTypeK("%v is not an int32 or BigInt64 typed array.", 0, vm.tagged(ta))
+		} else {
+			_ = vm.throwTypeK("%v is not an integer typed array.", 0, vm.tagged(ta))
+		}
+		return -1
+	}
+	n := vm.typedReal(Obj(ta))
+	if n < 0 {
+		_ = vm.throwDetached("Atomics operation")
+		return -1
+	}
+	if write && Obj(ta).has(OFFrozen) {
+		_ = vm.throwImmutable("Atomics operation")
+		return -1
+	}
+	return int64(n)
+}
+
+// tagged is a value as Object.prototype.toString shows it, if it is an object.
+func (vm VM) tagged(v Value) Value {
+	if !v.isObj() {
+		return v
+	}
+	if t := vm.plainGet(Obj(v), vm.sy(syToStringTag)); t.isStr() {
+		return vm.str("[object " + vm.goStr(Str(t)) + "]").v()
+	}
+	if v.isKind(KTyped) {
+		return vm.str("[object " + vm.className(Obj(v)) + "]").v()
+	}
+	return v
+}
+
+func (vm VM) atomicIndex(index Value, n int64) int64 {
+	f, ok := vm.toInteger(index)
+	if !ok {
+		return -1
+	}
+	if f < 0 || f >= float64(n) {
+		_ = vm.throwRange("Invalid atomic access index: " + vm.describe(index))
+		return -1
+	}
+	return int64(f)
+}
+
+// atomicAgain looks at the array once more after script may have run; the result
+// is the address of the element, 0 if it threw.
+func (vm VM) atomicAgain(ta Value, i int64) uintptr {
+	o := Obj(ta)
+	n := vm.typedReal(o)
+	if n < 0 {
+		_ = vm.throwDetached("Atomics operation")
+		return 0
+	}
+	if i >= int64(n) {
+		_ = vm.throwRange("Invalid atomic access index")
+		return 0
+	}
+	return Obj(o.f(tyBuf)).bufData() + rawP(o.f(tyOff)) + uintptr(i)<<elemShift[int(o.elemKind())]
+}
+
+// atomicValue converts an operand: its bits, and the value for store's result.
+func (vm VM) atomicValue(kind int32, v Value) (bits uint64, res Value, ok bool) {
+	if isBigKind(kind) {
+		v = vm.toBig(v)
+		if v == Exc {
+			return 0, Exc, false
+		}
+		return bigLow64(v), v, true
+	}
+	if v.isInt() {
+		return uint64(uint32(v.int())), v, true
+	}
+	f, good := vm.toInteger(v)
+	return uint64(uint32(f2i32(f))), numV(f), good
+}
+
+const (
+	aoAdd int = iota
+	aoSub
+	aoAnd
+	aoOr
+	aoXor
+	aoSwap
+)
+
+func atomic32(p uintptr) *atomic.Uint32 { return unsafe(unsafe.FromAddr[atomic.Uint32](p).Raw()) }
+func atomic64(p uintptr) *atomic.Uint64 { return unsafe(unsafe.FromAddr[atomic.Uint64](p).Raw()) }
+
+func atomicFn(op int, x, v uint64) uint64 {
+	switch op {
+	case aoAdd:
+		return x + v
+	case aoSub:
+		return x - v
+	case aoAnd:
+		return x & v
+	case aoOr:
+		return x | v
+	case aoXor:
+		return x ^ v
+	default:
+		return v
+	}
+}
+
+// atomicOp does an operation on an element of 1<<sh bytes and returns the bits
+// it had.
+func atomicOp(op int, p uintptr, sh uint8, v uint64) uint64 {
+	if sh == 3 {
+		c := atomic64(p)
+		switch op {
+		case aoAdd:
+			return c.Add(v) - v
+		case aoSub:
+			return c.Add(-v) + v
+		case aoSwap:
+			return c.Swap(v)
+		default:
+		}
+		for {
+			x := c.Load()
+			if c.CompareAndSwap(x, atomicFn(op, x, v)) {
+				return x
+			}
+		}
+	}
+	if sh == 2 {
+		c := atomic32(p)
+		w := uint32(v)
+		switch op {
+		case aoAdd:
+			return uint64(c.Add(w) - w)
+		case aoSub:
+			return uint64(c.Add(-w) + w)
+		case aoSwap:
+			return uint64(c.Swap(w))
+		default:
+		}
+		for {
+			x := c.Load()
+			if c.CompareAndSwap(x, uint32(atomicFn(op, uint64(x), v))) {
+				return uint64(x)
+			}
+		}
+	}
+	c := atomic32(p &^ 3)
+	at := uint(p&3) * 8
+	mask := uint32(1)<<(uint(8)<<sh) - 1
+	for {
+		w := c.Load()
+		x := w >> at & mask
+		y := uint32(atomicFn(op, uint64(x), v)) & mask
+		if c.CompareAndSwap(w, w&^(mask<<at)|y<<at) {
+			return uint64(x)
+		}
+	}
+}
+
+func atomicLoad(p uintptr, sh uint8) uint64 {
+	switch sh {
+	case 3:
+		return atomic64(p).Load()
+	case 2:
+		return uint64(atomic32(p).Load())
+	case 1:
+		return uint64(atomic32(p&^3).Load() >> (uint(p&3) * 8) & 0xffff)
+	default:
+		return uint64(atomic32(p&^3).Load() >> (uint(p&3) * 8) & 0xff)
+	}
+}
+
+func atomicCas(p uintptr, sh uint8, old, new uint64) uint64 {
+	if sh == 3 {
+		for {
+			x := atomic64(p).Load()
+			if x != old || atomic64(p).CompareAndSwap(old, new) {
+				return x
+			}
+		}
+	}
+	c := atomic32(p &^ 3)
+	at := uint(p&3) * 8
+	mask := uint32(math.MaxUint32)
+	if sh < 2 {
+		mask = uint32(1)<<(uint(8)<<sh) - 1
+	}
+	for {
+		w := c.Load()
+		x := w >> at & mask
+		if x != uint32(old)&mask {
+			return uint64(x)
+		}
+		if c.CompareAndSwap(w, w&^(mask<<at)|uint32(new)&mask<<at) {
+			return uint64(x)
+		}
+	}
+}
+
+// bitsValue is the element with these bits.
+func (vm VM) bitsValue(kind int32, bits uint64) Value {
+	return vm.loadElem(kind, Value(unsafe.Of(&bits).Addr()), 0)
+}
+
+func (vm VM) atomicRMW(a Args, op int) Value {
+	ta := a.at(0)
+	i := vm.atomicPlace(ta, a.at(1), false, true)
+	if i < 0 {
+		return Exc
+	}
+	kind := Obj(ta).elemKind()
+	v, _, ok := vm.atomicValue(kind, a.at(2))
+	if !ok {
+		return Exc
+	}
+	p := vm.atomicAgain(ta, i)
+	if p == 0 {
+		return Exc
+	}
+	return vm.bitsValue(kind, atomicOp(op, p, elemShift[int(kind)], v))
+}
+
+func atAdd(vm VM, a Args) Value      { return vm.atomicRMW(a, aoAdd) }
+func atSub(vm VM, a Args) Value      { return vm.atomicRMW(a, aoSub) }
+func atAnd(vm VM, a Args) Value      { return vm.atomicRMW(a, aoAnd) }
+func atOr(vm VM, a Args) Value       { return vm.atomicRMW(a, aoOr) }
+func atXor(vm VM, a Args) Value      { return vm.atomicRMW(a, aoXor) }
+func atExchange(vm VM, a Args) Value { return vm.atomicRMW(a, aoSwap) }
+
+func atLoad(vm VM, a Args) Value {
+	ta := a.at(0)
+	i := vm.atomicPlace(ta, a.at(1), false, false)
+	if i < 0 {
+		return Exc
+	}
+	p := vm.atomicAgain(ta, i)
+	if p == 0 {
+		return Exc
+	}
+	kind := Obj(ta).elemKind()
+	return vm.bitsValue(kind, atomicLoad(p, elemShift[int(kind)]))
+}
+
+func atStore(vm VM, a Args) Value {
+	ta := a.at(0)
+	i := vm.atomicPlace(ta, a.at(1), false, true)
+	if i < 0 {
+		return Exc
+	}
+	kind := Obj(ta).elemKind()
+	v, res, ok := vm.atomicValue(kind, a.at(2))
+	if !ok {
+		return Exc
+	}
+	p := vm.atomicAgain(ta, i)
+	if p == 0 {
+		return Exc
+	}
+	_ = atomicOp(aoSwap, p, elemShift[int(kind)], v)
+	return res
+}
+
+func atCompareExchange(vm VM, a Args) Value {
+	ta := a.at(0)
+	i := vm.atomicPlace(ta, a.at(1), false, true)
+	if i < 0 {
+		return Exc
+	}
+	kind := Obj(ta).elemKind()
+	old, _, ok := vm.atomicValue(kind, a.at(2))
+	if !ok {
+		return Exc
+	}
+	v, _, ok := vm.atomicValue(kind, a.at(3))
+	if !ok {
+		return Exc
+	}
+	p := vm.atomicAgain(ta, i)
+	if p == 0 {
+		return Exc
+	}
+	return vm.bitsValue(kind, atomicCas(p, elemShift[int(kind)], old, v))
+}
+
+func atIsLockFree(vm VM, a Args) Value {
+	f, ok := vm.toInteger(a.at(0))
+	if !ok {
+		return Exc
+	}
+	return boolV(f == 1 || f == 2 || f == 4 || f == 8)
+}
+
+func atPause(vm VM, a Args) Value {
+	v := a.at(0)
+	if v != Undefined && (!v.isNum() || v.num() != math.Trunc(v.num()) || math.IsInf(v.num(), 0)) {
+		return vm.throwTypeK("%v is not an integral number.", 0, v)
+	}
+	return Undefined
+}
+
+// --- waiting ---
+
+// A waiter is one agent waiting at an address of shared memory.
+type waiter struct {
+	at       uintptr
+	store    uintptr // a reference, so that the address stays what it is
+	vm       uintptr
+	isAsync  bool
+	state    atomic.Int32 // ws…
+	bell     queue.Queue[int32] // rung when the state changed
+	promise  int32        // kept by the VM, for waitAsync
+	deadline int64        // of nanotime, 0: none
+}
+
+const (
+	wsWaiting int32 = iota
+	wsWoken
+	wsTimedOut
+	wsStopped
+)
+
+// waiting has the waiters of all VMs of the process, oldest first.
+var waiting = sync.NewMutex(Vec[uintptr]{})
+
+// newBell is what a new waiter sleeps on: a queue of its own, or that of the VM.
+func (vm VM) newBell(isAsync bool) queue.Queue[int32] {
+	q := queue.New[int32](1)
+	if !isAsync {
+		return q
+	}
+	b := &vm.x().extra.mail
+	if b.bell == nil {
+		b.bell = q
+	}
+	return b.bell ?? q
+}
+
+func waiterAt(p uintptr) *waiter { return unsafe(unsafe.FromAddr[waiter](p).Raw()) }
+
+func freeWaiter(p uintptr) {
+	b := unsafe(unsafe.Adopt(unsafe.FromAddr[waiter](p)))
+	dropStore(b.store)
+}
+
+// A mailbox tells a VM that something of its waitAsync calls is due.
+type mailbox struct {
+	bell  ?queue.Queue[int32]
+	open  int32        // open waitAsync calls, of the VM's own thread
+	compiles int32     // those of open that are modules being compiled
+	wake  unsafe.Ptr[func(ctx uintptr)]
+	ctx   uintptr
+	hasWake bool
+	noBlock bool
+}
+
+// ringMail tells the VM that something came. Called with a lock held.
+func (vm VM) ringMail() {
+	b := &vm.x().extra.mail
+	if b.bell != nil {
+		_ = b.bell.TrySend(1)
+	}
+	if b.hasWake {
+		unsafe(b.wake(b.ctx))
+	}
+}
+
+func ringOf(w *const waiter) {
+	b := &VM(w.vm).x().extra.mail
+	_ = w.bell.TrySend(1)
+	if b.hasWake {
+		unsafe(b.wake(b.ctx))
+	}
+}
+
+// SetWaitWaker sets a function that is called, on any thread and with a lock
+// held, when PollWaits has something to do.
+func (vm VM) SetWaitWaker(f unsafe.Ptr[func(ctx uintptr)], ctx uintptr) {
+	b := &vm.x().extra.mail
+	b.wake = f
+	b.ctx = ctx
+	b.hasWake = true
+}
+
+// SetCanBlock decides whether Atomics.wait may block the thread of this VM.
+func (vm VM) SetCanBlock(yes bool) { vm.x().extra.mail.noBlock = !yes }
+
+func atWait(vm VM, a Args) Value      { return vm.doWait(a, false) }
+func atWaitAsync(vm VM, a Args) Value { return vm.doWait(a, true) }
+
+func (vm VM) waitResult(isAsync bool, v Value) Value {
+	o := vm.newPlain()
+	vm.putN(o, nAsync, boolV(isAsync))
+	vm.putN(o, nValue, v)
+	return o.v()
+}
+
+func (vm VM) doWait(a Args, isAsync bool) Value {
+	ta := a.at(0)
+	n := vm.atomicArray(ta, true, false)
+	if n < 0 {
+		return Exc
+	}
+	o := Obj(ta)
+	if Obj(o.f(tyBuf)).kind() != KShared {
+		return vm.throwTypeK("%v is not a shared typed array.", 0, vm.tagged(ta))
+	}
+	i := vm.atomicIndex(a.at(1), n)
+	if i < 0 {
+		return Exc
+	}
+	big := o.elemKind() == etI64
+	want := uint64(0)
+	if big {
+		v := vm.toBig(a.at(2))
+		if v == Exc {
+			return Exc
+		}
+		want = bigLow64(v)
+	} else {
+		v, ok := vm.toInt32(a.at(2))
+		if !ok {
+			return Exc
+		}
+		want = uint64(uint32(v))
+	}
+	t, ok := vm.toNum(a.at(3))
+	if !ok {
+		return Exc
+	}
+	if !isAsync && vm.x().extra.mail.noBlock {
+		return vm.throwType("Atomics.wait cannot be called in this context")
+	}
+	deadline := int64(0)
+	now := t <= 0
+	if t == t && t < 1e12 {
+		deadline = nanotime() + int64(max(t, 0)*1e6)
+	}
+	p := Obj(o.f(tyBuf)).bufData() + rawP(o.f(tyOff)) + uintptr(i)<<elemShift[int(o.elemKind())]
+	store := rawP(Obj(o.f(tyBuf)).f(bfStore))
+	_ = storeAt(store).refs.Add(1)
+	bell := vm.newBell(isAsync)
+	w := unsafe.Leak(Box(waiter{at: p, store: store, vm: uintptr(vm), isAsync: isAsync, bell: move bell, promise: -1, deadline: deadline})).Addr()
+	pr := Obj(0)
+	if isAsync {
+		pr = vm.newPromise(vm.in(rPromiseProto))
+		waiterAt(w).promise = vm.keep(pr.v())
+	}
+	differs := false
+	added := false
+	waiting.With(func(l *Vec[uintptr]) {
+		if big {
+			differs = atomic64(p).Load() != want
+		} else {
+			differs = uint64(atomic32(p).Load()) != want
+		}
+		if !differs && !(now && isAsync) {
+			*l = append(*l, w)
+			added = true
+		}
+	})
+	if !added {
+		if isAsync {
+			vm.drop(waiterAt(w).promise)
+		}
+		freeWaiter(w)
+		s := "timed-out"
+		if differs {
+			s = "not-equal"
+		}
+		if isAsync {
+			return vm.waitResult(false, vm.atomValue(s))
+		}
+		return vm.atomValue(s)
+	}
+	if isAsync {
+		vm.x().extra.mail.open++
+		return vm.waitResult(true, pr.v())
+	}
+	x := waiterAt(w)
+	for x.state.Load() == wsWaiting {
+		if vm.s().interrupt&intTerminate != 0 {
+			break
+		}
+		left := int64(math.MaxInt64 / 2)
+		if deadline != 0 {
+			left = deadline - nanotime()
+			if left <= 0 {
+				break
+			}
+		}
+		_, _ = x.bell.RecvTimeout(time.Duration(left))
+	}
+	st := int32(0)
+	waiting.With(func(l *Vec[uintptr]) {
+		st = x.state.Load()
+		if st != wsWoken {
+			removeWaiter(l, w)
+		}
+	})
+	freeWaiter(w)
+	if vm.s().interrupt&intTerminate != 0 {
+		vm.s().exc = vm.in(rTerminated)
+		return Exc
+	}
+	if st == wsWoken {
+		return vm.atomValue("ok")
+	}
+	return vm.atomValue("timed-out")
+}
+
+func removeWaiter(l *Vec[uintptr], w uintptr) {
+	for i := 0; i < len(l); i++ {
+		if l[i] == w {
+			_ = l.Remove(i)
+			return
+		}
+	}
+}
+
+func atNotify(vm VM, a Args) Value {
+	ta := a.at(0)
+	i := vm.atomicPlace(ta, a.at(1), true, false)
+	if i < 0 {
+		return Exc
+	}
+	cnt := math.Inf(1)
+	if a.at(2) != Undefined {
+		f, ok := vm.toInteger(a.at(2))
+		if !ok {
+			return Exc
+		}
+		cnt = max(f, 0)
+	}
+	o := Obj(ta)
+	b := Obj(o.f(tyBuf))
+	if b.kind() != KShared {
+		return intV(0)
+	}
+	p := b.bufData() + rawP(o.f(tyOff)) + uintptr(i)<<elemShift[int(o.elemKind())]
+	n := 0
+	waiting.With(func(l *Vec[uintptr]) {
+		out := 0
+		for j := 0; j < len(l); j++ {
+			w := waiterAt(l[j])
+			if w.at != p || float64(n) >= cnt || w.isAsync && w.deadline != 0 && w.deadline <= nanotime() {
+				l[out] = l[j]
+				out++
+				continue
+			}
+			n++
+			if w.isAsync {
+				// It stays in the list for its VM to find.
+				w.state.Store(wsWoken)
+				w.at = 0
+				ringOf(w)
+				l[out] = l[j]
+				out++
+				continue
+			}
+			w.state.Store(wsWoken)
+			_ = w.bell.TrySend(1)
+		}
+		l.Truncate(out)
+	})
+	return intN(n)
+}
+
+// PollWaits settles the promises of Atomics.waitAsync that are due and returns
+// whether there were any. If none is it waits for up to ms milliseconds, as long
+// as one is open; with ms < 0, while one has a timeout. It runs no jobs.
+func (vm VM) PollWaits(ms int) bool {
+	b := &vm.x().extra.mail
+	if b.open == 0 || b.bell == nil {
+		return false
+	}
+	bell := b.bell
+	until := nanotime() + int64(ms)*1000000
+	for {
+		if vm.pollCompiles() {
+			return true
+		}
+		last := int64(0)
+		var due Vec[uintptr]
+		next := until
+		now := nanotime()
+		if b.compiles > 0 {
+			last = now + 1000000000 // it does end
+		}
+		waiting.With(func(l *Vec[uintptr]) {
+			out := 0
+			for j := 0; j < len(l); j++ {
+				w := waiterAt(l[j])
+				mine := w.isAsync && w.vm == uintptr(vm)
+				if mine && w.state.Load() == wsWaiting && w.deadline != 0 {
+					if w.deadline <= now {
+						w.state.Store(wsTimedOut)
+					} else {
+						next = min(next, w.deadline)
+						last = max(last, w.deadline)
+					}
+				}
+				if mine && w.state.Load() != wsWaiting {
+					due = append(due, l[j])
+					continue
+				}
+				l[out] = l[j]
+				out++
+			}
+			l.Truncate(out)
+		})
+		for _, p := range due {
+			w := waiterAt(p)
+			s := "timed-out"
+			if w.state.Load() == wsWoken {
+				s = "ok"
+			}
+			pr := vm.kept(w.promise)
+			vm.drop(w.promise)
+			b.open--
+			freeWaiter(p)
+			vm.settle(Obj(pr), vm.atomValue(s), true)
+		}
+		if len(due) > 0 {
+			return true
+		}
+		if ms < 0 {
+			next = last
+		}
+		if next <= now || vm.s().interrupt&intTerminate != 0 {
+			return false
+		}
+		_, _ = bell.RecvTimeout(time.Duration(next - now))
+	}
+}
+
+// AsyncWaits is the number of Atomics.waitAsync promises not settled.
+func (vm VM) AsyncWaits() int { return int(vm.x().extra.mail.open) }
+
+// stopWaiting wakes the thread of a VM that is to terminate.
+func (vm VM) stopWaiting() {
+	waiting.With(func(l *Vec[uintptr]) {
+		for _, p := range *l {
+			if w := waiterAt(p); w.vm == uintptr(vm) {
+				if w.isAsync {
+					ringOf(w)
+				} else {
+					w.state.Store(wsStopped)
+					_ = w.bell.TrySend(1)
+				}
+			}
+		}
+	})
+}
+
+// forgetWaits drops the waiters of a VM that is closed.
+func (vm VM) forgetWaits() {
+	vm.forgetCompiles()
+	if vm.x().extra.mail.open == 0 {
+		return
+	}
+	waiting.With(func(l *Vec[uintptr]) {
+		out := 0
+		for j := 0; j < len(l); j++ {
+			if waiterAt(l[j]).vm == uintptr(vm) {
+				freeWaiter(l[j])
+				continue
+			}
+			l[out] = l[j]
+			out++
+		}
+		l.Truncate(out)
+	})
+}

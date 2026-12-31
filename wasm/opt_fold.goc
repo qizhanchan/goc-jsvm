@@ -1,0 +1,435 @@
+package wasm
+
+import "math"
+
+// Arithmetic on constants and the identities that compilers of other languages
+// leave to us.
+
+// scalar builds an instruction on numbers from the stack.
+func (g *graph) scalar(op int, kind uint8, n int) {
+	if n == 1 {
+		t0 := g.pop()
+		t1 := g.unary(op, kind, t0)
+		g.push(t1)
+		return
+	}
+	y := g.pop()
+	x := g.pop()
+	t2 := g.binary(op, kind, x, y)
+	g.push(t2)
+}
+
+func (g *const graph) value(x int32) uint64 { return g.nodes[int(x)].imm }
+
+// lowOnly reports whether an instruction reads only the lower halves of its
+// operands.
+func lowOnly(op int) bool {
+	return op >= opI32Eqz && op <= opI32GeU || op >= opI32Clz && op <= opI32Ror || op == opI64SConvertI32 ||
+		op == opI32SExtendI8 || op == opI32SExtendI16 || op == opF32SConvertI32 || op == opF32UConvertI32 ||
+		op == opF64SConvertI32 || op == opF64UConvertI32 || op == opF32ReinterpretI32
+}
+
+func (g *graph) unary(op int, kind uint8, x int32) int32 {
+	if lowOnly(op) {
+		x = g.low(x)
+	}
+	if g.isConst(x) {
+		v := g.value(x)
+		switch op {
+		case opI64UConvertI32, opI32ConvertI64:
+			return g.constant(kind, uint64(uint32(v)))
+		case opI64SConvertI32, opI64SExtendI32:
+			return g.constant(kind, uint64(int64(int32(uint32(v)))))
+		case opI32SExtendI8, opI64SExtendI8:
+			return g.constant(kind, uint64(int64(int8(uint8(v)))))
+		case opI32SExtendI16, opI64SExtendI16:
+			return g.constant(kind, uint64(int64(int16(uint16(v)))))
+		case opF64SConvertI32:
+			return g.constant(kind, math.Float64bits(float64(int32(uint32(v)))))
+		case opF64UConvertI32:
+			return g.constant(kind, math.Float64bits(float64(uint32(v))))
+		case opI32ReinterpretF32, opF32ReinterpretI32, opI64ReinterpretF64, opF64ReinterpretI64:
+			return g.constant(kind, v)
+		}
+	}
+	switch op {
+	case opI32Eqz:
+		t3 := g.constant(tI32, 0)
+		return g.compare(opI32Eq, x, t3)
+	case opI64Eqz:
+		t4 := g.constant(tI64, 0)
+		return g.compare(opI64Eq, x, t4)
+	case opI64UConvertI32:
+		if g.kindOf(x) == tI32 {
+			return x
+		}
+	case opI32ConvertI64:
+		// Of something that was extended.
+		if n := g.nodes[int(x)]; n.op == int16(opI64SConvertI32) || n.kind == tI32 {
+			if n.kind == tI32 {
+				return x
+			}
+			if g.kindOf(n.a) == tI32 {
+				return n.a
+			}
+		}
+	}
+	switch op {
+	case opI32SConvertF32, opI32UConvertF32, opI32SConvertF64, opI32UConvertF64,
+		opI64SConvertF32, opI64UConvertF32, opI64SConvertF64, opI64UConvertF64:
+		return g.add(node{op: int16(op), kind: kind, a: x, b: -1, c: -1, flag: fRaw}) // may trap
+	case opI32Popcnt, opI64Popcnt:
+		return g.pure(int16(op), kind, x, -1, -1, 0, fRaw)
+	}
+	return g.pure(int16(op), kind, x, -1, -1, 0, 0)
+}
+
+func isCompareI(op int) bool { return op >= opI32Eq && op <= opI32GeU || op >= opI64Eq && op <= opI64GeU }
+
+func isCompareF(op int) bool { return op >= opF32Eq && op <= opF32Ge || op >= opF64Eq && op <= opF64Ge }
+
+// Of comparisons in the order eq ne lts ltu gts gtu les leu ges geu.
+var invCompare = [10]int{1, 0, 8, 9, 6, 7, 4, 5, 2, 3}
+var swapCompare = [10]int{0, 1, 4, 5, 2, 3, 8, 9, 6, 7}
+
+func compareBase(op int) int {
+	if op >= opI64Eq {
+		return opI64Eq
+	}
+	return opI32Eq
+}
+
+func (g *graph) compare(op int, x, y int32) int32 {
+	base := compareBase(op)
+	k := op - base
+	if g.isConst(x) && !g.isConst(y) {
+		x, y = y, x
+		k = swapCompare[k]
+	}
+	if x == y {
+		v := uint64(0)
+		if k == 0 || k >= 6 {
+			v = 1
+		}
+		return g.constant(tI32, v)
+	}
+	if g.isConst(y) {
+		b := g.value(y)
+		if g.isConst(x) {
+			a := g.value(x)
+			sa, sb := int64(a), int64(b)
+			if base == opI32Eq {
+				sa, sb = int64(int32(uint32(a))), int64(int32(uint32(b)))
+				a, b = uint64(uint32(a)), uint64(uint32(b))
+			}
+			r := [10]bool{a == b, a != b, sa < sb, a < b, sa > sb, a > b, sa <= sb, a <= b, sa >= sb, a >= b}[k]
+			if r {
+				return g.constant(tI32, 1)
+			}
+			return g.constant(tI32, 0)
+		}
+		if b == 0 {
+			n := g.nodes[int(x)]
+			switch {
+			case k == 0 && isCompareI(int(n.op)):
+				cb := compareBase(int(n.op))
+				return g.pure(int16(cb+invCompare[int(n.op)-cb]), tI32, n.a, n.b, -1, 0, 0)
+			case k == 0 && (n.op == int16(opF32Eq) || n.op == int16(opF64Eq)):
+				return g.pure(n.op+1, tI32, n.a, n.b, -1, 0, 0)
+			case k == 0 && (n.op == int16(opF32Ne) || n.op == int16(opF64Ne)):
+				return g.pure(n.op-1, tI32, n.a, n.b, -1, 0, 0)
+			case (k == 1 || k == 5) && (isCompareI(int(n.op)) || isCompareF(int(n.op))):
+				return x
+			case k == 5: // unsigned x > 0
+				k = 1
+			case k == 7:
+				k = 0
+			case k == 3:
+				return g.constant(tI32, 0)
+			case k == 9:
+				return g.constant(tI32, 1)
+			}
+		}
+	}
+	return g.pure(int16(base+k), tI32, x, y, -1, 0, 0)
+}
+
+func signed(kind uint8, v uint64) int64 {
+	if kind == tI32 {
+		return int64(int32(uint32(v)))
+	}
+	return int64(v)
+}
+
+func (g *graph) binary(op int, kind uint8, x, y int32) int32 {
+	if lowOnly(op) {
+		x, y = g.low(x), g.low(y)
+	}
+	if isCompareI(op) {
+		return g.compare(op, x, y)
+	}
+	if op >= opI64Clz && op <= opI64Ror {
+		// The same instructions as for i32, but for the width.
+		return g.integer(op-opI64Clz+opI32Clz, op, kind, x, y)
+	}
+	if op >= opI32Clz && op <= opI32Ror {
+		return g.integer(op, op, kind, x, y)
+	}
+	if isCompareF(op) {
+		kind = tI32
+	}
+	if (op == opF64Mul || op == opF32Mul || op == opF64Add || op == opF32Add) && g.isConst(x) {
+		x, y = y, x
+	}
+	flag := uint16(0)
+	if op == opF32CopySign || op == opF64CopySign {
+		flag = fRaw
+	}
+	return g.pure(int16(op), kind, x, y, -1, 0, flag)
+}
+
+func log2(v uint64) int {
+	if v == 0 || v&(v-1) != 0 {
+		return -1
+	}
+	k := 0
+	for v>>uint(k) != 1 {
+		k++
+	}
+	return k
+}
+
+// mk makes the i32 or i64 form of an instruction given as the i32 one.
+func (g *graph) mk(op int, kind uint8, x, y int32) int32 {
+	if kind == tI64 {
+		return g.integer(op, op-opI32Clz+opI64Clz, kind, x, y)
+	}
+	return g.integer(op, op, kind, x, y)
+}
+
+// integer builds the instruction real, whose i32 form is op.
+func (g *graph) integer(op, real int, kind uint8, x, y int32) int32 {
+	bits := uint64(32)
+	if kind == tI64 {
+		bits = 64
+	}
+	comm := op == opI32Add || op == opI32Mul || op == opI32And || op == opI32Ior || op == opI32Xor
+	if comm && g.isConst(x) {
+		x, y = y, x
+	}
+	if g.isConst(y) {
+		b := g.value(y)
+		if kind == tI32 {
+			b = uint64(uint32(b))
+		}
+		sb := signed(kind, b)
+		if g.isConst(x) {
+			a := g.value(x)
+			if kind == tI32 {
+				a = uint64(uint32(a))
+			}
+			sa := signed(kind, a)
+			s := uint(b & (bits - 1))
+			switch op {
+			case opI32Add:
+				return g.constant(kind, a+b)
+			case opI32Sub:
+				return g.constant(kind, a-b)
+			case opI32Mul:
+				return g.constant(kind, a*b)
+			case opI32And:
+				return g.constant(kind, a&b)
+			case opI32Ior:
+				return g.constant(kind, a|b)
+			case opI32Xor:
+				return g.constant(kind, a^b)
+			case opI32Shl:
+				return g.constant(kind, a<<s)
+			case opI32ShrU:
+				return g.constant(kind, a>>s)
+			case opI32ShrS:
+				return g.constant(kind, uint64(sa>>s))
+			case opI32Rol, opI32Ror:
+				if op == opI32Rol {
+					s = uint(-b & (bits - 1))
+				}
+				if s == 0 {
+					return g.constant(kind, a)
+				}
+				return g.constant(kind, a>>s|a<<(uint(bits)-s))
+			}
+		}
+		n := g.nodes[int(x)]
+		switch op {
+		case opI32Add, opI32Sub:
+			if b == 0 {
+				return g.clean(kind, x)
+			}
+			if op == opI32Sub {
+				b = -b
+				op, real = opI32Add, real-1
+				y = g.constant(kind, b)
+			}
+			if n.op == int16(real) && n.kind == kind && g.isConst(n.b) {
+				t5 := g.constant(kind, g.value(n.b)+b)
+				return g.integer(op, real, kind, n.a, t5)
+			}
+		case opI32Mul:
+			if b == 0 {
+				return y
+			}
+			if b == 1 {
+				return g.clean(kind, x)
+			}
+			if k := log2(b); k > 0 {
+				t6 := g.constant(kind, uint64(k))
+				return g.mk(opI32Shl, kind, x, t6)
+			}
+			if k := log2(b - 1); k > 0 {
+				t7 := g.constant(kind, uint64(k))
+				t8 := g.mk(opI32Shl, kind, x, t7)
+				return g.mk(opI32Add, kind, x, t8)
+			}
+			if k := log2(b + 1); k > 0 && k < int(bits) {
+				t9 := g.constant(kind, uint64(k))
+				t10 := g.mk(opI32Shl, kind, x, t9)
+				return g.mk(opI32Sub, kind, t10, x)
+			}
+		case opI32And:
+			if b == 0 {
+				return y
+			}
+			if sb == -1 {
+				return g.clean(kind, x)
+			}
+			if n.op == int16(real) && n.kind == kind && g.isConst(n.b) {
+				t11 := g.constant(kind, g.value(n.b)&b)
+				return g.integer(op, real, kind, n.a, t11)
+			}
+		case opI32Ior, opI32Xor:
+			if b == 0 {
+				return g.clean(kind, x)
+			}
+		case opI32Shl, opI32ShrS, opI32ShrU, opI32Ror, opI32Rol:
+			s := b & (bits - 1)
+			if s == 0 {
+				return g.clean(kind, x)
+			}
+			if op == opI32Rol {
+				s = bits - s
+				op, real = opI32Ror, real+opI32Ror-opI32Rol
+			}
+			if (op == opI32Shl || op == opI32ShrU) && n.op == int16(real) && n.kind == kind && g.isConst(n.b) {
+				if t := g.value(n.b) + s; t < bits {
+					t12 := g.constant(kind, t)
+					return g.integer(op, real, kind, n.a, t12)
+				}
+				return g.constant(kind, 0)
+			}
+			y = g.constant(kind, s)
+		case opI32DivU, opI32RemU, opI32DivS, opI32RemS:
+			if r := g.divide(op, real, kind, x, y, sb, b); r >= 0 {
+				return r
+			}
+		}
+	} else if x == y {
+		switch op {
+		case opI32Sub, opI32Xor:
+			return g.constant(kind, 0)
+		case opI32And, opI32Ior:
+			return g.clean(kind, x)
+		}
+	}
+	if op >= opI32DivS && op <= opI32RemU && (!g.isConst(y) || g.value(y) == 0 || signed(kind, g.value(y)) == -1) {
+		return g.add(node{op: int16(real), kind: kind, a: x, b: y, c: -1}) // may trap
+	}
+	return g.pure(int16(real), kind, x, y, -1, 0, 0)
+}
+
+// clean is x as a value of its kind: an i32 taken from an i64 needs its upper
+// half cleared if it goes on as a value.
+func (g *graph) clean(kind uint8, x int32) int32 {
+	if kind == tI32 && g.kindOf(x) == tI64 {
+		return g.pure(int16(opI32ConvertI64), tI32, x, -1, -1, 0, 0)
+	}
+	return x
+}
+
+// divide is division and remainder by a constant; -1 if nothing is better than
+// the instruction. b is not used if it is 0.
+func (g *graph) divide(op, real int, kind uint8, x, y int32, sb int64, b uint64) int32 {
+	rem := op == opI32RemU || op == opI32RemS
+	if b == 0 || sb == -1 {
+		return -1
+	}
+	if op == opI32DivU || op == opI32RemU {
+		k := log2(b)
+		if k >= 0 {
+			if rem {
+				t13 := g.constant(kind, b-1)
+				return g.mk(opI32And, kind, x, t13)
+			}
+			t14 := g.constant(kind, uint64(k))
+			return g.mk(opI32ShrU, kind, x, t14)
+		}
+		if kind != tI32 {
+			return -1
+		}
+		// The quotient is the upper half of x times 2^64/b, rounded up.
+		x = g.clean(kind, x)
+		t15 := g.constant(tI64, ^uint64(0)/b+1)
+		q := g.pure(nUmulh, tI64, x, t15, -1, 0, 0)
+		if rem {
+			t16 := g.mk(opI32Mul, kind, q, y)
+			return g.mk(opI32Sub, kind, x, t16)
+		}
+		return g.unary(opI32ConvertI64, tI32, q)
+	}
+	bits := 32
+	if kind == tI64 {
+		bits = 64
+	}
+	d := uint64(sb)
+	if sb < 0 {
+		d = -d
+	}
+	if d == 1 || d == 1<<uint(bits-1) {
+		return -1
+	}
+	k := log2(d)
+	q := int32(-1)
+	t17 := g.constant(kind, uint64(bits-1))
+	if k > 0 {
+		t18 := g.constant(kind, uint64(bits-1))
+		s := g.mk(opI32ShrS, kind, x, t18)
+		t19 := g.constant(kind, uint64(bits-k))
+		s = g.mk(opI32ShrU, kind, s, t19)
+		t20 := g.mk(opI32Add, kind, x, s)
+		t21 := g.constant(kind, uint64(k))
+		q = g.mk(opI32ShrS, kind, t20, t21)
+	} else if kind == tI32 {
+		l := 1
+		for uint64(1)<<uint(l) < d {
+			l++
+		}
+		wide := g.unary(opI64SConvertI32, tI64, x)
+		t22 := g.constant(tI64, uint64(1)<<uint(31+l)/d+1)
+		p := g.mk(opI32Mul, tI64, wide, t22)
+		t23 := g.constant(tI64, uint64(31+l))
+		p = g.mk(opI32ShrS, tI64, p, t23)
+		top := g.constant(kind, uint64(bits-1))
+		t24 := g.mk(opI32ShrU, kind, x, top)
+		q = g.mk(opI32Add, tI32, p, t24)
+	} else {
+		return -1
+	}
+	if sb < 0 {
+		t25 := g.constant(kind, 0)
+		q = g.mk(opI32Sub, kind, t25, q)
+	}
+	if rem {
+		t26 := g.mk(opI32Mul, kind, q, y)
+		return g.mk(opI32Sub, kind, x, t26)
+	}
+	return g.clean(kind, q)
+}

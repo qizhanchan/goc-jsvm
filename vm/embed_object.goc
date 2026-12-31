@@ -1,0 +1,500 @@
+package vm
+
+// The objects of host classes: calls, constructors and interceptors.
+
+func (vm VM) isInstance(o Obj, class uint32) bool {
+	k := o.kind()
+	if k != KHost && k != KGlobal {
+		return false
+	}
+	h := vm.hst()
+	c := hostClassOf(o)
+	if c == class {
+		return true
+	}
+	if c == 0 {
+		return false
+	}
+	return h.classes[int(c)-1].up[int(h.classes[int(class)-1].depth)] == class
+}
+
+// hostCallFn is the native function of methods, accessors and NewHostFunction.
+func hostCallFn(vm VM, a Args) Value {
+	d := ldp(a.fn().info() + inData)
+	self := a.this()
+	if !self.isObj() {
+		if self.isNullish() {
+			self = vm.in(rGlobalThis)
+		} else {
+			self = vm.toObj(self)
+		}
+		stv(a.f().args-8, self)
+	}
+	c := HostCall{args: a, Argc: a.f().argc, Self: self, Key: Empty, arg: Undefined, Ret: Undefined}
+	if k := Obj(self).kind(); k == KHost || k == KGlobal {
+		c.This = refOf(Obj(self))
+	}
+	if ld32(d+hnFlags)&hnChecked != 0 && (c.This.isZero() || !vm.isInstance(Obj(self), ld32(d+hnClass)) || vm.foreign(Obj(self))) {
+		return vm.throwType("Illegal invocation")
+	}
+	if vm.hostInvoke(ld64(d+hnFn), &c) == HostThrew {
+		return Exc
+	}
+	return c.Ret
+}
+
+// hostConstructFn is the native function of interface objects.
+func hostConstructFn(vm VM, a Args) Value {
+	d := ldp(a.fn().info() + inData)
+	class := ld32(d + hnClass)
+	fn := ld64(d + hnFn)
+	if fn == 0 {
+		return vm.throwType("Illegal constructor")
+	}
+	if !a.isNew() && ld32(d+hnFlags)&hnNoNew == 0 {
+		return vm.throwType("Failed to construct '" + vm.hst().classes[int(class)-1].name +
+			"': Please use the 'new' operator, this DOM object constructor cannot be called as a function.")
+	}
+	c := HostCall{args: a, Argc: a.f().argc, Self: a.this(), Key: Empty, arg: Undefined, Ret: Undefined}
+	if a.isNew() {
+		nt := a.newTarget()
+		proto := Empty
+		ctx := vm.Context()
+		if nt != a.fn().v() {
+			proto = vm.getN(Obj(nt), nPrototype)
+			if proto == Exc {
+				return Exc
+			}
+			if !proto.isObj() {
+				r := vm.realmOf(Obj(nt))
+				if r == 0 {
+					return Exc
+				}
+				proto = Empty
+				if x := ctxOfRealm(r); x != 0 && vm.hst().ctxs[int(x)-1].open {
+					ctx = x
+				}
+			}
+		}
+		if !vm.hst().ctxs[int(ctx)-1].open {
+			return vm.throwType("Illegal constructor")
+		}
+		c.Construct = true
+		c.Self = vm.newHostObj(ctx, class, proto).v()
+		stv(a.f().args-8, c.Self)
+	} else if c.Self.isNullish() {
+		c.Self = vm.in(rGlobalThis)
+		stv(a.f().args-8, c.Self)
+	}
+	if vm.hostInvoke(fn, &c) == HostThrew {
+		return Exc
+	}
+	if c.Construct && !c.Ret.isObj() {
+		return c.Self
+	}
+	return c.Ret
+}
+
+// hostInvoke runs a host function. HostThrew: the exception is pending in the
+// VM.
+func (vm VM) hostInvoke(fn uint64, c *HostCall) HostResult {
+	h := vm.hst()
+	s := vm.s()
+	top := h.hp
+	esc := len(h.escaped)
+	r := HostThrew
+	if h.env != nil {
+		r = h.env.Invoke(vm, fn, c)
+	}
+	h.hp = top
+	if len(h.escaped) > esc {
+		h.escaped.Truncate(esc)
+	}
+	if s.interrupt&intTerminate != 0 {
+		h.pend = Empty
+		h.stopped = false
+		s.exc = vm.in(rTerminated)
+		return HostThrew
+	}
+	if r == HostThrew {
+		vm.rethrow()
+		return r
+	}
+	h.pend = Empty
+	return r
+}
+
+// rethrow makes the pending exception of the embedder's operations the VM's.
+func (vm VM) rethrow() {
+	h := vm.hst()
+	v := h.pend
+	h.pend = Empty
+	if v == Empty {
+		_ = vm.throwType("native function failed")
+		return
+	}
+	h.thrownAt = h.pendAt
+	vm.s().exc = v
+	if vm.s().jitOn < 0 && vm.dbg().lastThrow != v {
+		vm.debugThrow(v)
+	}
+}
+
+// --- interceptors ---
+
+// foreign: o is the global object of a context with another origin.
+func (vm VM) foreign(o Obj) bool {
+	h := vm.hst()
+	if !h.mixed || o.kind() != KGlobal {
+		return false
+	}
+	c := int(rawP(o.f(hfClass)) >> 16)
+	n := int(vm.Context())
+	return c != 0 && n != 0 && c != n && h.ctxs[c-1].token != h.ctxs[n-1].token
+}
+
+func (vm VM) throwForeign() {
+	_ = vm.throwType("Blocked a frame with another origin from accessing a cross-origin frame.")
+}
+
+// ask calls an interceptor. Its result is in *out.
+func (vm VM) ask(fn uint64, o Obj, k Key, arg Value, out *Value) HostResult {
+	c := HostCall{This: refOf(o), Self: o.v(), Key: Value(k), arg: arg, Ret: Undefined}
+	if c.This.isZero() {
+		return HostNotHandled // not bound yet
+	}
+	if arg != Empty {
+		c.Argc = 1
+	} else {
+		c.arg = Undefined
+	}
+	if k != 0 && k.isIdx() {
+		c.Key = Empty
+		c.Index = k.idx()
+	}
+	r := vm.hostInvoke(fn, &c)
+	*out = c.Ret
+	return r
+}
+
+// handlerFor is the interceptor responsible for a key of o.
+func (vm VM) handlerFor(o Obj, k Key) ?*HostHandler {
+	i := hostClassOf(o)
+	if i == 0 {
+		return nil
+	}
+	c := &vm.hst().classes[int(i)-1]
+	if k.isIdx() {
+		if c.hasIndexed {
+			return &c.indexed
+		}
+		return nil
+	}
+	if !c.hasNamed || k.isSym() && (!c.named.Symbols || isPrivateKey(k)) {
+		return nil
+	}
+	return &c.named
+}
+
+// above: an object above o has the key, by the book.
+func (vm VM) above(o Obj, k Key) bool {
+	var d Desc
+	p := o.shape(vm).proto()
+	for p != Null {
+		q := Obj(p)
+		if q.kind() == KProxy {
+			return false
+		}
+		if vm.ownOrdinary(q, k, &d) {
+			return true
+		}
+		p = q.shape(vm).proto()
+	}
+	return false
+}
+
+// hostPlainKey: the inline caches may answer for this key. An interceptor without
+// Override is asked only for what is found nowhere else.
+func (vm VM) hostPlainKey(o Obj, k Key) bool {
+	if o.kind() == KGlobal && vm.hst().mixed {
+		return false
+	}
+	h := vm.handlerFor(o, k)
+	if h == nil {
+		return true
+	}
+	if h.Override || k.isIdx() {
+		return false
+	}
+	var d Desc
+	return vm.ownOrdinary(o, k, &d) || vm.above(o, k)
+}
+
+// hostGet is get for one object of the chain; NotFound: go on.
+func (vm VM) hostGet(o Obj, k Key, recv Value) Value {
+	if vm.foreign(o) {
+		vm.throwForeign()
+		return Exc
+	}
+	h := vm.handlerFor(o, k)
+	first := h != nil && (h.Override || k.isIdx())
+	v := Undefined
+	if first && h != nil {
+		switch vm.ask(h.Get, o, k, Empty, &v) {
+		case HostDone:
+			return v
+		case HostThrew:
+			return Exc
+		default:
+		}
+	}
+	var d Desc
+	if vm.ownOrdinary(o, k, &d) {
+		if d.isAccessor() {
+			if d.get == Undefined {
+				return Undefined
+			}
+			return vm.call(d.get, recv)
+		}
+		return d.value
+	}
+	if h == nil || first || vm.above(o, k) {
+		return NotFound
+	}
+	switch vm.ask(h.Get, o, k, Empty, &v) {
+	case HostDone:
+		return v
+	case HostThrew:
+		return Exc
+	default:
+		return NotFound
+	}
+}
+
+// askOwn makes the descriptor of what an interceptor answers.
+func (vm VM) askOwn(h *const HostHandler, o Obj, k Key, d *Desc) (found, ok bool) {
+	at := AttrAll
+	v := Undefined
+	if h.Query != 0 {
+		switch vm.ask(h.Query, o, k, Empty, &v) {
+		case HostThrew:
+			return false, false
+		case HostNotHandled:
+			return false, true
+		default:
+		}
+		if v.isNum() {
+			at = HostAttrs(uint32(v.num()))
+		}
+	} else if h.Set == 0 {
+		at = AE | AC
+	}
+	switch vm.ask(h.Get, o, k, Empty, &v) {
+	case HostThrew:
+		return false, false
+	case HostNotHandled:
+		if h.Query == 0 {
+			return false, true
+		}
+		v = Undefined
+	default:
+	}
+	*d = dataDesc(v, at)
+	return true, true
+}
+
+// HostAttrs turns the "not" flags of embedders (1 read-only, 2 not enumerable, 4
+// not configurable) into the attributes here.
+func HostAttrs(a uint32) uint32 { return ^a & 7 }
+
+// hostGetOwn: the own property. As in V8 the interceptor answers for it even if
+// an object above has the key.
+func (vm VM) hostGetOwn(o Obj, k Key, d *Desc) (found, ok bool) {
+	if vm.foreign(o) {
+		vm.throwForeign()
+		return false, false
+	}
+	h := vm.handlerFor(o, k)
+	first := h != nil && (h.Override || k.isIdx())
+	if first && h != nil {
+		f, good := vm.askOwn(h, o, k, d)
+		if f || !good {
+			return f, good
+		}
+	}
+	if vm.ownOrdinary(o, k, d) {
+		return true, true
+	}
+	if h == nil || first {
+		return false, true
+	}
+	return vm.askOwn(h, o, k, d)
+}
+
+// hostSet: handled says that the assignment is over.
+func (vm VM) hostSet(o Obj, k Key, v, recv Value) (handled, done, ok bool) {
+	if vm.foreign(o) {
+		vm.throwForeign()
+		return true, false, false
+	}
+	h := vm.handlerFor(o, k)
+	if h == nil || recv != o.v() {
+		return false, false, true
+	}
+	var d Desc
+	if !h.Override && !k.isIdx() && (vm.ownOrdinary(o, k, &d) || vm.above(o, k)) {
+		return false, false, true
+	}
+	if h.Set != 0 {
+		r := Undefined
+		switch vm.ask(h.Set, o, k, v, &r) {
+		case HostDone:
+			return true, true, true
+		case HostThrew:
+			return true, false, false
+		default:
+		}
+	}
+	if h.Override || k.isIdx() {
+		return false, false, true
+	}
+	// Nothing above has it: an ordinary property.
+	if o.has(OFNoExt) {
+		return true, false, true
+	}
+	vm.createData(o, k, v)
+	return true, true, true
+}
+
+func (vm VM) hostDefine(o Obj, k Key, d *const Desc) (done, ok bool) {
+	if vm.foreign(o) {
+		vm.throwForeign()
+		return false, false
+	}
+	h := vm.handlerFor(o, k)
+	if h != nil && h.Set != 0 && d.has&DValue != 0 && !d.isAccessor() {
+		var cur Desc
+		if h.Override || k.isIdx() || !vm.ownOrdinary(o, k, &cur) {
+			r := Undefined
+			switch vm.ask(h.Set, o, k, d.value, &r) {
+			case HostDone:
+				return true, true
+			case HostThrew:
+				return false, false
+			default:
+			}
+		}
+	}
+	return vm.defineOrdinary(o, k, d), true
+}
+
+func (vm VM) hostDel(o Obj, k Key) (done, ok bool) {
+	if vm.foreign(o) {
+		vm.throwForeign()
+		return false, false
+	}
+	h := vm.handlerFor(o, k)
+	if h != nil && h.Delete != 0 {
+		var cur Desc
+		if h.Override || k.isIdx() || !vm.ownOrdinary(o, k, &cur) {
+			r := Undefined
+			switch vm.ask(h.Delete, o, k, Empty, &r) {
+			case HostDone:
+				vm.hst().refused = r == False
+				return r != False, true
+			case HostThrew:
+				return false, false
+			default:
+			}
+		}
+	}
+	return vm.delOrdinary(o, k), true
+}
+
+// hostKeys appends the keys interceptors know.
+func (vm VM) hostKeys(o Obj, out Obj, what uint8) bool {
+	if vm.foreign(o) {
+		vm.throwForeign()
+		return false
+	}
+	i := hostClassOf(o)
+	if i == 0 || what&(kStrings|kSymbols) == 0 {
+		return true
+	}
+	for pass := 0; pass < 2; pass++ {
+		c := &vm.hst().classes[int(i)-1]
+		h := c.indexed
+		if pass == 1 {
+			h = c.named
+		}
+		if h.Get == 0 || h.Keys == 0 && h.Len == 0 || pass == 1 && h.Keys == 0 {
+			continue
+		}
+		fn := h.Keys
+		if fn == 0 {
+			fn = h.Len
+		}
+		r := Undefined
+		switch vm.ask(fn, o, 0, Empty, &r) {
+		case HostThrew:
+			return false
+		case HostNotHandled:
+			continue
+		default:
+		}
+		if h.Keys == 0 {
+			if r.isNum() && what&kStrings != 0 {
+				n := uint32(max(r.num(), 0))
+				for x := uint32(0); x < n; x++ {
+					vm.push(out, vm.u32Str(x).v())
+				}
+			}
+			continue
+		}
+		if !r.isKind(KArray) {
+			continue
+		}
+		a := Obj(r)
+		n := int(a.arrLen())
+		var d Desc
+		for x := 0; x < n && x < valsLen(a.elems()); x++ {
+			k, good := vm.toKey(valsAt(a.elems(), x))
+			if !good {
+				return false
+			}
+			if k.isSym() && what&kSymbols == 0 || !k.isSym() && what&kStrings == 0 || vm.ownOrdinary(o, k, &d) {
+				continue // the ordinary keys follow
+			}
+			vm.push(out, vm.keyValue(k))
+		}
+	}
+	return true
+}
+
+func (vm VM) hostGetProto(o Obj) Value {
+	if vm.foreign(o) {
+		return Null
+	}
+	return o.shape(vm).proto()
+}
+
+func (vm VM) hostImmutableProto(o Obj) bool { return false }
+
+func (vm VM) hostUndetectable(o Obj) bool {
+	if o.kind() == KFunc {
+		return infoFlags(o.info())&ifUndetectable != 0
+	}
+	c := hostClassOf(o)
+	return c != 0 && vm.hst().classes[int(c)-1].undetectable
+}
+
+// CallKey is the key an interceptor was asked for, a string or a symbol.
+func (vm VM) CallKey(c *const HostCall) Value {
+	if c.Key == Empty {
+		return vm.u32Str(c.Index).v()
+	}
+	if c.Key == Value(0) {
+		return Undefined
+	}
+	return vm.keyValue(Key(c.Key))
+}

@@ -1,0 +1,1272 @@
+package vm
+
+import (
+	"math"
+	"time"
+
+	"github.com/qizhanchan/goc-jsvm/intl"
+	tmp "github.com/qizhanchan/goc-jsvm/temporal"
+)
+
+// Temporal: the object itself, which like Intl is filled when it is first looked
+// at, and what its classes share: arguments, options and fields. The work is
+// done by package temporal.
+
+// Classes of KIntl objects, after those of Intl.
+const (
+	tcSpace = iota + 40 // Temporal itself, not yet filled
+	tcInstant
+	tcZoned
+	tcDateTime
+	tcDate
+	tcTime
+	tcYearMonth
+	tcMonthDay
+	tcDuration
+)
+
+var tmpNames = [9]string{"", "Instant", "ZonedDateTime", "PlainDateTime", "PlainDate", "PlainTime", "PlainYearMonth", "PlainMonthDay", "Duration"}
+
+func tmpName(class int) string { return tmpNames[class-tcSpace] }
+
+func tmpSlot(class int) int {
+	switch class {
+	case tcInstant:
+		return rTmpInstantProto
+	case tcZoned:
+		return rTmpZonedProto
+	case tcDateTime:
+		return rTmpDateTimeProto
+	case tcDate:
+		return rTmpDateProto
+	case tcTime:
+		return rTmpTimeProto
+	case tcYearMonth:
+		return rTmpYearMonthProto
+	case tcMonthDay:
+		return rTmpMonthDayProto
+	}
+	return rTmpDurationProto
+}
+
+// tmpState is what an object of Temporal has; each class uses a part of it.
+type tmpState struct {
+	ns   tmp.Int
+	dt   tmp.DateTime
+	cal  tmp.Cal
+	zone string
+	dur  tmp.Dur
+}
+
+const tmpCost = 256
+
+func (vm VM) setupTemporal() {
+	o := vm.newExotic(KIntl, vm.in(rObjectProto), ixCount)
+	o.setF(vm, ixClass, intV(tcSpace))
+	vm.setIn(rTemporal, o.v())
+	vm.global("Temporal", o.v())
+}
+
+func (vm VM) fillTemporal(o Obj) {
+	vm.tag(o, "Temporal")
+	vm.setupTmpInstant(o)
+	vm.setupTmpZoned(o)
+	vm.setupTmpDateTime(o)
+	vm.setupTmpDate(o)
+	vm.setupTmpTime(o)
+	vm.setupTmpYearMonth(o)
+	vm.setupTmpMonthDay(o)
+	vm.setupTmpDuration(o)
+	n := vm.newPlain()
+	vm.tag(n, "Temporal.Now")
+	_ = vm.fn(n, "timeZoneId", 0, nowZoneID)
+	_ = vm.fn(n, "instant", 0, nowInstant)
+	_ = vm.fn(n, "plainDateTimeISO", 0, nowDateTime)
+	_ = vm.fn(n, "zonedDateTimeISO", 0, nowZoned)
+	_ = vm.fn(n, "plainDateISO", 0, nowDate)
+	_ = vm.fn(n, "plainTimeISO", 0, nowTime)
+	vm.putA(o, vm.keyOfText("Now"), n.v(), AWC)
+}
+
+func (vm VM) tmpClassDef(o Obj, class int, length int32, f NativeFn) (ctor, proto Obj) {
+	p := vm.protoObj(tmpSlot(class), vm.in(rObjectProto))
+	c := vm.ctor(tmpName(class), length, f, p.v())
+	vm.putA(o, vm.keyOfText(tmpName(class)), c.v(), AWC)
+	vm.tag(p, "Temporal."+tmpName(class))
+	_ = vm.fn(p, "valueOf", 0, tmpValueOf)
+	return c, p
+}
+
+func tmpValueOf(vm VM, a Args) Value {
+	return vm.throwType("Temporal objects cannot be converted to primitives, use compare() or equals()")
+}
+
+// tmpGetters defines getters that share a function; which one it is is closed(a, 0).
+func (vm VM) tmpGetters(p Obj, class int, f NativeFn, names string, from int) {
+	for i := 0; ; i++ {
+		n := wordAt(names, i)
+		if n == "" {
+			return
+		}
+		x := vm.native("get "+n, 0, f)
+		x.setF(vm, fnFields, Value(vm.newRec(intV(int32(from+i)), intV(int32(class)))))
+		vm.accessor(p, vm.keyOfText(n), x.v(), Undefined)
+	}
+}
+
+func tmpClass(v Value) int {
+	if v.isKind(KIntl) {
+		if c := Obj(v).f(ixClass); c.isInt() && c.int() > tcSpace {
+			return int(c.int())
+		}
+	}
+	return 0
+}
+
+func tmpAt(v Value) *tmpState { return intlAt[tmpState](Obj(v)) }
+
+func (vm VM) tmpThis(a Args, class int, name string) ?*tmpState {
+	t := a.this()
+	if tmpClass(t) == class {
+		return tmpAt(t)
+	}
+	_ = vm.throwTypeK("Method Temporal."+tmpName(class)+".prototype."+name+" called on incompatible receiver %v", 0, t)
+	return nil
+}
+
+func (vm VM) tmpMake(proto Value, class int, st tmpState) Value {
+	o := vm.newObj(KIntl, proto, ixCount)
+	o.setF(vm, ixClass, intV(int32(class)))
+	o.setF(vm, ixPtr, rawV(unsafe.Leak(Box(st)).Addr()))
+	vm.h().ext += tmpCost
+	return o.v()
+}
+
+// tmpProto is the prototype of new objects of a class.
+func (vm VM) tmpProto(class int) Value {
+	p := vm.in(tmpSlot(class))
+	if p == Undefined {
+		vm.fillIntl(Obj(vm.in(rTemporal)))
+		p = vm.in(tmpSlot(class))
+	}
+	return p
+}
+
+func (vm VM) tmpNew(class int, st tmpState) Value { return vm.tmpMake(vm.tmpProto(class), class, st) }
+
+// tmpCtor makes the object of a constructor.
+func (vm VM) tmpCtor(a Args, class int, st tmpState) Value {
+	p := vm.protoFrom(a.newTarget(), tmpSlot(class))
+	if p == Undefined {
+		r := vm.realmOf(Obj(a.newTarget()))
+		if r == 0 {
+			return Exc
+		}
+		vm.fillIntl(Obj(valsAt(r, rTemporal)))
+		p = valsAt(r, tmpSlot(class))
+	}
+	if p == Exc {
+		return Exc
+	}
+	return vm.tmpMake(p, class, st)
+}
+
+func (vm VM) tmpNoNew(class int) Value {
+	return vm.throwType("Constructor Temporal." + tmpName(class) + " requires 'new'")
+}
+
+func (vm VM) tmpRange() Value { return vm.throwRange("Invalid time value") }
+
+// --- making objects ---
+
+func (vm VM) newDate(d tmp.Date, c tmp.Cal) Value {
+	if !d.InLimits() {
+		return vm.tmpRange()
+	}
+	return vm.tmpNew(tcDate, tmpState{dt: tmp.DateTime{Date: d}, cal: c})
+}
+
+func (vm VM) newDateTime(d tmp.DateTime, c tmp.Cal) Value {
+	if !d.InLimits() {
+		return vm.tmpRange()
+	}
+	return vm.tmpNew(tcDateTime, tmpState{dt: d, cal: c})
+}
+
+func (vm VM) newTime(t tmp.Time) Value { return vm.tmpNew(tcTime, tmpState{dt: tmp.DateTime{T: t}}) }
+
+func (vm VM) newYearMonth(d tmp.Date, c tmp.Cal) Value {
+	if !d.YearMonthInLimits() {
+		return vm.tmpRange()
+	}
+	return vm.tmpNew(tcYearMonth, tmpState{dt: tmp.DateTime{Date: d}, cal: c})
+}
+
+func (vm VM) newMonthDay(d tmp.Date, c tmp.Cal) Value {
+	if !d.InLimits() {
+		return vm.tmpRange()
+	}
+	return vm.tmpNew(tcMonthDay, tmpState{dt: tmp.DateTime{Date: d}, cal: c})
+}
+
+func (vm VM) newInstant(ns tmp.Int, ok bool) Value {
+	if !ok || !tmp.ValidEpoch(ns) {
+		return vm.tmpRange()
+	}
+	return vm.tmpNew(tcInstant, tmpState{ns: ns})
+}
+
+func (vm VM) newZoned(ns tmp.Int, ok bool, zone string, c tmp.Cal) Value {
+	if !ok || !tmp.ValidEpoch(ns) {
+		return vm.tmpRange()
+	}
+	return vm.tmpNew(tcZoned, tmpState{ns: ns, zone: zone, cal: c})
+}
+
+func (vm VM) newDuration(d tmp.Dur, ok bool) Value {
+	if !ok || !d.Valid() {
+		return vm.throwRange("Invalid duration")
+	}
+	for i := 0; i < 10; i++ {
+		d[i] += 0 // no negative zeros
+	}
+	return vm.tmpNew(tcDuration, tmpState{dur: d})
+}
+
+func (st *const tmpState) local() tmp.DateTime { return tmp.Local(intl.SharedZone(st.zone), st.ns) }
+
+// tmpBig is an integer as a BigInt.
+func (vm VM) tmpBig(n tmp.Int) Value {
+	hi, lo, neg := n.Words()
+	if hi == 0 {
+		return vm.bigFromU64(lo, neg)
+	}
+	v := vm.newBig(2, neg)
+	st64(uintptr(v)+16, lo)
+	st64(uintptr(v)+24, hi)
+	return v
+}
+
+func (vm VM) tmpFromBig(v Value) (tmp.Int, bool) {
+	n := bigLen(v)
+	hi, lo := uint64(0), uint64(0)
+	if n > 2 {
+		return tmp.I(0), false
+	}
+	if n > 0 {
+		lo = bigLimb(v, 0)
+	}
+	if n > 1 {
+		hi = bigLimb(v, 1)
+	}
+	if hi>>60 != 0 {
+		return tmp.I(0), false
+	}
+	return tmp.FromWords(hi, lo, bigNeg(v)), true
+}
+
+// --- numbers ---
+
+// tmpInt is ToIntegerWithTruncation.
+func (vm VM) tmpInt(v Value) (float64, bool) {
+	f, ok := vm.toNum(v)
+	if !ok {
+		return 0, false
+	}
+	if f-f != 0 {
+		_ = vm.throwRange("Number must be finite")
+		return 0, false
+	}
+	return math.Trunc(f) + 0, true
+}
+
+// tmpWhole is ToIntegerIfIntegral.
+func (vm VM) tmpWhole(v Value) (float64, bool) {
+	f, ok := vm.toNum(v)
+	if !ok {
+		return 0, false
+	}
+	if f-f != 0 || f != math.Trunc(f) {
+		_ = vm.throwRange("Number must be an integer")
+		return 0, false
+	}
+	return f + 0, true
+}
+
+// tmpInts reads the arguments from from on, up to n, the missing ones are def.
+func (vm VM) tmpInts(a Args, from, n int, def float64, out []float64) bool {
+	for i := 0; i < n; i++ {
+		out[i] = def
+		if v := a.at(from + i); v != Undefined {
+			f, ok := vm.tmpInt(v)
+			if !ok {
+				return false
+			}
+			out[i] = f
+		}
+	}
+	return true
+}
+
+// tmpText is a string argument; the others are a TypeError.
+func (vm VM) tmpText(v Value, what string) (string, bool) {
+	if !v.isStr() {
+		_ = vm.throwTypeK("%v is not a valid "+what, 0, v)
+		return "", false
+	}
+	return vm.goStr(Str(v)), true
+}
+
+func (vm VM) tmpBadText(s, what string) bool {
+	_ = vm.throwRange("Invalid " + what + ": " + s)
+	return false
+}
+
+// --- calendars and zones ---
+
+func (vm VM) calArg(v Value) (tmp.Cal, bool) {
+	if c := tmpClass(v); c >= tcZoned && c <= tcMonthDay && c != tcTime {
+		return tmpAt(v).cal, true
+	}
+	s, ok := vm.tmpText(v, "calendar")
+	if !ok {
+		return tmp.ISO, false
+	}
+	c, ok2 := tmp.CalendarIn(s)
+	return c, ok2 || vm.tmpBadText(s, "calendar")
+}
+
+// calCtor is the calendar argument of a constructor: an identifier only.
+func (vm VM) calCtor(v Value) (tmp.Cal, bool) {
+	if v == Undefined {
+		return tmp.ISO, true
+	}
+	s, ok := vm.tmpText(v, "calendar")
+	if !ok {
+		return tmp.ISO, false
+	}
+	c, ok2 := tmp.CalOf(s)
+	return c, ok2 || vm.tmpBadText(s, "calendar")
+}
+
+// calOf is GetTemporalCalendarIdentifierWithISODefault.
+func (vm VM) calOf(o Value) (tmp.Cal, bool) {
+	if c := tmpClass(o); c >= tcZoned && c <= tcMonthDay && c != tcTime {
+		return tmpAt(o).cal, true
+	}
+	v := vm.getK(Obj(o), vm.nm(nCalendar))
+	if v == Exc {
+		return tmp.ISO, false
+	}
+	if v == Undefined {
+		return tmp.ISO, true
+	}
+	return vm.calArg(v)
+}
+
+func (vm VM) zoneArg(v Value) (string, bool) {
+	if tmpClass(v) == tcZoned {
+		return tmpAt(v).zone, true
+	}
+	s, ok := vm.tmpText(v, "time zone")
+	if !ok {
+		return "", false
+	}
+	z, ok2 := tmp.ZoneOf(s)
+	return z, ok2 || vm.tmpBadText(s, "time zone")
+}
+
+// --- options ---
+
+func (r *optReader) unit(name string) int {
+	s := r.text(name)
+	if s == nil {
+		return tmp.NoUnit
+	}
+	u := unitOf(s)
+	if u < 0 {
+		r.range_(name, s)
+		return tmp.NoUnit
+	}
+	return u
+}
+
+func unitOf(s string) int {
+	const one = "year|month|week|day|hour|minute|second|millisecond|microsecond|nanosecond|auto"
+	const many = "years|months|weeks|days|hours|minutes|seconds|milliseconds|microseconds|nanoseconds"
+	u := wordIndex(one, s)
+	if u < 0 {
+		u = wordIndex(many, s)
+	}
+	return u
+}
+
+func (r *optReader) fault(msg string) {
+	if !r.bad {
+		_ = r.vm.throwRange(msg)
+		r.bad = true
+	}
+}
+
+func (r *optReader) reject() bool { return r.str("overflow", "constrain|reject", "constrain") == "reject" }
+
+func (r *optReader) mode(def string) int { return wordIndex(roundModes, r.str("roundingMode", roundModes, def)) }
+
+func (r *optReader) increment() int64 {
+	v := r.get("roundingIncrement")
+	if r.bad || v == Undefined {
+		return 1
+	}
+	f, ok := r.vm.tmpInt(v)
+	if !ok {
+		r.bad = true
+		return 1
+	}
+	if f < 1 || f > 1e9 {
+		r.fault("roundingIncrement value is out of range.")
+		return 1
+	}
+	return int64(f)
+}
+
+// divides is ValidateTemporalRoundingIncrement.
+func (r *optReader) divides(inc, max int64, inclusive bool) {
+	top := max
+	if !inclusive && max > 1 {
+		top--
+	}
+	if inc > top || max%inc != 0 {
+		r.fault("roundingIncrement value is out of range.")
+	}
+}
+
+// most is MaximumTemporalDurationRoundingIncrement, 0 for any.
+func most(unit int) int64 { return [11]int64{0, 0, 0, 0, 24, 60, 60, 1000, 1000, 1000, 0}[unit] }
+
+func (r *optReader) digits() int {
+	v := r.get("fractionalSecondDigits")
+	if r.bad || v == Undefined {
+		return tmp.DigitsAuto
+	}
+	if !v.isNum() {
+		s := r.vm.toStr(v)
+		if s == Exc {
+			r.bad = true
+		} else if r.vm.goStr(Str(s)) != "auto" {
+			r.fault("fractionalSecondDigits value is out of range.")
+		}
+		return tmp.DigitsAuto
+	}
+	f := math.Floor(v.num())
+	if !(f >= 0 && f <= 9) {
+		r.fault("fractionalSecondDigits value is out of range.")
+		return tmp.DigitsAuto
+	}
+	return int(f)
+}
+
+// precision is ToSecondsStringPrecisionRecord: digits shown, unit and
+// increment to round to.
+func precision(smallest, digits int) (int, int, int64) {
+	switch smallest {
+	case tmp.Minute:
+		return tmp.DigitsMinute, tmp.Minute, 1
+	case tmp.Second:
+		return 0, tmp.Second, 1
+	case tmp.Milli:
+		return 3, tmp.Milli, 1
+	case tmp.Micro:
+		return 6, tmp.Micro, 1
+	case tmp.Nano:
+		return 9, tmp.Nano, 1
+	}
+	p := [3]int64{1, 100, 10}
+	switch {
+	case digits < 0:
+		return digits, tmp.Nano, 1
+	case digits == 0:
+		return 0, tmp.Second, 1
+	case digits <= 3:
+		return digits, tmp.Milli, p[digits%3]
+	case digits <= 6:
+		return digits, tmp.Micro, p[digits%3]
+	}
+	return digits, tmp.Nano, p[digits%3]
+}
+
+// smallestTime reads the smallest unit of a string.
+func (r *optReader) secondsUnit(u int) {
+	if u != tmp.NoUnit && (u < tmp.Minute || u == tmp.Auto) {
+		r.fault("smallestUnit value is out of range.")
+	}
+}
+
+func (r *optReader) showCal() int {
+	const l = "auto|always|never|critical"
+	return wordIndex(l, r.str("calendarName", l, "auto"))
+}
+
+func (r *optReader) disambiguation() int {
+	const l = "compatible|earlier|later|reject"
+	return wordIndex(l, r.str("disambiguation", l, "compatible"))
+}
+
+func (r *optReader) offsetOpt(def string) int {
+	const l = "use|prefer|ignore|reject"
+	return wordIndex(l, r.str("offset", l, def))
+}
+
+// difference is GetDifferenceSettings: units go from lo to hi, those from skip
+// to below Hour are not allowed.
+func (vm VM) difference(v Value, since bool, lo, hi, skip, smallest, largest int) (tmp.Rounding, bool) {
+	r := vm.options(v, false)
+	var o tmp.Rounding
+	o.Largest = r.unit("largestUnit")
+	o.Inc = r.increment()
+	o.Mode = r.mode("trunc")
+	o.Smallest = r.unit("smallestUnit")
+	if since {
+		o.Mode = tmp.Opposite(o.Mode)
+	}
+	bad := func(u int) bool { return u < lo || u > hi || u >= skip && u < tmp.Hour }
+	if o.Largest != tmp.NoUnit && o.Largest != tmp.Auto && bad(o.Largest) {
+		r.fault("largestUnit value is out of range.")
+	}
+	if o.Smallest == tmp.NoUnit {
+		o.Smallest = smallest
+	} else if bad(o.Smallest) {
+		r.fault("smallestUnit value is out of range.")
+	}
+	if o.Largest >= tmp.Auto {
+		o.Largest = min(largest, o.Smallest)
+	}
+	if o.Largest > o.Smallest {
+		r.fault("smallestUnit must not be larger than largestUnit")
+	}
+	if m := most(o.Smallest); m != 0 && !r.bad {
+		r.divides(o.Inc, m, false)
+	}
+	return o, !r.bad
+}
+
+// roundTo reads the argument of round: a unit or options.
+func (vm VM) roundTo(v Value) optReader {
+	if v.isStr() {
+		o := vm.newPlainProto(Null)
+		vm.setProp(o, "smallestUnit", v)
+		return vm.options(o.v(), false)
+	}
+	r := vm.options(v, false)
+	if v == Undefined {
+		_ = vm.throwType("The rounding must be given")
+		r.bad = true
+	}
+	return r
+}
+
+// overflowOf reads the options where nothing but overflow counts.
+func (vm VM) overflowOf(v Value) (bool, bool) {
+	r := vm.options(v, false)
+	b := r.reject()
+	return b, !r.bad
+}
+
+// --- fields ---
+
+const tmpDateFields = tmp.FYear | tmp.FMonth | tmp.FCode | tmp.FDay
+
+// tmpFields is PrepareCalendarFields: wanted are the fields to read, needed
+// those that must be there, or tmpPartial for any one.
+const tmpPartial = uint32(1 << 31)
+
+func (vm VM) tmpFields(o Obj, c tmp.Cal, wanted, needed uint32, b *tmp.Bag) bool {
+	if wanted&tmp.FYear != 0 && c.HasEras() {
+		wanted |= tmp.FEra | tmp.FEraYear
+	}
+	b.Has = 0
+	for _, x := range [14]struct {
+		name int
+		bit  uint32
+	}{{nDay, tmp.FDay}, {nEra, tmp.FEra}, {nEraYear, tmp.FEraYear}, {nHour, tmp.FHour}, {nMicrosecond, tmp.FMicro},
+		{nMillisecond, tmp.FMilli}, {nMinute, tmp.FMinute}, {nMonth, tmp.FMonth}, {nMonthCode, tmp.FCode}, {nNanosecond, tmp.FNano},
+		{nOffset, tmp.FOffset}, {nSecond, tmp.FSecond}, {nTimeZone, tmp.FZone}, {nYear, tmp.FYear}} {
+		if wanted&x.bit == 0 {
+			continue
+		}
+		v := vm.getN(o, x.name)
+		if v == Exc {
+			return false
+		}
+		if v == Undefined {
+			if needed&x.bit != 0 && needed&tmpPartial == 0 {
+				_ = vm.throwType("Missing field: " + nameTexts[x.name])
+				return false
+			}
+			continue
+		}
+		if !vm.tmpField(v, x.bit, b) {
+			return false
+		}
+		b.Has |= x.bit
+	}
+	if needed&tmpPartial != 0 && b.Has == 0 {
+		_ = vm.throwType("No field is given")
+		return false
+	}
+	return true
+}
+
+func (vm VM) tmpField(v Value, bit uint32, b *tmp.Bag) bool {
+	ok := false
+	switch bit {
+	case tmp.FYear:
+		b.Year, ok = vm.tmpInt(v)
+	case tmp.FEraYear:
+		b.EraYear, ok = vm.tmpInt(v)
+	case tmp.FMonth, tmp.FDay:
+		f, good := vm.tmpInt(v)
+		if !good {
+			return false
+		}
+		if f < 1 {
+			_ = vm.throwRange("Month and day must be positive")
+			return false
+		}
+		if bit == tmp.FMonth {
+			b.Month = f
+		} else {
+			b.Day = f
+		}
+		ok = true
+	case tmp.FEra:
+		s := vm.toStr(v)
+		if s != Exc {
+			b.Era = vm.goStr(Str(s))
+			ok = true
+		}
+	case tmp.FCode, tmp.FOffset:
+		p := vm.toPrim(v, hintString)
+		if p == Exc {
+			return false
+		}
+		s, good := vm.tmpText(p, "field")
+		if !good {
+			return false
+		}
+		if bit == tmp.FCode {
+			b.Code, ok = tmp.ParseMonthCode(s)
+			return ok || vm.tmpBadText(s, "month code")
+		}
+		b.Offset, ok = tmp.ParseOffset(s)
+		return ok || vm.tmpBadText(s, "offset")
+	case tmp.FZone:
+		b.Zone, ok = vm.zoneArg(v)
+	default:
+		i := 0
+		for bit != tmp.FHour<<uint(i) {
+			i++
+		}
+		b.Time[i], ok = vm.tmpInt(v)
+	}
+	return ok
+}
+
+// tmpResult throws what CalendarDateFromFields and its like say.
+func (vm VM) tmpResult(e int) bool {
+	if e == tmp.BadType {
+		_ = vm.throwType("Fields are missing for a date")
+	} else if e == tmp.BadRange {
+		_ = vm.throwRange("The fields make no valid date")
+	}
+	return e == tmp.Good
+}
+
+// tmpMerge is CalendarMergeFields with the fields of a date.
+func tmpMerge(d tmp.Date, c tmp.Cal, want int, b *tmp.Bag) {
+	f := c.Of(d)
+	if b.Has&(tmp.FMonth|tmp.FCode) == 0 {
+		b.Code = f.Code
+		b.Has |= tmp.FCode
+	}
+	if want != tmp.WantYearMonth && b.Has&tmp.FDay == 0 {
+		b.Day = float64(f.Day)
+		b.Has |= tmp.FDay
+	}
+	if want != tmp.WantMonthDay && b.Has&(tmp.FYear|tmp.FEra|tmp.FEraYear) == 0 {
+		b.Year = float64(f.Year)
+		b.Has |= tmp.FYear
+	}
+}
+
+func tmpMergeTime(t tmp.Time, b *tmp.Bag) {
+	for i, x := range [6]int{t.H, t.Mi, t.S, t.Ms, t.Us, t.Ns} {
+		if b.Has&(tmp.FHour<<uint(i)) == 0 {
+			b.Time[i] = float64(x)
+		}
+	}
+}
+
+// tmpWithArg checks the argument of with.
+func (vm VM) tmpWithArg(v Value) bool {
+	if !v.isObj() {
+		_ = vm.throwTypeK("%v is not an object", 0, v)
+		return false
+	}
+	if c := tmpClass(v); c >= tcZoned && c <= tcMonthDay {
+		_ = vm.throwType("A Temporal object is no argument of with()")
+		return false
+	}
+	for _, n := range [2]int{nCalendar, nTimeZone} {
+		x := vm.getN(Obj(v), n)
+		if x == Exc {
+			return false
+		}
+		if x != Undefined {
+			_ = vm.throwType("Neither calendar nor timeZone can be changed by with()")
+			return false
+		}
+	}
+	return true
+}
+
+// --- arguments of the classes ---
+
+func (vm VM) needText(v Value, class int) (string, bool) {
+	if !v.isStr() {
+		_ = vm.throwTypeK("%v cannot be converted to a Temporal."+tmpName(class), 0, v)
+		return "", false
+	}
+	return vm.goStr(Str(v)), true
+}
+
+// toDate is ToTemporalDate; opts is Undefined without options.
+func (vm VM) toDate(v, opts Value, d *tmp.Date, c *tmp.Cal) bool {
+	if v.isObj() {
+		if k := tmpClass(v); k == tcDate || k == tcDateTime || k == tcZoned {
+			st := tmpAt(v)
+			if _, ok := vm.overflowOf(opts); !ok {
+				return false
+			}
+			*c = st.cal
+			if k == tcZoned {
+				*d = st.local().Date
+			} else {
+				*d = st.dt.Date
+			}
+			return true
+		}
+		cal, ok := vm.calOf(v)
+		if !ok {
+			return false
+		}
+		var b tmp.Bag
+		if !vm.tmpFields(Obj(v), cal, tmpDateFields, 0, &b) {
+			return false
+		}
+		reject, ok2 := vm.overflowOf(opts)
+		if !ok2 {
+			return false
+		}
+		r, e := cal.ToDate(&b, reject)
+		*d, *c = r, cal
+		return vm.tmpResult(e)
+	}
+	s, ok := vm.needText(v, tcDate)
+	if !ok {
+		return false
+	}
+	p, good := tmp.ParseDateTime(s)
+	if !good || p.Z {
+		return vm.tmpBadText(s, "date")
+	}
+	cal, ok2 := p.Calendar()
+	if !ok2 {
+		return vm.tmpBadText(s, "calendar")
+	}
+	if _, ok3 := vm.overflowOf(opts); !ok3 {
+		return false
+	}
+	*d, *c = p.Date, cal
+	return d.InLimits() || vm.tmpBadText(s, "date")
+}
+
+func (vm VM) toDateTime(v, opts Value, d *tmp.DateTime, c *tmp.Cal) bool {
+	if v.isObj() {
+		if k := tmpClass(v); k == tcDate || k == tcDateTime || k == tcZoned {
+			st := tmpAt(v)
+			if _, ok := vm.overflowOf(opts); !ok {
+				return false
+			}
+			*c = st.cal
+			if k == tcZoned {
+				*d = st.local()
+			} else {
+				*d = st.dt
+			}
+			return d.InLimits() || vm.tmpBadText("out of range", "date")
+		}
+		cal, ok := vm.calOf(v)
+		if !ok {
+			return false
+		}
+		var b tmp.Bag
+		if !vm.tmpFields(Obj(v), cal, tmpDateFields|tmp.FTime, 0, &b) {
+			return false
+		}
+		reject, ok2 := vm.overflowOf(opts)
+		if !ok2 {
+			return false
+		}
+		*c = cal
+		return vm.tmpDateTimeOf(cal, &b, reject, d) && (d.InLimits() || vm.tmpBadText("out of range", "date"))
+	}
+	s, ok := vm.needText(v, tcDateTime)
+	if !ok {
+		return false
+	}
+	p, good := tmp.ParseDateTime(s)
+	if !good || p.Z {
+		return vm.tmpBadText(s, "date and time")
+	}
+	cal, ok2 := p.Calendar()
+	if !ok2 {
+		return vm.tmpBadText(s, "calendar")
+	}
+	if _, ok3 := vm.overflowOf(opts); !ok3 {
+		return false
+	}
+	*d, *c = p.DateTime, cal
+	return d.InLimits() || vm.tmpBadText(s, "date and time")
+}
+
+// tmpDateTimeOf is InterpretTemporalDateTimeFields.
+func (vm VM) tmpDateTimeOf(c tmp.Cal, b *tmp.Bag, reject bool, d *tmp.DateTime) bool {
+	r, e := c.ToDate(b, reject)
+	if !vm.tmpResult(e) {
+		return false
+	}
+	t, ok := tmp.RegulateTime(&b.Time, reject)
+	if !ok {
+		_ = vm.tmpRange()
+	}
+	*d = tmp.DateTime{r, t}
+	return ok
+}
+
+func (vm VM) toTime(v, opts Value, t *tmp.Time) bool {
+	if v.isObj() {
+		if k := tmpClass(v); k == tcTime || k == tcDateTime || k == tcZoned {
+			if _, ok := vm.overflowOf(opts); !ok {
+				return false
+			}
+			*t = tmpAt(v).dt.T
+			if k == tcZoned {
+				*t = tmpAt(v).local().T
+			}
+			return true
+		}
+		var b tmp.Bag
+		if !vm.tmpFields(Obj(v), tmp.ISO, tmp.FTime, tmpPartial, &b) {
+			return false
+		}
+		reject, ok := vm.overflowOf(opts)
+		if !ok {
+			return false
+		}
+		r, good := tmp.RegulateTime(&b.Time, reject)
+		if !good {
+			_ = vm.tmpRange()
+		}
+		*t = r
+		return good
+	}
+	s, ok := vm.needText(v, tcTime)
+	if !ok {
+		return false
+	}
+	p, good := tmp.ParseTime(s)
+	if !good || p.Z {
+		return vm.tmpBadText(s, "time")
+	}
+	if _, ok2 := vm.overflowOf(opts); !ok2 {
+		return false
+	}
+	*t = p.T
+	return true
+}
+
+func (vm VM) toYearMonth(v, opts Value, d *tmp.Date, c *tmp.Cal) bool {
+	if v.isObj() {
+		if tmpClass(v) == tcYearMonth {
+			*d, *c = tmpAt(v).dt.Date, tmpAt(v).cal
+			_, ok := vm.overflowOf(opts)
+			return ok
+		}
+		cal, ok := vm.calOf(v)
+		if !ok {
+			return false
+		}
+		var b tmp.Bag
+		if !vm.tmpFields(Obj(v), cal, tmp.FYear|tmp.FMonth|tmp.FCode, 0, &b) {
+			return false
+		}
+		reject, ok2 := vm.overflowOf(opts)
+		if !ok2 {
+			return false
+		}
+		r, e := cal.ToYearMonth(&b, reject)
+		*d, *c = r, cal
+		return vm.tmpResult(e)
+	}
+	s, ok := vm.needText(v, tcYearMonth)
+	if !ok {
+		return false
+	}
+	p, good := tmp.ParseYearMonth(s)
+	if !good || p.Z {
+		return vm.tmpBadText(s, "year and month")
+	}
+	cal, ok2 := p.Calendar()
+	if !ok2 {
+		return vm.tmpBadText(s, "calendar")
+	}
+	if _, ok3 := vm.overflowOf(opts); !ok3 {
+		return false
+	}
+	if !p.Date.YearMonthInLimits() {
+		return vm.tmpBadText(s, "year and month")
+	}
+	*d, *c = cal.FirstOfMonth(p.Date), cal
+	return d.YearMonthInLimits() || vm.tmpBadText(s, "year and month")
+}
+
+func (vm VM) toMonthDay(v, opts Value, d *tmp.Date, c *tmp.Cal) bool {
+	if v.isObj() {
+		if tmpClass(v) == tcMonthDay {
+			*d, *c = tmpAt(v).dt.Date, tmpAt(v).cal
+			_, ok := vm.overflowOf(opts)
+			return ok
+		}
+		cal, ok := vm.calOf(v)
+		if !ok {
+			return false
+		}
+		var b tmp.Bag
+		if !vm.tmpFields(Obj(v), cal, tmpDateFields, 0, &b) {
+			return false
+		}
+		reject, ok2 := vm.overflowOf(opts)
+		if !ok2 {
+			return false
+		}
+		r, e := cal.ToMonthDay(&b, reject)
+		*d, *c = r, cal
+		return vm.tmpResult(e)
+	}
+	s, ok := vm.needText(v, tcMonthDay)
+	if !ok {
+		return false
+	}
+	p, good := tmp.ParseMonthDay(s)
+	if !good || p.Z {
+		return vm.tmpBadText(s, "month and day")
+	}
+	cal, ok2 := p.Calendar()
+	if !ok2 {
+		return vm.tmpBadText(s, "calendar")
+	}
+	if _, ok3 := vm.overflowOf(opts); !ok3 {
+		return false
+	}
+	if cal == tmp.ISO {
+		*d = tmp.Date{1972, p.M, p.D}
+		return true
+	}
+	if !p.Date.InLimits() {
+		return vm.tmpBadText(s, "month and day")
+	}
+	var b tmp.Bag
+	tmpMerge(p.Date, cal, tmp.WantMonthDay, &b)
+	r, e := cal.ToMonthDay(&b, false)
+	*d, *c = r, cal
+	return vm.tmpResult(e)
+}
+
+func (vm VM) toInstant(v Value, ns *tmp.Int) bool {
+	if v.isObj() {
+		if k := tmpClass(v); k == tcInstant || k == tcZoned {
+			*ns = tmpAt(v).ns
+			return true
+		}
+		v = vm.toPrim(v, hintString)
+		if v == Exc {
+			return false
+		}
+	}
+	s, ok := vm.needText(v, tcInstant)
+	if !ok {
+		return false
+	}
+	p, good := tmp.ParseDateTime(s)
+	if !good || !p.HasTime || !p.Z && !p.HasOffset {
+		return vm.tmpBadText(s, "instant")
+	}
+	*ns = p.DateTime.EpochNs().Sub(tmp.I(p.Offset))
+	return tmp.ValidEpoch(*ns) || vm.tmpBadText(s, "instant")
+}
+
+func (vm VM) toZoned(v, opts Value, st *tmpState) bool {
+	if v.isObj() {
+		if tmpClass(v) == tcZoned {
+			x := tmpAt(v)
+			st.ns, st.zone, st.cal = x.ns, x.zone, x.cal
+			r := vm.options(opts, false)
+			_ = r.disambiguation()
+			_ = r.offsetOpt("reject")
+			_ = r.reject()
+			return !r.bad
+		}
+		cal, ok := vm.calOf(v)
+		if !ok {
+			return false
+		}
+		var b tmp.Bag
+		if !vm.tmpFields(Obj(v), cal, tmpDateFields|tmp.FTime|tmp.FOffset|tmp.FZone, tmp.FZone, &b) {
+			return false
+		}
+		r := vm.options(opts, false)
+		how := r.disambiguation()
+		opt := r.offsetOpt("reject")
+		reject := r.reject()
+		if r.bad {
+			return false
+		}
+		var d tmp.DateTime
+		if !vm.tmpDateTimeOf(cal, &b, reject, &d) {
+			return false
+		}
+		st.zone, st.cal = b.Zone, cal
+		ok2 := false
+		st.ns, ok2 = tmp.Interpret(intl.SharedZone(b.Zone), d, false, b.Has&tmp.FOffset != 0, false, b.Offset, how, opt, false)
+		return ok2 || vm.tmpRange() != Exc
+	}
+	s, ok := vm.needText(v, tcZoned)
+	if !ok {
+		return false
+	}
+	p, good := tmp.ParseDateTime(s)
+	if !good || p.Zone == "" {
+		return vm.tmpBadText(s, "date and time with a time zone")
+	}
+	z, ok2 := p.ZoneID()
+	if !ok2 {
+		return vm.tmpBadText(s, "time zone")
+	}
+	cal, ok3 := p.Calendar()
+	if !ok3 {
+		return vm.tmpBadText(s, "calendar")
+	}
+	r := vm.options(opts, false)
+	how := r.disambiguation()
+	opt := r.offsetOpt("reject")
+	_ = r.reject()
+	if r.bad {
+		return false
+	}
+	st.zone, st.cal = z, cal
+	ok4 := false
+	st.ns, ok4 = tmp.Interpret(intl.SharedZone(z), p.DateTime, !p.HasTime, p.HasOffset, p.Z, p.Offset, how, opt, !p.Seconds)
+	return ok4 || vm.tmpBadText(s, "date and time with a time zone")
+}
+
+var tmpUnitNames = [10]string{"years", "months", "weeks", "days", "hours", "minutes", "seconds", "milliseconds", "microseconds", "nanoseconds"}
+
+// The units of a duration by name.
+var tmpUnitOrder = [10]int{3, 4, 8, 7, 5, 1, 9, 6, 2, 0}
+
+// durFields reads the fields of a duration there are.
+func (vm VM) durFields(v Value, d *tmp.Dur) bool {
+	if !v.isObj() {
+		_ = vm.throwTypeK("%v is not a duration", 0, v)
+		return false
+	}
+	any := false
+	for _, u := range tmpUnitOrder {
+		x := vm.getK(Obj(v), vm.atomKey(tmpUnitNames[u]))
+		if x == Exc {
+			return false
+		}
+		if x == Undefined {
+			continue
+		}
+		f, ok := vm.tmpWhole(x)
+		if !ok {
+			return false
+		}
+		(*d)[u] = f
+		any = true
+	}
+	if !any {
+		_ = vm.throwType("No field of a duration is given")
+	}
+	return any
+}
+
+func (vm VM) toDuration(v Value, d *tmp.Dur) bool {
+	if tmpClass(v) == tcDuration {
+		*d = tmpAt(v).dur
+		return true
+	}
+	if v.isObj() {
+		if !vm.durFields(v, d) {
+			return false
+		}
+		if !d.Valid() {
+			_ = vm.throwRange("Invalid duration")
+			return false
+		}
+		return true
+	}
+	s, ok := vm.needText(v, tcDuration)
+	if !ok {
+		return false
+	}
+	r, good := tmp.ParseDuration(s)
+	*d = r
+	return good || vm.tmpBadText(s, "duration")
+}
+
+// relativeTo is GetTemporalRelativeToOption; has is false without one.
+func (r *optReader) relativeTo(rel *tmp.Rel) bool {
+	v := r.get("relativeTo")
+	if r.bad || v == Undefined {
+		return false
+	}
+	ok := r.vm.toRel(v, rel)
+	r.bad = !ok
+	return ok
+}
+
+func (vm VM) toRel(v Value, rel *tmp.Rel) bool {
+	rel.Zone = intl.SharedZone("UTC")
+	zone := ""
+	offset := int64(0)
+	hasOffset, exact, midnight, minutes := false, false, false, false
+	var d tmp.DateTime
+	if v.isObj() {
+		switch tmpClass(v) {
+		case tcZoned:
+			st := tmpAt(v)
+			rel.Ns, rel.Cal, rel.DT, rel.Has = st.ns, st.cal, st.local(), true
+			rel.Zone = intl.SharedZone(st.zone)
+			return true
+		case tcDate, tcDateTime:
+			rel.DT = tmp.DateTime{Date: tmpAt(v).dt.Date}
+			rel.Cal = tmpAt(v).cal
+			return true
+		}
+		cal, ok := vm.calOf(v)
+		if !ok {
+			return false
+		}
+		var b tmp.Bag
+		if !vm.tmpFields(Obj(v), cal, tmpDateFields|tmp.FTime|tmp.FOffset|tmp.FZone, 0, &b) || !vm.tmpDateTimeOf(cal, &b, false, &d) {
+			return false
+		}
+		rel.Cal = cal
+		zone = b.Zone
+		offset, hasOffset = b.Offset, b.Has&tmp.FOffset != 0
+	} else {
+		s, ok := vm.needText(v, tcZoned)
+		if !ok {
+			return false
+		}
+		p, good := tmp.ParseDateTime(s)
+		if !good || p.Z && p.Zone == "" {
+			return vm.tmpBadText(s, "date")
+		}
+		cal, ok2 := p.Calendar()
+		if !ok2 {
+			return vm.tmpBadText(s, "calendar")
+		}
+		if p.Zone != "" {
+			zone, ok = p.ZoneID()
+			if !ok {
+				return vm.tmpBadText(s, "time zone")
+			}
+		}
+		rel.Cal = cal
+		d = p.DateTime
+		offset, hasOffset, exact, midnight, minutes = p.Offset, p.HasOffset, p.Z, !p.HasTime, !p.Seconds
+	}
+	if zone == "" {
+		rel.DT = tmp.DateTime{Date: d.Date}
+		return d.Date.InLimits() || vm.tmpBadText("out of range", "date")
+	}
+	z := intl.SharedZone(zone)
+	ns, ok := tmp.Interpret(z, d, midnight, hasOffset, exact, offset, tmp.Compatible, tmp.OffsetReject, minutes)
+	rel.Zone, rel.Has, rel.Ns = z, true, ns
+	if ok {
+		rel.DT = tmp.Local(z, ns)
+	}
+	return ok || vm.tmpBadText("out of range", "date")
+}
+
+// --- Temporal.Now ---
+
+func nowNs() tmp.Int { return tmp.I(time.Now().UnixNano()) }
+
+func nowZoneID(vm VM, a Args) Value { return vm.str(vm.TimeZone()).v() }
+
+func nowInstant(vm VM, a Args) Value { return vm.newInstant(nowNs(), true) }
+
+func (vm VM) nowZone(a Args) (string, bool) {
+	if a.at(0) == Undefined {
+		return vm.TimeZone(), true
+	}
+	return vm.zoneArg(a.at(0))
+}
+
+func nowDateTime(vm VM, a Args) Value {
+	z, ok := vm.nowZone(a)
+	if !ok {
+		return Exc
+	}
+	return vm.newDateTime(tmp.Local(intl.SharedZone(z), nowNs()), tmp.ISO)
+}
+
+func nowZoned(vm VM, a Args) Value {
+	z, ok := vm.nowZone(a)
+	if !ok {
+		return Exc
+	}
+	return vm.newZoned(nowNs(), true, z, tmp.ISO)
+}
+
+func nowDate(vm VM, a Args) Value {
+	z, ok := vm.nowZone(a)
+	if !ok {
+		return Exc
+	}
+	return vm.newDate(tmp.Local(intl.SharedZone(z), nowNs()).Date, tmp.ISO)
+}
+
+func nowTime(vm VM, a Args) Value {
+	z, ok := vm.nowZone(a)
+	if !ok {
+		return Exc
+	}
+	return vm.newTime(tmp.Local(intl.SharedZone(z), nowNs()).T)
+}
+
+// dtToInstant is Date.prototype.toTemporalInstant.
+func dtToInstant(vm VM, a Args) Value {
+	if !a.this().isKind(KDate) {
+		return vm.throwType("this is not a Date object.")
+	}
+	t := Obj(a.this()).f(0).num()
+	if t != t {
+		return vm.tmpRange()
+	}
+	return vm.newInstant(tmp.FromFloat(t).MulI(1000000), true)
+}

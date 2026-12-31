@@ -1,0 +1,1422 @@
+package vm
+
+import (
+	"mem"
+	"strconv"
+)
+
+// JSON (ECMA-262 §25.5), URI functions and escape/unescape.
+
+func (vm VM) setupJSON() {
+	o := vm.newObj(KObject, vm.in(rObjectProto), 0)
+	vm.global("JSON", o.v())
+	vm.setIn(rJSONParse, vm.fn(o, "parse", 2, jsonParse).v())
+	vm.setIn(rJSONStringify, vm.fn(o, "stringify", 3, jsonStringify).v())
+	_ = vm.fn(o, "rawJSON", 1, jsonRaw)
+	_ = vm.fn(o, "isRawJSON", 1, jsonIsRaw)
+	vm.tag(o, "JSON")
+	g := Obj(vm.in(rGlobal))
+	_ = vm.fn(g, "decodeURI", 1, uriDecode)
+	_ = vm.fn(g, "decodeURIComponent", 1, uriDecodeComponent)
+	_ = vm.fn(g, "encodeURI", 1, uriEncode)
+	_ = vm.fn(g, "encodeURIComponent", 1, uriEncodeComponent)
+	_ = vm.fn(g, "escape", 1, globalEscape)
+	_ = vm.fn(g, "unescape", 1, globalUnescape)
+}
+
+// --- parse ---
+
+type jsonParser struct {
+	vm    VM
+	s     Str
+	t     text
+	i     int
+	depth int
+	snaps bool // keep what the reviver's context needs
+}
+
+func jsonParse(vm VM, a Args) Value {
+	s := vm.toStr(a.at(0))
+	if s == Exc {
+		return Exc
+	}
+	s = vm.flat(Str(s)).v()
+	f := a.at(1)
+	p := jsonParser{vm: vm, s: Str(s), t: vm.textOf(Str(s)), snaps: isCallable(f)}
+	snap := Undefined
+	v := p.value(&snap)
+	if v == Exc {
+		return Exc
+	}
+	p.space()
+	if p.i < p.t.n {
+		return p.errAt("Unexpected non-whitespace character after JSON at position ")
+	}
+	if !isCallable(f) {
+		return v
+	}
+	root := vm.newPlain()
+	vm.put(root, Key(vm.s().empty), v)
+	return vm.revive(root, Key(vm.s().empty), f, snap)
+}
+
+func (p *jsonParser) space() {
+	for p.i < p.t.n {
+		c := p.t.at(p.i)
+		if c != ' ' && c != '\n' && c != '\r' && c != '\t' {
+			return
+		}
+		p.i++
+	}
+}
+
+// err is an error at the current position.
+func (p *jsonParser) err(what string) Value { return p.errAt(what + " in JSON at position ") }
+
+func (p *jsonParser) errAt(what string) Value {
+	line, col := 1, 1
+	for i := 0; i < p.i; i++ {
+		c := p.t.at(i)
+		if c == '\r' && i+1 < p.i && p.t.at(i+1) == '\n' {
+			i++
+			c = '\n'
+		}
+		col++
+		if c == '\r' || c == '\n' {
+			line++
+			col = 1
+		}
+	}
+	return p.vm.throwSyntax(what + strconv.Itoa(p.i) + " (line " + strconv.Itoa(line) + " column " + strconv.Itoa(col) + ")")
+}
+
+// fail is for a token that cannot be here.
+func (p *jsonParser) fail() Value {
+	vm := p.vm
+	n := p.t.n
+	if p.i >= n {
+		return vm.throwSyntax("Unexpected end of JSON input")
+	}
+	if d := p.t.at(p.i); d == '"' {
+		return p.err("Unexpected string")
+	} else if d >= '0' && d <= '9' || d == '-' {
+		return p.err("Unexpected number")
+	}
+	if n <= 15 {
+		switch s := vm.goStr(p.s); s {
+		case "[object Object]", "undefined", "Infinity", "NaN":
+			return vm.throwSyntax("\"" + s + "\" is not valid JSON")
+		}
+	}
+	const around = 10
+	lo, hi := 0, n
+	if n > 2*around {
+		if p.i >= around {
+			lo = p.i - around
+		}
+		if p.i < n-around || p.i < around {
+			hi = p.i + around
+		}
+	}
+	src := "\"" + vm.goStr(vm.substr(p.s, lo, hi)) + "\""
+	if lo > 0 {
+		src = "..." + src
+	}
+	if hi < n {
+		src += "..."
+	}
+	return vm.throwSyntax("Unexpected token '" + vm.goStr(vm.substr(p.s, p.i, p.i+1)) + "', " + src + " is not valid JSON")
+}
+
+func (p *jsonParser) word(w string, v Value) Value {
+	for i := 0; i < len(w); i++ {
+		if p.i >= p.t.n || p.t.at(p.i) != uint16(w[i]) {
+			return p.fail()
+		}
+		p.i++
+	}
+	return v
+}
+
+func (p *jsonParser) value(snap *Value) Value {
+	p.space()
+	if p.i >= p.t.n {
+		return p.fail()
+	}
+	vm := p.vm
+	start := p.i
+	v := Exc
+	switch c := p.t.at(p.i); {
+	case c == '"':
+		v = p.str(false)
+	case c == '{':
+		return p.object(snap)
+	case c == '[':
+		return p.array(snap)
+	case c == '-' || c >= '0' && c <= '9':
+		v = p.number()
+	case c == 't':
+		v = p.word("true", True)
+	case c == 'f':
+		v = p.word("false", False)
+	case c == 'n':
+		v = p.word("null", Null)
+	default:
+		return p.fail()
+	}
+	if p.snaps && v != Exc {
+		*snap = Value(vm.newRec(v, vm.substr(p.s, start, p.i).v()))
+	}
+	return v
+}
+
+func (p *jsonParser) number() Value {
+	i := p.i
+	t := &p.t
+	if t.at(i) == '-' {
+		i++
+	}
+	first := i
+	n := int64(0)
+	for i < t.n && t.at(i) >= '0' && t.at(i) <= '9' {
+		if i-first < 17 {
+			n = n*10 + int64(t.at(i)-'0')
+		}
+		i++
+	}
+	if i == first || t.at(first) == '0' && i > first+1 {
+		if i > first {
+			p.i = first + 1
+			return p.err("Unexpected number")
+		}
+		p.i = i
+		return p.err("No number after minus sign")
+	}
+	whole := true
+	if i < t.n && t.at(i) == '.' {
+		whole = false
+		i++
+		k := i
+		for i < t.n && t.at(i) >= '0' && t.at(i) <= '9' {
+			i++
+		}
+		if i == k {
+			p.i = i
+			return p.err("Unterminated fractional number")
+		}
+	}
+	if i < t.n && t.at(i)|32 == 'e' {
+		whole = false
+		i++
+		if i < t.n && (t.at(i) == '+' || t.at(i) == '-') {
+			i++
+		}
+		k := i
+		for i < t.n && t.at(i) >= '0' && t.at(i) <= '9' {
+			i++
+		}
+		if i == k {
+			p.i = i
+			return p.err("Exponent part is missing a number")
+		}
+	}
+	at := p.i
+	p.i = i
+	if whole && i-first <= 15 {
+		if first > at {
+			if n == 0 {
+				return negZero
+			}
+			n = -n
+		}
+		return numV(float64(n))
+	}
+	u := t.sub(at, i)
+	f, _ := decPrefix(&u)
+	return numV(f)
+}
+
+// str reads a string; keys are interned.
+func (p *jsonParser) str(key bool) Value {
+	vm := p.vm
+	p.i++
+	start := p.i
+	i := start
+	n := p.t.n
+	if !p.t.two {
+		i = plainTo(p.t.p, i, n)
+	} else {
+		b := p.t.u16()
+		for i < n && b[i] != '"' && b[i] != '\\' && b[i] >= 32 {
+			i++
+		}
+	}
+	if i < n && p.t.at(i) == '"' {
+		p.i = i + 1
+		if key {
+			u := p.t.sub(start, i)
+			return vm.internText(&u)
+		}
+		if i-start < 32 {
+			u := p.t.sub(start, i)
+			return vm.strFromText(&u).v()
+		}
+		return vm.substr(p.s, start, i).v()
+	}
+	var out strBuilder
+	u := p.t.sub(start, i)
+	out.text(&u)
+	for {
+		if i >= n {
+			p.i = i
+			return p.err("Unterminated string")
+		}
+		c := p.t.at(i)
+		if c == '"' {
+			p.i = i + 1
+			r := out.done(vm)
+			if key && r != Exc {
+				return vm.intern(Str(r)).v()
+			}
+			return r
+		}
+		if c < 32 {
+			p.i = i
+			return p.err("Bad control character in string literal")
+		}
+		i++
+		if c != '\\' {
+			out.char(c)
+			if !p.t.two {
+				from := i
+				i = plainTo(p.t.p, i, n)
+				w := p.t.sub(from, i)
+				out.text(&w)
+			}
+			continue
+		}
+		if i >= n {
+			p.i = i
+			return p.fail()
+		}
+		c = p.t.at(i)
+		i++
+		switch c {
+		case '"', '\\', '/':
+			out.char(c)
+		case 'b':
+			out.char(8)
+		case 'f':
+			out.char(12)
+		case 'n':
+			out.char(10)
+		case 'r':
+			out.char(13)
+		case 't':
+			out.char(9)
+		case 'u':
+			x := uint16(0)
+			for j := 0; j < 4; j++ {
+				d := 99
+				if i < n {
+					d = digitVal(p.t.at(i))
+				}
+				if d > 15 {
+					p.i = i
+					return p.err("Bad Unicode escape")
+				}
+				x = x<<4 | uint16(d)
+				i++
+			}
+			out.char(x)
+		default:
+			p.i = i - 1
+			return p.err("Bad escaped character")
+		}
+	}
+}
+
+// internText is the atom of a text, found without making a string if it exists.
+func (vm VM) internText(t *const text) Value {
+	if t.n == 1 && t.at(0) < 256 {
+		return vm.charStr(t.at(0)).v()
+	}
+	if p, _ := vm.atomFind(t, t.hash()); p != 0 {
+		return Value(p)
+	}
+	return vm.intern(vm.strFromText(t)).v()
+}
+
+func (p *jsonParser) enter() bool {
+	p.depth++
+	if p.depth&63 == 0 && p.vm.stackLowNow() {
+		_ = p.vm.throwOverflow()
+		return false
+	}
+	return true
+}
+
+func (p *jsonParser) array(snap *Value) Value {
+	vm := p.vm
+	if !p.enter() {
+		return Exc
+	}
+	p.i++
+	o := vm.newArray(0)
+	snaps := Undefined
+	if p.snaps {
+		snaps = vm.newArray(0).v()
+	}
+	p.space()
+	if p.i < p.t.n && p.t.at(p.i) == ']' {
+		p.i++
+	} else {
+		for {
+			x := Undefined
+			v := p.value(&x)
+			if v == Exc {
+				return Exc
+			}
+			vm.push(o, v)
+			if p.snaps {
+				vm.push(Obj(snaps), x)
+			}
+			p.space()
+			c := uint16(0)
+			if p.i < p.t.n {
+				c = p.t.at(p.i)
+			}
+			if c == ',' {
+				p.i++
+				continue
+			}
+			if c == ']' {
+				p.i++
+				break
+			}
+			return p.err("Expected ',' or ']' after array element")
+		}
+	}
+	p.depth--
+	if p.snaps {
+		*snap = Value(vm.newRec(o.v(), snaps))
+	}
+	return o.v()
+}
+
+func (p *jsonParser) object(snap *Value) Value {
+	vm := p.vm
+	if !p.enter() {
+		return Exc
+	}
+	p.i++
+	o := vm.newPlain()
+	snaps := Undefined
+	if p.snaps {
+		snaps = vm.newPlainProto(Null).v()
+	}
+	p.space()
+	first := true
+	if p.i < p.t.n && p.t.at(p.i) == '}' {
+		p.i++
+	} else {
+		for {
+			p.space()
+			if p.i >= p.t.n || p.t.at(p.i) != '"' {
+				if first {
+					return p.err("Expected property name or '}'")
+				}
+				return p.err("Expected double-quoted property name")
+			}
+			ks := p.str(true)
+			if ks == Exc {
+				return Exc
+			}
+			first = false
+			p.space()
+			if p.i >= p.t.n || p.t.at(p.i) != ':' {
+				return p.err("Expected ':' after property name")
+			}
+			p.i++
+			x := Undefined
+			v := p.value(&x)
+			if v == Exc {
+				return Exc
+			}
+			k := vm.keyOfStr(Str(ks))
+			vm.addOrSet(o, k, v)
+			if p.snaps {
+				vm.addOrSet(Obj(snaps), k, x)
+			}
+			p.space()
+			c := uint16(0)
+			if p.i < p.t.n {
+				c = p.t.at(p.i)
+			}
+			if c == ',' {
+				p.i++
+				continue
+			}
+			if c == '}' {
+				p.i++
+				break
+			}
+			return p.err("Expected ',' or '}' after property value")
+		}
+	}
+	p.depth--
+	if p.snaps {
+		*snap = Value(vm.newRec(o.v(), snaps))
+	}
+	return o.v()
+}
+
+// addOrSet is put for a plain object the engine is filling.
+func (vm VM) addOrSet(o Obj, k Key, v Value) {
+	if k.isIdx() {
+		vm.put(o, k, v)
+		return
+	}
+	s := o.shape(vm)
+	if i := s.find(k); i >= 0 {
+		vm.replace(o, s, prSlot(s.props(), i), v)
+		return
+	}
+	vm.addProp(o, k, v, AttrAll)
+}
+
+// revive is InternalizeJSONProperty. snap is a record of the parsed value and
+// its source text (primitives) or its children's records.
+func (vm VM) revive(holder Obj, k Key, f, snap Value) Value {
+	if vm.stackLowNow() {
+		return vm.throwOverflow()
+	}
+	v := vm.getK(holder, k)
+	if v == Exc {
+		return Exc
+	}
+	ctx := vm.newPlain()
+	kids := Undefined
+	if snap != Undefined {
+		rec := uintptr(snap)
+		if v.isObj() {
+			if recAt(rec, 0) == v {
+				kids = recAt(rec, 1)
+			}
+		} else if recAt(rec, 1).isStr() && sameValue(recAt(rec, 0), v) {
+			vm.putN(ctx, nSource, recAt(rec, 1))
+		}
+	}
+	if v.isObj() {
+		o := Obj(v)
+		arr := vm.isArray(v)
+		if arr < 0 {
+			return Exc
+		}
+		keys := vm.newArray(0)
+		n := int64(0)
+		if arr > 0 {
+			ok := true
+			n, ok = vm.lenOf(o)
+			if !ok {
+				return Exc
+			}
+		} else {
+			ks := vm.enumOwn(v, 0)
+			if ks == Exc {
+				return Exc
+			}
+			keys = Obj(ks)
+			n = int64(keys.arrLen())
+		}
+		for i := int64(0); i < n; i++ {
+			c := vm.keyOfInt(i)
+			if arr == 0 {
+				c, _ = vm.toKey(valsAt(keys.elems(), int(i)))
+			}
+			kid := Undefined
+			if kids != Undefined {
+				if Obj(kids).kind() == KArray {
+					if i < int64(Obj(kids).arrLen()) {
+						kid = valsAt(Obj(kids).elems(), int(i))
+					}
+				} else {
+					kid = vm.plainGet(Obj(kids), c)
+				}
+			}
+			x := vm.revive(o, c, f, kid)
+			if x == Exc {
+				return Exc
+			}
+			if x == Undefined {
+				if _, ok := vm.del(o, c); !ok {
+					return Exc
+				}
+			} else {
+				d := dataDesc(x, AttrAll)
+				if _, ok := vm.defineOwn(o, c, &d); !ok {
+					return Exc
+				}
+			}
+		}
+	}
+	return vm.call(f, holder.v(), vm.keyValue(k), v, ctx.v())
+}
+
+func jsonRaw(vm VM, a Args) Value {
+	s := vm.toStr(a.at(0))
+	if s == Exc {
+		return Exc
+	}
+	t := vm.textOf(Str(s))
+	bad := t.n == 0
+	if !bad {
+		c, d := t.at(0), t.at(t.n-1)
+		bad = c == 9 || c == 10 || c == 13 || c == 32 || d == 9 || d == 10 || d == 13 || d == 32 || c == '{' || c == '['
+	}
+	if bad {
+		return vm.throwSyntax("Invalid value for JSON.rawJSON")
+	}
+	p := jsonParser{vm: vm, s: vm.flat(Str(s)), t: t}
+	x := Undefined
+	if p.value(&x) == Exc {
+		return Exc
+	}
+	if p.i < t.n {
+		return p.fail()
+	}
+	o := vm.newObj(KRawJSON, Null, 0)
+	vm.addProp(o, vm.atomKey("rawJSON"), s, AttrAll)
+	_ = vm.freeze(o, true)
+	return o.v()
+}
+
+func jsonIsRaw(vm VM, a Args) Value { return boolV(a.at(0).isKind(KRawJSON)) }
+
+// --- stringify ---
+
+type jsonWriter struct {
+	vm     VM
+	b      strBuilder
+	repl   Value // function, or undefined
+	list   Value // engine array of property names, or undefined
+	gap    Vec[uint16]
+	indent int
+	stack  Obj // the objects being written
+	keys   Vec[Key] // what each is in the one before
+	plain  [8]uint64 // shapes without toJSON, and the epoch of that
+}
+
+func jsonStringify(vm VM, a Args) Value {
+	w := jsonWriter{vm: vm, repl: Undefined, list: Undefined, stack: vm.newArray(0)}
+	r := a.at(1)
+	if isCallable(r) {
+		w.repl = r
+	} else if r.isObj() {
+		arr := vm.isArray(r)
+		if arr < 0 {
+			return Exc
+		}
+		if arr > 0 {
+			list := vm.newArray(0)
+			seen := map[uint64]bool{}
+			n, ok := vm.lenOf(Obj(r))
+			if !ok {
+				return Exc
+			}
+			for i := int64(0); i < n; i++ {
+				v := vm.getAt(Obj(r), i)
+				if v == Exc {
+					return Exc
+				}
+				if v.isStr() || v.isNum() || v.isKind(KStringObj) || v.isKind(KNumberObj) {
+					v = vm.toStr(v)
+					if v == Exc {
+						return Exc
+					}
+					k := vm.keyOfStr(Str(v))
+					if !seen[uint64(k)] {
+						seen[uint64(k)] = true
+						vm.push(list, vm.keyValue(k))
+					}
+				}
+			}
+			w.list = list.v()
+		}
+	}
+	sp := a.at(2)
+	if sp.isKind(KNumberObj) {
+		sp = vm.toNumber(sp)
+	} else if sp.isKind(KStringObj) {
+		sp = vm.toStr(sp)
+	}
+	if sp == Exc {
+		return Exc
+	}
+	if sp.isNum() {
+		f, _ := vm.toInteger(sp)
+		for i := 0; i < int(min(f, 10)); i++ {
+			w.gap = append(w.gap, ' ')
+		}
+	} else if sp.isStr() {
+		t := vm.textOf(Str(sp))
+		for i := 0; i < min(t.n, 10); i++ {
+			w.gap = append(w.gap, t.at(i))
+		}
+	}
+	holder := Undefined
+	if w.repl != Undefined {
+		h := vm.newPlain()
+		vm.put(h, Key(vm.s().empty), a.at(0))
+		holder = h.v()
+	}
+	// The buffer of the last call, unless that is still going on.
+	w.b.buf = mem.Take(&vm.x().extra.jsonBuf)
+	if len(w.b.buf) > 0 {
+		w.b.p = unsafe.Of(&w.b.buf[0]).Addr()
+	}
+	ok, wrote := w.prop(holder, Key(vm.s().empty), a.at(0))
+	r = Exc
+	if ok {
+		r = Undefined
+		if wrote {
+			r = w.b.done(vm)
+		}
+	}
+	if len(w.b.buf) <= 64<<20 { // more than jsonKeep only till the next full collection
+		vm.x().extra.jsonBuf = mem.Take(&w.b.buf)
+	}
+	return r
+}
+
+// prop writes a value (SerializeJSONProperty); wrote is false for undefined.
+// What is common is done here, without a frame for all the rest.
+func (w *jsonWriter) prop(holder Value, k Key, v Value) (ok, wrote bool) {
+	if w.repl == Undefined {
+		switch {
+		case v.isInt():
+			w.b.int(v.int())
+			return true, true
+		case v.isStr():
+			w.quote(Str(v))
+			return true, true
+		case v == Null:
+			w.b.ascii("null")
+			return true, true
+		case v.isBool():
+			if v == True {
+				w.b.ascii("true")
+			} else {
+				w.b.ascii("false")
+			}
+			return true, true
+		case v.isKind(KObject) || v.isKind(KArray):
+			if w.noToJSON(v) {
+				good := w.nested(k, v, v.isKind(KArray))
+				return good, good
+			}
+		default:
+		}
+	}
+	return w.anyProp(holder, k, v)
+}
+
+// anyProp is prop for all values.
+func (w *jsonWriter) anyProp(holder Value, k Key, v Value) (ok, wrote bool) {
+	vm := w.vm
+	if (v.isObj() || v.isBig()) && !w.noToJSON(v) {
+		f := vm.getV(v, vm.nm(nToJSON))
+		if f == Exc {
+			return false, false
+		}
+		if isCallable(f) {
+			v = vm.call(f, v, vm.keyValue(k))
+			if v == Exc {
+				return false, false
+			}
+		}
+	}
+	if w.repl != Undefined {
+		if holder == Undefined {
+			h := vm.newPlain()
+			vm.put(h, k, v)
+			holder = h.v()
+		}
+		v = vm.call(w.repl, holder, vm.keyValue(k), v)
+		if v == Exc {
+			return false, false
+		}
+	}
+	if v.isObj() {
+		switch Obj(v).kind() {
+		case KNumberObj:
+			v = vm.toNumber(v)
+		case KStringObj:
+			v = vm.toStr(v)
+		case KBooleanObj, KBigIntObj:
+			v = Obj(v).f(0)
+		case KRawJSON:
+			x := vm.plainGet(Obj(v), vm.atomKey("rawJSON"))
+			w.b.str(vm, Str(x))
+			return true, true
+		default:
+		}
+		if v == Exc {
+			return false, false
+		}
+	}
+	switch {
+	case v.isInt():
+		w.b.int(v.int())
+	case v.isNum():
+		if isFin(v.num()) {
+			var d [32]byte
+			n := fmtNumTo(v.num(), &d)
+			if w.b.two {
+				w.b.bytes(d[:n])
+			} else {
+				// All of it, as that is quicker than the right number.
+				p := w.b.room(len(d))
+				q := unsafe.Of(&d[0]).Addr()
+				for i := uintptr(0); i < uintptr(len(d)); i += 8 {
+					st64(p+i, ld64(q+i))
+				}
+				w.b.n += n
+			}
+		} else {
+			w.b.ascii("null")
+		}
+	case v.isStr():
+		w.quote(Str(v))
+	case v == Null:
+		w.b.ascii("null")
+	case v == True:
+		w.b.ascii("true")
+	case v == False:
+		w.b.ascii("false")
+	case v.isBig():
+		_ = vm.throwType("Do not know how to serialize a BigInt")
+		return false, false
+	case v.isObj() && !Obj(v).has(OFCallable) && !v.isKind(KWObj):
+		arr := vm.isArray(v)
+		if arr < 0 {
+			return false, false
+		}
+		good := w.nested(k, v, arr > 0)
+		return good, good
+	default:
+		return true, false
+	}
+	return true, true
+}
+
+// nested writes an object or, with arr, an array.
+func (w *jsonWriter) nested(k Key, v Value, arr bool) bool {
+	vm := w.vm
+	if vm.stackLowNow() {
+		_ = vm.throwOverflow()
+		return false
+	}
+	n := int(w.stack.arrLen())
+	for p, end := w.stack.elems()+valsHdr, w.stack.elems()+valsHdr+uintptr(n)*8; p < end; p += 8 {
+		if ldv(p) == v {
+			w.keys = append(w.keys, k)
+			_ = w.circular(v, int(p-w.stack.elems()-valsHdr)/8)
+			return false
+		}
+	}
+	vm.push(w.stack, v)
+	w.keys = append(w.keys, k)
+	w.indent++
+	good := false
+	if arr {
+		good = w.array(Obj(v))
+	} else {
+		good = w.object(Obj(v))
+	}
+	w.indent--
+	w.keys.Truncate(n)
+	w.stack.setArrLen(uint32(n))
+	st32(w.stack.elems()+8, uint32(n))
+	return good
+}
+
+// noToJSON tells whether v has no toJSON, without a look at the prototypes if
+// objects of its shape had none before.
+func (w *jsonWriter) noToJSON(v Value) bool {
+	if !v.isObj() || Obj(v).has(OFExotic) {
+		return false
+	}
+	s := w.vm.s()
+	id := Obj(v).shapeID()
+	at := &w.plain[int(id&7)]
+	if *at == uint64(id)<<32|uint64(s.epoch) {
+		return true
+	}
+	sh := Obj(v).shape(w.vm)
+	if sh.flags()&(SDict|SExotic|SLazy) != 0 || w.vm.oddChain(Obj(v)) {
+		return false
+	}
+	if sh.find(w.vm.nm(nToJSON)) >= 0 {
+		return false // undefined here, perhaps, but another object of the shape may have one
+	}
+	for p := sh.proto(); p != Null; p = Obj(p).shape(w.vm).proto() {
+		if !Obj(p).has(OFProto) {
+			w.vm.markAsProto(Obj(p)) // so that additions to it change the epoch
+		}
+		if Obj(p).shape(w.vm).find(w.vm.nm(nToJSON)) >= 0 {
+			return false // a getter may say something else the next time
+		}
+	}
+	epoch := s.epoch
+	if w.vm.getV(v, w.vm.nm(nToJSON)) != Undefined || s.epoch != epoch {
+		return false
+	}
+	w.plain[int(id&7)] = uint64(id)<<32 | uint64(s.epoch)
+	return true
+}
+
+// circular is V8's message with the path of the cycle.
+func (w *jsonWriter) circular(v Value, at int) Value {
+	vm := w.vm
+	name := func(x Value) string { return "object with constructor '" + vm.ctorName(Obj(x)) + "'" }
+	key := func(i int) string {
+		k := w.keys[i]
+		if k.isIdx() && valsAt(w.stack.elems(), i-1).isKind(KArray) {
+			return "index " + vm.keyText(k)
+		}
+		return "property '" + vm.keyText(k) + "'"
+	}
+	msg := "Converting circular structure to JSON\n    --> starting at " + name(v)
+	n := int(w.stack.arrLen())
+	for i := at + 1; i < n; i++ {
+		if i > at+2 && i < n-1 {
+			msg += "\n    |     ..."
+			i = n - 1
+		}
+		msg += "\n    |     " + key(i) + " -> " + name(valsAt(w.stack.elems(), i))
+	}
+	return vm.throwType(msg + "\n    --- " + key(n) + " closes the circle")
+}
+
+// odd8 tells whether one of 8 bytes needs an escape: below 32, a quote or a
+// backslash. It may say so of others behind one.
+func odd8(x uint64) bool {
+	const lo, hi = uint64(0x0101010101010101), uint64(0x8080808080808080)
+	q, b := x^lo*'"', x^lo*'\\'
+	return ((x-lo*32)&^x|(q-lo)&^q|(b-lo)&^b)&hi != 0
+}
+
+func (w *jsonWriter) escape(c uint16) {
+	switch c {
+	case '"':
+		w.b.ascii("\\\"")
+	case '\\':
+		w.b.ascii("\\\\")
+	case 8:
+		w.b.ascii("\\b")
+	case 9:
+		w.b.ascii("\\t")
+	case 10:
+		w.b.ascii("\\n")
+	case 12:
+		w.b.ascii("\\f")
+	case 13:
+		w.b.ascii("\\r")
+	default:
+		w.b.ascii("\\u")
+		for j := 12; j >= 0; j -= 4 {
+			w.b.char(uint16(digitChars[int(c>>uint(j)&15)]))
+		}
+	}
+}
+
+// plainTo is where the first quote, backslash or control character of n bytes at
+// p is, from i on.
+func plainTo(p uintptr, i, n int) int {
+	for i+8 <= n && !odd8(ld64(p+uintptr(i))) {
+		i += 8
+	}
+	for i < n {
+		if c := ld8(p + uintptr(i)); c == '"' || c == '\\' || c < 32 {
+			break
+		}
+		i++
+	}
+	return i
+}
+
+// copyPlain copies up to the first quote, backslash or control character of n
+// bytes and tells how many that were; what is behind may be written as well.
+func copyPlain(to, from uintptr, n int) int {
+	i := 0
+	for ; i+8 <= n; i += 8 {
+		x := ld64(from + uintptr(i))
+		if odd8(x) {
+			break
+		}
+		st64(to+uintptr(i), x)
+	}
+	if i < n && i+8 > n && n >= 8 {
+		// The rest, along with some that is there already.
+		x := ld64(from + uintptr(n-8))
+		if !odd8(x) {
+			st64(to+uintptr(n-8), x)
+			return n
+		}
+	}
+	for ; i < n; i++ {
+		c := ld8(from + uintptr(i))
+		if c < 32 || c == '"' || c == '\\' {
+			break
+		}
+		st8(to+uintptr(i), c)
+	}
+	return i
+}
+
+func (w *jsonWriter) quote(s Str) {
+	t := w.vm.textOf(s)
+	at := 0
+	if !t.two && !w.b.two && w.b.len() <= maxStrLen {
+		// Mostly there is nothing to escape: copied while looking.
+		{
+			p := w.b.room(t.n + 2)
+			st8(p, '"')
+			n := copyPlain(p+1, t.p, t.n)
+			if n == t.n {
+				st8(p+1+uintptr(n), '"')
+				w.b.n += n + 2
+				return
+			}
+			w.b.n += n + 1
+			at = n
+			w.escape(uint16(ld8(t.p + uintptr(at))))
+			at++
+		}
+		for {
+			p := w.b.room(t.n - at + 2)
+			n := copyPlain(p, t.p+uintptr(at), t.n-at)
+			w.b.n += n
+			if at += n; at == t.n {
+				w.b.char('"')
+				return
+			}
+			w.escape(uint16(ld8(t.p + uintptr(at))))
+			at++
+		}
+	}
+	w.b.char('"')
+	start := at
+	for i := at; i < t.n; i++ {
+		c := t.at(i)
+		if c >= 32 && c != '"' && c != '\\' && c&0xf800 != 0xd800 {
+			continue
+		}
+		if c&0xfc00 == 0xd800 && i+1 < t.n && t.at(i+1)&0xfc00 == 0xdc00 {
+			i++
+			continue
+		}
+		u := t.sub(start, i)
+		w.b.text(&u)
+		start = i + 1
+		w.escape(c)
+	}
+	u := t.sub(start, t.n)
+	w.b.text(&u)
+	w.b.char('"')
+}
+
+func (w *jsonWriter) newline(n int) {
+	w.b.char('\n')
+	for i := 0; i < n; i++ {
+		for _, c := range w.gap {
+			w.b.char(c)
+		}
+	}
+}
+
+func (w *jsonWriter) array(o Obj) bool {
+	vm := w.vm
+	n, ok := vm.lenOf(o)
+	if !ok {
+		return false
+	}
+	if n > maxStrLen/2 {
+		_ = vm.throwRange("Invalid string length") // each element takes two at least
+		return false
+	}
+	w.b.char('[')
+	plain := len(w.gap) == 0 && w.repl == Undefined
+	for i := int64(0); i < n; i++ {
+		if plain && !w.b.two && i < int64(valsLen(o.elems())) && w.b.n < maxStrLen {
+			if v := valsAt(o.elems(), int(i)); v.isInt() && !o.has(OFExotic|OFSparse) {
+				p := w.b.room(16)
+				if i > 0 {
+					st8(p, ',')
+					p++
+					w.b.n++
+				}
+				x := v.int()
+				u := uint32(x)
+				if x < 0 {
+					st8(p, '-')
+					p++
+					w.b.n++
+					u = -u
+				}
+				w.b.n += putInt(p, u)
+				continue
+			}
+		}
+		if i > 0 {
+			w.b.char(',')
+		}
+		if len(w.gap) > 0 {
+			w.newline(w.indent)
+		}
+		k := vm.keyOfInt(i)
+		v := Empty
+		if !o.has(OFExotic|OFSparse) && i < int64(valsLen(o.elems())) {
+			v = valsAt(o.elems(), int(i))
+		}
+		if v == Empty {
+			v = vm.getK(o, k)
+		}
+		if v == Exc {
+			return false
+		}
+		good, wrote := w.prop(o.v(), k, v)
+		if !good {
+			return false
+		}
+		if !wrote {
+			w.b.ascii("null")
+		}
+	}
+	if n > 0 && len(w.gap) > 0 {
+		w.newline(w.indent - 1)
+	}
+	w.b.char(']')
+	return true
+}
+
+func (w *jsonWriter) object(o Obj) bool {
+	vm := w.vm
+	w.b.char('{')
+	first := true
+	// A plain object of data properties is read straight from its shape; the
+	// shape is looked at again after anything that could run script.
+	if w.list == Undefined && !o.has(OFExotic|OFSparse) && o.kind() == KObject && valsLen(o.elems()) == 0 {
+		s := o.shape(vm)
+		if s.flags()&(SAccess|SLazy|SDict) == 0 {
+			n := s.count()
+			for i := 0; i < n; i++ {
+				k := prKey(s.props(), i)
+				if k == 0 || k.isSym() || prAttrs(s.props(), i)&AE == 0 {
+					continue
+				}
+				v := Undefined
+				if o.shape(vm) == s {
+					v = o.slot(s, prSlot(s.props(), i))
+				} else {
+					v = vm.getK(o, k)
+					if v == Exc {
+						return false
+					}
+				}
+				if !w.member(o, k, v, &first) {
+					return false
+				}
+			}
+			w.end(first)
+			return true
+		}
+	}
+	keys := w.list
+	if keys == Undefined {
+		keys = vm.enumOwn(o.v(), 0)
+		if keys == Exc {
+			return false
+		}
+	}
+	n := int(Obj(keys).arrLen())
+	for i := 0; i < n; i++ {
+		k, _ := vm.toKey(valsAt(Obj(keys).elems(), i))
+		v := vm.getK(o, k)
+		if v == Exc || !w.member(o, k, v, &first) {
+			return false
+		}
+	}
+	w.end(first)
+	return true
+}
+
+func (w *jsonWriter) end(empty bool) {
+	if !empty && len(w.gap) > 0 {
+		w.newline(w.indent - 1)
+	}
+	w.b.char('}')
+}
+
+// name writes the name of a property, if there is nothing special about it.
+func (w *jsonWriter) name(k Key, first bool) bool {
+	if k.isIdx() || w.b.two || len(w.gap) > 0 || w.b.n > maxStrLen {
+		return false
+	}
+	t := w.vm.textOf(Str(k))
+	if t.two {
+		return false
+	}
+	p := w.b.room(t.n + 12)
+	n := 2
+	if first {
+		st8(p, '"')
+		n = 1
+	} else {
+		st16(p, '"'<<8|',')
+	}
+	if copyPlain(p+uintptr(n), t.p, t.n) != t.n {
+		return false
+	}
+	n += t.n
+	st16(p+uintptr(n), ':'<<8|'"')
+	w.b.n += n + 2
+	return true
+}
+
+// member writes a property, or nothing if its value is undefined.
+func (w *jsonWriter) member(o Obj, k Key, v Value, first *bool) bool {
+	if v == Undefined && w.repl == Undefined || v.isSym() && w.repl == Undefined {
+		return true
+	}
+	n8, n16, two := w.b.n, len(w.b.b16), w.b.two
+	if !w.name(k, *first) {
+		if !*first {
+			w.b.char(',')
+		}
+		if len(w.gap) > 0 {
+			w.newline(w.indent)
+		}
+		w.quote(Str(w.vm.keyStr(k)))
+		w.b.char(':')
+		if len(w.gap) > 0 {
+			w.b.char(' ')
+		}
+	}
+	good, wrote := w.prop(o.v(), k, v)
+	if !good {
+		return false
+	}
+	if !wrote {
+		// Take the name back.
+		if w.b.two && !two {
+			w.b.b16.Truncate(n8)
+		} else if two {
+			w.b.b16.Truncate(n16)
+		} else {
+			w.b.n = n8
+		}
+		return true
+	}
+	*first = false
+	return true
+}
+
+func (vm VM) keyStr(k Key) Value {
+	if k.isIdx() {
+		return vm.u32Str(k.idx()).v()
+	}
+	return Value(k)
+}
+
+// --- URIs ---
+
+const uriMark = "-_.!~*'()"
+const uriReserved = ";/?:@&=+$,#"
+
+func inSet(c uint16, set string) bool {
+	if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' {
+		return true
+	}
+	for i := 0; i < len(set); i++ {
+		if uint16(set[i]) == c {
+			return true
+		}
+	}
+	return false
+}
+
+const hexUpper = "0123456789ABCDEF"
+
+func (vm VM) encodeURI(v Value, set string) Value {
+	s := vm.toStr(v)
+	if s == Exc {
+		return Exc
+	}
+	t := vm.textOf(Str(s))
+	var b strBuilder
+	for i := 0; i < t.n; i++ {
+		c := t.at(i)
+		if inSet(c, set) {
+			b.char(c)
+			continue
+		}
+		r, k := t.codePoint(i)
+		if k == 1 && r&^0x7ff == 0xd800 {
+			return vm.throw(vm.newError(rURIErrorProto, "URI malformed").v())
+		}
+		i += k - 1
+		var u Vec[byte]
+		appendWTF8(&u, r)
+		for _, x := range u {
+			b.char('%')
+			b.char(uint16(hexUpper[int(x>>4)]))
+			b.char(uint16(hexUpper[int(x&15)]))
+		}
+	}
+	return b.done(vm)
+}
+
+func uriEncode(vm VM, a Args) Value          { return vm.encodeURI(a.at(0), uriMark+uriReserved) }
+func uriEncodeComponent(vm VM, a Args) Value { return vm.encodeURI(a.at(0), uriMark) }
+
+// hexAt reads %XX, -1 if it is not one.
+func hexAt(t *const text, i int) int {
+	if i+2 >= t.n || t.at(i) != '%' {
+		return -1
+	}
+	x, y := digitVal(t.at(i+1)), digitVal(t.at(i+2))
+	if x > 15 || y > 15 {
+		return -1
+	}
+	return x<<4 | y
+}
+
+func (vm VM) decodeURI(v Value, keep string) Value {
+	s := vm.toStr(v)
+	if s == Exc {
+		return Exc
+	}
+	t := vm.textOf(Str(s))
+	var b strBuilder
+	for i := 0; i < t.n; i++ {
+		c := t.at(i)
+		if c != '%' {
+			b.char(c)
+			continue
+		}
+		x := hexAt(&t, i)
+		n := 0
+		lo := rune(0)
+		r := rune(x)
+		switch {
+		case x < 0:
+			n = -1
+		case x < 0x80:
+			n = 1
+		case x>>5 == 6:
+			n = 2
+			r = rune(x & 31)
+			lo = 0x80
+		case x>>4 == 14:
+			n = 3
+			r = rune(x & 15)
+			lo = 0x800
+		case x>>3 == 30:
+			n = 4
+			r = rune(x & 7)
+			lo = 0x10000
+		default:
+			n = -1
+		}
+		for j := 1; j < n; j++ {
+			y := hexAt(&t, i+j*3)
+			if y < 0 || y>>6 != 2 {
+				n = -1
+				break
+			}
+			r = r<<6 | rune(y&63)
+		}
+		if n < 0 || r < lo || r > 0x10ffff || r&^0x7ff == 0xd800 {
+			return vm.throw(vm.newError(rURIErrorProto, "URI malformed").v())
+		}
+		reserved := false
+		for j := 0; j < len(keep); j++ {
+			reserved = reserved || rune(keep[j]) == r
+		}
+		if n == 1 && reserved {
+			w := t.sub(i, i+3)
+			b.text(&w)
+		} else {
+			b.rune(r)
+		}
+		i += n*3 - 1
+	}
+	return b.done(vm)
+}
+
+func uriDecode(vm VM, a Args) Value          { return vm.decodeURI(a.at(0), uriReserved) }
+func uriDecodeComponent(vm VM, a Args) Value { return vm.decodeURI(a.at(0), "") }
+
+func globalEscape(vm VM, a Args) Value {
+	s := vm.toStr(a.at(0))
+	if s == Exc {
+		return Exc
+	}
+	t := vm.textOf(Str(s))
+	var b strBuilder
+	for i := 0; i < t.n; i++ {
+		c := t.at(i)
+		if inSet(c, "@*_+-./") {
+			b.char(c)
+			continue
+		}
+		b.char('%')
+		if c > 255 {
+			b.char('u')
+			b.char(uint16(hexUpper[int(c>>12)]))
+			b.char(uint16(hexUpper[int(c>>8&15)]))
+		}
+		b.char(uint16(hexUpper[int(c>>4&15)]))
+		b.char(uint16(hexUpper[int(c&15)]))
+	}
+	return b.done(vm)
+}
+
+func globalUnescape(vm VM, a Args) Value {
+	s := vm.toStr(a.at(0))
+	if s == Exc {
+		return Exc
+	}
+	t := vm.textOf(Str(s))
+	var b strBuilder
+	for i := 0; i < t.n; i++ {
+		c := t.at(i)
+		if c == '%' {
+			if x := hexAt(&t, i); x >= 0 {
+				b.char(uint16(x))
+				i += 2
+				continue
+			}
+			if i+5 < t.n && t.at(i+1) == 'u' {
+				x := 0
+				for j := 2; j < 6; j++ {
+					d := digitVal(t.at(i + j))
+					if d > 15 {
+						x = -1
+						break
+					}
+					x = x<<4 | d
+				}
+				if x >= 0 {
+					b.char(uint16(x))
+					i += 5
+					continue
+				}
+			}
+		}
+		b.char(c)
+	}
+	return b.done(vm)
+}

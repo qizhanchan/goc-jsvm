@@ -1,0 +1,277 @@
+package intl
+
+import "github.com/qizhanchan/goc-jsvm/unicodex"
+
+// The case mappings that depend on the language.
+
+// HasCase tells whether a language has case mappings of its own.
+func HasCase(lang string, upper bool) bool {
+	switch lang {
+	case "tr", "az", "lt":
+		return true
+	case "el", "hy":
+		return upper
+	}
+	return false
+}
+
+// PrepareCase changes what the mappings of all languages would get wrong for
+// one; they are to be used on the result.
+func PrepareCase(out *Vec[uint16], s []const uint16, lang string, upper bool) {
+	switch lang {
+	case "el":
+		greekUpper(out, s)
+	case "hy":
+		for _, c := range s {
+			if c == 0x587 {
+				*out = append(move *out, 0x535)
+				*out = append(move *out, 0x54e)
+			} else {
+				*out = append(move *out, c)
+			}
+		}
+	case "lt":
+		lithuanian(out, s, upper)
+	default:
+		if upper {
+			for _, c := range s {
+				if c == 'i' {
+					*out = append(move *out, 0x130)
+				} else {
+					*out = append(move *out, c)
+				}
+			}
+			return
+		}
+		for i := 0; i < len(s); i++ {
+			switch s[i] {
+			case 0x130:
+				*out = append(move *out, 'i')
+			case 'I':
+				if j := markAfter(s, i+1, true); j < 0 {
+					*out = append(move *out, 0x131)
+				} else {
+					*out = append(move *out, 'i')
+					*out = append(move *out, s[i+1:j]...)
+					i = j
+				}
+			default:
+				*out = append(move *out, s[i])
+			}
+		}
+	}
+}
+
+// markAfter finds a mark above behind a letter, the dot only or any; -1 if
+// there is none.
+func markAfter(s []const uint16, from int, dot bool) int {
+	for i := from; i < len(s); {
+		c, n := codeAt(s, i)
+		k := uint8(0)
+		if c >= 0x300 {
+			k = unicodex.CombiningClass(rune(c))
+		}
+		if k == 0 {
+			return -1
+		}
+		if k == 230 {
+			if dot && c != 0x307 {
+				return -1
+			}
+			return i
+		}
+		i += n
+	}
+	return -1
+}
+
+func lithuanian(out *Vec[uint16], s []const uint16, upper bool) {
+	if upper {
+		p := unicodex.LookupProperty("Soft_Dotted", false)
+		soft := false
+		for i := 0; i < len(s); {
+			c, n := codeAt(s, i)
+			if c == 0x307 && soft {
+				i++
+				continue // the dot of a small letter
+			}
+			k := uint8(0)
+			if c >= 0x300 {
+				k = unicodex.CombiningClass(rune(c))
+			}
+			if k == 0 || k == 230 {
+				soft = c == 'i'
+				if p != nil {
+					soft = p.Contains(rune(c))
+				}
+			}
+			*out = append(move *out, s[i:i+n]...)
+			i += n
+		}
+		return
+	}
+	for i, c := range s {
+		switch c {
+		case 'I', 'J', 0x12e:
+			*out = append(move *out, c)
+			if markAfter(s, i+1, false) >= 0 {
+				*out = append(move *out, 0x307)
+			}
+		case 0xcc:
+			*out = append(move *out, []const uint16{'i', 0x307, 0x300}...)
+		case 0xcd:
+			*out = append(move *out, []const uint16{'i', 0x307, 0x301}...)
+		case 0x128:
+			*out = append(move *out, []const uint16{'i', 0x307, 0x303}...)
+		default:
+			*out = append(move *out, c)
+		}
+	}
+}
+
+const (
+	grVowel = 1 << iota
+	grIota
+	grAccent
+	grDialytika // in the letter
+	grCombDialytika
+	grOther
+
+	grAfterCased = 1
+	grAfterLetter = 2 // with an accent that is part of it
+	grAfterMark   = 4
+)
+
+func greekMark(c uint16) uint32 {
+	switch c {
+	case 0x300, 0x301, 0x342, 0x302, 0x303, 0x311:
+		return grAccent
+	case 0x308:
+		return grCombDialytika
+	case 0x344:
+		return grCombDialytika | grAccent
+	case 0x345:
+		return grIota
+	case 0x304, 0x306, 0x313, 0x314, 0x343:
+		return grOther
+	}
+	return 0
+}
+
+func isCased(c uint16) bool {
+	return unicodex.SimpleUpper(rune(c)) != rune(c) || unicodex.SimpleLower(rune(c)) != rune(c)
+}
+
+func caseIgnorable(c uint16) bool {
+	switch c {
+	case '\'', '.', ':', '^', '`', 0xa8, 0xad, 0xaf, 0xb4, 0xb7, 0xb8, 0x2019, 0x2018, 0x387:
+		return true
+	}
+	return isMark(uint32(c)) || c >= 0x2b0 && c < 0x370 || c >= 0x200b && c <= 0x200f
+}
+
+// greekUpper drops the accents of capital letters, after ICU's GreekUpper.
+func greekUpper(out *Vec[uint16], s []const uint16) {
+	state := 0
+	u := Vec[uint16]{}
+	d := Vec[uint32]{}
+	for i := 0; i < len(s); {
+		c := s[i]
+		j := i + 1
+		next := 0
+		if caseIgnorable(c) {
+			next = state & grAfterCased
+		} else if isCased(c) {
+			next = grAfterCased
+		}
+		up := uint16(0)
+		data := uint32(0)
+		if c >= 0x370 && c < 0x400 || c >= 0x1f00 && c < 0x2000 || c == 0x2126 {
+			d.Clear()
+			decompose(&u, &d, uint32(c))
+			if isCased(uint16(d[0])) {
+				up = uint16(unicodex.SimpleUpper(rune(d[0])))
+				for k := 1; k < len(d); k++ {
+					m := greekMark(uint16(d[k]))
+					if m&grCombDialytika != 0 {
+						m |= grDialytika
+						m &^= uint32(grCombDialytika)
+					}
+					data |= m
+				}
+				switch up {
+				case 0x391, 0x395, 0x397, 0x399, 0x39f, 0x3a5, 0x3a9:
+					data |= grVowel
+				}
+			}
+		}
+		if up == 0 {
+			*out = append(move *out, c)
+			i = j
+			state = next
+			continue
+		}
+		if data&grVowel != 0 && state&(grAfterLetter|grAfterMark) != 0 && (up == 0x399 || up == 0x3a5) {
+			if state&grAfterLetter != 0 {
+				data |= grDialytika
+			} else {
+				data |= grCombDialytika
+			}
+		}
+		iotas := 0
+		if data&grIota != 0 {
+			iotas = 1
+		}
+		own := data&grAccent != 0
+		for j < len(s) {
+			m := greekMark(s[j])
+			if m == 0 {
+				break
+			}
+			data |= m
+			if m&grIota != 0 {
+				iotas++
+			}
+			j++
+		}
+		if data&grVowel != 0 && data&grAccent != 0 && data&(grDialytika|grCombDialytika) == 0 {
+			if own {
+				next |= grAfterLetter
+			} else {
+				next |= grAfterMark
+			}
+		}
+		tonos := false
+		if up == 0x397 && data&grAccent != 0 && iotas == 0 && state&grAfterCased == 0 && !casedAfter(s, j) {
+			if own {
+				up = 0x389
+			} else {
+				tonos = true
+			}
+		} else if data&grDialytika != 0 && (up == 0x399 || up == 0x3a5) {
+			up = 0x3aa + (up-0x399)/12
+			data &^= uint32(grDialytika | grCombDialytika)
+		}
+		*out = append(move *out, up)
+		if data&(grDialytika|grCombDialytika) != 0 {
+			*out = append(move *out, 0x308)
+		}
+		if tonos {
+			*out = append(move *out, 0x301)
+		}
+		for ; iotas > 0; iotas-- {
+			*out = append(move *out, 0x399)
+		}
+		i = j
+		state = next
+	}
+}
+
+func casedAfter(s []const uint16, from int) bool {
+	for i := from; i < len(s); i++ {
+		if !caseIgnorable(s[i]) {
+			return isCased(s[i])
+		}
+	}
+	return false
+}

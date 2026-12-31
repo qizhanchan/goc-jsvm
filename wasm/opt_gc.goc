@@ -1,0 +1,311 @@
+package wasm
+
+import "github.com/qizhanchan/goc-jsvm/asm"
+
+// Structs and arrays in the optimizing compiler.
+
+// packField puts the offset and type of a field into a word.
+func packField(off int32, t ValType, signed bool) uint64 {
+	x := uint64(uint32(off)) | uint64(uint32(t))<<32
+	if signed {
+		x |= 1 << 31
+	}
+	return x
+}
+
+func unpackField(x uint64) (int64, ValType, bool) {
+	return int64(x & 0x7fffffff), ValType(uint32(x >> 32)), x>>31&1 != 0
+}
+
+// refFlags sets fObject if values of the type are null, structs or arrays, and
+// fNonNull if the static type is a non-nullable reference.
+func refFlags(t ValType) uint16 {
+	fl := uint16(0)
+	h := t.heap()
+	if t.IsRef() && !t.IsFunc() && (h < hAbstract || h == hStruct || h == hArray) {
+		fl |= fObject
+	}
+	if t.IsRef() && !t.Nullable() {
+		fl |= fNonNull
+	}
+	return fl
+}
+
+func (g *const graph) isObject(v int32) bool {
+	n := g.nodes[int(v)]
+	return n.flag&fObject != 0 || n.op == nConst && n.imm == 0
+}
+
+func (g *const graph) isNonNull(v int32) bool { return g.nodes[int(v)].flag&fNonNull != 0 }
+
+// wrote notes a write; what is read back from a packed field is something else.
+func (g *graph) wrote(x, i, v int32, imm uint64) {
+	_, t, _ := unpackField(imm)
+	if t != t.unpacked() {
+		v = -1
+	}
+	g.remember(mWrite, x, i, v, imm)
+}
+
+// check adds an instruction that may trap but has the same result, or none, each
+// time: one that is on the way already will do.
+func (g *graph) check(op int16, kind uint8, a, b int32, imm uint64) int32 {
+	n := len(g.nodes)
+	x := g.pure(op, kind, a, b, -1, imm, 0)
+	if int(x) == n {
+		g.nodes[n].flag &^= fPure
+	}
+	return x
+}
+
+func (g *graph) gc(m *const Module, op, at int) {
+	if op == opBrOnCast || op == opBrOnCastFail {
+		d, t := g.r.castImm(m)
+		k := g.depth(d)
+		x := g.stack[len(g.stack)-1]
+		c := g.pure(nIsA, tI32, x, -1, -1, uint64(uint32(t)), 0)
+		g.brIf(m, k, c, op == opBrOnCast)
+		return
+	}
+	a, b := g.r.gcImm(m, op)
+	switch op {
+	case opStructGet, opStructGetS, opStructGetU:
+		d := &m.types[int(a)]
+		f := d.fields[int(b)]
+		x := g.pop()
+		n := node{op: nField, kind: codeOf(f.t.unpacked()), flag: refFlags(f.t), a: x, b: -1, c: -1, imm: packField(d.offs[int(b)], f.t, op == opStructGetS)}
+		v := int32(-1)
+		if f.mut {
+			v = g.recall(x, -1, n.imm)
+			if v < 0 {
+				v = g.add(n)
+				g.remember(mRead, x, -1, v, n.imm)
+			}
+		} else if g.isNonNull(x) {
+			v = g.pure(nField, n.kind, x, -1, -1, n.imm, n.flag)
+		} else {
+			v = g.check(nField, n.kind, x, -1, n.imm)
+			g.nodes[int(v)].flag |= n.flag
+		}
+		g.push(v)
+	case opStructSet:
+		d := &m.types[int(a)]
+		v := g.pop()
+		x := g.pop()
+		imm := packField(d.offs[int(b)], d.fields[int(b)].t, false)
+		_ = g.add(node{op: nSetField, a: x, b: v, c: -1, imm: imm})
+		g.wrote(x, -1, v, imm)
+	case opArrayLen:
+		x := g.pop()
+		v := int32(-1)
+		if g.isNonNull(x) {
+			v = g.pure(nLen, tI32, x, -1, -1, 0, 0)
+		} else {
+			v = g.check(nLen, tI32, x, -1, 0)
+		}
+		g.push(v)
+	case opArrayGet, opArrayGetS, opArrayGetU, opArraySet:
+		t := m.types[int(a)].fields[0].t
+		v := int32(-1)
+		if op == opArraySet {
+			v = g.pop()
+		}
+		i := g.pop()
+		i = g.low(i)
+		x := g.pop()
+		n := int32(-1)
+		if g.isNonNull(x) {
+			n = g.pure(nLen, tI32, x, -1, -1, 0, 0)
+		} else {
+			n = g.check(nLen, tI32, x, -1, 0)
+		}
+		_ = g.check(nBounds, tNone, i, n, 0)
+		if op == opArraySet {
+			imm := packField(0, t, false)
+			_ = g.add(node{op: nSetElem, a: x, b: i, c: v, imm: imm})
+			g.wrote(x, i, v, imm)
+			return
+		}
+		imm := packField(0, t, op == opArrayGetS)
+		v = g.recall(x, i, imm)
+		if v < 0 {
+			v = g.add(node{op: nElem, kind: codeOf(t.unpacked()), flag: refFlags(t), a: x, b: i, c: -1, imm: imm})
+			g.remember(mRead, x, i, v, imm)
+		}
+		g.push(v)
+	case opRefTest, opRefTestNull:
+		x := g.pop()
+		v := g.pure(nIsA, tI32, x, -1, -1, uint64(a), 0)
+		g.push(v)
+	case opRefCast, opRefCastNull:
+		_ = g.check(nCast, tNone, g.stack[len(g.stack)-1], -1, uint64(a))
+	case opExternConvertAny:
+	case opAnyConvertExtern:
+		x := g.pop()
+		v := g.pure(nIntern, tRef, x, -1, -1, 0, 0)
+		g.push(v)
+	case opRefI31:
+		x := g.pop()
+		x = g.low(x)
+		v := g.pure(nBox31, tRef, x, -1, -1, 0, fNonNull)
+		g.push(v)
+	case opI31GetS, opI31GetU:
+		x := g.pop()
+		_ = g.check(nNull, tNone, x, -1, uint64(TrapNullRef))
+		v := g.unary(opI32ConvertI64, tI32, x)
+		if op == opI31GetU {
+			c := g.constant(tI32, 0x7fffffff)
+			v = g.binary(opI32And, tI32, v, c)
+		}
+		g.push(v)
+	default:
+		n := 0
+		words, res := m.gcEffect(op, a, b)
+		for words > 0 {
+			n++
+			words -= codeWords(g.kindOf(g.stack[len(g.stack)-n]))
+		}
+		kind := tNone
+		if res != Bottom {
+			kind = codeOf(res)
+		}
+		v := int32(-1)
+		if m.inlineNew(op, a, b) {
+			l := g.args(n)
+			v = g.add(node{op: nNew, kind: tRef, flag: fObject | fNonNull, a: l, b: int32(n), c: int32(op), imm: uint64(a) | uint64(b)<<32})
+			if op == opStructNew {
+				d := &m.types[int(a)]
+				for i, f := range d.fields {
+					if f.mut && f.t == f.t.unpacked() {
+						g.remember(mFresh, v, -1, g.list[int(l)+i], packField(d.offs[i], f.t, false))
+					}
+				}
+			}
+		} else {
+			g.called()
+			l := g.args(n)
+			v = g.add(node{op: nBulk, kind: kind, a: l, b: int32(n), c: int32(op), imm: uint64(at)})
+		}
+		if kind != tNone {
+			g.push(v)
+		}
+	}
+}
+
+// regOf is the register of an operand, regNone for zero.
+func (g *const graph) regOf(v int32) uint8 {
+	l := g.here(v)
+	if l.loc == lReg {
+		return l.reg
+	}
+	if l.loc != lConst || l.c != 0 {
+		panic("wasm: operand not in a register: " + g.describe(v))
+	}
+	return regNone
+}
+
+// isFresh reports whether obj was allocated by nNew in the same block as at
+// with no intervening allocation or call that could trigger collection.
+func (g *const graph) isFresh(obj, at int32) bool {
+	if obj < 0 || g.nodes[int(obj)].op != nNew {
+		return false
+	}
+	b := g.nodes[int(at)].block
+	if g.nodes[int(obj)].block != b {
+		return false
+	}
+	first := g.blocks[int(b)].first
+	for k := g.k - 1; k >= first; k-- {
+		id := g.order[int(k)]
+		if id == obj {
+			return true
+		}
+		switch g.nodes[int(id)].op {
+		case nNew, nBulk, nCall, nIntern, nPoll:
+			return false
+		}
+	}
+	return false
+}
+
+// gcNode makes the code; false if it is another node.
+func (g *graph) gcNode(m *const Module, i int32, n node) bool {
+	off, t, signed := unpackField(n.imm)
+	switch n.op {
+	case nField:
+		x := g.regOf(n.a)
+		d := g.dest(i)
+		if g.isNonNull(n.a) {
+			at := g.b.fieldAt(x, off, t)
+			g.b.loadStorage(d, t, signed, at)
+		} else {
+			g.b.getField(d, x, off, t, signed)
+		}
+	case nSetField:
+		x, v := g.regOf(n.a), g.regOf(n.b)
+		if g.isFresh(n.a, i) {
+			if !asm.IsMemOffset(off, 1<<t.sizeLog()) || off >= 4096 {
+				at := g.b.fieldAt(x, off, t)
+				g.b.storeStorage(v, t, at)
+			} else {
+				g.b.storeStorage(v, t, asm.Ptr(gr(x, tI64), off))
+			}
+			return true
+		}
+		g.b.setField(x, v, off, t)
+	case nLen:
+		x := g.regOf(n.a)
+		d := g.dest(i)
+		if g.isNonNull(n.a) {
+			g.b.a.Ldr(gr(d, tI32), asm.Ptr(gr(x, tI64), goLen))
+		} else {
+			g.b.arrayLen(d, x)
+		}
+	case nBounds:
+		x, y := g.reg(n.a, tI32), g.reg(n.b, tI32)
+		l := g.b.trapLabel(TrapArray)
+		g.b.a.Cmp(x, y)
+		g.b.a.Bcond(asm.HS, l)
+	case nElem, nSetElem:
+		x, k := g.reg(n.a, tI64), g.reg(n.b, tI32)
+		g.b.a.AddExt(asm.X17, x, k, asm.UXTW, t.sizeLog())
+		at := asm.Ptr(asm.X17, goElems)
+		if n.op == nElem {
+			d := g.dest(i)
+			g.b.loadStorage(d, t, signed, at)
+			return true
+		}
+		v := g.regOf(n.c)
+		g.b.storeStorage(v, t, at)
+		if t.IsRef() && v != regNone && !g.isFresh(n.a, i) {
+			r := g.regOf(n.a)
+			g.b.writeBarrier(r, v)
+		}
+	case nIsA:
+		x := g.regOf(n.a)
+		d := g.dest(i)
+		known := g.isObject(n.a)
+		g.b.testType(d, x, ValType(uint32(n.imm)), known)
+	case nCast:
+		x := g.regOf(n.a)
+		known := g.isObject(n.a)
+		g.b.castType(x, ValType(uint32(n.imm)), known)
+	case nBox31:
+		x := g.regOf(n.a)
+		d := g.dest(i)
+		g.b.box31(d, x)
+	case nIntern:
+		x := g.regOf(n.a)
+		d := g.dest(i)
+		g.b.intern(d, x)
+	case nNew:
+		// They are read when the result has its register, for which some may have
+		// had to go.
+		g.slotsFor(n, g.ra.lo[int(i)])
+		d := g.dest(i)
+		g.b.newObject(m, d, int(n.c), uint32(n.imm), uint32(n.imm>>32))
+	default:
+		return false
+	}
+	return true
+}

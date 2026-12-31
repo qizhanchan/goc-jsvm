@@ -1,0 +1,446 @@
+package regex
+
+import (
+	"os"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"thread"
+
+	"github.com/qizhanchan/goc-jsvm/asm"
+)
+
+unsafe @extern("mprotect")
+unsafe func cMprotect(addr uintptr, n uint, prot int32) int32
+
+const guardSize = 1 << 16 // a multiple of every page size
+
+// guarded is memory between two pages that cannot be read. It is not given
+// back.
+type guarded[C Zero] struct {
+	mem      Vec[C]
+	from, to int
+}
+
+func newGuarded[C Zero](zero C) guarded[C] {
+	size := int(unsafe.Sizeof(zero))
+	g := guarded[C]{}
+	g.mem = make(Vec[C], 5*guardSize/size)
+	p := unsafe.Of(&g.mem[0]).Addr()
+	a := (p + guardSize - 1) &^ (guardSize - 1)
+	unsafe(cMprotect(a, guardSize, 0))
+	unsafe(cMprotect(a+2*guardSize, guardSize, 0))
+	g.from = int(a+guardSize-p) / size
+	g.to = g.from + guardSize/size
+	return g
+}
+
+func (g *guarded[C]) free() {
+	p := unsafe.Of(&g.mem[g.from]).Addr()
+	unsafe(cMprotect(p-guardSize, 3*guardSize, 3))
+}
+
+type rng struct{ x uint64 }
+
+func (r *rng) n(k int) int {
+	r.x ^= r.x << 13
+	r.x ^= r.x >> 7
+	r.x ^= r.x << 17
+	return int((r.x >> 16) % uint64(k))
+}
+
+// longSubject makes a long subject for a pattern out of the short ones of the
+// golden file, so that it has near matches and real ones.
+func longSubject(r *rng, parts []const Vec[uint16], out *Vec[uint16]) {
+	out.Clear()
+	n := []const int{0, 3, 15, 16, 17, 31, 33, 40, 70, 130, 300}[r.n(11)]
+	style := r.n(4)
+	alphabet := Vec[uint16]{'a', 'b', ' ', 'x', '1', '\n', '-', 0xe9}
+	for i := range len(parts) {
+		alphabet = append(alphabet, parts[i]...)
+	}
+	for len(*out) < n {
+		switch k := r.n(10); {
+		case k < 3 && len(parts) > 0:
+			*out = append(*out, parts[r.n(len(parts))]...)
+		case k < 5:
+			// A run of one unit.
+			c := alphabet[r.n(len(alphabet))]
+			for range r.n(40) {
+				*out = append(*out, c)
+			}
+		case k < 6 && style > 1:
+			c := []const uint16{0x100, 0x17f, 0x2028, 0x4e2d, 0xd83d, 0xde00, 0x212a, 0xffff, 0x0161, 0x0a61}[r.n(10)]
+			*out = append(*out, c)
+		default:
+			*out = append(*out, alphabet[r.n(len(alphabet))])
+		}
+	}
+	if style == 0 {
+		for i := range len(*out) {
+			if (*out)[i] > 255 {
+				(*out)[i] = 'a' + (*out)[i]%26
+			}
+		}
+	}
+}
+
+// compareLong runs every program of a golden file on long subjects in memory
+// with guard pages, with and without the JIT.
+func compareLong(t *testing.T, path string, seed uint64, rounds int) {
+	text, err := os.ReadFileString(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := rng{seed}
+	wide := newGuarded[uint16](0)
+	narrow := newGuarded[uint8](0)
+	st := Stack{}
+	unsafe(st.SetInterrupt(&stopRun))
+	allDone.Store(0)
+	w := thread.Spawn(Box(func() { watch(2) }))
+	defer w.Join()
+	defer func() { allDone.Store(1) }()
+	pattern, flags := "", ""
+	parts := Vec[Vec[uint16]]{}
+	s := Vec[uint16]{}
+	runs, bad, late, matches, coded, lateCode := 0, 0, 0, 0, 0, 0
+	check := func(pattern, flags string, parts []const Vec[uint16]) {
+		if len(parts) == 0 {
+			return
+		}
+		p, e := Compile(unescape(pattern), flagsOf(flags))
+		if e != nil {
+			return
+		}
+		a, b := Vec[int32]{}, Vec[int32]{}
+		for range 2 * (p.NumGroups() + 1) {
+			a = append(a, 0)
+			b = append(b, 0)
+		}
+		slow := false
+		for round := range rounds {
+			if slow {
+				break
+			}
+			longSubject(&r, parts, &s)
+			n := len(s)
+			// Half of them end at the guard page, the others start there.
+			at := wide.to - n
+			if round&1 == 1 {
+				at = wide.from
+			}
+			copy(wide.mem[at:at+n], s)
+			is8 := true
+			for _, c := range s {
+				is8 = is8 && c < 256
+			}
+			at8 := narrow.to - n
+			if round&1 == 1 {
+				at8 = narrow.from
+			}
+			if is8 {
+				for i, c := range s {
+					narrow.mem[at8+i] = uint8(c)
+				}
+			}
+			start := 0
+			for k := 0; k < 6 && start <= n; k++ {
+				sticky := strings.Contains(flags, "y") || r.n(8) == 0
+				runCount.Add(1)
+				stopRun.Store(0)
+				SetJIT(JITOff)
+				ra := p.Exec16(wide.mem[at:at+n], start, sticky, a[:], &st)
+				if ra == Interrupted {
+					late++
+					slow = true
+					break
+				}
+				want := outcome(&p, ra, a)
+				SetJIT(JITAlways)
+				for w := range 2 {
+					rb := NoMatch
+					runCount.Add(1)
+					stopRun.Store(0)
+					if w == 0 {
+						rb = p.Exec16(wide.mem[at:at+n], start, sticky, b[:], &st)
+					} else if is8 {
+						rb = p.Exec8(narrow.mem[at8:at8+n], start, sticky, b[:], &st)
+					} else {
+						continue
+					}
+					runs++
+					if rb == Interrupted {
+						lateCode++
+						t.Logf("slow as code: /%s/%s on %q at %d", pattern, flags, escape(s), start)
+						slow = true
+						break
+					}
+					if got := outcome(&p, rb, b); got != want {
+						bad++
+						if bad < 20 {
+							t.Errorf("/%s/%s on %q at %d (sticky %v, %d-bit):\n got %s\nwant %s", pattern, flags, escape(s), start, sticky, 16>>w, got, want)
+						}
+					}
+				}
+				if ra != Match {
+					start += 1 + r.n(n+1)
+				} else {
+					matches++
+					start = int(a[1])
+					if a[0] == a[1] {
+						start++
+					}
+				}
+			}
+		}
+		if p.jit != nil && p.jit.entry[1].Load() > 1 {
+			coded++
+		}
+	}
+	patterns := 0
+	for _, line := range strings.Split(text, "\n") {
+		f := strings.Split(line, "\t")
+		if len(f) < 3 {
+			continue
+		}
+		if len(f) == 3 || len(f[0]) > 0 {
+			check(pattern, flags, parts)
+			patterns++
+			parts.Clear()
+			pattern = f[0]
+			flags = f[1]
+			if len(f) == 3 {
+				continue
+			}
+		}
+		parts = append(parts, unescape(f[2]))
+	}
+	check(pattern, flags, parts)
+	SetJIT(JITAuto)
+	wide.free()
+	narrow.free()
+	t.Logf("%d patterns, %d as code, %d runs, %d matches, %d wrong, %d too slow, %d of them only as code", patterns, coded, runs, matches, bad, late+lateCode, lateCode)
+}
+
+// TestLong compares machine code with the interpreter. REGEX_SEED and
+// REGEX_ROUNDS change what it runs, REGEX_GOLDEN the patterns.
+func TestLong(t *testing.T) {
+	path := os.Getenv("REGEX_GOLDEN")
+	if path == "" {
+		path = "testdata/golden.txt"
+	}
+	seed, _ := strconv.Atoi(os.Getenv("REGEX_SEED"))
+	rounds, _ := strconv.Atoi(os.Getenv("REGEX_ROUNDS"))
+	if rounds == 0 {
+		rounds = 3
+	}
+	compareLong(t, path, uint64(seed)+88172645463325252, rounds)
+}
+
+// TestText compares all matches of the benchmarks and some more patterns in
+// pieces of the benchmark text.
+func TestText(t *testing.T) {
+	r := rng{4711}
+	text := benchText()
+	wide := benchWide(text)
+	list := Vec[[3]string]{}
+	list = append(list, benchList()...)
+	list = append(list, benchWideList()...)
+	for _, src := range []const string{`[a-z]+n`, `[a-z]{2,}ing `, `(?:[a-z]+ing)+ `, `\w*?ing\b`, `.{3,20}?Holmes`, `[^\n]*(?:said|with)`, `"[^"]*"`,
+		`(?<!the )Holmes`, `(?<=[a-z] )\w+(?=;)`, `^.*$`, `^\w+`, `\w+$`, `(\w)\1`, `(?:a|e|i)n\b`, `(\d+)(?:-(\d+))*`, `[^a-z ]{3,}`, `\S+@\S+`,
+		`(?=(\w+))\1 of`, `(?:\w+ ){3}`, `x*`, `\b`, `$`, `\s{2,}`, `(?:of|to|in) (?:the|a)\b`, `[A-Z][a-z]+ [A-Z]`, `\w+\s+\w+$`, `.*?//`, `[^x]*x[^x]*x`} {
+		for _, f := range []const string{"g", "gim", "gs", "gu"} {
+			list = append(list, [3]string{"", src, f})
+		}
+	}
+	st := Stack{}
+	matches := 0
+	for k := range len(list) {
+		p := mustCompile(t, list[k][1], list[k][2])
+		var a, b [32]int32
+		for round := range 6 {
+			n := []const int{20000, 300, 100, 60, 30, 17}[round]
+			from := r.n(90000 - n)
+			for w := range 2 {
+				at := 0
+				for {
+					ra, rb := NoMatch, NoMatch
+					SetJIT(JITOff)
+					if w == 0 {
+						ra = p.Exec8(text[from:from+n], at, false, a[:], &st)
+						SetJIT(JITAlways)
+						rb = p.Exec8(text[from:from+n], at, false, b[:], &st)
+					} else {
+						ra = p.Exec16(wide[from:from+n], at, false, a[:], &st)
+						SetJIT(JITAlways)
+						rb = p.Exec16(wide[from:from+n], at, false, b[:], &st)
+					}
+					if ra != rb || ra == Match && a != b {
+						t.Errorf("/%s/%s at %d+%d of %d, width %d: %d, not %d", list[k][1], list[k][2], from, at, n, w, int(rb), int(ra))
+						break
+					}
+					if ra != Match {
+						break
+					}
+					matches++
+					at = int(a[1])
+					if a[0] == a[1] {
+						at++
+					}
+				}
+			}
+		}
+	}
+	SetJIT(JITAuto)
+	t.Logf("%d matches", matches)
+}
+
+// TestCode checks what the JIT makes of a few programs.
+func TestCode(t *testing.T) {
+	if !asm.Available() {
+		t.Skip("no JIT here")
+	}
+	caps := []int32{0, 0}
+	st := Stack{}
+	SetJIT(JITAlways)
+	defer SetJIT(JITAuto)
+	var stop atomic.Uint32
+	stop.Store(1)
+	unsafe(st.SetInterrupt(&stop))
+	xs := Vec[uint8](strings.Repeat("x", 100))
+	for _, src := range []const string{"(?:x+x+)+y", "(?:x?){1000000000}y", "(?:x|xx)*y", "(?:x*?)*?y"} {
+		p := mustCompile(t, src, "")
+		if r := p.Exec8(xs, 0, false, caps, &st); r != Interrupted {
+			t.Errorf("%s: result %d", src, int(r))
+		}
+	}
+	// The flag is only polled now and then, and may be set meanwhile.
+	stop.Store(0)
+	th := thread.Spawn(Box(func() {
+		q := mustCompileQuiet("(?:x+x+)+y")
+		s := Vec[uint8](strings.Repeat("x", 60))
+		c := []int32{0, 0}
+		st := Stack{}
+		unsafe(st.SetInterrupt(&stopRun))
+		if q.Exec8(s, 0, false, c, &st) != Interrupted {
+			panic("not interrupted")
+		}
+	}))
+	stopRun.Store(1)
+	th.Join()
+	stopRun.Store(0)
+	st.ClearInterrupt()
+
+	// Deep backtracking, over several growths of the stack.
+	many := Vec[uint8](strings.Repeat("ab", 200000))
+	deep := mustCompile(t, "(?:a|b|ab)*c", "")
+	st.SetLimit(1000)
+	st.Shrink(0)
+	if r := deep.Exec8(many, 0, true, caps, &st); r != TooDeep {
+		t.Errorf("limit: result %d", int(r))
+	}
+	st.SetLimit(0)
+	many = append(many, 'c')
+	if r := deep.Exec8(many, 0, true, caps, &st); r != Match || caps[1] != 400001 {
+		t.Errorf("deep: result %d", int(r))
+	}
+	again := mustCompile(t, "(?:(a)|b)*?c$", "")
+	var three [4]int32
+	if r := again.Exec8(many, 0, false, three[:], &st); r != Match || three[1] != 400001 || three[2] != -1 {
+		t.Errorf("lazy: result %d %v", int(r), three)
+	}
+	if len(st.frames) < 400000 {
+		t.Errorf("the stack has only %d frames", len(st.frames))
+	}
+}
+
+func mustCompileQuiet(src string) Prog {
+	p, e := Compile(u16(src), 0)
+	if e != nil {
+		panic(e.Msg)
+	}
+	return p
+}
+
+// TestTiering checks when code is made.
+func TestTiering(t *testing.T) {
+	if !asm.Available() {
+		t.Skip("no JIT here")
+	}
+	SetJIT(JITAuto)
+	caps := []int32{0, 0}
+	st := Stack{}
+	made := func(p *const Prog, w int) bool { return p.jit != nil && p.jit.entry[w].Load() > 1 }
+	p := mustCompile(t, "a+b", "")
+	for i := range 20 {
+		if i == 2 && made(&p, 0) {
+			t.Error("compiled at once")
+		}
+		p.Exec8([]const uint8("xaab"), 0, false, caps, &st)
+	}
+	if !made(&p, 0) || made(&p, 1) {
+		t.Error("not compiled for 8-bit subjects, or for others too")
+	}
+	q := mustCompile(t, "a+b", "")
+	q.Exec16(u16(strings.Repeat("xaa", 7000)), 0, false, caps, &st)
+	if !made(&q, 1) {
+		t.Error("not compiled for a long subject")
+	}
+	SetJIT(JITOff)
+	if p.jitEntry(0, 10) != 0 {
+		t.Error("off is not off")
+	}
+	SetJIT(JITAuto)
+}
+
+func threadWork(seed int, shared []const Prog, bad *const atomic.Uint32) {
+	r := rng{uint64(seed)*7919 + 1}
+	st := Stack{}
+	keep := Vec[Prog]{}
+	for i := range 400 {
+		n := 1 + r.n(40)
+		p := mustCompileQuiet("(a{" + strconv.Itoa(n) + "}|b)+[c-e]x*" + strconv.Itoa(i))
+		s := Vec[uint8]("zz" + strings.Repeat("a", 2*n) + "bdxx" + strconv.Itoa(i))
+		var caps [4]int32
+		if p.Exec8(s, 0, false, caps[:], &st) != Match || int(caps[0]) != 2 || int(caps[1]) != len(s) || int(caps[2]) != 2+2*n {
+			bad.Add(1)
+		}
+		q := &shared[r.n(len(shared))]
+		if q.Exec8(s, 0, false, caps[:], &st) != Match || int(caps[2]) != 2+2*n {
+			bad.Add(1)
+		}
+		if r.n(3) == 0 {
+			keep = append(keep, move p)
+		}
+		if len(keep) > 20 {
+			keep.Clear()
+		}
+	}
+}
+
+// TestThreads creates, runs and drops programs on several threads, some of
+// them shared.
+func TestThreads(t *testing.T) {
+	SetJIT(JITAlways)
+	defer SetJIT(JITAuto)
+	before := 0
+	if s := jitSpace(); s != nil {
+		before = s.Used()
+	}
+	var bad atomic.Uint32
+	for range 5 {
+		shared := Vec[Prog]{}
+		for i := range 20 {
+			shared = append(shared, mustCompileQuiet("(a|b)+d(?:x|"+strconv.Itoa(i)+")"))
+		}
+		thread.Parallel(6, func(i int) { threadWork(i, shared, &bad) })
+	}
+	if n := bad.Load(); n > 0 {
+		t.Errorf("%d wrong results", n)
+	}
+	if s := jitSpace(); s != nil && s.Used() != before {
+		t.Errorf("%d bytes of code not freed", s.Used()-before)
+	}
+}

@@ -1,0 +1,162 @@
+package unicodex
+
+// Range is an inclusive range of code points.
+type Range struct {
+	Lo, Hi rune
+}
+
+type propName struct {
+	name string
+	id   uint16
+}
+
+// Property is a Unicode property a regular expression can name in \p{…}: a
+// set of code points, or a set of strings.
+type Property struct {
+	id      uint16
+	strings bool
+}
+
+func findName(table []const propName, name string) int {
+	lo, hi := 0, len(table)
+	for lo < hi {
+		m := (lo + hi) / 2
+		if table[m].name < name {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	if lo < len(table) && table[lo].name == name {
+		return int(table[lo].id)
+	}
+	return -1
+}
+
+// LookupProperty finds \p{name}: a general category value or a binary property
+// (22.2.1, table 67), spelled exactly as in the specification. With str it
+// also finds properties of strings (table 69), which only the v flag allows.
+func LookupProperty(name string, str bool) ?Property {
+	if id := findName(categoryNames, name); id >= 0 {
+		return Property{id: uint16(id)}
+	}
+	if id := findName(binaryNames, name); id >= 0 {
+		return Property{id: uint16(id)}
+	}
+	if str {
+		if id := findName(stringNames, name); id >= 0 {
+			return Property{id: uint16(id), strings: true}
+		}
+	}
+	return nil
+}
+
+// LookupPropertyValue finds \p{name=value}: General_Category, Script or
+// Script_Extensions, or their short names.
+func LookupPropertyValue(name, value string) ?Property {
+	switch name {
+	case "General_Category", "gc":
+		if id := findName(categoryNames, value); id >= 0 {
+			return Property{id: uint16(id)}
+		}
+	case "Script", "sc":
+		if id := findName(scriptNames, value); id >= 0 {
+			return Property{id: uint16(id)}
+		}
+	case "Script_Extensions", "scx":
+		if id := findName(scriptNames, value); id >= 0 {
+			return Property{id: uint16(id + 1)}
+		}
+	}
+	return nil
+}
+
+func readVarint(s string, at *int) uint32 {
+	v := uint32(0)
+	shift := 0
+	for {
+		b := s[*at]
+		*at++
+		v |= uint32(b&0x7f) << shift
+		if b < 0x80 {
+			return v
+		}
+		shift += 7
+	}
+}
+
+func readRanges(s string, at *int, dst *Vec[Range]) {
+	n := readVarint(s, at)
+	c := uint32(0)
+	for ; n > 0; n-- {
+		c += readVarint(s, at)
+		hi := c + readVarint(s, at)
+		*dst = append(*dst, Range{rune(c), rune(hi)})
+		c = hi + 1
+	}
+}
+
+// IsStrings reports whether p is a property of strings.
+func (p Property) IsStrings() bool { return p.strings }
+
+// AppendRanges appends the code points of p, sorted and disjoint. For a
+// property of strings these are the strings of one code point.
+func (p Property) AppendRanges(dst *Vec[Range]) {
+	if p.strings {
+		at := int(stringOffsets[p.id])
+		readRanges(stringData, &at, dst)
+		return
+	}
+	at := int(propOffsets[p.id])
+	readRanges(propData, &at, dst)
+}
+
+// AppendStrings appends the strings of p that are longer than one code point,
+// sorted by code points: for each the number of code points, then those.
+func (p Property) AppendStrings(dst *Vec[rune]) {
+	if !p.strings {
+		return
+	}
+	at := int(stringOffsets[p.id])
+	skip := Vec[Range]{}
+	readRanges(stringData, &at, &skip)
+	var cur [16]rune
+	size := 0
+	for n := readVarint(stringData, &at); n > 0; n-- {
+		b := int(stringData[at])
+		at++
+		k := b >> 4
+		l := k + b&15
+		last := rune(0)
+		if k < size {
+			last = cur[k]
+		}
+		for ; k < l; k++ {
+			d := readVarint(stringData, &at)
+			if d&1 != 0 {
+				last -= rune(d >> 1)
+			} else {
+				last += rune(d >> 1)
+			}
+			cur[k] = last
+		}
+		size = l
+		*dst = append(*dst, rune(l))
+		for i := 0; i < l; i++ {
+			*dst = append(*dst, cur[i])
+		}
+	}
+}
+
+// Contains reports whether the code point r has p. It decodes the range list,
+// so it is for occasional use.
+func (p Property) Contains(r rune) bool {
+	rs := Vec[Range]{}
+	p.AppendRanges(&rs)
+	for _, x := range rs {
+		if r <= x.Hi {
+			return r >= x.Lo
+		}
+	}
+	return false
+}

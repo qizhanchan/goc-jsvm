@@ -1,0 +1,34 @@
+package main
+
+import (
+	"os"
+	"os/exec"
+	"testing"
+
+	"github.com/qizhanchan/goc-jsvm/asm"
+)
+
+// TestWebAssembly runs the scripts of testdata in the ways that JavaScript and
+// wasm code can run.
+func TestWebAssembly(t *testing.T) {
+	bin := t.TempDir() + "/gocd8"
+	build := exec.Command("goc", "build", "-o", bin, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Skip("cannot build: " + string(out))
+	}
+	want := [6][2]string{{"gcpieces", "bad 0\n"}, {"gcobjects", "-11906409,1454408002,-1711470859,-1452401610 -1085049553 true\n"}, {"tiers", "56 -1778588136\n"}, {"calls", "ok\n"}, {"jspi", "no\nresumed\n"}, {"gc", "ok\n"}}
+	modes := [8]string{"GOCJS_WASM_TIERUP=500", "GOCJS_X=1", "GOCJS_WASM=opt", "GOCJS_WASM=baseline", "GOCJS_WASM=interp", "GOCJS_JIT=0", "GOCJS_JIT=eager", "GOCJS_STRESS=97"}
+	for _, w := range want {
+		for _, mode := range modes {
+			if w[0] == "jspi" && (mode == "GOCJS_WASM=interp" || !asm.Available()) {
+				continue // the interpreter has no stacks to switch
+			}
+			c := exec.Command(bin, "../../shell/testdata/d8.js", "testdata/"+w[0]+".js")
+			c.Env = append(os.Environ(), "GOCJS_VERIFY=1", mode)
+			out, _ := c.CombinedOutput()
+			if string(out) != w[1] {
+				t.Errorf("%s, %s: got\n%s", w[0], mode, string(out))
+			}
+		}
+	}
+}

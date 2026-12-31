@@ -1,0 +1,965 @@
+package vm
+
+import "github.com/qizhanchan/goc-jsvm/syntax"
+
+// Modules (ECMA-262 §16.2). A module is an internal record with these fields.
+const (
+	mdStatus  = iota // int: ms…
+	mdError          // Empty, or what evaluating or linking it threw
+	mdCo             // the coroutine of its body, undefined for a synthetic one
+	mdEnv            // KEnv with a KRef for each import and export
+	mdNS             // its namespace object once asked for
+	mdRequests       // engine array: specifier, attributes, phase, resolved module, position
+	mdImports        // engine array: request, name (null: namespace, undefined: source), slot
+	mdExports        // engine array: name (undefined: export *), slot or -1, request, name there (null: namespace)
+	mdMeta
+	mdIndex
+	mdAncestor
+	mdRoot
+	mdAsync    // int: the order in which it began to wait; 0 no
+	mdCap      // the promise of evaluating it (cycle roots)
+	mdPending  // int
+	mdParents  // engine array of modules that wait for it
+	mdInfo
+	mdHost     // the embedder's number for it, raw
+	mdTLA      // True if it has a top-level await
+	mdRealm
+	mdURL
+	mdDeferred // the deferred namespace
+	mdCount
+)
+
+const (
+	msUnlinked int32 = iota
+	msLinking
+	msLinked
+	msEvaluating
+	msWaiting // evaluating-async
+	msEvaluated
+)
+
+func (vm VM) newModule() uintptr {
+	m := vm.newRec(intV(msUnlinked), Empty, Undefined, Undefined, Undefined, Undefined, Undefined, Undefined, Undefined,
+		intV(0), intV(0), Undefined, intV(0), Undefined, intV(0), Undefined, Undefined, rawV(0), False, vm.realmV(), vm.s().empty.v(), Undefined)
+	vm.recSet(m, mdRequests, vm.newArray(0).v())
+	vm.recSet(m, mdImports, vm.newArray(0).v())
+	vm.recSet(m, mdExports, vm.newArray(0).v())
+	vm.recSet(m, mdParents, vm.newArray(0).v())
+	return m
+}
+
+func mdState(m uintptr) int32 { return recAt(m, mdStatus).int() }
+
+func (vm VM) mdSetState(m uintptr, s int32) { stv(m+8, intV(s)) }
+
+// compileModule parses and compiles a module, 0 if it threw.
+func (vm VM) compileModule(src *Source) uintptr {
+	t, err := syntax.ParseModule(src.Text[:])
+	sc := vm.newScript(src, true, &t)
+	if !vm.checkTree(&t, &err, &sc) {
+		return 0
+	}
+	vm.noteScript(&sc, &t)
+	o := compileOpts{}
+	info, ts := vm.compileTree(&t, &sc, &o)
+	if info == 0 {
+		return 0
+	}
+	m := vm.newModule()
+	vm.recSet(m, mdInfo, Value(info))
+	vm.recSet(m, mdHost, rawV(uintptr(src.Host)))
+	vm.recSet(m, mdURL, vm.str(sc.name()).v())
+	if t.Funcs[1].Flags&syntax.FnHasAwait != 0 {
+		vm.recSet(m, mdTLA, True)
+	}
+	name := func(i syntax.StrID) Value { return vm.keyValue(vm.keyOfText(t.Strs[int(i)])) }
+	reqs := Obj(recAt(m, mdRequests))
+	for _, r := range t.Module.Requests {
+		at := vm.newArray(0)
+		for i := 0; i < int(r.N); i++ {
+			vm.push(at, name(t.Module.Attrs[int(r.L)+i]))
+		}
+		ph := int32(0)
+		if r.Phase == syntax.ImportSource {
+			ph = 1
+		} else if r.Phase == syntax.ImportDefer {
+			ph = 2
+		}
+		vm.push(reqs, name(r.Specifier))
+		vm.push(reqs, at.v())
+		vm.push(reqs, intV(ph))
+		vm.push(reqs, Undefined)
+		vm.push(reqs, intV(int32(r.Pos)))
+	}
+	imps := Obj(recAt(m, mdImports))
+	for _, i := range t.Module.Imports {
+		n := name(i.Name)
+		if t.Strs[int(i.Name)] == "*" {
+			n = Null
+		} else if t.Strs[int(i.Name)] == "" && t.Module.Requests[int(i.Request)].Phase == syntax.ImportSource {
+			n = Undefined
+		}
+		vm.push(imps, intV(i.Request))
+		vm.push(imps, n)
+		vm.push(imps, intV(ts.loc[int(i.Var)].idx))
+	}
+	exps := Obj(recAt(m, mdExports))
+	for _, e := range t.Module.Exports {
+		n := name(e.Name)
+		from := name(e.From)
+		star := e.Request >= 0 && t.Strs[int(e.From)] == "*"
+		if star {
+			from = Null
+			if e.Name == 0 {
+				n = Undefined
+			}
+		}
+		slot := int32(-1)
+		if e.Var != 0 {
+			slot = ts.loc[int(e.Var)].idx
+		}
+		req := e.Request
+		if req < 0 && e.Var != 0 && t.Vars[int(e.Var)].Kind == syntax.VarImport {
+			// An imported namespace is exported as export * as.
+			for _, i := range t.Module.Imports {
+				if i.Var == e.Var && t.Strs[int(i.Name)] == "*" && t.Module.Requests[int(i.Request)].Phase != syntax.ImportDefer {
+					req = i.Request
+					from = Null
+				}
+			}
+		}
+		vm.push(exps, n)
+		vm.push(exps, intV(slot))
+		vm.push(exps, intV(req))
+		vm.push(exps, from)
+	}
+	// Run it up to where linking stops: its environment exists, its functions
+	// are made.
+	f := vm.makeFunc(info, Undefined)
+	co := vm.call(f.v(), Undefined)
+	if co == Exc {
+		return 0
+	}
+	vm.recSet(m, mdCo, co)
+	if imps.arrLen() > 0 || exps.arrLen() > 0 {
+		if env := valsAt(uintptr(Obj(co).f(coRegs)), 1); env.isKind(KEnv) {
+			vm.recSet(m, mdEnv, env)
+		}
+	}
+	// import.meta and import() find the module by the script.
+	vm.x().extra.moduleScripts[sc.id] = vm.keep(Value(m))
+	return m
+}
+
+// syntheticModule makes a module with these exports, all undefined; name i is
+// slot i.
+func (vm VM) syntheticModule(names Obj) uintptr {
+	m := vm.newModule()
+	n := int(names.arrLen())
+	env := vm.newEnv(Undefined, max(n, 1))
+	vm.recSet(m, mdEnv, Value(env))
+	exps := Obj(recAt(m, mdExports))
+	for i := 0; i < n; i++ {
+		stv(env+envHdr+uintptr(i)*8, Value(vm.newRef(Undefined)))
+		vm.barrier(env)
+		vm.push(exps, valsAt(names.elems(), i))
+		vm.push(exps, intV(int32(i)))
+		vm.push(exps, intV(-1))
+		vm.push(exps, Undefined)
+	}
+	return m
+}
+
+func (vm VM) setExport(m uintptr, name, v Value) bool {
+	e := Obj(recAt(m, mdExports))
+	for i := 0; i < int(e.arrLen()); i += 4 {
+		if vm.strictEq(valsAt(e.elems(), i), name) {
+			r := uintptr(vm.slotRef(m, valsAt(e.elems(), i+1).int()))
+			stv(r+8, v)
+			vm.barrier(r)
+			return true
+		}
+	}
+	return false
+}
+
+func (vm VM) slotRef(m uintptr, slot int32) Value {
+	return ldv(uintptr(recAt(m, mdEnv)) + envHdr + uintptr(slot)*8)
+}
+
+func (vm VM) mdRequest(m uintptr, i int32) uintptr {
+	return uintptr(valsAt(Obj(recAt(m, mdRequests)).elems(), int(i)*5+3))
+}
+
+// --- resolving exports ---
+
+type visit struct {
+	m    uintptr
+	name Value
+}
+
+const (
+	rxNone      Value = Undefined
+	rxAmbiguous Value = Null
+)
+
+// resolveExport returns the KRef of an export, or a module whose namespace it
+// is; rxNone or rxAmbiguous.
+func (vm VM) resolveExport(m uintptr, name Value, seen *Vec[visit]) Value {
+	for _, v := range seen {
+		if v.m == m && vm.strictEq(v.name, name) {
+			return rxNone
+		}
+	}
+	*seen = append(*seen, visit{m, name})
+	e := Obj(recAt(m, mdExports))
+	n := int(e.arrLen())
+	for i := 0; i < n; i += 4 {
+		x := valsAt(e.elems(), i)
+		if x == Undefined || !vm.strictEq(x, name) {
+			continue
+		}
+		req := valsAt(e.elems(), i+2).int()
+		if req < 0 {
+			return vm.slotRef(m, valsAt(e.elems(), i+1).int())
+		}
+		q := vm.mdRequest(m, req)
+		from := valsAt(e.elems(), i+3)
+		if from == Null {
+			return Value(q)
+		}
+		return vm.resolveExport(q, from, seen)
+	}
+	if vm.strictEq(name, Value(vm.nm(nDefault))) {
+		return rxNone
+	}
+	star := rxNone
+	for i := 0; i < n; i += 4 {
+		if valsAt(e.elems(), i) != Undefined {
+			continue
+		}
+		r := vm.resolveExport(vm.mdRequest(m, valsAt(e.elems(), i+2).int()), name, seen)
+		if r == rxAmbiguous {
+			return r
+		}
+		if r == rxNone {
+			continue
+		}
+		if star == rxNone {
+			star = r
+		} else if r != star {
+			return rxAmbiguous
+		}
+	}
+	return star
+}
+
+func (vm VM) exportNames(m uintptr, out Obj, seen *Vec[uintptr], top bool) {
+	for _, v := range seen {
+		if v == m {
+			return
+		}
+	}
+	*seen = append(*seen, m)
+	e := Obj(recAt(m, mdExports))
+	n := int(e.arrLen())
+	for i := 0; i < n; i += 4 {
+		x := valsAt(e.elems(), i)
+		if x == Undefined {
+			vm.exportNames(vm.mdRequest(m, valsAt(e.elems(), i+2).int()), out, seen, false)
+			continue
+		}
+		if !top && vm.strictEq(x, Value(vm.nm(nDefault))) {
+			continue
+		}
+		dup := false
+		for j := 0; j < int(out.arrLen()); j++ {
+			if vm.strictEq(valsAt(out.elems(), j), x) {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			vm.push(out, x)
+		}
+	}
+}
+
+// namespace is GetModuleNamespace.
+func (vm VM) namespace(m uintptr) Value { return vm.makeNamespace(m, mdNS) }
+
+// makeNamespace makes the namespace object kept in a field of the module: mdNS,
+// or mdDeferred for import defer's, which evaluates the module when a property
+// is looked at.
+func (vm VM) makeNamespace(m uintptr, field int) Value {
+	if ns := recAt(m, field); ns != Undefined {
+		return ns
+	}
+	defer_ := field == mdDeferred
+	names := vm.newArray(0)
+	var seen Vec[uintptr]
+	vm.exportNames(m, names, &seen, true)
+	o := vm.newExotic(KNamespace, Null, 2)
+	o.setF(vm, 0, Value(m))
+	o.setF(vm, 1, boolV(defer_))
+	vm.recSet(m, field, o.v())
+	vm.sortStrings(names)
+	for i := 0; i < int(names.arrLen()); i++ {
+		x := valsAt(names.elems(), i)
+		var sv Vec[visit]
+		r := vm.resolveExport(m, x, &sv)
+		if r == rxNone || r == rxAmbiguous {
+			continue
+		}
+		if r.isKind(KCell) {
+			r = Value(vm.newRef(vm.namespace(uintptr(r))))
+		}
+		k, _ := vm.toKey(x)
+		if defer_ && k == vm.nm(nThen) {
+			continue // so that a promise can be resolved with it
+		}
+		if k.isIdx() {
+			vm.addElem(o, k.idx(), r, AW|AE)
+		} else {
+			vm.addProp(o, k, r, AW|AE)
+		}
+	}
+	tag := "Module"
+	if defer_ {
+		tag = "Deferred Module"
+	}
+	vm.addProp(o, vm.sy(syToStringTag), vm.atomValue(tag), 0)
+	addFlags(uintptr(o), OFNoExt)
+	return o.v()
+}
+
+// sortStrings orders an engine array of strings by code units.
+func (vm VM) sortStrings(a Obj) {
+	n := int(a.arrLen())
+	e := a.elems()
+	for i := 1; i < n; i++ {
+		v := valsAt(e, i)
+		j := i
+		for j > 0 && vm.strCmp(Str(valsAt(e, j-1)), Str(v)) > 0 {
+			stv(e+valsHdr+uintptr(j)*8, valsAt(e, j-1))
+			j--
+		}
+		stv(e+valsHdr+uintptr(j)*8, v)
+	}
+}
+
+// --- linking ---
+
+// link is Link(): every request must have been given its module.
+func (vm VM) link(m uintptr) bool {
+	var stack Vec[uintptr]
+	index := int32(0)
+	if !vm.linkInner(m, &stack, &index) {
+		for _, x := range stack {
+			vm.mdSetState(x, msUnlinked)
+		}
+		return false
+	}
+	return true
+}
+
+func (vm VM) linkInner(m uintptr, stack *Vec[uintptr], index *int32) bool {
+	if mdState(m) != msUnlinked {
+		return true
+	}
+	vm.mdSetState(m, msLinking)
+	stv(m+8+mdIndex*8, intV(*index))
+	stv(m+8+mdAncestor*8, intV(*index))
+	*index++
+	*stack = append(*stack, m)
+	reqs := Obj(recAt(m, mdRequests))
+	for i := int32(0); i < int32(reqs.arrLen())/5; i++ {
+		q := vm.mdRequest(m, i)
+		if Value(q) == Undefined {
+			_ = vm.throwType("Failed to resolve module specifier '" + vm.describe(valsAt(reqs.elems(), int(i)*5)) + "'")
+			return false
+		}
+		if valsAt(reqs.elems(), int(i)*5+2).int() == 1 {
+			continue
+		}
+		if !vm.linkInner(q, stack, index) {
+			return false
+		}
+		if mdState(q) == msLinking {
+			stv(m+8+mdAncestor*8, intV(min(recAt(m, mdAncestor).int(), recAt(q, mdAncestor).int())))
+		}
+	}
+	if !vm.linkImports(m) {
+		return false
+	}
+	if recAt(m, mdAncestor) == recAt(m, mdIndex) {
+		for {
+			x := stack.Pop() ?? 0
+			vm.mdSetState(x, msLinked)
+			if x == m {
+				break
+			}
+		}
+	}
+	return true
+}
+
+func (vm VM) linkImports(m uintptr) bool {
+	e := Obj(recAt(m, mdExports))
+	for i := 0; i < int(e.arrLen()); i += 4 {
+		x := valsAt(e.elems(), i)
+		if x == Undefined || valsAt(e.elems(), i+2).int() < 0 {
+			continue
+		}
+		var seen Vec[visit]
+		if r := vm.resolveExport(m, x, &seen); r == rxNone || r == rxAmbiguous {
+			return vm.linkError(m, valsAt(e.elems(), i+2).int(), valsAt(e.elems(), i+3), r)
+		}
+	}
+	imps := Obj(recAt(m, mdImports))
+	env := uintptr(recAt(m, mdEnv))
+	for i := 0; i < int(imps.arrLen()); i += 3 {
+		req := valsAt(imps.elems(), i).int()
+		name := valsAt(imps.elems(), i+1)
+		slot := valsAt(imps.elems(), i+2).int()
+		q := vm.mdRequest(m, req)
+		r := Undefined
+		if name == Null {
+			ns := vm.namespace(q)
+			if valsAt(Obj(recAt(m, mdRequests)).elems(), int(req)*5+2).int() == 2 {
+				ns = vm.deferredNamespace(q)
+			}
+			r = Value(vm.newRef(ns))
+		} else if name == Undefined {
+			_ = vm.throwSyntax("The requested module does not provide a source phase representation")
+			return false
+		} else {
+			var seen Vec[visit]
+			r = vm.resolveExport(q, name, &seen)
+			if r == rxNone || r == rxAmbiguous {
+				return vm.linkError(m, req, name, r)
+			}
+			if r.isKind(KCell) {
+				r = Value(vm.newRef(vm.namespace(uintptr(r))))
+			}
+		}
+		stv(env+envHdr+uintptr(slot)*8, r)
+		vm.barrier(env)
+	}
+	return true
+}
+
+func (vm VM) linkError(m uintptr, req int32, name, r Value) bool {
+	spec := vm.describe(valsAt(Obj(recAt(m, mdRequests)).elems(), int(req)*5))
+	if r == rxAmbiguous {
+		_ = vm.throwSyntax("The requested module '" + spec + "' contains conflicting star exports for name '" + vm.describe(name) + "'")
+	} else {
+		_ = vm.throwSyntax("The requested module '" + spec + "' does not provide an export named '" + vm.describe(name) + "'")
+	}
+	return false
+}
+
+// deferredNamespace is the namespace object of import defer.
+func (vm VM) deferredNamespace(m uintptr) Value { return vm.makeNamespace(m, mdDeferred) }
+
+// nsReady evaluates the module behind a deferred namespace if key k (0: all of
+// them) asks for it; false if it threw.
+func (vm VM) nsReady(o Obj, k Key) bool {
+	if o.f(1) != True || k != 0 && (k.isSym() || k == vm.nm(nThen)) {
+		return true
+	}
+	m := uintptr(o.f(0))
+	if mdState(m) != msEvaluated {
+		var seen Vec[uintptr]
+		if !vm.readySync(m, &seen) {
+			_ = vm.throwType("Deferred module cannot be evaluated synchronously now")
+			return false
+		}
+	}
+	p := vm.evaluate(m)
+	if p == Exc {
+		return false
+	}
+	if Obj(p).f(prState) == intV(2) {
+		vm.noteHandled(Obj(p))
+		_ = vm.throw(Obj(p).f(prResult))
+		return false
+	}
+	o.setF(vm, 1, False)
+	return true
+}
+
+// readySync is ReadyForSyncExecution.
+func (vm VM) readySync(m uintptr, seen *Vec[uintptr]) bool {
+	for _, x := range seen {
+		if x == m {
+			return true
+		}
+	}
+	*seen = append(*seen, m)
+	switch mdState(m) {
+	case msEvaluated:
+		return true
+	case msEvaluating, msWaiting:
+		return false
+	default:
+	}
+	if recAt(m, mdTLA) == True {
+		return false
+	}
+	reqs := Obj(recAt(m, mdRequests))
+	for i := int32(0); i < int32(reqs.arrLen())/5; i++ {
+		if valsAt(reqs.elems(), int(i)*5+2).int() != 1 && !vm.readySync(vm.mdRequest(m, i), seen) {
+			return false
+		}
+	}
+	return true
+}
+
+// gatherAsync finds the modules with top-level await a deferred module depends
+// on; those are evaluated at once.
+func (vm VM) gatherAsync(m uintptr, seen, out *Vec[uintptr]) {
+	for _, x := range seen {
+		if x == m {
+			return
+		}
+	}
+	*seen = append(*seen, m)
+	if st := mdState(m); st == msEvaluating || st == msEvaluated {
+		return
+	}
+	if recAt(m, mdTLA) == True {
+		for _, x := range out {
+			if x == m {
+				return
+			}
+		}
+		*out = append(*out, m)
+		return
+	}
+	reqs := Obj(recAt(m, mdRequests))
+	for i := int32(0); i < int32(reqs.arrLen())/5; i++ {
+		if valsAt(reqs.elems(), int(i)*5+2).int() != 1 {
+			vm.gatherAsync(vm.mdRequest(m, i), seen, out)
+		}
+	}
+}
+
+// --- evaluation ---
+
+// evaluate is Evaluate(): it returns a promise.
+func (vm VM) evaluate(m uintptr) Value {
+	st := mdState(m)
+	if st == msWaiting || st == msEvaluated {
+		if r := recAt(m, mdRoot); r != Undefined {
+			m = uintptr(r)
+		}
+	}
+	if c := recAt(m, mdCap); c != Undefined {
+		return c
+	}
+	p := vm.newPromise(vm.in(rPromiseProto))
+	vm.recSet(m, mdCap, p.v())
+	var stack Vec[uintptr]
+	index := int32(0)
+	if !vm.evalInner(m, &stack, &index) {
+		if vm.s().interrupt&intTerminate != 0 {
+			return Exc
+		}
+		e := vm.takeExc()
+		for _, x := range stack {
+			vm.mdSetState(x, msEvaluated)
+			vm.recSet(x, mdError, e)
+			vm.recSet(x, mdRoot, Value(x))
+		}
+		vm.settle(p, e, false)
+		return p.v()
+	}
+	// A module that had to wait keeps its place in the order when it is done.
+	if recAt(m, mdAsync).int() == 0 || mdState(m) == msEvaluated {
+		vm.settle(p, Undefined, true)
+	}
+	return p.v()
+}
+
+func (vm VM) evalInner(m uintptr, stack *Vec[uintptr], index *int32) bool {
+	st := mdState(m)
+	if st == msWaiting || st == msEvaluated {
+		if e := recAt(m, mdError); e != Empty {
+			_ = vm.throw(e)
+			return false
+		}
+		return true
+	}
+	if st == msEvaluating {
+		return true
+	}
+	vm.mdSetState(m, msEvaluating)
+	stv(m+8+mdIndex*8, intV(*index))
+	stv(m+8+mdAncestor*8, intV(*index))
+	stv(m+8+mdPending*8, intV(0))
+	*index++
+	*stack = append(*stack, m)
+	reqs := Obj(recAt(m, mdRequests))
+	var list Vec[uintptr]
+	for i := int32(0); i < int32(reqs.arrLen())/5; i++ {
+		switch valsAt(reqs.elems(), int(i)*5+2).int() {
+		case 0:
+			q := vm.mdRequest(m, i)
+			if indexOfAddr(&list, q) < 0 {
+				list = append(list, q)
+			}
+		case 2:
+			var seen Vec[uintptr]
+			vm.gatherAsync(vm.mdRequest(m, i), &seen, &list)
+		default:
+		}
+	}
+	for i := 0; i < len(list); i++ {
+		q := list[i]
+		if !vm.evalInner(q, stack, index) {
+			return false
+		}
+		if mdState(q) == msEvaluating {
+			stv(m+8+mdAncestor*8, intV(min(recAt(m, mdAncestor).int(), recAt(q, mdAncestor).int())))
+		} else {
+			if r := recAt(q, mdRoot); r != Undefined {
+				q = uintptr(r)
+			}
+			if e := recAt(q, mdError); e != Empty {
+				_ = vm.throw(e)
+				return false
+			}
+		}
+		if recAt(q, mdAsync).int() > 0 && mdState(q) != msEvaluated {
+			stv(m+8+mdPending*8, intV(recAt(m, mdPending).int()+1))
+			vm.push(Obj(recAt(q, mdParents)), Value(m))
+		}
+	}
+	x := &vm.x().extra
+	if recAt(m, mdPending).int() > 0 || recAt(m, mdTLA) == True {
+		x.asyncOrder++
+		stv(m+8+mdAsync*8, intV(x.asyncOrder))
+		if recAt(m, mdPending).int() == 0 {
+			vm.runAsyncModule(m)
+		}
+	} else if !vm.runModule(m) {
+		return false
+	}
+	if recAt(m, mdAncestor) == recAt(m, mdIndex) {
+		for {
+			y := stack.Pop() ?? 0
+			if recAt(y, mdAsync).int() == 0 {
+				vm.mdSetState(y, msEvaluated)
+			} else {
+				vm.mdSetState(y, msWaiting)
+			}
+			vm.recSet(y, mdRoot, Value(m))
+			if y == m {
+				break
+			}
+		}
+	}
+	return true
+}
+
+// runModule runs a body without top-level await.
+func (vm VM) runModule(m uintptr) bool {
+	co := recAt(m, mdCo)
+	if co == Undefined {
+		return vm.hostEvaluate(m)
+	}
+	return vm.resume(Obj(co), Undefined, 0) != Exc
+}
+
+func (vm VM) runAsyncModule(m uintptr) {
+	p := vm.newPromise(vm.in(rPromiseProto))
+	vm.addReaction(p, rcNative, Value(vm.newRec(intV(ncModule), Value(m))), Undefined, Undefined)
+	co := Obj(recAt(m, mdCo))
+	co.setF(vm, coPromise, p.v())
+	if vm.resume(co, Undefined, 0) == Exc {
+		vm.settle(p, vm.takeExc(), false)
+	}
+}
+
+func (vm VM) moduleSettled(m uintptr, v Value, ok bool) {
+	if !ok {
+		vm.moduleRejected(m, v)
+		return
+	}
+	if mdState(m) == msEvaluated {
+		return
+	}
+	vm.mdSetState(m, msEvaluated)
+	if c := recAt(m, mdCap); c != Undefined {
+		vm.settle(Obj(c), Undefined, true)
+	}
+	// The ancestors that can run now, in the order they began to wait.
+	var list Vec[uintptr]
+	vm.gatherParents(m, &list)
+	for i := 1; i < len(list); i++ {
+		x := list[i]
+		j := i
+		for j > 0 && recAt(list[j-1], mdAsync).int() > recAt(x, mdAsync).int() {
+			list[j] = list[j-1]
+			j--
+		}
+		list[j] = x
+	}
+	for _, x := range list {
+		if mdState(x) == msEvaluated {
+			continue
+		}
+		if recAt(x, mdTLA) == True {
+			vm.runAsyncModule(x)
+			continue
+		}
+		if !vm.runModule(x) {
+			vm.moduleRejected(x, vm.takeExc())
+			continue
+		}
+		vm.mdSetState(x, msEvaluated)
+		if c := recAt(x, mdCap); c != Undefined {
+			vm.settle(Obj(c), Undefined, true)
+		}
+	}
+}
+
+func (vm VM) gatherParents(m uintptr, out *Vec[uintptr]) {
+	ps := Obj(recAt(m, mdParents))
+next:
+	for i := 0; i < int(ps.arrLen()); i++ {
+		x := uintptr(valsAt(ps.elems(), i))
+		for _, y := range out {
+			if y == x {
+				continue next
+			}
+		}
+		r := x
+		if q := recAt(x, mdRoot); q != Undefined {
+			r = uintptr(q)
+		}
+		if recAt(r, mdError) != Empty {
+			continue
+		}
+		n := recAt(x, mdPending).int() - 1
+		stv(x+8+mdPending*8, intV(n))
+		if n == 0 {
+			*out = append(*out, x)
+			if recAt(x, mdTLA) != True {
+				vm.gatherParents(x, out)
+			}
+		}
+	}
+}
+
+func (vm VM) moduleRejected(m uintptr, e Value) {
+	if mdState(m) == msEvaluated {
+		return
+	}
+	vm.recSet(m, mdError, e)
+	vm.mdSetState(m, msEvaluated)
+	if c := recAt(m, mdCap); c != Undefined {
+		vm.settle(Obj(c), e, false)
+	}
+	ps := Obj(recAt(m, mdParents))
+	for i := 0; i < int(ps.arrLen()); i++ {
+		vm.moduleRejected(uintptr(valsAt(ps.elems(), i)), e)
+	}
+}
+
+// Internal continuations of promises (rcNative): the first value of the record.
+const (
+	ncModule int32 = iota // module
+	ncImport              // module, promise: the promise of import() gets the namespace
+	ncImportGo            // module, promise, phase: the graph is loaded
+	ncImportWait          // the same, with the number of modules to wait for
+)
+
+func (vm VM) nativeReaction(r uintptr, v Value, ok bool) {
+	switch recAt(r, 0).int() {
+	case ncModule:
+		vm.moduleSettled(uintptr(recAt(r, 1)), v, ok)
+	case ncImport:
+		p := Obj(recAt(r, 2))
+		if ok {
+			vm.settle(p, vm.namespace(uintptr(recAt(r, 1))), true)
+		} else {
+			vm.settle(p, v, false)
+		}
+	case ncImportGo:
+		vm.importGo(uintptr(recAt(r, 1)), Obj(recAt(r, 2)), recAt(r, 3).int())
+	case ncImportWait:
+		p := Obj(recAt(r, 2))
+		if !ok {
+			vm.settle(p, v, false)
+			return
+		}
+		n := recAt(r, 3).int() - 1
+		vm.recSet(r, 3, intV(n))
+		if n == 0 {
+			vm.settle(p, vm.deferredNamespace(uintptr(recAt(r, 1))), true)
+		}
+	default:
+		vm.moreReactions(r, v, ok)
+	}
+}
+
+// finishImport ends an import() whose module graph is loaded. Linking and
+// evaluating it is a job of its own. m is 0 if loading failed with the pending
+// exception.
+func (vm VM) finishImport(p Obj, m uintptr, phase int) {
+	if m == 0 {
+		vm.settle(p, vm.takeExc(), false)
+		return
+	}
+	q := vm.newPromise(vm.in(rPromiseProto))
+	vm.addReaction(q, rcNative, Value(vm.newRec(intV(ncImportGo), Value(m), p.v(), intV(int32(phase)))), Undefined, Undefined)
+	vm.settle(q, Undefined, true)
+}
+
+func (vm VM) importGo(m uintptr, p Obj, phase int32) {
+	if phase == 1 {
+		_ = vm.throwSyntax("Source phase import object is not defined for module '" + vm.goStr(Str(recAt(m, mdURL))) + "'")
+		vm.settle(p, vm.takeExc(), false)
+		return
+	}
+	if !vm.link(m) {
+		vm.settle(p, vm.takeExc(), false)
+		return
+	}
+	if phase == 2 {
+		var seen, list Vec[uintptr]
+		vm.gatherAsync(m, &seen, &list)
+		if len(list) == 0 {
+			vm.settle(p, vm.deferredNamespace(m), true)
+			return
+		}
+		r := Value(vm.newRec(intV(ncImportWait), Value(m), p.v(), intV(int32(len(list)))))
+		for i := 0; i < len(list); i++ {
+			e := vm.evaluate(list[i])
+			if e == Exc {
+				return
+			}
+			vm.addReaction(Obj(e), rcNative, r, Undefined, Undefined)
+		}
+		return
+	}
+	e := vm.evaluate(m)
+	if e == Exc {
+		return
+	}
+	vm.addReaction(Obj(e), rcNative, Value(vm.newRec(intV(ncImport), Value(m), p.v())), Undefined, Undefined)
+}
+
+// importCall is import(spec, options).
+func (vm VM) importCall(code *const Code, spec, opts Value, phase int) Value {
+	p := vm.newPromise(vm.in(rPromiseProto))
+	if !vm.importStart(code, spec, opts, phase, p) {
+		if vm.s().interrupt&intTerminate != 0 {
+			return Exc
+		}
+		vm.settle(p, vm.takeExc(), false)
+	}
+	return p.v()
+}
+
+func (vm VM) importStart(code *const Code, spec, opts Value, phase int, p Obj) bool {
+	s := vm.toStr(spec)
+	if s == Exc {
+		return false
+	}
+	at := vm.newArray(0)
+	if opts != Undefined {
+		if !opts.isObj() {
+			_ = vm.throwType("The second argument of import() must be an object")
+			return false
+		}
+		w := vm.getN(Obj(opts), nWith)
+		if w == Exc {
+			return false
+		}
+		if w != Undefined {
+			if !w.isObj() {
+				_ = vm.throwType("The 'with' option must be an object")
+				return false
+			}
+			keys := vm.newArray(0)
+			if !vm.ownKeys(Obj(w), keys, kStrings) {
+				return false
+			}
+			var d Desc
+			for i := 0; i < int(keys.arrLen()); i++ {
+				kv := valsAt(keys.elems(), i)
+				k, _ := vm.toKey(kv)
+				f, ok := vm.getOwn(Obj(w), k, &d)
+				if !ok {
+					return false
+				}
+				if !f || d.attrs&AE == 0 {
+					continue
+				}
+				v := vm.getK(Obj(w), k)
+				if v == Exc {
+					return false
+				}
+				if !v.isStr() {
+					_ = vm.throwType("Import attribute value must be a string")
+					return false
+				}
+				vm.push(at, kv)
+				vm.push(at, v)
+			}
+			// By key.
+			n := int(at.arrLen())
+			e := at.elems()
+			for i := 2; i < n; i += 2 {
+				for j := i; j > 0 && vm.strCmp(Str(valsAt(e, j-2)), Str(valsAt(e, j))) > 0; j -= 2 {
+					a, b := valsAt(e, j), valsAt(e, j+1)
+					vm.valsSet(e, j, valsAt(e, j-2))
+					vm.valsSet(e, j+1, valsAt(e, j-1))
+					vm.valsSet(e, j-2, a)
+					vm.valsSet(e, j-1, b)
+				}
+			}
+		}
+	}
+	return vm.hostImport(code.info, s, at, phase, p)
+}
+
+// moduleFor is the module whose code an info belongs to, 0 for a script.
+func (vm VM) moduleFor(info uintptr) uintptr {
+	sc := vm.scriptOf(info)
+	if !sc.module {
+		return 0
+	}
+	if i, ok := vm.x().extra.moduleScripts[sc.id]; ok {
+		return uintptr(vm.kept(i))
+	}
+	return 0
+}
+
+func (vm VM) importMeta(code *const Code) Value {
+	m := vm.moduleFor(code.info)
+	if m == 0 {
+		return vm.throwSyntax("Cannot use 'import.meta' outside a module")
+	}
+	if o := recAt(m, mdMeta); o != Undefined {
+		return o
+	}
+	o := vm.newPlainProto(Null)
+	vm.recSet(m, mdMeta, o.v())
+	if !vm.hostMeta(m, o) {
+		return Exc
+	}
+	return o.v()
+}
+
+func indexOfAddr(l *const Vec[uintptr], p uintptr) int {
+	for i := 0; i < len(l); i++ {
+		if l[i] == p {
+			return i
+		}
+	}
+	return -1
+}

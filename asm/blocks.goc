@@ -1,0 +1,188 @@
+package asm
+
+// blocks divides [0, size) into blocks, free and used. They are linked in
+// address order, so that a freed one finds its neighbours, and the free ones
+// also by size class.
+type blocks struct {
+	all   Vec[block]
+	spare Vec[int32]           // unused entries of all
+	at    map[int32]int32      // used blocks by granule
+	bins  [binCount]int32      // free blocks with size in [2^i, 2^(i+1)) granules
+	used  int
+}
+
+const binCount = 27
+
+type block struct {
+	off, size  int32 // granules
+	prev, next int32 // by address, -1 at the ends
+	binPrev    int32
+	binNext    int32
+	free       bool
+	released   bool // some of its pages were given back to the system
+	dirty      int32 // granules written since, while free
+}
+
+func newBlocks(size int) blocks {
+	var b blocks
+	for i := range binCount {
+		b.bins[i] = -1
+	}
+	i := b.entry(block{off: 0, size: int32(size / Granule), prev: -1, next: -1})
+	b.link(i)
+	return b
+}
+
+func (b *blocks) entry(x block) int32 {
+	if n := len(b.spare); n > 0 {
+		i := b.spare[n-1]
+		b.spare.Truncate(n - 1)
+		b.all[int(i)] = x
+		return i
+	}
+	b.all = append(b.all, x)
+	return int32(len(b.all) - 1)
+}
+
+func binOf(size int32) int {
+	n := 0
+	for size > 1 {
+		size >>= 1
+		n++
+	}
+	return n
+}
+
+// link puts a block into the free list of its size.
+func (b *blocks) link(i int32) {
+	x := &b.all[int(i)]
+	bin := binOf(x.size)
+	head := b.bins[bin]
+	x.free = true
+	x.binPrev = -1
+	x.binNext = head
+	if head >= 0 {
+		b.all[int(head)].binPrev = i
+	}
+	b.bins[bin] = i
+}
+
+func (b *blocks) unlink(i int32) {
+	x := b.all[int(i)]
+	if x.binPrev >= 0 {
+		b.all[int(x.binPrev)].binNext = x.binNext
+	} else {
+		b.bins[binOf(x.size)] = x.binNext
+	}
+	if x.binNext >= 0 {
+		b.all[int(x.binNext)].binPrev = x.binPrev
+	}
+	b.all[int(i)].free = false
+}
+
+// split cuts a block that is in no list after n granules and frees the rest.
+func (b *blocks) split(i, n int32) {
+	x := b.all[int(i)]
+	if x.size == n {
+		return
+	}
+	j := b.entry(block{off: x.off + n, size: x.size - n, prev: i, next: x.next, released: x.released, dirty: min(x.dirty, x.size-n)})
+	if x.next >= 0 {
+		b.all[int(x.next)].prev = j
+	}
+	b.all[int(i)].size = n
+	b.all[int(i)].next = j
+	b.link(j)
+}
+
+// alloc returns the byte offset of a new block, -1 if there is no room, and
+// whether pages of it had been given back.
+func (b *blocks) alloc(size, align int) (int, bool) {
+	n := int32((size + Granule - 1) / Granule)
+	al := int32(align / Granule)
+	best, bestSize := int32(-1), int32(0)
+	for bin := binOf(n); bin < binCount && best < 0; bin++ {
+		// The best fit among the first few: enough to keep waste low.
+		tries := 0
+		for i := b.bins[bin]; i >= 0; i = b.all[int(i)].binNext {
+			x := &b.all[int(i)]
+			if pad := -x.off & (al - 1); x.size >= n+pad && (best < 0 || x.size < bestSize) {
+				best, bestSize = i, x.size
+			}
+			tries++
+			if best >= 0 && (tries >= 16 || bestSize == n) {
+				break
+			}
+		}
+	}
+	if best < 0 {
+		return -1, false
+	}
+	b.unlink(best)
+	if pad := -b.all[int(best)].off & (al - 1); pad > 0 {
+		b.split(best, pad)
+		rest := b.all[int(best)].next
+		b.link(best)
+		b.unlink(rest)
+		best = rest
+	}
+	b.split(best, n)
+	x := &b.all[int(best)]
+	released := x.released
+	x.released = false
+	x.dirty = 0
+	off := x.off
+	b.at[off] = best
+	b.used += int(n) * Granule
+	return int(off) * Granule, released
+}
+
+func (b *blocks) find(off int) int32 {
+	i, ok := b.at[int32(off/Granule)]
+	if !ok || off%Granule != 0 {
+		bad("not the address of a code object")
+	}
+	return i
+}
+
+func (b *const blocks) sizeOf(off int) int {
+	i, ok := b.at[int32(off/Granule)]
+	if !ok || off%Granule != 0 {
+		bad("not the address of a code object")
+	}
+	return int(b.all[int(i)].size) * Granule
+}
+
+// free returns the free block the object is now part of.
+func (b *blocks) free(off int) int32 {
+	i := b.find(off)
+	x := b.all[int(i)]
+	delete(b.at, x.off)
+	b.used -= int(x.size) * Granule
+	b.all[int(i)].dirty = x.size
+	if j := x.next; j >= 0 && b.all[int(j)].free {
+		b.unlink(j)
+		b.absorb(i, j)
+	}
+	if j := x.prev; j >= 0 && b.all[int(j)].free {
+		b.unlink(j)
+		b.absorb(j, i)
+		i = j
+	}
+	b.link(i)
+	return i
+}
+
+// absorb adds the block j to i, its neighbour before.
+func (b *blocks) absorb(i, j int32) {
+	y := b.all[int(j)]
+	x := &b.all[int(i)]
+	x.size += y.size
+	x.next = y.next
+	x.released = x.released || y.released
+	x.dirty += y.dirty
+	if y.next >= 0 {
+		b.all[int(y.next)].prev = i
+	}
+	b.spare = append(b.spare, j)
+}

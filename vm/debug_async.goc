@@ -1,0 +1,222 @@
+package vm
+
+// Asynchronous stacks: where the job or task that runs was started from.
+//
+// A stack is a record of a description, the frames (a KVals, see stackFrames),
+// the stack it was itself started from, and how many there are.
+
+type asyncState struct {
+	following   bool
+	depthOK int                // how many are asked for
+	tasks   map[uintptr]Value  // by reaction
+	hosted  map[uint64]hostTask
+	current Value
+	outer   Vec[Value] // the current ones of the tasks around
+}
+
+type hostTask struct {
+	stack     Value
+	recurring bool
+}
+
+const (
+	asWhat = iota
+	asFrames
+	asParent
+	asCount
+)
+
+const (
+	maxAsyncTasks = 32768
+	maxAsyncChain = 64
+)
+
+func (vm VM) markAsync() {
+	d := vm.dbg()
+	for _, v := range &d.tasks {
+		vm.markV(v)
+	}
+	for _, t := range &d.hosted {
+		vm.markV(t.stack)
+	}
+	vm.markV(d.current)
+	for _, v := range d.outer {
+		vm.markV(v)
+	}
+}
+
+// AsyncDepth: how many stacks to remember behind the running one; 0 none.
+func (vm VM) AsyncDepth(n int) {
+	d := vm.dbg()
+	d.depthOK = n
+	if d.following == (n > 0) {
+		return
+	}
+	d.following = n > 0
+	d.tasks.Clear()
+	d.hosted.Clear()
+	d.outer.Clear()
+	d.current = Undefined
+	if !d.on {
+		d.ret, d.gen, d.lastThrow, d.job, d.root = Empty, Empty, Empty, Empty, Empty
+	}
+}
+
+func (vm VM) asyncStack(what string, skip bool) Value {
+	d := vm.dbg()
+	limit := 100
+	if skip {
+		limit++
+	}
+	fr := vm.stackFrames(limit, 0)
+	c := uintptr(fr)
+	// Built-in functions at the top are not interesting, nor is the function
+	// that awaits.
+	n := valsLen(c)
+	for i := 0; i < n; i += traceWords {
+		if uint32(valsAt(c, i+2).int())&tfAsync != 0 {
+			n = i // those are in the parents
+		}
+	}
+	st32(c+8, uint32(n))
+	k := 0
+	for k < n && valsAt(c, k+1).int() < 0 && valsAt(c, k).isKind(KFunc) {
+		k += traceWords
+	}
+	if skip && k < n {
+		k += traceWords
+	}
+	if k >= n {
+		// Nothing of its own: the same thing several times in a row counts once.
+		if p := d.current; p == Undefined || valsLen(uintptr(recAt(uintptr(p), asFrames))) == 0 && vm.goStr(Str(recAt(uintptr(p), asWhat))) == what {
+			return p
+		}
+	}
+	if k > 0 {
+		for i := k; i < n; i++ {
+			stv(c+valsHdr+uintptr(i-k)*8, valsAt(c, i))
+		}
+		st32(c+8, uint32(n-k))
+	}
+	parent := d.current
+	count := int32(1)
+	if parent != Undefined {
+		count = recAt(uintptr(parent), asCount).int() + 1
+		if count > maxAsyncChain {
+			parent = vm.cutAsync(parent, maxAsyncChain/2)
+			count = maxAsyncChain/2 + 1
+		}
+	}
+	return Value(vm.newRec(vm.str(what).v(), fr, parent, intV(count)))
+}
+
+// cutAsync copies the first n stacks of a chain.
+func (vm VM) cutAsync(v Value, n int) Value {
+	if v == Undefined || n == 0 {
+		return Undefined
+	}
+	c := uintptr(v)
+	p := vm.cutAsync(recAt(c, asParent), n-1)
+	k := int32(1)
+	if p != Undefined {
+		k = recAt(uintptr(p), asCount).int() + 1
+	}
+	return Value(vm.newRec(recAt(c, asWhat), recAt(c, asFrames), p, intV(k)))
+}
+
+// asyncScheduled notes the stack of a reaction that was just added.
+func (vm VM) asyncScheduled(r uintptr, kind int32, onOK Value) {
+	d := vm.dbg()
+	what := "await"
+	switch kind {
+	case rcAwait:
+	case rcThen:
+		what = "Promise.then"
+		if vm.isFinally(onOK) {
+			what = "Promise.finally"
+		} else if onOK == Undefined {
+			what = "Promise.catch"
+		}
+	default:
+		return
+	}
+	if len(d.tasks) >= maxAsyncTasks {
+		d.tasks.Clear()
+	}
+	hold := Value(r)
+	s := vm.asyncStack(what, kind == rcAwait)
+	d.tasks[uintptr(hold)] = s
+}
+
+func (vm VM) isFinally(f Value) bool {
+	return f.isKind(KFunc) && ldp(Obj(f).info()+inNative) == rawFn(thenFinally)
+}
+
+func (vm VM) asyncStarted(r uintptr) {
+	d := vm.dbg()
+	s := Undefined
+	if v := d.tasks.Take(r); v != nil {
+		s = v
+	}
+	d.outer = append(d.outer, d.current)
+	d.current = s
+}
+
+func (vm VM) asyncDone() {
+	d := vm.dbg()
+	d.current = d.outer.Pop() ?? Undefined
+}
+
+// HostTask marks the steps of a task of the embedder: 0 scheduled, 1 canceled,
+// 2 started, 3 finished.
+func (vm VM) HostTask(step int, id uint64, name string, recurring bool) {
+	d := vm.dbg()
+	if !d.following {
+		return
+	}
+	switch step {
+	case 0:
+		if len(d.hosted) >= maxAsyncTasks {
+			d.hosted.Clear()
+		}
+		s := vm.asyncStack(name, false)
+		d.hosted[id] = hostTask{s, recurring}
+	case 1:
+		delete(d.hosted, id)
+	case 2:
+		s := Undefined
+		if t, ok := d.hosted[id]; ok {
+			s = t.stack
+			if !t.recurring {
+				delete(d.hosted, id)
+			}
+		}
+		d.outer = append(d.outer, d.current)
+		d.current = s
+	default:
+		vm.asyncDone()
+	}
+}
+
+// AsyncStack is a stack behind the running one.
+type AsyncStack struct {
+	What   string
+	Frames Vec[FrameInfo]
+}
+
+// AsyncStacks are the stacks behind the running one, nearest first.
+func (vm VM) AsyncStacks() Vec[AsyncStack] {
+	var out Vec[AsyncStack]
+	d := vm.dbg()
+	if !d.following {
+		return out
+	}
+	for v := d.current; v != Undefined && len(out) < d.depthOK; v = recAt(uintptr(v), asParent) {
+		x := AsyncStack{What: vm.goStr(Str(recAt(uintptr(v), asWhat))), Frames: vm.scriptFrames(recAt(uintptr(v), asFrames))}
+		for i := range x.Frames {
+			x.Frames[i].Fn = Undefined
+		}
+		out = append(out, move x)
+	}
+	return out
+}

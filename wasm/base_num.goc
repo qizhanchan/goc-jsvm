@@ -1,0 +1,558 @@
+package wasm
+
+import "github.com/qizhanchan/goc-jsvm/asm"
+
+// Scalar instructions of the baseline compiler.
+
+func wide(kind uint8) bool { return kind != tI32 }
+
+// constTop returns the constant on top of the stack.
+func (b *const baseline) constTop() (uint64, bool) {
+	v := b.s[len(b.s)-1]
+	return v.c, v.loc == lConst
+}
+
+// result pushes a register that an instruction has written.
+func (b *baseline) result(kind, r uint8) { b.pushReg(kind, r) }
+
+type binKind uint8
+
+const (
+	binAdd binKind = 0 + iota
+	binSub
+	binMul
+	binAnd
+	binOr
+	binXor
+	binShl
+	binShrS
+	binShrU
+	binRotr
+)
+
+func (b *baseline) binary(op binKind, kind uint8) {
+	if c, ok := b.constTop(); ok && b.binaryConst(op, kind, c) {
+		return
+	}
+	y := b.popReg()
+	x := b.popReg()
+	d := b.into(kind, x)
+	dr, xr, yr := gr(d, kind), gr(x, kind), gr(y, kind)
+	switch op {
+	case binAdd:
+		b.a.Add(dr, xr, yr)
+	case binSub:
+		b.a.Sub(dr, xr, yr)
+	case binMul:
+		b.a.Mul(dr, xr, yr)
+	case binAnd:
+		b.a.And(dr, xr, yr)
+	case binOr:
+		b.a.Orr(dr, xr, yr)
+	case binXor:
+		b.a.Eor(dr, xr, yr)
+	case binShl:
+		b.a.Lsl(dr, xr, yr)
+	case binShrS:
+		b.a.Asr(dr, xr, yr)
+	case binShrU:
+		b.a.Lsr(dr, xr, yr)
+	case binRotr:
+		b.a.Ror(dr, xr, yr)
+	}
+	b.result(kind, d)
+}
+
+// binaryConst does the forms with an immediate; false if there is none.
+func (b *baseline) binaryConst(op binKind, kind uint8, c uint64) bool {
+	v := int64(c)
+	bits := uint64(64)
+	if !wide(kind) {
+		v = int64(int32(uint32(c)))
+		c = uint64(uint32(c))
+		bits = 32
+	}
+	switch op {
+	case binAdd, binSub:
+		if v == -v && v != 0 || !asm.IsAddImm(v) && !asm.IsAddImm(-v) {
+			return false
+		}
+	case binAnd, binOr, binXor:
+		if !asm.IsLogicalImm(c, wide(kind)) {
+			return false
+		}
+	case binMul:
+		if c == 0 || c&(c-1) != 0 {
+			return false
+		}
+	}
+	_ = b.popSlot()
+	x := b.popReg()
+	d := b.into(kind, x)
+	dr, xr := gr(d, kind), gr(x, kind)
+	n := uint(c & (bits - 1))
+	switch op {
+	case binSub:
+		v = -v
+		fallthrough
+	case binAdd:
+		if asm.IsAddImm(v) {
+			b.a.AddI(dr, xr, v)
+		} else {
+			b.a.SubI(dr, xr, -v)
+		}
+	case binAnd:
+		b.a.AndI(dr, xr, c)
+	case binOr:
+		b.a.OrrI(dr, xr, c)
+	case binXor:
+		b.a.EorI(dr, xr, c)
+	case binMul:
+		k := uint(0)
+		for c>>k != 1 {
+			k++
+		}
+		b.a.LslI(dr, xr, k)
+	case binShl:
+		b.a.LslI(dr, xr, n)
+	case binShrS:
+		b.a.AsrI(dr, xr, n)
+	case binShrU:
+		b.a.LsrI(dr, xr, n)
+	case binRotr:
+		b.a.RorI(dr, xr, n)
+	}
+	b.result(kind, d)
+	return true
+}
+
+func (b *baseline) rotl(kind uint8) {
+	if c, ok := b.constTop(); ok {
+		_ = b.popSlot()
+		b.pushConst(kind, -c)
+		b.binary(binRotr, kind)
+		return
+	}
+	y := b.popReg()
+	x := b.popReg()
+	b.a.Neg(gr(rScratch, kind), gr(y, kind))
+	d := b.into(kind, x)
+	b.a.Ror(gr(d, kind), gr(x, kind), gr(rScratch, kind))
+	b.result(kind, d)
+}
+
+func (b *baseline) divide(kind uint8, signed, rem bool) {
+	c, isConst := b.constTop()
+	if !wide(kind) {
+		c = uint64(int64(int32(uint32(c))))
+	}
+	y := b.popReg()
+	x := b.popReg()
+	xr, yr := gr(x, kind), gr(y, kind)
+	if !isConst || c == 0 {
+		t := TrapDivByZero
+		if rem {
+			t = TrapRemByZero
+		}
+		l := b.trapLabel(t)
+		b.a.Cbz(yr, l)
+	}
+	if signed && !rem && (!isConst || c == ^uint64(0)) {
+		l := b.trapLabel(TrapDivOverflow)
+		// Only the smallest number overflows when 1 is taken from it.
+		b.a.CmnI(yr, 1)
+		b.a.CcmpI(xr, 1, 0, asm.EQ)
+		b.a.Bcond(asm.VS, l)
+	}
+	// The remainder needs both operands after the division.
+	d := regNone
+	if rem {
+		d = b.alloc(kind)
+	} else {
+		d = b.into(kind, x)
+	}
+	dr := gr(d, kind)
+	q := dr
+	if rem {
+		q = gr(rScratch, kind)
+	}
+	if signed {
+		b.a.Sdiv(q, xr, yr)
+	} else {
+		b.a.Udiv(q, xr, yr)
+	}
+	if rem {
+		b.a.Msub(dr, q, yr, xr)
+	}
+	b.result(kind, d)
+}
+
+func (b *baseline) bitCount(op int, kind uint8) {
+	x := b.popReg()
+	d := b.into(kind, x)
+	dr, xr := gr(d, kind), gr(x, kind)
+	switch op {
+	case opI32Clz, opI64Clz:
+		b.a.Clz(dr, xr)
+	case opI32Ctz, opI64Ctz:
+		b.a.Rbit(dr, xr)
+		b.a.Clz(dr, dr)
+	default:
+		v := asm.DReg(31)
+		if wide(kind) {
+			b.a.FmovFromGP(v, xr)
+		} else {
+			b.a.FmovFromGP(v.S(), xr)
+		}
+		b.a.VCnt(asm.T8B, v, v)
+		b.a.VAddv(asm.T8B, v.B(), v)
+		b.a.FmovToGP(dr.W(), v.S())
+	}
+	b.result(kind, d)
+}
+
+// Comparisons. If a branch, if or select follows, the condition stays in the
+// flags; nothing is emitted between the two that changes them.
+
+func (b *baseline) setCond(c asm.Cond) {
+	op := b.r.at(b.r.pos)
+	if b.r.more() && (op == opIf || op == opBrIf || op == opSelect) {
+		b.cond = c
+		b.hasCond = true
+		return
+	}
+	d := b.alloc(tI32)
+	b.a.Cset(gr(d, tI32), c)
+	b.result(tI32, d)
+}
+
+func (b *baseline) compare(kind uint8, c asm.Cond) {
+	k, isConst := b.constTop()
+	v := int64(k)
+	if !wide(kind) {
+		v = int64(int32(uint32(k)))
+	}
+	if isConst && (asm.IsAddImm(v) || v != -v && asm.IsAddImm(-v)) {
+		_ = b.popSlot()
+		x := b.popReg()
+		if asm.IsAddImm(v) {
+			b.a.CmpI(gr(x, kind), v)
+		} else {
+			b.a.CmnI(gr(x, kind), -v)
+		}
+		b.setCond(c)
+		return
+	}
+	y := b.popReg()
+	x := b.popReg()
+	b.a.Cmp(gr(x, kind), gr(y, kind))
+	b.setCond(c)
+}
+
+func (b *baseline) compareF(kind uint8, c asm.Cond) {
+	y := b.popReg()
+	x := b.popReg()
+	b.a.Fcmp(fr(x, kind), fr(y, kind))
+	b.setCond(c)
+}
+
+// Floating point.
+
+func (b *baseline) unaryF(op int, kind uint8) {
+	x := b.popReg()
+	d := b.into(kind, x)
+	dr, xr := fr(d, kind), fr(x, kind)
+	switch op {
+	case opF32Abs, opF64Abs:
+		b.a.Fabs(dr, xr)
+	case opF32Neg, opF64Neg:
+		b.a.Fneg(dr, xr)
+	case opF32Ceil, opF64Ceil:
+		b.a.Frintp(dr, xr)
+	case opF32Floor, opF64Floor:
+		b.a.Frintm(dr, xr)
+	case opF32Trunc, opF64Trunc:
+		b.a.Frintz(dr, xr)
+	case opF32NearestInt, opF64NearestInt:
+		b.a.Frintn(dr, xr)
+	default:
+		b.a.Fsqrt(dr, xr)
+	}
+	b.result(kind, d)
+}
+
+func (b *baseline) binaryF(op int, kind uint8) {
+	y := b.popReg()
+	x := b.popReg()
+	d := b.into(kind, x)
+	dr, xr, yr := fr(d, kind), fr(x, kind), fr(y, kind)
+	switch op {
+	case opF32Add, opF64Add:
+		b.a.Fadd(dr, xr, yr)
+	case opF32Sub, opF64Sub:
+		b.a.Fsub(dr, xr, yr)
+	case opF32Mul, opF64Mul:
+		b.a.Fmul(dr, xr, yr)
+	case opF32Div, opF64Div:
+		b.a.Fdiv(dr, xr, yr)
+	case opF32Min, opF64Min:
+		b.a.Fmin(dr, xr, yr)
+	case opF32Max, opF64Max:
+		b.a.Fmax(dr, xr, yr)
+	default: // copysign
+		v, w := asm.DReg(31), asm.DReg(30)
+		b.a.VMov(v.Q(), xr.Q())
+		if kind == tF32 {
+			b.a.VMovi(asm.T2S, w, 0x80, 24)
+		} else {
+			b.a.MovImm(asm.X17, 1<<63)
+			b.a.FmovFromGP(w, asm.X17)
+		}
+		b.a.VBit(asm.T8B, v, yr.D(), w)
+		b.a.VMov(dr.Q(), v.Q())
+	}
+	b.result(kind, d)
+}
+
+// truncate converts a float to an integer, trapping if it does not fit.
+func (b *baseline) truncate(to, from uint8, signed, sat bool) {
+	x := b.popReg()
+	xr := fr(x, from)
+	if !sat {
+		l := b.trapLabel(TrapFloatToInt)
+		limit := func(s, d uint64) uint64 {
+			if from == tF32 {
+				return s
+			}
+			return d
+		}
+		hi, lo := uint64(0), uint64(0)
+		below := asm.MI // the lower limit itself is in range
+		switch {
+		case !signed:
+			lo = limit(0xbf800000, 0xbff0000000000000)
+			below = asm.LS
+			if to == tI32 {
+				hi = limit(0x4f800000, 0x41f0000000000000)
+			} else {
+				hi = limit(0x5f800000, 0x43f0000000000000)
+			}
+		case to == tI64:
+			hi = limit(0x5f000000, 0x43e0000000000000)
+			lo = limit(0xdf000000, 0xc3e0000000000000)
+		case from == tF32:
+			hi, lo = 0x4f000000, 0xcf000000
+		default:
+			hi, lo = 0x41e0000000000000, 0xc1e0000000200000
+			below = asm.LS
+		}
+		t := fr(63, from)
+		b.a.LoadFloatBits(t, hi)
+		b.a.Fcmp(xr, t)
+		b.a.Bcond(asm.PL, l) // not less, or not a number
+		b.a.LoadFloatBits(t, lo)
+		b.a.Fcmp(xr, t)
+		b.a.Bcond(below, l)
+	}
+	d := b.alloc(to)
+	if signed {
+		b.a.Fcvtzs(gr(d, to), xr)
+	} else {
+		b.a.Fcvtzu(gr(d, to), xr)
+	}
+	b.result(to, d)
+}
+
+func (b *baseline) toFloat(to, from uint8, signed bool) {
+	x := b.popReg()
+	d := b.alloc(to)
+	if signed {
+		b.a.Scvtf(fr(d, to), gr(x, from))
+	} else {
+		b.a.Ucvtf(fr(d, to), gr(x, from))
+	}
+	b.result(to, d)
+}
+
+// scalar compiles an instruction on scalars; false if it is not one.
+func (b *baseline) scalar(op int) bool {
+	switch op {
+	case opI32Add:
+		b.binary(binAdd, tI32)
+	case opI32Sub:
+		b.binary(binSub, tI32)
+	case opI32Mul:
+		b.binary(binMul, tI32)
+	case opI32And:
+		b.binary(binAnd, tI32)
+	case opI32Ior:
+		b.binary(binOr, tI32)
+	case opI32Xor:
+		b.binary(binXor, tI32)
+	case opI32Shl:
+		b.binary(binShl, tI32)
+	case opI32ShrS:
+		b.binary(binShrS, tI32)
+	case opI32ShrU:
+		b.binary(binShrU, tI32)
+	case opI32Ror:
+		b.binary(binRotr, tI32)
+	case opI32Rol:
+		b.rotl(tI32)
+	case opI64Add:
+		b.binary(binAdd, tI64)
+	case opI64Sub:
+		b.binary(binSub, tI64)
+	case opI64Mul:
+		b.binary(binMul, tI64)
+	case opI64And:
+		b.binary(binAnd, tI64)
+	case opI64Ior:
+		b.binary(binOr, tI64)
+	case opI64Xor:
+		b.binary(binXor, tI64)
+	case opI64Shl:
+		b.binary(binShl, tI64)
+	case opI64ShrS:
+		b.binary(binShrS, tI64)
+	case opI64ShrU:
+		b.binary(binShrU, tI64)
+	case opI64Ror:
+		b.binary(binRotr, tI64)
+	case opI64Rol:
+		b.rotl(tI64)
+	case opI32DivS, opI32DivU:
+		b.divide(tI32, op == opI32DivS, false)
+	case opI32RemS, opI32RemU:
+		b.divide(tI32, op == opI32RemS, true)
+	case opI64DivS, opI64DivU:
+		b.divide(tI64, op == opI64DivS, false)
+	case opI64RemS, opI64RemU:
+		b.divide(tI64, op == opI64RemS, true)
+	case opI32Clz, opI32Ctz, opI32Popcnt:
+		b.bitCount(op, tI32)
+	case opI64Clz, opI64Ctz, opI64Popcnt:
+		b.bitCount(op, tI64)
+	case opI32Eqz, opI64Eqz:
+		kind := tI32
+		if op == opI64Eqz {
+			kind = tI64
+		}
+		b.pushConst(kind, 0)
+		b.compare(kind, asm.EQ)
+	case opI32Eq, opI32Ne, opI32LtS, opI32LtU, opI32GtS, opI32GtU, opI32LeS, opI32LeU, opI32GeS, opI32GeU:
+		b.compare(tI32, intConds[op-opI32Eq])
+	case opI64Eq, opI64Ne, opI64LtS, opI64LtU, opI64GtS, opI64GtU, opI64LeS, opI64LeU, opI64GeS, opI64GeU:
+		b.compare(tI64, intConds[op-opI64Eq])
+	case opF32Eq, opF32Ne, opF32Lt, opF32Gt, opF32Le, opF32Ge:
+		b.compareF(tF32, floatConds[op-opF32Eq])
+	case opF64Eq, opF64Ne, opF64Lt, opF64Gt, opF64Le, opF64Ge:
+		b.compareF(tF64, floatConds[op-opF64Eq])
+	case opF32Abs, opF32Neg, opF32Ceil, opF32Floor, opF32Trunc, opF32NearestInt, opF32Sqrt:
+		b.unaryF(op, tF32)
+	case opF64Abs, opF64Neg, opF64Ceil, opF64Floor, opF64Trunc, opF64NearestInt, opF64Sqrt:
+		b.unaryF(op, tF64)
+	case opF32Add, opF32Sub, opF32Mul, opF32Div, opF32Min, opF32Max, opF32CopySign:
+		b.binaryF(op, tF32)
+	case opF64Add, opF64Sub, opF64Mul, opF64Div, opF64Min, opF64Max, opF64CopySign:
+		b.binaryF(op, tF64)
+	case opI32SConvertF32, opI32UConvertF32:
+		b.truncate(tI32, tF32, op == opI32SConvertF32, false)
+	case opI32SConvertF64, opI32UConvertF64:
+		b.truncate(tI32, tF64, op == opI32SConvertF64, false)
+	case opI64SConvertF32, opI64UConvertF32:
+		b.truncate(tI64, tF32, op == opI64SConvertF32, false)
+	case opI64SConvertF64, opI64UConvertF64:
+		b.truncate(tI64, tF64, op == opI64SConvertF64, false)
+	case opI32SConvertSatF32, opI32UConvertSatF32:
+		b.truncate(tI32, tF32, op == opI32SConvertSatF32, true)
+	case opI32SConvertSatF64, opI32UConvertSatF64:
+		b.truncate(tI32, tF64, op == opI32SConvertSatF64, true)
+	case opI64SConvertSatF32, opI64UConvertSatF32:
+		b.truncate(tI64, tF32, op == opI64SConvertSatF32, true)
+	case opI64SConvertSatF64, opI64UConvertSatF64:
+		b.truncate(tI64, tF64, op == opI64SConvertSatF64, true)
+	case opF32SConvertI32, opF32UConvertI32:
+		b.toFloat(tF32, tI32, op == opF32SConvertI32)
+	case opF32SConvertI64, opF32UConvertI64:
+		b.toFloat(tF32, tI64, op == opF32SConvertI64)
+	case opF64SConvertI32, opF64UConvertI32:
+		b.toFloat(tF64, tI32, op == opF64SConvertI32)
+	case opF64SConvertI64, opF64UConvertI64:
+		b.toFloat(tF64, tI64, op == opF64SConvertI64)
+	case opF32ConvertF64, opF64ConvertF32:
+		to, from := tF32, tF64
+		if op == opF64ConvertF32 {
+			to, from = tF64, tF32
+		}
+		x := b.popReg()
+		d := b.into(to, x)
+		b.a.Fcvt(fr(d, to), fr(x, from))
+		b.result(to, d)
+	case opI32ReinterpretF32, opI64ReinterpretF64:
+		to, from := tI32, tF32
+		if op == opI64ReinterpretF64 {
+			to, from = tI64, tF64
+		}
+		x := b.popReg()
+		d := b.alloc(to)
+		b.a.FmovToGP(gr(d, to), fr(x, from))
+		b.result(to, d)
+	case opF32ReinterpretI32, opF64ReinterpretI64:
+		to, from := tF32, tI32
+		if op == opF64ReinterpretI64 {
+			to, from = tF64, tI64
+		}
+		x := b.popReg()
+		d := b.alloc(to)
+		b.a.FmovFromGP(fr(d, to), gr(x, from))
+		b.result(to, d)
+	case opI32ConvertI64, opI64UConvertI32, opI64SConvertI32, opI32SExtendI8, opI32SExtendI16, opI64SExtendI8, opI64SExtendI16, opI64SExtendI32:
+		b.extend(op)
+	default:
+		return false
+	}
+	return true
+}
+
+func (b *baseline) extend(op int) {
+	kind := tI64
+	if op == opI32ConvertI64 || op == opI32SExtendI8 || op == opI32SExtendI16 {
+		kind = tI32
+	}
+	if op == opI64UConvertI32 {
+		// Registers have the upper half clear, slots do not.
+		v := b.popSlot()
+		if v.loc == lConst {
+			b.pushConst(tI64, uint64(uint32(v.c)))
+			return
+		}
+		r := b.inReg(v)
+		b.pushReg(tI64, r)
+		return
+	}
+	v := b.popSlot()
+	if v.loc == lMem {
+		// Its slot may be wider than what is asked for.
+		v.kind = tI64
+	}
+	x := b.inReg(v)
+	d := b.into(kind, x)
+	dr, xr := gr(d, kind), gr(x, tI32)
+	switch op {
+	case opI32ConvertI64:
+		b.a.OrrSh(dr, asm.WZR, xr, asm.LSL, 0) // clears the upper half
+	case opI64SConvertI32, opI64SExtendI32:
+		b.a.Sxtw(dr, xr)
+	case opI32SExtendI8, opI64SExtendI8:
+		b.a.Sxtb(dr, xr)
+	default:
+		b.a.Sxth(dr, xr)
+	}
+	b.result(kind, d)
+}
+
+var intConds = [10]asm.Cond{asm.EQ, asm.NE, asm.LT, asm.LO, asm.GT, asm.HI, asm.LE, asm.LS, asm.GE, asm.HS}
+
+// Those that are false for a NaN, but for ne.
+var floatConds = [6]asm.Cond{asm.EQ, asm.NE, asm.MI, asm.GT, asm.LS, asm.GE}

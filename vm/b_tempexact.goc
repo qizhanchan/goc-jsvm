@@ -1,0 +1,877 @@
+package vm
+
+import (
+	"github.com/qizhanchan/goc-jsvm/intl"
+	tmp "github.com/qizhanchan/goc-jsvm/temporal"
+)
+
+// Temporal.Instant, ZonedDateTime and Duration.
+
+// --- Instant ---
+
+func (vm VM) setupTmpInstant(o Obj) {
+	c, p := vm.tmpClassDef(o, tcInstant, 1, inCtor)
+	_ = vm.fn(c, "from", 1, inFrom)
+	_ = vm.fn(c, "fromEpochMilliseconds", 1, inFromMs)
+	_ = vm.fn(c, "fromEpochNanoseconds", 1, inFromNs)
+	_ = vm.fn(c, "compare", 2, inCompare)
+	vm.tmpGetters(p, tcInstant, tmpGetEpoch, "epochMilliseconds|epochNanoseconds", 0)
+	_ = vm.fn(p, "add", 1, inAdd)
+	_ = vm.fn(p, "subtract", 1, inSubtract)
+	_ = vm.fn(p, "until", 1, inUntil)
+	_ = vm.fn(p, "since", 1, inSince)
+	_ = vm.fn(p, "round", 1, inRound)
+	_ = vm.fn(p, "equals", 1, inEquals)
+	_ = vm.fn(p, "toString", 0, inToString)
+	_ = vm.fn(p, "toLocaleString", 0, inToLocale)
+	_ = vm.fn(p, "toJSON", 0, inToJSON)
+	_ = vm.fn(p, "toZonedDateTimeISO", 1, inToZoned)
+}
+
+func tmpGetEpoch(vm VM, a Args) Value {
+	what := int(closed(a, 0).int())
+	st := vm.tmpThis(a, int(closed(a, 1).int()), wordAt("epochMilliseconds|epochNanoseconds", what))
+	if st == nil {
+		return Exc
+	}
+	if what == 0 {
+		return numV(float64(tmp.EpochMs(st.ns)))
+	}
+	return vm.tmpBig(st.ns)
+}
+
+// epochArg reads nanoseconds from a BigInt.
+func (vm VM) epochArg(v Value) (tmp.Int, bool) {
+	b := vm.toBig(v)
+	if b == Exc {
+		return tmp.I(0), false
+	}
+	n, ok := vm.tmpFromBig(b)
+	if !ok || !tmp.ValidEpoch(n) {
+		_ = vm.tmpRange()
+		return n, false
+	}
+	return n, true
+}
+
+func inCtor(vm VM, a Args) Value {
+	if !a.isNew() {
+		return vm.tmpNoNew(tcInstant)
+	}
+	n, ok := vm.epochArg(a.at(0))
+	if !ok {
+		return Exc
+	}
+	return vm.tmpCtor(a, tcInstant, tmpState{ns: n})
+}
+
+func inFrom(vm VM, a Args) Value {
+	var n tmp.Int
+	if !vm.toInstant(a.at(0), &n) {
+		return Exc
+	}
+	return vm.newInstant(n, true)
+}
+
+func inFromMs(vm VM, a Args) Value {
+	f, ok := vm.tmpWhole(a.at(0))
+	if !ok {
+		return Exc
+	}
+	if f < -8.64e15 || f > 8.64e15 {
+		return vm.tmpRange()
+	}
+	return vm.newInstant(tmp.FromFloat(f).MulI(1000000), true)
+}
+
+func inFromNs(vm VM, a Args) Value {
+	n, ok := vm.epochArg(a.at(0))
+	if !ok {
+		return Exc
+	}
+	return vm.newInstant(n, true)
+}
+
+func inCompare(vm VM, a Args) Value {
+	var n, m tmp.Int
+	if !vm.toInstant(a.at(0), &n) || !vm.toInstant(a.at(1), &m) {
+		return Exc
+	}
+	return intV(int32(n.Cmp(m)))
+}
+
+func (vm VM) instantAdd(a Args, minus bool, name string) Value {
+	st := vm.tmpThis(a, tcInstant, name)
+	if st == nil {
+		return Exc
+	}
+	var d tmp.Dur
+	if !vm.toDuration(a.at(0), &d) {
+		return Exc
+	}
+	if d.Largest() <= tmp.Day {
+		return vm.throwRange("Only hours and smaller units can be added to a Temporal.Instant")
+	}
+	if minus {
+		d = d.Neg()
+	}
+	return vm.newInstant(st.ns.Add(d.Part().T), true)
+}
+
+func inAdd(vm VM, a Args) Value      { return vm.instantAdd(a, false, "add") }
+func inSubtract(vm VM, a Args) Value { return vm.instantAdd(a, true, "subtract") }
+
+func (vm VM) instantDiff(a Args, since bool, name string) Value {
+	st := vm.tmpThis(a, tcInstant, name)
+	if st == nil {
+		return Exc
+	}
+	var n tmp.Int
+	if !vm.toInstant(a.at(0), &n) {
+		return Exc
+	}
+	o, ok := vm.difference(a.at(1), since, tmp.Hour, tmp.Nano, tmp.Hour, tmp.Nano, tmp.Second)
+	if !ok {
+		return Exc
+	}
+	p, good := tmp.DiffInstant(st.ns, n, o)
+	return vm.tmpPartOf(p, good, since, o.Largest)
+}
+
+func inUntil(vm VM, a Args) Value { return vm.instantDiff(a, false, "until") }
+func inSince(vm VM, a Args) Value { return vm.instantDiff(a, true, "since") }
+
+func inRound(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcInstant, "round")
+	if st == nil {
+		return Exc
+	}
+	r := vm.roundTo(a.at(0))
+	inc := r.increment()
+	mode := r.mode("halfExpand")
+	u := r.unit("smallestUnit")
+	if u < tmp.Hour || u >= tmp.Auto {
+		r.fault("smallestUnit value is out of range.")
+	}
+	if !r.bad {
+		r.divides(inc, tmp.NsDay/tmp.UnitNs(u), true)
+	}
+	if r.bad {
+		return Exc
+	}
+	return vm.newInstant(st.ns.RoundUp(tmp.I(inc).MulI(tmp.UnitNs(u)), mode), true)
+}
+
+func inEquals(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcInstant, "equals")
+	if st == nil {
+		return Exc
+	}
+	var n tmp.Int
+	if !vm.toInstant(a.at(0), &n) {
+		return Exc
+	}
+	return boolV(n.Cmp(st.ns) == 0)
+}
+
+func inToString(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcInstant, "toString")
+	if st == nil {
+		return Exc
+	}
+	r := vm.options(a.at(0), false)
+	digits := r.digits()
+	mode := r.mode("trunc")
+	u := r.unit("smallestUnit")
+	z := r.get("timeZone")
+	r.secondsUnit(u)
+	if r.bad {
+		return Exc
+	}
+	var zone ?string
+	if z != Undefined {
+		s, ok := vm.zoneArg(z)
+		if !ok {
+			return Exc
+		}
+		zone = s
+	}
+	d, unit, inc := precision(u, digits)
+	n := st.ns.RoundUp(tmp.I(inc).MulI(tmp.UnitNs(unit)), mode)
+	if !tmp.ValidEpoch(n) {
+		return vm.tmpRange()
+	}
+	return vm.str(tmp.InstantText(n, zone, d)).v()
+}
+
+func inToJSON(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcInstant, "toJSON")
+	if st == nil {
+		return Exc
+	}
+	return vm.str(tmp.InstantText(st.ns, nil, tmp.DigitsAuto)).v()
+}
+
+func inToLocale(vm VM, a Args) Value { return vm.tmpToLocale(a, tcInstant) }
+
+func inToZoned(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcInstant, "toZonedDateTimeISO")
+	if st == nil {
+		return Exc
+	}
+	z, ok := vm.zoneArg(a.at(0))
+	if !ok {
+		return Exc
+	}
+	return vm.newZoned(st.ns, true, z, tmp.ISO)
+}
+
+// --- ZonedDateTime ---
+
+func (vm VM) setupTmpZoned(o Obj) {
+	c, p := vm.tmpClassDef(o, tcZoned, 2, zdCtor)
+	_ = vm.fn(c, "from", 1, zdFrom)
+	_ = vm.fn(c, "compare", 2, zdCompare)
+	vm.tmpGetters(p, tcZoned, tmpGetCal, tmpCalGetters, 0)
+	vm.tmpGetters(p, tcZoned, tmpGetTime, tmpTimeGetters, 0)
+	vm.tmpGetters(p, tcZoned, tmpGetEpoch, "epochMilliseconds|epochNanoseconds", 0)
+	vm.tmpGetters(p, tcZoned, tmpGetZone, tmpZoneGetters, 0)
+	_ = vm.fn(p, "with", 1, zdWith)
+	_ = vm.fn(p, "withPlainTime", 0, zdWithTime)
+	_ = vm.fn(p, "withTimeZone", 1, zdWithZone)
+	_ = vm.fn(p, "withCalendar", 1, zdWithCalendar)
+	_ = vm.fn(p, "add", 1, zdAdd)
+	_ = vm.fn(p, "subtract", 1, zdSubtract)
+	_ = vm.fn(p, "until", 1, zdUntil)
+	_ = vm.fn(p, "since", 1, zdSince)
+	_ = vm.fn(p, "round", 1, zdRound)
+	_ = vm.fn(p, "equals", 1, zdEquals)
+	_ = vm.fn(p, "toString", 0, zdToString)
+	_ = vm.fn(p, "toLocaleString", 0, zdToLocale)
+	_ = vm.fn(p, "toJSON", 0, zdToJSON)
+	_ = vm.fn(p, "startOfDay", 0, zdStartOfDay)
+	_ = vm.fn(p, "getTimeZoneTransition", 1, zdTransition)
+	_ = vm.fn(p, "toInstant", 0, zdToInstant)
+	_ = vm.fn(p, "toPlainDate", 0, zdToDate)
+	_ = vm.fn(p, "toPlainTime", 0, zdToTime)
+	_ = vm.fn(p, "toPlainDateTime", 0, zdToDateTime)
+}
+
+const tmpZoneGetters = "timeZoneId|offset|offsetNanoseconds|hoursInDay"
+
+func tmpGetZone(vm VM, a Args) Value {
+	what := int(closed(a, 0).int())
+	st := vm.tmpThis(a, tcZoned, wordAt(tmpZoneGetters, what))
+	if st == nil {
+		return Exc
+	}
+	z := intl.SharedZone(st.zone)
+	switch what {
+	case 0:
+		return vm.str(st.zone).v()
+	case 1:
+		return vm.str(tmp.OffsetText(tmp.OffsetAt(z, st.ns))).v()
+	case 2:
+		return numV(float64(tmp.OffsetAt(z, st.ns)) * 1e9)
+	}
+	d := st.local().Date
+	x, ok := tmp.StartOfDay(z, d)
+	y, ok2 := tmp.StartOfDay(z, d.AddDays(1))
+	if !ok || !ok2 {
+		return vm.tmpRange()
+	}
+	return numV(tmp.Ratio(y.Sub(x), tmp.I(tmp.UnitNs(tmp.Hour))))
+}
+
+func zdCtor(vm VM, a Args) Value {
+	if !a.isNew() {
+		return vm.tmpNoNew(tcZoned)
+	}
+	n, ok := vm.epochArg(a.at(0))
+	if !ok {
+		return Exc
+	}
+	s, ok2 := vm.tmpText(a.at(1), "time zone")
+	if !ok2 {
+		return Exc
+	}
+	z, ok3 := tmp.ZoneNamed(s)
+	if !ok3 {
+		_ = vm.tmpBadText(s, "time zone")
+		return Exc
+	}
+	c, ok4 := vm.calCtor(a.at(2))
+	if !ok4 {
+		return Exc
+	}
+	return vm.tmpCtor(a, tcZoned, tmpState{ns: n, zone: z, cal: c})
+}
+
+func zdFrom(vm VM, a Args) Value {
+	var st tmpState
+	if !vm.toZoned(a.at(0), a.at(1), &st) {
+		return Exc
+	}
+	return vm.newZoned(st.ns, true, st.zone, st.cal)
+}
+
+func zdCompare(vm VM, a Args) Value {
+	var x, y tmpState
+	if !vm.toZoned(a.at(0), Undefined, &x) || !vm.toZoned(a.at(1), Undefined, &y) {
+		return Exc
+	}
+	return intV(int32(x.ns.Cmp(y.ns)))
+}
+
+func zdWith(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcZoned, "with")
+	if st == nil || !vm.tmpWithArg(a.at(0)) {
+		return Exc
+	}
+	var b tmp.Bag
+	if !vm.tmpFields(Obj(a.at(0)), st.cal, tmpDateFields|tmp.FTime|tmp.FOffset, tmpPartial, &b) {
+		return Exc
+	}
+	z := intl.SharedZone(st.zone)
+	l := st.local()
+	tmpMergeTime(l.T, &b)
+	if b.Has&tmp.FOffset == 0 {
+		b.Offset = tmp.OffsetAt(z, st.ns) * 1000000000
+	}
+	tmpMerge(l.Date, st.cal, tmp.WantDate, &b)
+	r := vm.options(a.at(1), false)
+	how := r.disambiguation()
+	opt := r.offsetOpt("prefer")
+	reject := r.reject()
+	if r.bad {
+		return Exc
+	}
+	var d tmp.DateTime
+	if !vm.tmpDateTimeOf(st.cal, &b, reject, &d) {
+		return Exc
+	}
+	n, ok := tmp.Interpret(z, d, false, true, false, b.Offset, how, opt, false)
+	return vm.newZoned(n, ok, st.zone, st.cal)
+}
+
+func zdWithTime(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcZoned, "withPlainTime")
+	if st == nil {
+		return Exc
+	}
+	z := intl.SharedZone(st.zone)
+	d := st.local().Date
+	if a.at(0) == Undefined {
+		n, ok := tmp.StartOfDay(z, d)
+		return vm.newZoned(n, ok, st.zone, st.cal)
+	}
+	var t tmp.Time
+	if !vm.toTime(a.at(0), Undefined, &t) {
+		return Exc
+	}
+	n, ok := tmp.EpochFor(z, tmp.DateTime{d, t}, tmp.Compatible)
+	return vm.newZoned(n, ok, st.zone, st.cal)
+}
+
+func zdWithZone(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcZoned, "withTimeZone")
+	if st == nil {
+		return Exc
+	}
+	z, ok := vm.zoneArg(a.at(0))
+	if !ok {
+		return Exc
+	}
+	return vm.newZoned(st.ns, true, z, st.cal)
+}
+
+func zdWithCalendar(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcZoned, "withCalendar")
+	if st == nil {
+		return Exc
+	}
+	c, ok := vm.calArg(a.at(0))
+	if !ok {
+		return Exc
+	}
+	return vm.newZoned(st.ns, true, st.zone, c)
+}
+
+func (vm VM) zonedAdd(a Args, minus bool, name string) Value {
+	st := vm.tmpThis(a, tcZoned, name)
+	if st == nil {
+		return Exc
+	}
+	var d tmp.Dur
+	reject, ok := vm.addArgs(a, minus, &d)
+	if !ok {
+		return Exc
+	}
+	n, good := tmp.AddZoned(st.ns, intl.SharedZone(st.zone), st.cal, d.Part(), reject)
+	return vm.newZoned(n, good, st.zone, st.cal)
+}
+
+func zdAdd(vm VM, a Args) Value      { return vm.zonedAdd(a, false, "add") }
+func zdSubtract(vm VM, a Args) Value { return vm.zonedAdd(a, true, "subtract") }
+
+func sameZone(a, b string) bool {
+	return a == b || a[0] != '+' && a[0] != '-' && b[0] != '+' && b[0] != '-' && intl.PrimaryZone(a) == intl.PrimaryZone(b)
+}
+
+func (vm VM) zonedDiff(a Args, since bool, name string) Value {
+	st := vm.tmpThis(a, tcZoned, name)
+	if st == nil {
+		return Exc
+	}
+	var x tmpState
+	if !vm.toZoned(a.at(0), Undefined, &x) {
+		return Exc
+	}
+	if x.cal != st.cal {
+		return vm.throwRange("The calendars differ")
+	}
+	o, ok := vm.difference(a.at(1), since, tmp.Year, tmp.Nano, tmp.Hour, tmp.Nano, tmp.Hour)
+	if !ok {
+		return Exc
+	}
+	if o.Largest <= tmp.Day && !sameZone(st.zone, x.zone) {
+		return vm.throwRange("The time zones differ")
+	}
+	p, good := tmp.DiffZoned(st.ns, x.ns, intl.SharedZone(st.zone), st.cal, o)
+	return vm.tmpPartOf(p, good, since, max(o.Largest, tmp.Hour))
+}
+
+func zdUntil(vm VM, a Args) Value { return vm.zonedDiff(a, false, "until") }
+func zdSince(vm VM, a Args) Value { return vm.zonedDiff(a, true, "since") }
+
+func zdRound(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcZoned, "round")
+	if st == nil {
+		return Exc
+	}
+	o, ok := vm.roundArgs(a.at(0), true)
+	if !ok {
+		return Exc
+	}
+	if o.Smallest == tmp.Nano && o.Inc == 1 {
+		return vm.newZoned(st.ns, true, st.zone, st.cal)
+	}
+	z := intl.SharedZone(st.zone)
+	l := st.local()
+	if o.Smallest == tmp.Day {
+		x, ok1 := tmp.StartOfDay(z, l.Date)
+		y, ok2 := tmp.StartOfDay(z, l.Date.AddDays(1))
+		if !ok1 || !ok2 {
+			return vm.tmpRange()
+		}
+		return vm.newZoned(st.ns.Sub(x).Round(y.Sub(x), o.Mode).Add(x), true, st.zone, st.cal)
+	}
+	n, good := tmp.Interpret(z, l.Round(o.Inc, o.Smallest, o.Mode), false, true, false, tmp.OffsetAt(z, st.ns)*1000000000, tmp.Compatible, tmp.OffsetPrefer, false)
+	return vm.newZoned(n, good, st.zone, st.cal)
+}
+
+func zdEquals(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcZoned, "equals")
+	if st == nil {
+		return Exc
+	}
+	var x tmpState
+	if !vm.toZoned(a.at(0), Undefined, &x) {
+		return Exc
+	}
+	return boolV(x.ns.Cmp(st.ns) == 0 && sameZone(x.zone, st.zone) && x.cal == st.cal)
+}
+
+func zdToString(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcZoned, "toString")
+	if st == nil {
+		return Exc
+	}
+	r := vm.options(a.at(0), false)
+	show := r.showCal()
+	digits := r.digits()
+	offset := r.str("offset", "auto|never", "auto") == "auto"
+	mode := r.mode("trunc")
+	u := r.unit("smallestUnit")
+	name := r.str("timeZoneName", "auto|never|critical", "auto")
+	r.secondsUnit(u)
+	if r.bad {
+		return Exc
+	}
+	zone := tmp.ShowAuto
+	if name == "never" {
+		zone = tmp.ShowNever
+	} else if name == "critical" {
+		zone = tmp.ShowCritical
+	}
+	d, unit, inc := precision(u, digits)
+	n := st.ns.RoundUp(tmp.I(inc).MulI(tmp.UnitNs(unit)), mode)
+	if !tmp.ValidEpoch(n) {
+		return vm.tmpRange()
+	}
+	return vm.str(tmp.ZonedText(n, st.zone, st.cal, d, show, zone, offset)).v()
+}
+
+func zdToJSON(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcZoned, "toJSON")
+	if st == nil {
+		return Exc
+	}
+	return vm.str(tmp.ZonedText(st.ns, st.zone, st.cal, tmp.DigitsAuto, tmp.ShowAuto, tmp.ShowAuto, true)).v()
+}
+
+func zdToLocale(vm VM, a Args) Value { return vm.tmpToLocale(a, tcZoned) }
+
+func zdStartOfDay(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcZoned, "startOfDay")
+	if st == nil {
+		return Exc
+	}
+	n, ok := tmp.StartOfDay(intl.SharedZone(st.zone), st.local().Date)
+	return vm.newZoned(n, ok, st.zone, st.cal)
+}
+
+func zdTransition(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcZoned, "getTimeZoneTransition")
+	if st == nil {
+		return Exc
+	}
+	v := a.at(0)
+	if v == Undefined {
+		return vm.throwType("The direction must be given")
+	}
+	if v.isStr() {
+		o := vm.newPlainProto(Null)
+		vm.setProp(o, "direction", v)
+		v = o.v()
+	}
+	r := vm.options(v, false)
+	w := r.str("direction", "next|previous", "")
+	if w == "" {
+		r.fault("The direction must be next or previous")
+	}
+	if r.bad {
+		return Exc
+	}
+	n, ok := tmp.Transition(intl.SharedZone(st.zone), st.ns, w == "next")
+	if !ok {
+		return Null
+	}
+	return vm.newZoned(n, true, st.zone, st.cal)
+}
+
+func zdToInstant(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcZoned, "toInstant")
+	if st == nil {
+		return Exc
+	}
+	return vm.newInstant(st.ns, true)
+}
+
+func zdToDate(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcZoned, "toPlainDate")
+	if st == nil {
+		return Exc
+	}
+	return vm.newDate(st.local().Date, st.cal)
+}
+
+func zdToTime(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcZoned, "toPlainTime")
+	if st == nil {
+		return Exc
+	}
+	return vm.newTime(st.local().T)
+}
+
+func zdToDateTime(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcZoned, "toPlainDateTime")
+	if st == nil {
+		return Exc
+	}
+	return vm.newDateTime(st.local(), st.cal)
+}
+
+// --- Duration ---
+
+const tmpDurGetters = "years|months|weeks|days|hours|minutes|seconds|milliseconds|microseconds|nanoseconds|sign|blank"
+
+func (vm VM) setupTmpDuration(o Obj) {
+	c, p := vm.tmpClassDef(o, tcDuration, 0, tdCtor)
+	_ = vm.fn(c, "from", 1, tdFrom)
+	_ = vm.fn(c, "compare", 2, tdCompare)
+	vm.tmpGetters(p, tcDuration, tdGet, tmpDurGetters, 0)
+	_ = vm.fn(p, "with", 1, tdWith)
+	_ = vm.fn(p, "negated", 0, tdNegated)
+	_ = vm.fn(p, "abs", 0, tdAbs)
+	_ = vm.fn(p, "add", 1, tdAdd)
+	_ = vm.fn(p, "subtract", 1, tdSubtract)
+	_ = vm.fn(p, "round", 1, tdRound)
+	_ = vm.fn(p, "total", 1, tdTotal)
+	_ = vm.fn(p, "toString", 0, tdToString)
+	_ = vm.fn(p, "toJSON", 0, tdToJSON)
+	_ = vm.fn(p, "toLocaleString", 0, tdToLocale)
+}
+
+func tdGet(vm VM, a Args) Value {
+	what := int(closed(a, 0).int())
+	st := vm.tmpThis(a, tcDuration, wordAt(tmpDurGetters, what))
+	if st == nil {
+		return Exc
+	}
+	switch what {
+	case 10:
+		return intV(int32(st.dur.Sign()))
+	case 11:
+		return boolV(st.dur.Sign() == 0)
+	}
+	return numV(st.dur[what])
+}
+
+func tdCtor(vm VM, a Args) Value {
+	if !a.isNew() {
+		return vm.tmpNoNew(tcDuration)
+	}
+	var d tmp.Dur
+	for i := 0; i < 10; i++ {
+		if a.at(i) == Undefined {
+			continue
+		}
+		f, ok := vm.tmpWhole(a.at(i))
+		if !ok {
+			return Exc
+		}
+		d[i] = f
+	}
+	if !d.Valid() {
+		return vm.throwRange("Invalid duration")
+	}
+	return vm.tmpCtor(a, tcDuration, tmpState{dur: d})
+}
+
+func tdFrom(vm VM, a Args) Value {
+	var d tmp.Dur
+	if !vm.toDuration(a.at(0), &d) {
+		return Exc
+	}
+	return vm.newDuration(d, true)
+}
+
+func tdCompare(vm VM, a Args) Value {
+	var d, e tmp.Dur
+	if !vm.toDuration(a.at(0), &d) || !vm.toDuration(a.at(1), &e) {
+		return Exc
+	}
+	r := vm.options(a.at(2), false)
+	rel := tmp.NoRel()
+	has := r.relativeTo(&rel)
+	if r.bad {
+		return Exc
+	}
+	same := true
+	for i := 0; i < 10; i++ {
+		same = same && d[i] == e[i]
+	}
+	if same {
+		return intV(0)
+	}
+	n, ok := tmp.Compare(&d, &e, &rel, has)
+	if !ok {
+		return vm.throwRange("A starting point is required for years, months or weeks, or the result is out of range")
+	}
+	return intV(int32(n))
+}
+
+func tdWith(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcDuration, "with")
+	if st == nil {
+		return Exc
+	}
+	d := st.dur
+	if !vm.durFields(a.at(0), &d) {
+		return Exc
+	}
+	return vm.newDuration(d, true)
+}
+
+func tdNegated(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcDuration, "negated")
+	if st == nil {
+		return Exc
+	}
+	return vm.newDuration(st.dur.Neg(), true)
+}
+
+func tdAbs(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcDuration, "abs")
+	if st == nil {
+		return Exc
+	}
+	if st.dur.Sign() < 0 {
+		return vm.newDuration(st.dur.Neg(), true)
+	}
+	return vm.newDuration(st.dur, true)
+}
+
+func (vm VM) durAdd(a Args, minus bool, name string) Value {
+	st := vm.tmpThis(a, tcDuration, name)
+	if st == nil {
+		return Exc
+	}
+	var d tmp.Dur
+	if !vm.toDuration(a.at(0), &d) {
+		return Exc
+	}
+	if minus {
+		d = d.Neg()
+	}
+	r, ok := tmp.Sum(&st.dur, &d)
+	if !ok {
+		return vm.throwRange("Durations with years, months or weeks cannot be added, or the result is out of range")
+	}
+	return vm.newDuration(r, true)
+}
+
+func tdAdd(vm VM, a Args) Value      { return vm.durAdd(a, false, "add") }
+func tdSubtract(vm VM, a Args) Value { return vm.durAdd(a, true, "subtract") }
+
+func tdRound(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcDuration, "round")
+	if st == nil {
+		return Exc
+	}
+	r := vm.roundTo(a.at(0))
+	var o tmp.Rounding
+	o.Largest = r.unit("largestUnit")
+	rel := tmp.NoRel()
+	has := r.relativeTo(&rel)
+	o.Inc = r.increment()
+	o.Mode = r.mode("halfExpand")
+	o.Smallest = r.unit("smallestUnit")
+	if o.Smallest == tmp.Auto {
+		r.fault("smallestUnit value is out of range.")
+	}
+	if o.Smallest == tmp.NoUnit && o.Largest == tmp.NoUnit {
+		r.fault("One of smallestUnit and largestUnit must be given")
+	}
+	if r.bad {
+		return Exc
+	}
+	if o.Smallest == tmp.NoUnit {
+		o.Smallest = tmp.Nano
+	}
+	old := st.dur.Largest()
+	if o.Largest >= tmp.Auto {
+		o.Largest = min(old, o.Smallest)
+	}
+	if o.Largest > o.Smallest {
+		r.fault("smallestUnit must not be larger than largestUnit")
+	}
+	if m := most(o.Smallest); m != 0 && !r.bad {
+		r.divides(o.Inc, m, false)
+	}
+	if o.Inc > 1 && o.Largest != o.Smallest && o.Smallest <= tmp.Day {
+		r.fault("roundingIncrement value is out of range.")
+	}
+	if r.bad {
+		return Exc
+	}
+	if !has {
+		if old < tmp.Day || o.Largest < tmp.Day {
+			return vm.throwRange("A starting point is required for years, months or weeks")
+		}
+		d, ok := tmp.RoundTimeDur(&st.dur, o)
+		return vm.newDuration(d, ok)
+	}
+	d, ok := rel.Round(&st.dur, o)
+	return vm.newDuration(d, ok)
+}
+
+func tdTotal(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcDuration, "total")
+	if st == nil {
+		return Exc
+	}
+	v := a.at(0)
+	if v == Undefined {
+		return vm.throwType("The unit must be given")
+	}
+	if v.isStr() {
+		o := vm.newPlainProto(Null)
+		vm.setProp(o, "unit", v)
+		v = o.v()
+	}
+	r := vm.options(v, false)
+	rel := tmp.NoRel()
+	has := r.relativeTo(&rel)
+	u := r.unit("unit")
+	if u >= tmp.Auto {
+		r.fault("unit value is out of range.")
+	}
+	if r.bad {
+		return Exc
+	}
+	if !has {
+		if st.dur.Largest() < tmp.Day || u < tmp.Day {
+			return vm.throwRange("A starting point is required for years, months or weeks")
+		}
+		return numV(tmp.TotalTimeDur(&st.dur, u))
+	}
+	x, ok := rel.Total(&st.dur, u)
+	if !ok {
+		return vm.tmpRange()
+	}
+	return numV(x)
+}
+
+func tdToString(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcDuration, "toString")
+	if st == nil {
+		return Exc
+	}
+	r := vm.options(a.at(0), false)
+	digits := r.digits()
+	mode := r.mode("trunc")
+	u := r.unit("smallestUnit")
+	if u != tmp.NoUnit && (u < tmp.Second || u == tmp.Auto) {
+		r.fault("smallestUnit value is out of range.")
+	}
+	if r.bad {
+		return Exc
+	}
+	d, unit, inc := precision(u, digits)
+	if unit == tmp.Nano && inc == 1 {
+		return vm.str(st.dur.Text(d)).v()
+	}
+	x, ok := st.dur.RoundSeconds(unit, inc, mode)
+	if !ok {
+		return vm.throwRange("Invalid duration")
+	}
+	return vm.str(x.Text(d)).v()
+}
+
+func tdToJSON(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcDuration, "toJSON")
+	if st == nil {
+		return Exc
+	}
+	return vm.str(st.dur.Text(tmp.DigitsAuto)).v()
+}
+
+func tdToLocale(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcDuration, "toLocaleString")
+	if st == nil {
+		return Exc
+	}
+	p := vm.makeDuration(a.at(0), a.at(1))
+	if p == 0 {
+		return Exc
+	}
+	d := [intl.DurCount]float64{}
+	for i := 0; i < 10; i++ {
+		d[i] = st.dur[i]
+	}
+	s := vm.formatDuration(p, &d)
+	freeAt[durState](p)
+	return s
+}

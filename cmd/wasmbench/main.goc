@@ -1,0 +1,54 @@
+// Command wasmbench runs every export of a module that takes a repeat count and
+// prints the milliseconds per repeat: wasmbench wasm/testdata/bench/kernels.wasm
+package main
+
+import (
+	"fmt"
+	"github.com/qizhanchan/goc-jsvm/wasm"
+	"os"
+	"time"
+)
+
+func main() {
+	if len(os.Args()) < 2 {
+		fmt.Println("usage: wasmbench file.wasm")
+		os.Exit(2)
+	}
+	b, err := os.ReadFile(os.Args()[1])
+	if err != nil {
+		fmt.Println(err.Error())
+		os.Exit(1)
+	}
+	mr, e2 := wasm.Compile(move b)
+	if e2 != nil {
+		fmt.Println(e2.Error())
+		os.Exit(1)
+	}
+	s := wasm.NewStore(wasm.StoreConfig{})
+	i, e3 := s.Instantiate(&mr, []const wasm.Object{})
+	if e3 != nil {
+		fmt.Println(e3.Error())
+		os.Exit(1)
+	}
+	_ = i.Start()
+	for n, e := range mr.Get().Exports() {
+		if e.Kind != wasm.KindFunc {
+			continue
+		}
+		f := wasm.Func(uintptr(i.Export(n)))
+		best := 1e18
+		r := uint64(0)
+		for range 5 {
+			r = 3
+			p := unsafe.Of(&r).Addr()
+			t := time.Now()
+			if f.Call(p, p) != wasm.OK {
+				fmt.Println(e.Name, s.TrapMessage())
+				os.Exit(1)
+			}
+			best = min(best, float64(time.Since(t).Nanoseconds())/3e6)
+		}
+		fmt.Printf("%-16s%9.2f ms  %x\n", e.Name, best, r)
+	}
+	s.Close()
+}

@@ -1,0 +1,656 @@
+package intl
+
+import (
+	"os"
+	"sync"
+	"sync/atomic"
+)
+
+// Time zones: the rules come from the system's tz database, names and links
+// from CLDR.
+
+type zoneType struct {
+	off int32 // seconds east of UTC
+	dst bool
+}
+
+// Zone is a time zone.
+type Zone struct {
+	Name  string
+	trans Vec[int64]
+	idx   Vec[uint8]
+	types Vec[zoneType]
+	fixed bool // an offset like +01:00
+	rule  zoneRule
+}
+
+// zoneRule is the POSIX rule for the time after the last transition.
+type zoneRule struct {
+	ok, dst    bool
+	std, sum   int32
+	start, end ruleDay
+}
+
+type ruleDay struct {
+	kind       byte // 'M', 'J' or 0 for a day from 0
+	m, w, d    int
+	at         int32 // seconds
+}
+
+const zoneDir = "/usr/share/zoneinfo/"
+
+type zoneNames struct {
+	names   Vec[string]
+	regions Vec[string]
+	folded  Vec[string]
+	order   Vec[int32] // by folded name
+}
+
+var gZoneNames atomic.Uintptr
+
+func zoneTable() *const zoneNames {
+	if p := gZoneNames.Load(); p != 0 {
+		return unsafe(unsafe.FromAddr[zoneNames](p).Raw())
+	}
+	z := zoneNames{names: split(supp("zn") ?? "", 0x1f), regions: split(supp("zr") ?? "", 0x1f)}
+	for _, n := range z.names {
+		z.folded = append(z.folded, lower(n))
+	}
+	for i := 0; i < len(z.names); i++ {
+		z.order = append(z.order, int32(i))
+	}
+	// Nearly sorted already.
+	for i := 1; i < len(z.order); i++ {
+		for j := i; j > 0 && z.folded[int(z.order[j])] < z.folded[int(z.order[j-1])]; j-- {
+			z.order[j], z.order[j-1] = z.order[j-1], z.order[j]
+		}
+	}
+	p := unsafe.Leak(Box(move z)).Addr()
+	gZoneNames.Store(p)
+	return unsafe(unsafe.FromAddr[zoneNames](p).Raw())
+}
+
+func (z *const zoneNames) find(name string) int {
+	f := lower(name)
+	lo, hi := 0, len(z.order)
+	for lo < hi {
+		m := (lo + hi) / 2
+		if z.folded[int(z.order[m])] < f {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	if lo < len(z.order) && z.folded[int(z.order[lo])] == f {
+		return int(z.order[lo])
+	}
+	return -1
+}
+
+// ZoneID is the identifier of a time zone in its own case, "" if there is
+// none: a name of the tz database or an offset, ±hh, ±hhmm or ±hh:mm.
+func ZoneID(s string) string {
+	if o, ok := parseOffset(s); ok {
+		return OffsetText(o, false)
+	}
+	i := zoneTable().find(s)
+	if i < 0 {
+		return ""
+	}
+	n := zoneTable().names[i]
+	if oldZone(n) {
+		return ""
+	}
+	return n
+}
+
+// OldZone is what the names mean that ICU has of its own, such as PST, or "".
+func OldZone(s string) string {
+	i := zoneTable().find(s)
+	if i < 0 || len(s) != 3 {
+		return ""
+	}
+	n := zoneTable().names[i]
+	return cldrZone(supp("zl/"+n) ?? n)
+}
+
+func oldZone(n string) bool {
+	return len(n) == 3 && (n == "ACT" || n == "AET" || n == "AGT" || n == "ART" || n == "AST" || n == "BET" || n == "BST" ||
+		n == "CAT" || n == "CNT" || n == "CST" || n == "CTT" || n == "EAT" || n == "ECT" || n == "IET" || n == "IST" ||
+		n == "JST" || n == "MIT" || n == "NET" || n == "NST" || n == "PLT" || n == "PNT" || n == "PRT" || n == "PST" ||
+		n == "SST" || n == "VST") || len(n) > 8 && n[:8] == "SystemV/" || n == "Etc/Unknown"
+}
+
+func parseOffset(s string) (int32, bool) {
+	if len(s) < 3 || s[0] != '+' && s[0] != '-' {
+		return 0, false
+	}
+	d := s[1:]
+	if len(d) == 5 && d[2] == ':' {
+		d = d[:2] + d[3:]
+	}
+	if len(d) != 2 && len(d) != 4 || !allDigit(d) {
+		return 0, false
+	}
+	h := atoi(d[:2])
+	m := 0
+	if len(d) == 4 {
+		m = atoi(d[2:])
+	}
+	if h > 23 || m > 59 {
+		return 0, false
+	}
+	o := int32(h*3600 + m*60)
+	if s[0] == '-' {
+		o = -o
+	}
+	return o, true
+}
+
+func two(n int) string { return string([]const byte{'0' + byte(n/10%10), '0' + byte(n%10)}) }
+
+// OffsetText writes ±hh:mm, with seconds if there are any and wanted.
+func OffsetText(o int32, sec bool) string {
+	s := "+"
+	if o < 0 {
+		s = "-"
+		o = -o
+	}
+	s += two(int(o)/3600) + ":" + two(int(o)/60%60)
+	if sec && o%60 != 0 {
+		s += ":" + two(int(o)%60)
+	}
+	return s
+}
+
+// PrimaryZone is the main identifier of a zone's links.
+func PrimaryZone(id string) string {
+	switch id {
+	case "Etc/UTC", "Etc/GMT", "GMT", "UTC", "Etc/UCT", "Etc/Zulu", "Etc/Universal", "Etc/Greenwich", "Etc/GMT0", "Etc/GMT+0", "Etc/GMT-0", "GMT0", "GMT+0", "GMT-0", "UCT", "Zulu", "Universal", "Greenwich":
+		return "UTC"
+	// Links since tzdata 2024b, which CLDR keeps apart.
+	case "CST6CDT":
+		return "America/Chicago"
+	case "EST5EDT":
+		return "America/New_York"
+	case "MST7MDT":
+		return "America/Denver"
+	case "PST8PDT":
+		return "America/Los_Angeles"
+	}
+	c := cldrZone(id)
+	return supp("zi/"+c) ?? c
+}
+
+func cldrZone(id string) string { return supp("za/"+id) ?? id }
+
+// ZoneNames lists the primary identifiers.
+func ZoneNames() Vec[string] {
+	o := Vec[string]{}
+	for _, n := range zoneTable().names {
+		if ZoneID(n) != "" && PrimaryZone(n) == n && n != "Factory" {
+			o = append(o, n)
+		}
+	}
+	sortStrings(&o)
+	return o
+}
+
+// ChromeZone is the identifier Chrome gives for a zone: CLDR's, which stays
+// with the older names.
+func ChromeZone(id string) string {
+	c := cldrZone(id)
+	if c == "Etc/UTC" || c == "Etc/GMT" {
+		return "UTC"
+	}
+	return c
+}
+
+// ChromeZoneNames lists the identifiers of places.
+func ChromeZoneNames() Vec[string] {
+	o := Vec[string]{}
+	z := zoneTable()
+	for i, n := range z.names {
+		if z.regions[i] != "001" && ZoneID(n) != "" && ChromeZone(n) == n {
+			o = append(o, n)
+		}
+	}
+	sortStrings(&o)
+	return o
+}
+
+// ZonesOf lists the zones of a region.
+func ZonesOf(region string) Vec[string] {
+	o := Vec[string]{}
+	z := zoneTable()
+	for i, n := range z.names {
+		if z.regions[i] == region && ZoneID(n) != "" && PrimaryZone(n) == n {
+			o = append(o, n)
+		}
+	}
+	sortStrings(&o)
+	return o
+}
+
+// LocalZoneName is the system's time zone.
+func LocalZoneName() string {
+	tz := os.Getenv("TZ")
+	if len(tz) > 0 && tz[0] == ':' {
+		tz = tz[1:]
+	}
+	if tz == "" {
+		p, err := os.Readlink("/etc/localtime")
+		if err == nil {
+			if i := index(p, "zoneinfo/"); i >= 0 {
+				tz = p[i+9:]
+			}
+		}
+		if tz == "" {
+			b, err2 := os.ReadFile("/etc/timezone")
+			if err2 == nil {
+				tz = trimSpaces(string(b))
+				for len(tz) > 0 && tz[len(tz)-1] <= ' ' {
+					tz = tz[:len(tz)-1]
+				}
+			}
+		}
+	}
+	n := ZoneID(tz)
+	if n == "" || PrimaryZone(n) == "UTC" {
+		return "UTC"
+	}
+	return n
+}
+
+func be32(b []const byte, i int) int64 {
+	return int64(int32(uint32(b[i])<<24 | uint32(b[i+1])<<16 | uint32(b[i+2])<<8 | uint32(b[i+3])))
+}
+
+func be64(b []const byte, i int) int64 {
+	return int64(uint64(uint32(be32(b, i)))<<32 | uint64(uint32(be32(b, i+4))))
+}
+
+// LoadZone reads the rules of a zone whose name ZoneID gave. A zone the system
+// does not have is UTC under its name.
+func LoadZone(name string) Zone {
+	z := Zone{Name: name}
+	if o, ok := parseOffset(name); ok {
+		z.fixed = true
+		z.types = append(z.types, zoneType{o, false})
+		return z
+	}
+	b, err := os.ReadFile(zoneDir + name)
+	if err != nil || !z.read(b[:]) {
+		alt := supp("zl/"+name) ?? "UTC"
+		b2, err2 := os.ReadFile(zoneDir + alt)
+		if err2 != nil || !z.read(b2[:]) {
+			z.trans.Clear()
+			z.idx.Clear()
+			z.types.Clear()
+			z.types = append(z.types, zoneType{0, false})
+		}
+	}
+	return z
+}
+
+func (z *Zone) read(b []const byte) bool {
+	if len(b) < 44 || b[0] != 'T' || b[1] != 'Z' || b[2] != 'i' || b[3] != 'f' {
+		return false
+	}
+	at := 0
+	size := 4
+	if b[4] >= '2' {
+		head := func(i int) int { return int(be32(b, 20+i*4)) }
+		at = 44 + head(3)*5 + head(4)*6 + head(5) + head(2)*8 + head(1) + head(0)
+		if at < 44 || at+44 > len(b) {
+			return false
+		}
+		size = 8
+	}
+	head := func(i int) int { return int(be32(b, at+20+i*4)) }
+	isut, isstd, leap, nt, ny, nc := head(0), head(1), head(2), head(3), head(4), head(5)
+	p := at + 44
+	if isut < 0 || isstd < 0 || leap < 0 || nt < 0 || nc < 0 || ny <= 0 || p+nt*(size+1)+ny*6+nc > len(b) {
+		return false
+	}
+	z.trans.Clear()
+	z.idx.Clear()
+	z.types.Clear()
+	for i := 0; i < nt; i++ {
+		if size == 8 {
+			z.trans = append(z.trans, be64(b, p+i*8))
+		} else {
+			z.trans = append(z.trans, be32(b, p+i*4))
+		}
+	}
+	p += nt * size
+	for i := 0; i < nt; i++ {
+		z.idx = append(z.idx, min(b[p+i], uint8(ny-1)))
+	}
+	p += nt
+	for i := 0; i < ny; i++ {
+		z.types = append(z.types, zoneType{int32(be32(b, p+i*6)), b[p+i*6+4] != 0})
+	}
+	p += ny*6 + nc + leap*(size+4) + isstd + isut
+	if size == 8 && p < len(b) && b[p] == '\n' {
+		q := p + 1
+		for q < len(b) && b[q] != '\n' {
+			q++
+		}
+		z.rule = parsePosix(string(b[p+1 : q]))
+	}
+	return true
+}
+
+type posixReader struct {
+	s string
+	i int
+}
+
+func (r *posixReader) name() {
+	if r.i < len(r.s) && r.s[r.i] == '<' {
+		for r.i < len(r.s) && r.s[r.i] != '>' {
+			r.i++
+		}
+		r.i++
+		return
+	}
+	for r.i < len(r.s) && isAlpha(r.s[r.i]) {
+		r.i++
+	}
+}
+
+func (r *posixReader) num() int {
+	n := 0
+	for r.i < len(r.s) && isDigit(r.s[r.i]) {
+		n = n*10 + int(r.s[r.i]-'0')
+		r.i++
+	}
+	return n
+}
+
+func (r *posixReader) eat(c byte) bool {
+	if r.i < len(r.s) && r.s[r.i] == c {
+		r.i++
+		return true
+	}
+	return false
+}
+
+func (r *posixReader) time() int32 {
+	neg := r.eat('-')
+	if !neg {
+		_ = r.eat('+')
+	}
+	t := r.num() * 3600
+	if r.eat(':') {
+		t += r.num() * 60
+		if r.eat(':') {
+			t += r.num()
+		}
+	}
+	if neg {
+		t = -t
+	}
+	return int32(t)
+}
+
+func (r *posixReader) day() ruleDay {
+	d := ruleDay{at: 7200}
+	if r.eat('M') {
+		d.kind = 'M'
+		d.m = r.num()
+		_ = r.eat('.')
+		d.w = r.num()
+		_ = r.eat('.')
+		d.d = r.num()
+	} else {
+		if r.eat('J') {
+			d.kind = 'J'
+		}
+		d.d = r.num()
+	}
+	if r.eat('/') {
+		d.at = r.time()
+	}
+	return d
+}
+
+func parsePosix(s string) zoneRule {
+	var o zoneRule
+	if s == "" {
+		return o
+	}
+	r := posixReader{s: s}
+	r.name()
+	o.std = -r.time()
+	o.ok = true
+	if r.i < len(s) {
+		o.dst = true
+		r.name()
+		o.sum = o.std + 3600
+		if r.i < len(s) && s[r.i] != ',' {
+			o.sum = -r.time()
+		}
+		if r.eat(',') {
+			o.start = r.day()
+			_ = r.eat(',')
+			o.end = r.day()
+		} else {
+			o.dst = false
+		}
+	}
+	return o
+}
+
+// DaysFrom is the day number of a date of the proleptic Gregorian calendar,
+// month from 1.
+func DaysFrom(y int64, m, d int) int64 {
+	if m <= 2 {
+		y--
+	}
+	era := floorDiv(y, 400)
+	yoe := y - era*400
+	mp := int64((m + 9) % 12)
+	doy := (153*mp+2)/5 + int64(d) - 1
+	return era*146097 + yoe*365 + yoe/4 - yoe/100 + doy - 719468
+}
+
+// Civil is the inverse of DaysFrom.
+func Civil(z int64) (y int64, m, d int) {
+	z += 719468
+	era := floorDiv(z, 146097)
+	doe := z - era*146097
+	yoe := (doe - doe/1460 + doe/36524 - doe/146096) / 365
+	doy := doe - (365*yoe + yoe/4 - yoe/100)
+	mp := (5*doy + 2) / 153
+	d = int(doy - (153*mp+2)/5 + 1)
+	m = int((mp+2)%12) + 1
+	y = yoe + era*400
+	if m <= 2 {
+		y++
+	}
+	return y, m, d
+}
+
+func floorDiv(a, b int64) int64 {
+	q := a / b
+	if a%b != 0 && (a < 0) != (b < 0) {
+		q--
+	}
+	return q
+}
+
+func floorMod(a, b int64) int64 { return a - floorDiv(a, b)*b }
+
+func isLeap(y int64) bool { return y%4 == 0 && (y%100 != 0 || y%400 == 0) }
+
+// when is the local time in seconds of a rule's day in a year.
+func (r *const ruleDay) when(y int64) int64 {
+	day := DaysFrom(y, 1, 1)
+	switch r.kind {
+	case 'M':
+		first := DaysFrom(y, r.m, 1)
+		wd := int(floorMod(first+4, 7))
+		day = first + int64((r.d-wd+7)%7+(r.w-1)*7)
+		next := DaysFrom(y+int64(r.m/12), r.m%12+1, 1)
+		if day >= next {
+			day -= 7
+		}
+	case 'J':
+		day += int64(r.d - 1)
+		if isLeap(y) && r.d >= 60 {
+			day++
+		}
+	default:
+		day += int64(r.d)
+	}
+	return day*86400 + int64(r.at)
+}
+
+// At is the offset in seconds at a UTC time in seconds, and whether that is
+// daylight saving time.
+func (z *const Zone) At(t int64) (int32, bool) {
+	n := len(z.trans)
+	if n == 0 || t < z.trans[0] {
+		if n == 0 && z.rule.ok && z.rule.dst {
+			return z.byRule(t)
+		}
+		// The first standard type.
+		for i := 0; i < len(z.types); i++ {
+			if !z.types[i].dst {
+				return z.types[i].off, false
+			}
+		}
+		return z.types[0].off, z.types[0].dst
+	}
+	if t >= z.trans[n-1] && z.rule.ok && z.rule.dst {
+		return z.byRule(t)
+	}
+	lo, hi := 0, n
+	for lo < hi {
+		m := (lo + hi) / 2
+		if z.trans[m] <= t {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	x := z.types[int(z.idx[lo-1])]
+	return x.off, x.dst
+}
+
+func (z *const Zone) byRule(t int64) (int32, bool) {
+	r := &z.rule
+	y, _, _ := Civil(floorDiv(t+int64(r.std), 86400))
+	a := r.start.when(y) - int64(r.std)
+	b := r.end.when(y) - int64(r.sum)
+	in := false
+	if a < b {
+		in = t >= a && t < b
+	} else {
+		in = t >= a || t < b
+	}
+	if in {
+		return r.sum, true
+	}
+	return r.std, false
+}
+
+// --- zones shared by everything ---
+
+var zoneCache = sync.NewMutex(map[string]uintptr{})
+
+// SharedZone is a loaded zone; it lives as long as the process.
+func SharedZone(name string) *const Zone {
+	p := uintptr(0)
+	zoneCache.With(func(m *map[string]uintptr) { p = m[name] })
+	if p == 0 {
+		p = unsafe.Leak(Box(LoadZone(name))).Addr()
+		zoneCache.With(func(m *map[string]uintptr) { m[name] = p })
+	}
+	return unsafe(unsafe.FromAddr[Zone](p).Raw())
+}
+
+// OffsetAt is the offset in seconds as the tz database has it, local mean time
+// included.
+func (z *const Zone) OffsetAt(t int64) int32 {
+	if len(z.trans) > 0 && t < z.trans[0] {
+		return z.types[0].off
+	}
+	o, _ := z.At(t)
+	return o
+}
+
+// Next is the first change of the rules after a time; it may leave the offset
+// as it is.
+func (z *const Zone) Next(t int64) (int64, bool) {
+	n := len(z.trans)
+	lo, hi := 0, n
+	for lo < hi {
+		m := (lo + hi) / 2
+		if z.trans[m] <= t {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	if lo < n {
+		return z.trans[lo], true
+	}
+	if !z.rule.ok || !z.rule.dst || z.fixed {
+		return 0, false
+	}
+	y, _, _ := Civil(floorDiv(t, 86400))
+	for i := y - 1; i <= y+1; i++ {
+		a, b := z.changes(i)
+		if a > t {
+			return a, true
+		}
+		if b > t {
+			return b, true
+		}
+	}
+	return 0, false
+}
+
+// changes are the two of a year by the rule, in order.
+func (z *const Zone) changes(y int64) (int64, int64) {
+	a := z.rule.start.when(y) - int64(z.rule.std)
+	b := z.rule.end.when(y) - int64(z.rule.sum)
+	return min(a, b), max(a, b)
+}
+
+// Prev is the last change before a time.
+func (z *const Zone) Prev(t int64) (int64, bool) {
+	n := len(z.trans)
+	if z.rule.ok && z.rule.dst && !z.fixed && (n == 0 || t > z.trans[n-1]) {
+		y, _, _ := Civil(floorDiv(t, 86400))
+		for i := y + 1; i >= y-1; i-- {
+			a, b := z.changes(i)
+			if b < t {
+				a = b
+			}
+			if a < t && (n == 0 || a > z.trans[n-1]) {
+				return a, true
+			}
+		}
+	}
+	lo, hi := 0, n
+	for lo < hi {
+		m := (lo + hi) / 2
+		if z.trans[m] < t {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	if lo == 0 {
+		return 0, false
+	}
+	return z.trans[lo-1], true
+}
+
+// TzID is ZoneID for Temporal, where links keep their names and the short
+// offsets of ZoneID are names as well.
+func TzID(s string) string { return ZoneID(s) }

@@ -1,0 +1,48 @@
+package vm
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+)
+
+// What CollectAll gives back is memory between cells that live: they and what
+// is allocated there next must not notice, and the pages have to count again.
+func TestCollectAllGivesHolesBack(t *testing.T) {
+	for round := range 2 {
+		m := New(Options{Verify: true, NoJIT: round == 1})
+		_ = m.NewRealm()
+		run := func(src string) string {
+			v := m.Run(Source{Text: Vec[byte](strings.Clone(src)), URL: "test.js"})
+			if v == Exc {
+				return m.Describe(m.TakeException())
+			}
+			s, _ := m.ToString(v)
+			return s
+		}
+		_ = run(`var keep = [], all = []; for (let i = 0; i < 200000; i++) { const o = {i, s: 'x' + i, a: [i, i + 1]}; all.push(o); if (i % 1000 == 0) keep.push(o); }`)
+		full := m.HeapInfo().Committed
+		_ = run(`all = null`)
+		for k := 0; k < 4; k++ {
+			m.CollectAll()
+			holes := 0
+			for c := 0; c < numClasses; c++ {
+				for _, p := range m.h().classes[c].pages {
+					if ld32(m.s().heapBase+uintptr(p)<<pageShift+pgFlags)&pfHoles != 0 {
+						holes++
+					}
+				}
+			}
+			if holes == 0 || m.HeapInfo().Committed > full {
+				t.Fatalf("round %d.%d: %d pages with holes, %d bytes of %d", round, k, holes, m.HeapInfo().Committed, full)
+			}
+			got := run(`(() => { const more = []; for (let i = 0; i < 100000; i++) more.push({i, t: 'y' + i, b: [i]});
+				let bad = 0; more.forEach((o, i) => { if (o.i !== i || o.t !== 'y' + i || o.b[0] !== i) bad++; });
+				keep.forEach((o, k) => { const i = k * 1000; if (o.i !== i || o.s !== 'x' + i || o.a[1] !== i + 1) bad++; }); return bad + ' ' + keep.length; })()`)
+			if got != "0 200" {
+				t.Fatal(fmt.Sprint("round ", round, ".", k, ": ", got))
+			}
+		}
+		m.Close()
+	}
+}

@@ -1,0 +1,2674 @@
+package vm
+
+import (
+	"math"
+	"slices"
+)
+
+// ArrayBuffer, SharedArrayBuffer, the typed arrays and DataView (ECMA-262 §23.2,
+// §25.1–25.3), and the base64 and hex methods of Uint8Array. How they are stored
+// is in exotic.goc.
+
+const (
+	maxBuffer = 1 << 36
+)
+
+var typedNames = [etCount]string{"Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float16Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array"}
+
+var typedProtos = [etCount]int{rInt8ArrayProto, rUint8ArrayProto, rUint8ClampedArrayProto, rInt16ArrayProto, rUint16ArrayProto, rInt32ArrayProto, rUint32ArrayProto, rFloat16ArrayProto, rFloat32ArrayProto, rFloat64ArrayProto, rBigInt64ArrayProto, rBigUint64ArrayProto}
+
+var typedCtors = [etCount]int{rInt8Array, rUint8Array, rUint8ClampedArray, rInt16Array, rUint16Array, rInt32Array, rUint32Array, rFloat16Array, rFloat32Array, rFloat64Array, rBigInt64Array, rBigUint64Array}
+
+// The order V8 has them in the global object.
+var typedOrder = [etCount]int32{etU8, etI8, etU16, etI16, etU32, etI32, etF32, etF64, etU8C, etU64, etI64, etF16}
+
+func (vm VM) setupTyped() {
+	op := vm.in(rObjectProto)
+	b := vm.protoObj(rArrayBufferProto, op)
+	c := vm.ctorG("ArrayBuffer", 1, bufferCtor, b.v())
+	vm.setIn(rArrayBuffer, c.v())
+	_ = vm.fn(c, "isView", 1, bufferIsView)
+	_ = vm.getterSym(c, sySpecies, "[Symbol.species]", returnThis)
+	_ = vm.getter(b, "byteLength", bufByteLength)
+	_ = vm.fn(b, "slice", 2, bufSlice)
+	_ = vm.getter(b, "maxByteLength", bufMaxByteLength)
+	_ = vm.getter(b, "resizable", bufResizable)
+	_ = vm.fn(b, "resize", 1, bufResize)
+	_ = vm.fn(b, "transfer", 0, bufTransfer)
+	_ = vm.fn(b, "transferToFixedLength", 0, bufTransferFixed)
+	_ = vm.getter(b, "detached", bufDetached)
+	_ = vm.getter(b, "immutable", bufImmutable)
+	_ = vm.fn(b, "sliceToImmutable", 2, bufSliceImmutable)
+	_ = vm.fn(b, "transferToImmutable", 0, bufTransferImmutable)
+	vm.tag(b, "ArrayBuffer")
+
+	s := vm.protoObj(rSharedArrayBufferProto, op)
+	c = vm.ctorG("SharedArrayBuffer", 1, sharedCtor, s.v())
+	vm.setIn(rSharedArrayBuffer, c.v())
+	_ = vm.getterSym(c, sySpecies, "[Symbol.species]", returnThis)
+	_ = vm.getter(s, "byteLength", sabByteLength)
+	_ = vm.fn(s, "slice", 2, sabSlice)
+	_ = vm.getter(s, "maxByteLength", sabMaxByteLength)
+	_ = vm.getter(s, "growable", sabGrowable)
+	_ = vm.fn(s, "grow", 1, sabGrow)
+	vm.tag(s, "SharedArrayBuffer")
+
+	p := vm.protoObj(rTypedArrayProto, op)
+	t := vm.ctor("TypedArray", 0, typedAbstract, p.v())
+	vm.setIn(rTypedArray, t.v())
+	_ = vm.fn(t, "of", 0, typedOf)
+	_ = vm.fn(t, "from", 1, typedFrom)
+	_ = vm.getterSym(t, sySpecies, "[Symbol.species]", returnThis)
+	vm.setIn(rTypedSpecies, vm.ownRaw(t, vm.sy(sySpecies)))
+	_ = vm.getter(p, "buffer", taBuffer)
+	_ = vm.getter(p, "byteLength", taByteLength)
+	_ = vm.getter(p, "byteOffset", taByteOffset)
+	_ = vm.getter(p, "length", taLength)
+	_ = vm.fn(p, "entries", 0, taEntries)
+	_ = vm.fn(p, "keys", 0, taKeys)
+	v := vm.fn(p, "values", 0, taValues)
+	vm.setIn(rTypedValues, v.v())
+	_ = vm.fn(p, "at", 1, taAt)
+	_ = vm.fn(p, "copyWithin", 2, taCopyWithin)
+	_ = vm.fn(p, "every", 1, taEvery)
+	_ = vm.fn(p, "fill", 1, taFill)
+	_ = vm.fn(p, "filter", 1, taFilter)
+	_ = vm.fn(p, "find", 1, taFind)
+	_ = vm.fn(p, "findIndex", 1, taFindIndex)
+	_ = vm.fn(p, "findLast", 1, taFindLast)
+	_ = vm.fn(p, "findLastIndex", 1, taFindLastIndex)
+	_ = vm.fn(p, "forEach", 1, taForEach)
+	_ = vm.fn(p, "includes", 1, taIncludes)
+	_ = vm.fn(p, "indexOf", 1, taIndexOf)
+	_ = vm.fn(p, "join", 1, taJoin)
+	_ = vm.fn(p, "lastIndexOf", 1, taLastIndexOf)
+	_ = vm.fn(p, "map", 1, taMap)
+	_ = vm.fn(p, "reverse", 0, taReverse)
+	_ = vm.fn(p, "reduce", 1, taReduce)
+	_ = vm.fn(p, "reduceRight", 1, taReduceRight)
+	_ = vm.fn(p, "set", 1, taSet)
+	_ = vm.fn(p, "slice", 2, taSlice)
+	_ = vm.fn(p, "some", 1, taSome)
+	_ = vm.fn(p, "sort", 1, taSort)
+	_ = vm.fn(p, "subarray", 2, taSubarray)
+	_ = vm.fn(p, "toReversed", 0, taToReversed)
+	_ = vm.fn(p, "toSorted", 1, taToSorted)
+	_ = vm.fn(p, "with", 2, taWith)
+	_ = vm.fn(p, "toLocaleString", 0, taToLocale)
+	vm.putA(p, vm.nm(nToString), vm.in(rArrayToString), AWC)
+	_ = vm.getterSym(p, syToStringTag, "[Symbol.toStringTag]", taTag)
+	vm.putA(p, vm.sy(syIterator), v.v(), AWC)
+
+	for _, k := range typedOrder {
+		q := vm.protoObj(typedProtos[k], p.v())
+		x := vm.ctorG(typedNames[k], 3, typedCtor, q.v())
+		x.setF(vm, fnFields, intV(k))
+		vm.changeProto(x, t.v())
+		vm.setIn(typedCtors[k], x.v())
+		size := intV(1 << elemShift[k])
+		vm.putA(x, vm.atomKey("BYTES_PER_ELEMENT"), size, 0)
+		vm.putA(q, vm.atomKey("BYTES_PER_ELEMENT"), size, 0)
+	}
+	u := Obj(vm.in(rUint8Array))
+	_ = vm.fn(u, "fromBase64", 1, u8FromBase64)
+	_ = vm.fn(u, "fromHex", 1, u8FromHex)
+	u = Obj(vm.in(rUint8ArrayProto))
+	_ = vm.fn(u, "toBase64", 0, u8ToBase64)
+	_ = vm.fn(u, "setFromBase64", 1, u8SetFromBase64)
+	_ = vm.fn(u, "toHex", 0, u8ToHex)
+	_ = vm.fn(u, "setFromHex", 1, u8SetFromHex)
+
+	d := vm.protoObj(rDataViewProto, op)
+	_ = vm.ctorG("DataView", 1, viewCtor, d.v())
+	_ = vm.getter(d, "buffer", dvBuffer)
+	_ = vm.getter(d, "byteLength", dvByteLength)
+	_ = vm.getter(d, "byteOffset", dvByteOffset)
+	for _, k := range viewOrder {
+		name := typedNames[k]
+		name = name[:len(name)-5]
+		vm.fn(d, "get"+name, 1, dvGet).setF(vm, fnFields, intV(k))
+		vm.fn(d, "set"+name, 2, dvSet).setF(vm, fnFields, intV(k))
+	}
+	vm.tag(d, "DataView")
+}
+
+var viewOrder = [11]int32{etI8, etU8, etI16, etU16, etI32, etU32, etF16, etF32, etF64, etI64, etU64}
+
+// --- ArrayBuffer ---
+
+// makeBuffer allocates an ArrayBuffer or SharedArrayBuffer; limit < 0 is one of
+// a fixed length.
+func (vm VM) makeBuffer(n, limit int64, flags uint32, proto Value) Value {
+	if limit >= 0 {
+		flags |= stGrowable
+	}
+	p := uintptr(0)
+	if n <= maxBuffer && limit <= maxBuffer {
+		p = newStore(uint64(n), uint64(max(limit, 0)), flags)
+	}
+	if p == 0 {
+		return vm.throwRange("Array buffer allocation failed")
+	}
+	vm.s().budget -= n / 4
+	return vm.newBufferOf(p, proto).v()
+}
+
+func (vm VM) newBufferCtor(a Args, name string, flags uint32, proto int) Value {
+	if !a.isNew() {
+		return vm.throwType("Constructor " + name + " requires 'new'")
+	}
+	n, ok := vm.toIndex(a.at(0), "array buffer length")
+	if !ok {
+		return Exc
+	}
+	limit := int64(-1)
+	if o := a.at(1); o.isObj() {
+		m := vm.getN(Obj(o), nMaxByteLength)
+		if m == Exc {
+			return Exc
+		}
+		if m != Undefined {
+			limit, ok = vm.toIndex(m, "array buffer max length")
+			if !ok {
+				return Exc
+			}
+			if n > limit {
+				return vm.throwRange("Invalid array buffer max length")
+			}
+		}
+	}
+	p := vm.protoFrom(a.newTarget(), proto)
+	if p == Exc {
+		return Exc
+	}
+	return vm.makeBuffer(n, limit, flags, p)
+}
+
+func bufferCtor(vm VM, a Args) Value { return vm.newBufferCtor(a, "ArrayBuffer", 0, rArrayBufferProto) }
+func sharedCtor(vm VM, a Args) Value {
+	return vm.newBufferCtor(a, "SharedArrayBuffer", stShared, rSharedArrayBufferProto)
+}
+
+func bufferIsView(vm VM, a Args) Value {
+	return boolV(a.at(0).isKind(KTyped) || a.at(0).isKind(KDataView))
+}
+
+func (o Obj) bufMax() int {
+	if o.f(bfMax) == Undefined {
+		return o.bufLen()
+	}
+	if o.detached() {
+		return 0
+	}
+	return int(rawP(o.f(bfMax)))
+}
+
+func (o Obj) immutable() bool {
+	p := rawP(o.f(bfStore))
+	return p != 0 && storeAt(p).flags&stImmutable != 0
+}
+
+func bufByteLength(vm VM, a Args) Value {
+	b := vm.recv(a, KBuffer, "ArrayBuffer.prototype.byteLength")
+	if b == 0 {
+		return Exc
+	}
+	return intN(b.bufLen())
+}
+
+func bufMaxByteLength(vm VM, a Args) Value {
+	b := vm.recv(a, KBuffer, "ArrayBuffer.prototype.maxByteLength")
+	if b == 0 {
+		return Exc
+	}
+	return intN(b.bufMax())
+}
+
+func bufResizable(vm VM, a Args) Value {
+	b := vm.recv(a, KBuffer, "ArrayBuffer.prototype.resizable")
+	if b == 0 {
+		return Exc
+	}
+	return boolV(b.f(bfMax) != Undefined)
+}
+
+func bufDetached(vm VM, a Args) Value {
+	b := vm.recv(a, KBuffer, "ArrayBuffer.prototype.detached")
+	if b == 0 {
+		return Exc
+	}
+	return boolV(b.detached())
+}
+
+func bufImmutable(vm VM, a Args) Value {
+	b := vm.recv(a, KBuffer, "ArrayBuffer.prototype.immutable")
+	if b == 0 {
+		return Exc
+	}
+	return boolV(b.immutable())
+}
+
+func (vm VM) throwDetached(name string) Value {
+	return vm.throwType("Cannot perform " + name + " on a detached ArrayBuffer")
+}
+
+func (vm VM) throwImmutable(name string) Value {
+	return vm.throwType("Cannot perform " + name + " on an immutable ArrayBuffer")
+}
+
+// sliceBounds are the resolved arguments of the slice methods.
+func (vm VM) sliceBounds(a Args, n int64) (from, to int64, ok bool) {
+	from, ok = vm.relIndex(a.at(0), n, 0)
+	if !ok {
+		return 0, 0, false
+	}
+	to, ok = vm.relIndex(a.at(1), n, n)
+	return from, max(from, to), ok
+}
+
+func (vm VM) sliceBuffer(a Args, kind uint8, name string, ctor int) Value {
+	b := vm.recv(a, kind, name)
+	if b == 0 {
+		return Exc
+	}
+	if b.detached() {
+		return vm.throwDetached(name)
+	}
+	from, to, ok := vm.sliceBounds(a, int64(b.bufLen()))
+	if !ok {
+		return Exc
+	}
+	c := vm.speciesOf(b, vm.in(ctor))
+	if c == Exc {
+		return Exc
+	}
+	r := vm.construct(c, c, numV(float64(to-from)))
+	if r == Exc {
+		return Exc
+	}
+	if !r.isKind(kind) {
+		return vm.throwReceiver(name, r)
+	}
+	d := Obj(r)
+	if d.detached() {
+		return vm.throwDetached(name)
+	}
+	if d == b || kind == KShared && rawP(d.f(bfStore)) == rawP(b.f(bfStore)) {
+		return vm.throwType("ArrayBuffer subclass returned this from species constructor")
+	}
+	if int64(d.bufLen()) < to-from {
+		return vm.throwType("Species constructor returned a too small ArrayBuffer")
+	}
+	if d.immutable() {
+		return vm.throwImmutable(name)
+	}
+	if b.detached() {
+		return vm.throwDetached(name)
+	}
+	if n := int64(b.bufLen()); from < n {
+		copyMem(d.bufData(), b.bufData()+uintptr(from), int(min(to, n)-from))
+	}
+	return r
+}
+
+func bufSlice(vm VM, a Args) Value {
+	return vm.sliceBuffer(a, KBuffer, "ArrayBuffer.prototype.slice", rArrayBuffer)
+}
+func sabSlice(vm VM, a Args) Value {
+	return vm.sliceBuffer(a, KShared, "SharedArrayBuffer.prototype.slice", rSharedArrayBuffer)
+}
+
+func bufResize(vm VM, a Args) Value {
+	const name = "ArrayBuffer.prototype.resize"
+	b := vm.recv(a, KBuffer, name)
+	if b == 0 {
+		return Exc
+	}
+	if b.f(bfMax) == Undefined {
+		return vm.throwReceiver(name, b.v())
+	}
+	n, ok := vm.toIndex(a.at(0), "length parameter")
+	if !ok {
+		return Exc
+	}
+	if b.detached() {
+		return vm.throwDetached(name)
+	}
+	if n > int64(b.bufMax()) {
+		return vm.throwRange(name + ": Invalid length parameter")
+	}
+	if b.f(bfKey) != Undefined {
+		return vm.resizeWasm(b, n, name)
+	}
+	vm.resizeStore(b, int(n))
+	return Undefined
+}
+
+// resizeStore changes the length of a buffer below its maximum. What is above
+// the length is always zero.
+func (vm VM) resizeStore(b Obj, n int) {
+	s := storeAt(rawP(b.f(bfStore)))
+	if old := int(s.len.Load()); n < old {
+		zeroMem(s.data+uintptr(n), old-n)
+	}
+	s.len.Store(uint64(n))
+	stv(uintptr(b)+objFields+bfLen*8, rawV(uintptr(n)))
+	vm.bufferChanged(b)
+}
+
+const (
+	xfKeep int = iota
+	xfFixed
+	xfImmutable
+)
+
+func (vm VM) transfer(a Args, name string, how int) Value {
+	b := vm.recv(a, KBuffer, name)
+	if b == 0 {
+		return Exc
+	}
+	n := int64(b.bufLen())
+	if a.at(0) != Undefined {
+		ok := true
+		n, ok = vm.toIndex(a.at(0), "array buffer length")
+		if !ok {
+			return Exc
+		}
+	}
+	if b.detached() {
+		return vm.throwDetached(name)
+	}
+	if b.immutable() {
+		return vm.throwImmutable(name)
+	}
+	if b.f(bfKey) != Undefined {
+		return vm.throwType("Cannot perform " + name + " on a non-detachable ArrayBuffer")
+	}
+	s := storeAt(rawP(b.f(bfStore)))
+	keep := how == xfKeep && b.f(bfMax) != Undefined
+	if keep && n > int64(s.max) {
+		return vm.throwRange("Invalid array buffer length")
+	}
+	old := int64(b.bufLen())
+	p := uintptr(0)
+	if n <= int64(s.max) && (keep || n == old) && s.flags&(stShared|stWasm) == 0 {
+		// The memory itself moves over.
+		if n < old {
+			zeroMem(s.data+uintptr(n), int(old-n))
+		}
+		p = vm.detach(b)
+		s.len.Store(uint64(n))
+		if !keep {
+			s.flags &^= stGrowable
+		}
+	} else {
+		if n <= maxBuffer {
+			p = newStore(uint64(n), 0, 0)
+		}
+		if p == 0 {
+			return vm.throwRange("Array buffer allocation failed")
+		}
+		copyMem(storeAt(p).data, b.bufData(), int(min(n, old)))
+		dropStore(vm.detach(b))
+	}
+	if how == xfImmutable {
+		t := storeAt(p)
+		t.flags |= stImmutable
+	}
+	return vm.newBufferOf(p, vm.in(rArrayBufferProto)).v()
+}
+
+func bufTransfer(vm VM, a Args) Value {
+	return vm.transfer(a, "ArrayBuffer.prototype.transfer", xfKeep)
+}
+func bufTransferFixed(vm VM, a Args) Value {
+	return vm.transfer(a, "ArrayBuffer.prototype.transferToFixedLength", xfFixed)
+}
+func bufTransferImmutable(vm VM, a Args) Value {
+	return vm.transfer(a, "ArrayBuffer.prototype.transferToImmutable", xfImmutable)
+}
+
+func bufSliceImmutable(vm VM, a Args) Value {
+	const name = "ArrayBuffer.prototype.sliceToImmutable"
+	b := vm.recv(a, KBuffer, name)
+	if b == 0 {
+		return Exc
+	}
+	if b.detached() {
+		return vm.throwDetached(name)
+	}
+	from, to, ok := vm.sliceBounds(a, int64(b.bufLen()))
+	if !ok {
+		return Exc
+	}
+	if b.detached() {
+		return vm.throwDetached(name)
+	}
+	if to > int64(b.bufLen()) {
+		return vm.throwRange(name + ": the buffer was resized")
+	}
+	r := vm.makeBuffer(to-from, -1, stImmutable, vm.in(rArrayBufferProto))
+	if r != Exc {
+		copyMem(Obj(r).bufData(), b.bufData()+uintptr(from), int(to-from))
+	}
+	return r
+}
+
+func sabByteLength(vm VM, a Args) Value {
+	b := vm.recv(a, KShared, "SharedArrayBuffer.prototype.byteLength")
+	if b == 0 {
+		return Exc
+	}
+	return intN(b.bufLen())
+}
+
+func sabMaxByteLength(vm VM, a Args) Value {
+	b := vm.recv(a, KShared, "SharedArrayBuffer.prototype.maxByteLength")
+	if b == 0 {
+		return Exc
+	}
+	return intN(b.bufMax())
+}
+
+func sabGrowable(vm VM, a Args) Value {
+	b := vm.recv(a, KShared, "SharedArrayBuffer.prototype.growable")
+	if b == 0 {
+		return Exc
+	}
+	return boolV(b.f(bfMax) != Undefined)
+}
+
+func sabGrow(vm VM, a Args) Value {
+	const name = "SharedArrayBuffer.prototype.grow"
+	b := vm.recv(a, KShared, name)
+	if b == 0 {
+		return Exc
+	}
+	if b.f(bfMax) == Undefined {
+		return vm.throwReceiver(name, b.v())
+	}
+	n, ok := vm.toIndex(a.at(0), "length parameter")
+	if !ok {
+		return Exc
+	}
+	s := storeAt(rawP(b.f(bfStore)))
+	if s.flags&stWasm != 0 {
+		if uint64(n) > s.max {
+			return vm.throwRange(name + ": Invalid length parameter")
+		}
+		return vm.resizeWasm(b, n, name)
+	}
+	for {
+		old := s.len.Load()
+		if uint64(n) < old || uint64(n) > s.max {
+			return vm.throwRange(name + ": Invalid length parameter")
+		}
+		if uint64(n) == old || s.len.CompareAndSwap(old, uint64(n)) {
+			return Undefined
+		}
+	}
+}
+
+// ShareStore returns the memory of a SharedArrayBuffer (0: v is none) with a
+// reference to it, for another VM on whatever thread; it must end in
+// NewSharedBuffer or DropStore.
+func (vm VM) ShareStore(v Value) uintptr {
+	if !v.isKind(KShared) {
+		return 0
+	}
+	p := rawP(Obj(v).f(bfStore))
+	_ = storeAt(p).refs.Add(1)
+	return p
+}
+
+// NewSharedBuffer makes a SharedArrayBuffer of memory from ShareStore.
+func (vm VM) NewSharedBuffer(store uintptr) Value {
+	return vm.newBufferOf(store, vm.in(rSharedArrayBufferProto)).v()
+}
+
+// DropStore gives up a reference of ShareStore.
+func DropStore(store uintptr) { dropStore(store) }
+
+// --- making typed arrays ---
+
+// newTyped makes a view of n elements on a buffer, or one that follows the
+// length of the buffer if n < 0.
+func (vm VM) newTyped(kind int32, b Obj, off, n int64, proto Value) Obj {
+	o := vm.newExotic(KTyped, proto, tyCount)
+	vm.fillView(o, b, off, n)
+	stv(uintptr(o)+objFields+tyKind*8, intV(kind))
+	vm.typedUpdate(o)
+	vm.addView(b, o)
+	return o
+}
+
+func (vm VM) fillView(o, b Obj, off, n int64) {
+	c := uintptr(o) + objFields
+	stv(c+tyBuf*8, b.v())
+	stv(c+tyOff*8, rawV(uintptr(off)))
+	if n >= 0 {
+		stv(c+tyFixed*8, rawV(uintptr(n)))
+	}
+	if b.immutable() {
+		addFlags(uintptr(o), OFFrozen)
+	}
+}
+
+// allocTyped makes a typed array with memory of its own.
+func (vm VM) allocTyped(kind int32, n int64, proto Value) Value {
+	if n > maxBuffer>>elemShift[int(kind)] {
+		return vm.throwRange("Invalid typed array length: " + fmtNum(float64(n)))
+	}
+	b := vm.makeBuffer(n<<elemShift[int(kind)], -1, 0, vm.in(rArrayBufferProto))
+	if b == Exc {
+		return Exc
+	}
+	return vm.newTyped(kind, Obj(b), 0, n, proto).v()
+}
+
+func (vm VM) allocTypedPlain(kind int32, n int64) Value {
+	return vm.allocTyped(kind, n, vm.in(typedProtos[int(kind)]))
+}
+
+func typedAbstract(vm VM, a Args) Value {
+	return vm.throwType("Abstract class TypedArray not directly constructable")
+}
+
+func (o Obj) elemKind() int32 { return o.f(tyKind).int() }
+
+func isBigKind(k int32) bool { return k >= etI64 }
+
+func (vm VM) throwMixed() Value {
+	return vm.throwType("Cannot mix BigInt and other types, use explicit conversions")
+}
+
+func typedCtor(vm VM, a Args) Value {
+	kind := a.fn().f(fnFields).int()
+	name := typedNames[int(kind)]
+	if !a.isNew() {
+		return vm.throwType("Constructor " + name + " requires 'new'")
+	}
+	x := a.at(0)
+	pslot := typedProtos[int(kind)]
+	if !x.isObj() {
+		n := int64(0)
+		if x.isInt() && x.int() >= 0 {
+			n = int64(x.int())
+		} else if x != Undefined {
+			f, ok := vm.toInteger(x)
+			if !ok {
+				return Exc
+			}
+			if f < 0 || f > maxSafe {
+				return vm.throwRange("Invalid typed array length: " + vm.describe(x))
+			}
+			n = int64(f)
+		}
+		p := vm.protoFrom(a.newTarget(), pslot)
+		if p == Exc {
+			return Exc
+		}
+		return vm.allocTyped(kind, n, p)
+	}
+	p := vm.protoFrom(a.newTarget(), pslot)
+	if p == Exc {
+		return Exc
+	}
+	sh := elemShift[int(kind)]
+	size := int64(1) << sh
+	src := Obj(x)
+	switch src.kind() {
+	case KTyped:
+		n := vm.typedReal(src)
+		if n < 0 {
+			return vm.throwDetached("Construct")
+		}
+		r := vm.allocTyped(kind, int64(n), p)
+		if r == Exc {
+			return Exc
+		}
+		if isBigKind(kind) != isBigKind(src.elemKind()) {
+			return vm.throwMixed()
+		}
+		vm.copyElems(kind, vm.dataOf(Obj(r)), src.elemKind(), vm.dataOf(src), n)
+		return r
+	case KBuffer, KShared:
+		off, ok := vm.toIndex(a.at(1), "offset")
+		if !ok {
+			return Exc
+		}
+		if off&(size-1) != 0 {
+			return vm.throwRange("start offset of " + name + " should be a multiple of " + fmtNum(float64(size)))
+		}
+		n := int64(-1)
+		if a.at(2) != Undefined {
+			n, ok = vm.toIndex(a.at(2), "typed array length: "+vm.describe(a.at(2)))
+			if !ok {
+				return Exc
+			}
+		}
+		if src.detached() {
+			return vm.throwDetached("Construct")
+		}
+		have := int64(src.bufLen())
+		if n < 0 {
+			if off > have {
+				return vm.throwRange("Start offset " + fmtNum(float64(off)) + " is outside the bounds of the buffer")
+			}
+			if src.f(bfMax) == Undefined {
+				if have&(size-1) != 0 {
+					return vm.throwRange("byte length of " + name + " should be a multiple of " + fmtNum(float64(size)))
+				}
+				n = (have - off) >> sh
+			}
+		} else if n > maxBuffer || off+n<<sh > have {
+			return vm.throwRange("Invalid typed array length: " + fmtNum(float64(n)))
+		}
+		return vm.newTyped(kind, src, off, n, p).v()
+	default:
+	}
+	// Something iterable or like an array.
+	if vm.arrayIterPlain(x) {
+		for i := 0; i < valsLen(src.elems()); i++ {
+			if src.has(OFSparse) || !valsAt(src.elems(), i).isNum() {
+				// Converting may run script, which must not change what we read.
+				l := vm.newArray(0)
+				if !vm.spreadInto(l, x) {
+					return Exc
+				}
+				src = l
+				break
+			}
+		}
+	} else {
+		m := vm.method(x, vm.sy(syIterator))
+		if m == Exc {
+			return Exc
+		}
+		if m != Undefined {
+			l := vm.listOf(x, m)
+			if l == 0 {
+				return Exc
+			}
+			src = l
+		}
+	}
+	n, ok := vm.lenOf(src)
+	if !ok {
+		return Exc
+	}
+	r := vm.allocTyped(kind, n, p)
+	if r == Exc || !vm.typedFill(Obj(r), 0, src, n) {
+		return Exc
+	}
+	return r
+}
+
+// dataOf is the address of element 0.
+func (vm VM) dataOf(o Obj) uintptr { return rawP(o.f(tyData)) }
+
+// listOf collects what an iterable gives, whose iterator method is m, into an
+// array; 0 if it threw.
+func (vm VM) listOf(v, m Value) Obj {
+	l := vm.newArray(0)
+	var it [3]Value
+	p := unsafe.Of(&it[0]).Addr()
+	if !vm.iterFrom(v, m, p) {
+		return 0
+	}
+	for {
+		x := vm.iterNext(p)
+		if x == Exc {
+			return 0
+		}
+		if x == NotFound {
+			return l
+		}
+		vm.push(l, x)
+	}
+}
+
+// typedFill stores src[0], … src[n-1] from element at on.
+func (vm VM) typedFill(o Obj, at int64, src Obj, n int64) bool {
+	i := int64(0)
+	kind := o.elemKind()
+	if !isBigKind(kind) && src.kind() == KArray && src.flags()&ofSlowRead == 0 && n <= int64(valsLen(src.elems())) && at+n <= int64(vm.typedLen(o)) {
+		// As long as there are numbers no script runs.
+		e := src.elems()
+		d := vm.dataOf(o)
+		var buf [numBlock]float64
+		for i < n {
+			m := int(min(n-i, numBlock))
+			w := words(e+valsHdr+uintptr(i)*8, m)
+			k := 0
+			for ; k < m; k++ {
+				v := Value(w[k])
+				if !v.isNum() {
+					break
+				}
+				buf[k] = v.num()
+			}
+			storeNums(kind, d+uintptr(at+i)<<elemShift[int(kind)], k, &buf)
+			i += int64(k)
+			if k < m {
+				break
+			}
+		}
+	}
+	for ; i < n; i++ {
+		v := vm.elemGet(src, i)
+		if v == Exc || !vm.typedSet(o, int(at+i), v) {
+			return false
+		}
+	}
+	return true
+}
+
+// copyElems converts n elements; the memory does not overlap unless the kinds
+// are the same.
+func (vm VM) copyElems(dk int32, dst uintptr, sk int32, src uintptr, n int) {
+	if dk == sk || dk+sk == etI8+etU8 || dk+sk == etI64+etU64 && isBigKind(dk) || elemShift[int(dk)] == elemShift[int(sk)] && dk >= etI16 && dk <= etU32 && sk >= etI16 && sk <= etU32 || sk == etU8 && dk == etU8C || sk == etU8C && dk <= etU8 {
+		moveMem(dst, src, n<<elemShift[int(dk)])
+		return
+	}
+	if isBigKind(dk) {
+		for i := 0; i < n; i++ {
+			storeElem(dk, dst, i, vm.loadElem(sk, Value(src), i))
+		}
+		return
+	}
+	var buf [numBlock]float64
+	for i := 0; i < n; i += numBlock {
+		m := min(n-i, numBlock)
+		loadNums(sk, src+uintptr(i)<<elemShift[int(sk)], m, &buf)
+		storeNums(dk, dst+uintptr(i)<<elemShift[int(dk)], m, &buf)
+	}
+}
+
+// Numbers are converted a block at a time by way of float64s.
+const numBlock = 128
+
+func u32RW(a uintptr, n int) []uint32  { return unsafe(unsafe.FromAddr[[1 << 38]uint32](a).Raw())[:n] }
+
+func loadNums(kind int32, p uintptr, n int, buf *[numBlock]float64) {
+	if n <= 0 {
+		return
+	}
+	b := (*buf)[:n]
+	switch kind {
+	case etI8:
+		s := bytesAt(p, n)
+		for i := 0; i < n; i++ {
+			b[i] = float64(int8(s[i]))
+		}
+	case etU8, etU8C:
+		s := bytesAt(p, n)
+		for i := 0; i < n; i++ {
+			b[i] = float64(s[i])
+		}
+	case etI16:
+		s := u16At(p, n)
+		for i := 0; i < n; i++ {
+			b[i] = float64(int16(s[i]))
+		}
+	case etU16:
+		s := u16At(p, n)
+		for i := 0; i < n; i++ {
+			b[i] = float64(s[i])
+		}
+	case etI32:
+		s := u32RW(p, n)
+		for i := 0; i < n; i++ {
+			b[i] = float64(int32(s[i]))
+		}
+	case etU32:
+		s := u32RW(p, n)
+		for i := 0; i < n; i++ {
+			b[i] = float64(s[i])
+		}
+	case etF16:
+		s := u16At(p, n)
+		for i := 0; i < n; i++ {
+			b[i] = f16ToF64(s[i])
+		}
+	case etF32:
+		s := u32RW(p, n)
+		for i := 0; i < n; i++ {
+			b[i] = float64(f32frombits(s[i]))
+		}
+	default:
+		copyMem(unsafe.Of(&b[0]).Addr(), p, n*8)
+	}
+}
+
+func storeNums(kind int32, p uintptr, n int, buf *[numBlock]float64) {
+	if n <= 0 {
+		return
+	}
+	b := (*buf)[:n]
+	switch kind {
+	case etF16:
+		s := u16RW(p, n)
+		for i := 0; i < n; i++ {
+			s[i] = f64ToF16(b[i])
+		}
+		return
+	case etF32:
+		s := u32RW(p, n)
+		for i := 0; i < n; i++ {
+			s[i] = f32bits(float32(b[i]))
+		}
+		return
+	case etF64:
+		copyMem(p, unsafe.Of(&b[0]).Addr(), n*8)
+		return
+	case etU8C:
+		s := bytesRW(p, n)
+		for i := 0; i < n; i++ {
+			s[i] = clamp8(dblV(b[i]))
+		}
+		return
+	default:
+	}
+	// Integers: usually all of them are in the range of an int32.
+	var ints [numBlock]uint32
+	odd := uint32(0)
+	for i := 0; i < n; i++ {
+		x := int32(b[i])
+		ints[i] = uint32(x)
+		// 1 for the two ends of the range, where the conversion stops.
+		if x == -1<<31 || x == 1<<31-1 {
+			odd |= 1
+		}
+	}
+	if odd != 0 {
+		for i := 0; i < n; i++ {
+			ints[i] = uint32(f2i32(b[i]))
+		}
+	}
+	switch kind {
+	case etI8, etU8:
+		s := bytesRW(p, n)
+		for i := 0; i < n; i++ {
+			s[i] = uint8(ints[i])
+		}
+	case etI16, etU16:
+		s := u16RW(p, n)
+		for i := 0; i < n; i++ {
+			s[i] = uint16(ints[i])
+		}
+	default:
+		copyMem(p, unsafe.Of(&ints[0]).Addr(), n*4)
+	}
+}
+
+// typedCheck is ValidateTypedArray: the length, -1 if it threw.
+func (vm VM) typedCheck(v Value, name string) int {
+	if !v.isKind(KTyped) {
+		switch name {
+		case "at", "join", "slice", "sort", "subarray", "toReversed", "toSorted", "toLocaleString":
+			_ = vm.throwReceiver("%TypedArray%.prototype."+name, v)
+			return -1
+		}
+		_ = vm.throwType("this is not a typed array.")
+		return -1
+	}
+	n := vm.typedReal(Obj(v))
+	if n < 0 {
+		_ = vm.throwDetached("%TypedArray%.prototype." + name)
+	}
+	return n
+}
+
+// typedWritable is typedCheck for a method that writes.
+func (vm VM) typedWritable(v Value, name string) int {
+	n := vm.typedCheck(v, name)
+	if n >= 0 && Obj(v).has(OFFrozen) {
+		_ = vm.throwImmutable("%TypedArray%.prototype." + name)
+		return -1
+	}
+	return n
+}
+
+// typedCreate is TypedArrayCreateFromCtor for a length.
+func (vm VM) typedCreate(c Value, n int64, name string) Value {
+	r := vm.construct(c, c, numV(float64(n)))
+	if r == Exc {
+		return Exc
+	}
+	m := vm.typedWritable(r, name)
+	if m < 0 {
+		return Exc
+	}
+	if int64(m) < n {
+		return vm.throwType("Derived TypedArray constructor created an array which was too small")
+	}
+	return r
+}
+
+// plainTypedSpecies: the species constructor of o is sure to be the one of its
+// kind.
+func (vm VM) plainTypedSpecies(o Obj) bool {
+	k := int(o.elemKind())
+	p := vm.in(typedProtos[k])
+	s := o.shape(vm)
+	if s.count() != 0 || s.proto() != p {
+		return false
+	}
+	c := vm.in(typedCtors[k])
+	t := vm.in(rTypedArray)
+	return vm.ownRaw(Obj(p), vm.nm(nConstructor)) == c && vm.slotOf(Obj(c), vm.sy(sySpecies)) < 0 &&
+		Obj(c).shape(vm).proto() == t && vm.ownRaw(Obj(t), vm.sy(sySpecies)) == vm.in(rTypedSpecies)
+}
+
+// typedSpecies is TypedArraySpeciesCreate for a length.
+func (vm VM) typedSpecies(o Obj, n int64, name string) Value {
+	if vm.plainTypedSpecies(o) {
+		return vm.allocTypedPlain(o.elemKind(), n)
+	}
+	c := vm.speciesOf(o, vm.in(typedCtors[int(o.elemKind())]))
+	if c == Exc {
+		return Exc
+	}
+	r := vm.typedCreate(c, n, name)
+	if r != Exc && isBigKind(Obj(r).elemKind()) != isBigKind(o.elemKind()) {
+		return vm.throwType("Content type of the species constructor's result does not match")
+	}
+	return r
+}
+
+func typedOf(vm VM, a Args) Value {
+	c := a.this()
+	if !isCtor(c) {
+		return vm.throwTypeK("%v is not a constructor", 0, c)
+	}
+	r := vm.typedCreate(c, int64(a.len()), "of")
+	if r == Exc {
+		return Exc
+	}
+	for i := 0; i < a.len(); i++ {
+		if !vm.typedSet(Obj(r), i, a.at(i)) {
+			return Exc
+		}
+	}
+	return r
+}
+
+func typedFrom(vm VM, a Args) Value {
+	c, x, f := a.this(), a.at(0), a.at(1)
+	if !isCtor(c) {
+		return vm.throwTypeK("%v is not a constructor", 0, c)
+	}
+	if f != Undefined && !isCallable(f) {
+		return vm.throwNotFunction(f)
+	}
+	m := vm.method(x, vm.sy(syIterator))
+	if m == Exc {
+		return Exc
+	}
+	src := Obj(0)
+	if m != Undefined {
+		src = vm.listOf(x, m)
+		if src == 0 {
+			return Exc
+		}
+	} else {
+		o := vm.toObj(x)
+		if o == Exc {
+			return Exc
+		}
+		src = Obj(o)
+	}
+	n, ok := vm.lenOf(src)
+	if !ok {
+		return Exc
+	}
+	r := vm.typedCreate(c, n, "from")
+	if r == Exc {
+		return Exc
+	}
+	for i := int64(0); i < n; i++ {
+		v := vm.elemGet(src, i)
+		if v != Exc && f != Undefined {
+			v = vm.call(f, a.at(2), v, intN(int(i)))
+		}
+		if v == Exc || !vm.typedSet(Obj(r), int(i), v) {
+			return Exc
+		}
+	}
+	return r
+}
+
+// --- %TypedArray%.prototype ---
+
+func (vm VM) typedRecv(a Args, name string) Obj {
+	if a.this().isKind(KTyped) {
+		return Obj(a.this())
+	}
+	switch name {
+	case "set":
+		_ = vm.throwType("this is not a typed array.")
+	case "buffer", "subarray":
+		_ = vm.throwReceiver("%TypedArray%.prototype."+name, a.this())
+	default:
+		_ = vm.throwReceiver("TypedArray.prototype."+name, a.this())
+	}
+	return 0
+}
+
+func taBuffer(vm VM, a Args) Value {
+	o := vm.typedRecv(a, "buffer")
+	if o == 0 {
+		return Exc
+	}
+	return o.f(tyBuf)
+}
+
+func taByteLength(vm VM, a Args) Value {
+	o := vm.typedRecv(a, "byteLength")
+	if o == 0 {
+		return Exc
+	}
+	return intN(vm.typedLen(o) << elemShift[int(o.elemKind())])
+}
+
+func taByteOffset(vm VM, a Args) Value {
+	o := vm.typedRecv(a, "byteOffset")
+	if o == 0 {
+		return Exc
+	}
+	if vm.typedReal(o) < 0 {
+		return intV(0)
+	}
+	return intN(int(rawP(o.f(tyOff))))
+}
+
+func taLength(vm VM, a Args) Value {
+	o := vm.typedRecv(a, "length")
+	if o == 0 {
+		return Exc
+	}
+	return intN(vm.typedLen(o))
+}
+
+func taTag(vm VM, a Args) Value {
+	if !a.this().isKind(KTyped) {
+		return Undefined
+	}
+	return vm.atomValue(typedNames[int(Obj(a.this()).elemKind())])
+}
+
+func (vm VM) typedIter(a Args, name string, what int32) Value {
+	if vm.typedCheck(a.this(), name) < 0 {
+		return Exc
+	}
+	return vm.arrayIter(a.this(), what)
+}
+
+func taKeys(vm VM, a Args) Value    { return vm.typedIter(a, "keys", 0) }
+func taValues(vm VM, a Args) Value  { return vm.typedIter(a, "values", 1) }
+func taEntries(vm VM, a Args) Value { return vm.typedIter(a, "entries", 2) }
+
+// typedAt is typedGet with undefined for no element.
+func (vm VM) typedAt(o Obj, i int) Value {
+	if v := vm.typedGet(o, i); v != Empty {
+		return v
+	}
+	return Undefined
+}
+
+func taAt(vm VM, a Args) Value {
+	n := vm.typedCheck(a.this(), "at")
+	if n < 0 {
+		return Exc
+	}
+	f, ok := vm.toInteger(a.at(0))
+	if !ok {
+		return Exc
+	}
+	if f < 0 {
+		f += float64(n)
+	}
+	if f < 0 || f >= float64(n) {
+		return Undefined
+	}
+	return vm.typedAt(Obj(a.this()), int(f))
+}
+
+func taCopyWithin(vm VM, a Args) Value {
+	n := int64(vm.typedWritable(a.this(), "copyWithin"))
+	if n < 0 {
+		return Exc
+	}
+	o := Obj(a.this())
+	to, ok := vm.relIndex(a.at(0), n, 0)
+	if !ok {
+		return Exc
+	}
+	from, ok := vm.relIndex(a.at(1), n, 0)
+	if !ok {
+		return Exc
+	}
+	end, ok := vm.relIndex(a.at(2), n, n)
+	if !ok {
+		return Exc
+	}
+	cnt := min(end-from, n-to)
+	if cnt > 0 {
+		n = int64(vm.typedCheck(a.this(), "copyWithin"))
+		if n < 0 {
+			return Exc
+		}
+		cnt = min(cnt, n-from, n-to)
+		sh := elemShift[int(o.elemKind())]
+		d := vm.dataOf(o)
+		moveMem(d+uintptr(to<<sh), d+uintptr(from<<sh), int(cnt<<sh))
+	}
+	return o.v()
+}
+
+// toElem converts a value to what the elements of a kind are made from.
+func (vm VM) toElem(kind int32, v Value) Value {
+	if isBigKind(kind) {
+		return vm.toBig(v)
+	}
+	return vm.toNumber(v)
+}
+
+func taFill(vm VM, a Args) Value {
+	n := int64(vm.typedWritable(a.this(), "fill"))
+	if n < 0 {
+		return Exc
+	}
+	o := Obj(a.this())
+	kind := o.elemKind()
+	v := vm.toElem(kind, a.at(0))
+	if v == Exc {
+		return Exc
+	}
+	k, ok := vm.relIndex(a.at(1), n, 0)
+	if !ok {
+		return Exc
+	}
+	end, ok := vm.relIndex(a.at(2), n, n)
+	if !ok {
+		return Exc
+	}
+	n = int64(vm.typedCheck(a.this(), "fill"))
+	if n < 0 {
+		return Exc
+	}
+	end = min(end, n)
+	if k >= end {
+		return o.v()
+	}
+	d := vm.dataOf(o)
+	sh := elemShift[int(kind)]
+	storeElem(kind, d, int(k), v)
+	p := d + uintptr(k<<sh)
+	size := int(end-k) << sh
+	if sh == 0 {
+		_ = unsafe(cMemset(p, int32(ld8(p)), uint64(size)))
+		return o.v()
+	}
+	// Double what is filled.
+	for have := 1 << sh; have < size; have *= 2 {
+		copyMem(p+uintptr(have), p, min(have, size-have))
+	}
+	return o.v()
+}
+
+// typedWalk is walk for typed arrays.
+func (vm VM) typedWalk(a Args, name string, each func(i int, v, r Value) bool) bool {
+	n := vm.typedCheck(a.this(), name)
+	if n < 0 {
+		return false
+	}
+	o := Obj(a.this())
+	f, t := a.at(0), a.at(1)
+	if !isCallable(f) {
+		_ = vm.throwNotFunction(f)
+		return false
+	}
+	for i := 0; i < n; i++ {
+		v := vm.typedAt(o, i)
+		r := vm.call(f, t, v, intN(i), o.v())
+		if r == Exc {
+			return false
+		}
+		if !each(i, v, r) {
+			return vm.s().exc == Empty
+		}
+	}
+	return true
+}
+
+func taForEach(vm VM, a Args) Value {
+	if !vm.typedWalk(a, "forEach", func(i int, v, r Value) bool { return true }) {
+		return Exc
+	}
+	return Undefined
+}
+
+func taEvery(vm VM, a Args) Value {
+	res := True
+	if !vm.typedWalk(a, "every", func(i int, v, r Value) bool {
+		if !vm.truthy(r) {
+			res = False
+		}
+		return res == True
+	}) {
+		return Exc
+	}
+	return res
+}
+
+func taSome(vm VM, a Args) Value {
+	res := False
+	if !vm.typedWalk(a, "some", func(i int, v, r Value) bool {
+		if vm.truthy(r) {
+			res = True
+		}
+		return res == False
+	}) {
+		return Exc
+	}
+	return res
+}
+
+func taFind(vm VM, a Args) Value {
+	res := Undefined
+	if !vm.typedWalk(a, "find", func(i int, v, r Value) bool {
+		if vm.truthy(r) {
+			res = v
+			return false
+		}
+		return true
+	}) {
+		return Exc
+	}
+	return res
+}
+
+func taFindIndex(vm VM, a Args) Value {
+	res := -1
+	if !vm.typedWalk(a, "findIndex", func(i int, v, r Value) bool {
+		if vm.truthy(r) {
+			res = i
+		}
+		return res < 0
+	}) {
+		return Exc
+	}
+	return intN(res)
+}
+
+func (vm VM) typedFindDown(a Args, name string, index bool) Value {
+	n := vm.typedCheck(a.this(), name)
+	if n < 0 {
+		return Exc
+	}
+	o := Obj(a.this())
+	f := a.at(0)
+	if !isCallable(f) {
+		return vm.throwNotFunction(f)
+	}
+	for i := n - 1; i >= 0; i-- {
+		v := vm.typedAt(o, i)
+		r := vm.call(f, a.at(1), v, intN(i), o.v())
+		if r == Exc {
+			return Exc
+		}
+		if vm.truthy(r) {
+			if index {
+				return intN(i)
+			}
+			return v
+		}
+	}
+	if index {
+		return intV(-1)
+	}
+	return Undefined
+}
+
+func taFindLast(vm VM, a Args) Value      { return vm.typedFindDown(a, "findLast", false) }
+func taFindLastIndex(vm VM, a Args) Value { return vm.typedFindDown(a, "findLastIndex", true) }
+
+func taFilter(vm VM, a Args) Value {
+	l := vm.newArray(0)
+	if !vm.typedWalk(a, "filter", func(i int, v, r Value) bool {
+		if vm.truthy(r) {
+			vm.push(l, v)
+		}
+		return true
+	}) {
+		return Exc
+	}
+	n := int64(l.arrLen())
+	r := vm.typedSpecies(Obj(a.this()), n, "filter")
+	if r == Exc || !vm.typedFill(Obj(r), 0, l, n) {
+		return Exc
+	}
+	return r
+}
+
+func taMap(vm VM, a Args) Value {
+	n := vm.typedCheck(a.this(), "map")
+	if n < 0 {
+		return Exc
+	}
+	o := Obj(a.this())
+	f := a.at(0)
+	if !isCallable(f) {
+		return vm.throwNotFunction(f)
+	}
+	out := vm.typedSpecies(o, int64(n), "map")
+	if out == Exc {
+		return Exc
+	}
+	// Chrome minds if the result goes away, but only in its fast way for arrays
+	// of the same kind.
+	strict := vm.x().extra.likeChrome && Obj(out).elemKind() == o.elemKind() &&
+		(Obj(Obj(out).f(tyBuf)).f(bfMax) == Undefined) == (Obj(o.f(tyBuf)).f(bfMax) == Undefined)
+	for i := 0; i < n; i++ {
+		r := vm.call(f, a.at(1), vm.typedAt(o, i), intN(i), o.v())
+		if r == Exc || !vm.typedSet(Obj(out), i, r) {
+			return Exc
+		}
+		if strict && vm.typedCheck(out, "map") < 0 {
+			return Exc
+		}
+	}
+	return out
+}
+
+func (vm VM) typedReduce(a Args, name string, down bool) Value {
+	n := vm.typedCheck(a.this(), name)
+	if n < 0 {
+		return Exc
+	}
+	o := Obj(a.this())
+	f := a.at(0)
+	if !isCallable(f) {
+		return vm.throwNotFunction(f)
+	}
+	j := 0
+	acc := a.at(1)
+	if a.len() < 2 {
+		if n == 0 {
+			return vm.throwType("Reduce of empty array with no initial value")
+		}
+		i := 0
+		if down {
+			i = n - 1
+		}
+		acc = vm.typedAt(o, i)
+		j = 1
+	}
+	for ; j < n; j++ {
+		i := j
+		if down {
+			i = n - 1 - j
+		}
+		acc = vm.call(f, Undefined, acc, vm.typedAt(o, i), intN(i), o.v())
+		if acc == Exc {
+			return Exc
+		}
+	}
+	return acc
+}
+
+func taReduce(vm VM, a Args) Value      { return vm.typedReduce(a, "reduce", false) }
+func taReduceRight(vm VM, a Args) Value { return vm.typedReduce(a, "reduceRight", true) }
+
+func taIncludes(vm VM, a Args) Value {
+	n := int64(vm.typedCheck(a.this(), "includes"))
+	if n <= 0 {
+		if n < 0 {
+			return Exc
+		}
+		return False
+	}
+	k, ok := vm.relIndex(a.at(1), n, 0)
+	if !ok {
+		return Exc
+	}
+	o := Obj(a.this())
+	x := a.at(0)
+	if x == Undefined {
+		// Only if it shrank meanwhile.
+		return boolV(k < n && int64(vm.typedLen(o)) < n)
+	}
+	return boolV(vm.typedScan(o, int(k), int(n), x, true) >= 0)
+}
+
+// typedScan finds x among elements k…n-1.
+func (vm VM) typedScan(o Obj, k, n int, x Value, nan bool) int {
+	n = min(n, vm.typedLen(o))
+	kind := o.elemKind()
+	d := vm.dataOf(o)
+	if isBigKind(kind) {
+		if !x.isBig() {
+			return -1
+		}
+		w := bigLow64(x)
+		y := vm.bigFromI64(int64(w))
+		if kind == etU64 {
+			y = vm.bigFromU64(w, false)
+		}
+		if !bigEq(x, y) {
+			return -1
+		}
+		for i := k; i < n; i++ {
+			if ld64(d+uintptr(i)*8) == w {
+				return i
+			}
+		}
+		return -1
+	}
+	if !x.isNum() {
+		return -1
+	}
+	f := x.num()
+	switch kind {
+	case etU8, etU8C:
+		if f != float64(uint8(f)) {
+			return -1
+		}
+		w := uint8(f)
+		for i := k; i < n; i++ {
+			if ld8(d+uintptr(i)) == w {
+				return i
+			}
+		}
+		return -1
+	case etI32, etU32:
+		w := uint32(numI32(x))
+		if kind == etI32 && f != float64(int32(w)) || kind == etU32 && f != float64(w) {
+			return -1
+		}
+		for i := k; i < n; i++ {
+			if ld32(d+uintptr(i)*4) == w {
+				return i
+			}
+		}
+		return -1
+	case etF64:
+		if f != f {
+			break
+		}
+		a, b := f64bits(f), f64bits(f)
+		if f == 0 {
+			a, b = 0, 1<<63
+		}
+		i := scan64(d+uintptr(k)*8, n-k, a, b, b)
+		if i < 0 {
+			return -1
+		}
+		return k + i
+	default:
+	}
+	for i := k; i < n; i++ {
+		g := vm.loadElem(kind, Value(d), i).num()
+		if g == f || nan && f != f && g != g {
+			return i
+		}
+	}
+	return -1
+}
+
+func taIndexOf(vm VM, a Args) Value {
+	n := int64(vm.typedCheck(a.this(), "indexOf"))
+	if n <= 0 {
+		if n < 0 {
+			return Exc
+		}
+		return intV(-1)
+	}
+	k, ok := vm.relIndex(a.at(1), n, 0)
+	if !ok {
+		return Exc
+	}
+	return intN(vm.typedScan(Obj(a.this()), int(k), int(n), a.at(0), false))
+}
+
+func taLastIndexOf(vm VM, a Args) Value {
+	n := vm.typedCheck(a.this(), "lastIndexOf")
+	if n < 0 {
+		return Exc
+	}
+	if n == 0 {
+		return intV(-1)
+	}
+	k := n - 1
+	if a.len() > 1 {
+		f, ok := vm.toInteger(a.at(1))
+		if !ok {
+			return Exc
+		}
+		if f < 0 {
+			f += float64(n)
+			if f < 0 {
+				return intV(-1)
+			}
+		}
+		k = int(min(f, float64(n-1)))
+	}
+	o := Obj(a.this())
+	for i := min(k, vm.typedLen(o)-1); i >= 0; i-- {
+		if vm.strictEq(vm.typedGet(o, i), a.at(0)) {
+			return intN(i)
+		}
+	}
+	return intV(-1)
+}
+
+func (vm VM) typedJoin(a Args, name string, sep Value, locale ?[2]Value) Value {
+	n := vm.typedCheck(a.this(), name)
+	if n < 0 {
+		return Exc
+	}
+	s := vm.charStr(',').v()
+	if sep != Undefined {
+		s = vm.toStr(sep)
+		if s == Exc {
+			return Exc
+		}
+	}
+	f := vm.flat(Str(s))
+	var b strBuilder
+	if !vm.joinTo(&b, Obj(a.this()), int64(n), f, locale) {
+		return Exc
+	}
+	return b.done(vm)
+}
+
+func taJoin(vm VM, a Args) Value     { return vm.typedJoin(a, "join", a.at(0), nil) }
+func taToLocale(vm VM, a Args) Value {
+	return vm.typedJoin(a, "toLocaleString", Undefined, [2]Value{a.at(0), a.at(1)})
+}
+
+func reverseElems(d uintptr, sh uint8, n int) {
+	for i, j := 0, n-1; i < j; {
+		p, q := d+uintptr(i<<sh), d+uintptr(j<<sh)
+		switch sh {
+		case 0:
+			x := ld8(p)
+			st8(p, ld8(q))
+			st8(q, x)
+		case 1:
+			x := ld16(p)
+			st16(p, ld16(q))
+			st16(q, x)
+		case 2:
+			x := ld32(p)
+			st32(p, ld32(q))
+			st32(q, x)
+		default:
+			x := ld64(p)
+			st64(p, ld64(q))
+			st64(q, x)
+		}
+		i++
+		j--
+	}
+}
+
+func taReverse(vm VM, a Args) Value {
+	n := vm.typedWritable(a.this(), "reverse")
+	if n < 0 {
+		return Exc
+	}
+	o := Obj(a.this())
+	reverseElems(vm.dataOf(o), elemShift[int(o.elemKind())], n)
+	return o.v()
+}
+
+// typedClone makes a typed array of the same kind with the same n elements.
+func (vm VM) typedClone(o Obj, n int) Value {
+	r := vm.allocTypedPlain(o.elemKind(), int64(n))
+	if r != Exc {
+		copyMem(vm.dataOf(Obj(r)), vm.dataOf(o), min(n, vm.typedLen(o))<<elemShift[int(o.elemKind())])
+	}
+	return r
+}
+
+func taToReversed(vm VM, a Args) Value {
+	n := vm.typedCheck(a.this(), "toReversed")
+	if n < 0 {
+		return Exc
+	}
+	o := Obj(a.this())
+	r := vm.typedClone(o, n)
+	if r != Exc {
+		reverseElems(vm.dataOf(Obj(r)), elemShift[int(o.elemKind())], n)
+	}
+	return r
+}
+
+func overlap(a, b uintptr, an, bn int) bool { return a < b+uintptr(bn) && b < a+uintptr(an) }
+
+func taSet(vm VM, a Args) Value {
+	if vm.typedRecv(a, "set") == 0 {
+		return Exc
+	}
+	o := Obj(a.this())
+	if o.has(OFFrozen) {
+		return vm.throwImmutable("%TypedArray%.prototype.set")
+	}
+	f, ok := vm.toInteger(a.at(1))
+	if !ok {
+		return Exc
+	}
+	if f < 0 {
+		return vm.throwRange("offset is out of bounds")
+	}
+	n := vm.typedCheck(o.v(), "set")
+	if n < 0 {
+		return Exc
+	}
+	x := a.at(0)
+	if x.isKind(KTyped) {
+		src := Obj(x)
+		m := vm.typedReal(src)
+		if m < 0 {
+			return vm.throwDetached("%TypedArray%.prototype.set")
+		}
+		dk, sk := o.elemKind(), src.elemKind()
+		if isBigKind(dk) != isBigKind(sk) {
+			return vm.throwMixed()
+		}
+		if f+float64(m) > float64(n) {
+			return vm.throwRange("offset is out of bounds")
+		}
+		d := vm.dataOf(o) + uintptr(f)<<elemShift[int(dk)]
+		s := vm.dataOf(src)
+		sn := m << elemShift[int(sk)]
+		if dk != sk && overlap(d, s, m<<elemShift[int(dk)], sn) {
+			t := make(Vec[uint64], sn/8+1)
+			p := unsafe.Of(&t[0]).Addr()
+			copyMem(p, s, sn)
+			vm.copyElems(dk, d, sk, p, m)
+			_ = len(t)
+			return Undefined
+		}
+		vm.copyElems(dk, d, sk, s, m)
+		return Undefined
+	}
+	sv := vm.toObj(x)
+	if sv == Exc {
+		return Exc
+	}
+	src := Obj(sv)
+	m, ok := vm.lenOf(src)
+	if !ok {
+		return Exc
+	}
+	if f+float64(m) > float64(n) {
+		return vm.throwRange("offset is out of bounds")
+	}
+	if !vm.typedFill(o, int64(f), src, m) {
+		return Exc
+	}
+	return Undefined
+}
+
+func taSlice(vm VM, a Args) Value {
+	n := int64(vm.typedCheck(a.this(), "slice"))
+	if n < 0 {
+		return Exc
+	}
+	o := Obj(a.this())
+	from, to, ok := vm.sliceBounds(a, n)
+	if !ok {
+		return Exc
+	}
+	r := vm.typedSpecies(o, to-from, "slice")
+	if r == Exc {
+		return Exc
+	}
+	if to == from {
+		return r
+	}
+	n = int64(vm.typedCheck(a.this(), "slice"))
+	if n < 0 {
+		return Exc
+	}
+	cnt := max(min(to, n)-from, 0)
+	d := Obj(r)
+	kind := o.elemKind()
+	if d.elemKind() != kind {
+		for i := int64(0); i < cnt; i++ {
+			if !vm.typedSet(d, int(i), vm.typedAt(o, int(from+i))) {
+				return Exc
+			}
+		}
+		return r
+	}
+	sh := elemShift[int(kind)]
+	p, q := vm.dataOf(d), vm.dataOf(o)+uintptr(from<<sh)
+	size := int(min(cnt, int64(vm.typedLen(d))) << sh)
+	if p > q && overlap(p, q, size, size) {
+		// By the book: byte after byte from the start.
+		for i := uintptr(0); i < uintptr(size); i++ {
+			st8(p+i, ld8(q+i))
+		}
+		return r
+	}
+	moveMem(p, q, size)
+	return r
+}
+
+func taSubarray(vm VM, a Args) Value {
+	o := vm.typedRecv(a, "subarray")
+	if o == 0 {
+		return Exc
+	}
+	n := int64(max(vm.typedReal(o), 0))
+	from, ok := vm.relIndex(a.at(0), n, 0)
+	if !ok {
+		return Exc
+	}
+	cnt := int64(-1)
+	if a.at(1) != Undefined || o.f(tyFixed) != Undefined {
+		to, ok := vm.relIndex(a.at(1), n, n)
+		if !ok {
+			return Exc
+		}
+		cnt = max(to-from, 0)
+	}
+	kind := o.elemKind()
+	b := Obj(o.f(tyBuf))
+	off := int64(rawP(o.f(tyOff))) + from<<elemShift[int(kind)]
+	if vm.plainTypedSpecies(o) && !b.detached() && off+max(cnt, 0)<<elemShift[int(kind)] <= int64(b.bufLen()) && (cnt >= 0 || b.f(bfMax) != Undefined) {
+		return vm.newTyped(kind, b, off, cnt, vm.in(typedProtos[int(kind)])).v()
+	}
+	c := vm.speciesOf(o, vm.in(typedCtors[int(kind)]))
+	if c == Exc {
+		return Exc
+	}
+	r := Exc
+	if cnt < 0 {
+		r = vm.construct(c, c, b.v(), numV(float64(off)))
+	} else {
+		r = vm.construct(c, c, b.v(), numV(float64(off)), numV(float64(cnt)))
+	}
+	if r == Exc || vm.typedCheck(r, "subarray") < 0 {
+		return Exc
+	}
+	if isBigKind(Obj(r).elemKind()) != isBigKind(kind) {
+		return vm.throwType("Content type of the species constructor's result does not match")
+	}
+	return r
+}
+
+func taWith(vm VM, a Args) Value {
+	n := vm.typedCheck(a.this(), "with")
+	if n < 0 {
+		return Exc
+	}
+	o := Obj(a.this())
+	f, ok := vm.toInteger(a.at(0))
+	if !ok {
+		return Exc
+	}
+	if f < 0 {
+		f += float64(n)
+	}
+	v := vm.toElem(o.elemKind(), a.at(1))
+	if v == Exc {
+		return Exc
+	}
+	if f < 0 || f >= float64(vm.typedLen(o)) {
+		return vm.throwRange("Invalid typed array index")
+	}
+	r := vm.typedClone(o, n)
+	if r != Exc && int(f) < n {
+		_ = vm.typedSet(Obj(r), int(f), v)
+	}
+	return r
+}
+
+// --- sorting ---
+
+// sortElems sorts n elements as numbers.
+func sortElems(kind int32, d uintptr, n int) {
+	if n < 2 {
+		return
+	}
+	switch kind {
+	case etI8, etU8, etU8C:
+		var count [256]int
+		flip := uint8(0)
+		if kind == etI8 {
+			flip = 0x80
+		}
+		for i := uintptr(0); i < uintptr(n); i++ {
+			count[ld8(d+i)^flip]++
+		}
+		p := d
+		for i := 0; i < 256; i++ {
+			for c := count[i]; c > 0; c-- {
+				st8(p, uint8(i)^flip)
+				p++
+			}
+		}
+		return
+	default:
+	}
+	// Map to integers in the same order.
+	ks := make(Vec[int64], n)
+	for i := 0; i < n; i++ {
+		p := d + uintptr(i)<<elemShift[int(kind)]
+		k := int64(0)
+		switch kind {
+		case etI16:
+			k = int64(int16(ld16(p)))
+		case etU16:
+			k = int64(ld16(p))
+		case etI32:
+			k = int64(int32(ld32(p)))
+		case etU32:
+			k = int64(ld32(p))
+		case etF16:
+			k = floatKey(int64(int16(ld16(p))), 0x7fff, 0x7c00)
+		case etF32:
+			k = floatKey(int64(int32(ld32(p))), 0x7fffffff, 0x7f800000)
+		case etF64:
+			k = floatKey(int64(ld64(p)), math.MaxInt64, 0x7ff<<52)
+		case etI64:
+			k = int64(ld64(p))
+		default:
+			k = int64(ld64(p) ^ 1<<63)
+		}
+		ks[i] = k
+	}
+	slices.Sort(ks[:])
+	for i := 0; i < n; i++ {
+		p := d + uintptr(i)<<elemShift[int(kind)]
+		k := ks[i]
+		switch kind {
+		case etI16, etU16:
+			st16(p, uint16(k))
+		case etI32, etU32:
+			st32(p, uint32(k))
+		case etF16:
+			if k < 0 {
+				k ^= 0x7fff
+			}
+			st16(p, uint16(k))
+		case etF32:
+			if k < 0 {
+				k ^= 0x7fffffff
+			}
+			st32(p, uint32(k))
+		case etF64:
+			if k < 0 {
+				k ^= math.MaxInt64
+			}
+			st64(p, uint64(k))
+		case etI64:
+			st64(p, uint64(k))
+		default:
+			st64(p, uint64(k)^1<<63)
+		}
+	}
+}
+
+// floatKey maps the bits of a float, sign extended, to an integer that orders
+// as sorting wants: -0 before 0, NaN last.
+func floatKey(b, rest, infinity int64) int64 {
+	if b&rest > infinity {
+		return b & rest
+	}
+	if b < 0 {
+		return b ^ rest
+	}
+	return b
+}
+
+// sortTyped sorts the n elements of o by a function into to, which is o or a copy.
+func (vm VM) sortTyped(o, to Obj, n int, cmp Value) bool {
+	l := vm.newList()
+	defer l.drop()
+	for i := 0; i < n; i++ {
+		l.add(vm.typedAt(o, i))
+	}
+	if !vm.sortList(&l, cmp) {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		if !vm.typedSet(to, i, l.v[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func taSort(vm VM, a Args) Value {
+	cmp := a.at(0)
+	if cmp != Undefined && !isCallable(cmp) {
+		return vm.throwTypeK("The comparison function must be either a function or undefined: %v", 0, cmp)
+	}
+	n := vm.typedWritable(a.this(), "sort")
+	if n < 0 {
+		return Exc
+	}
+	o := Obj(a.this())
+	if cmp == Undefined {
+		sortElems(o.elemKind(), vm.dataOf(o), n)
+	} else if !vm.sortTyped(o, o, n, cmp) {
+		return Exc
+	}
+	return o.v()
+}
+
+func taToSorted(vm VM, a Args) Value {
+	cmp := a.at(0)
+	if cmp != Undefined && !isCallable(cmp) {
+		return vm.throwTypeK("The comparison function must be either a function or undefined: %v", 0, cmp)
+	}
+	n := vm.typedCheck(a.this(), "toSorted")
+	if n < 0 {
+		return Exc
+	}
+	r := vm.typedClone(Obj(a.this()), n)
+	if r == Exc {
+		return Exc
+	}
+	o := Obj(r)
+	if cmp == Undefined {
+		sortElems(o.elemKind(), vm.dataOf(o), n)
+	} else if !vm.sortTyped(o, o, n, cmp) {
+		return Exc
+	}
+	return r
+}
+
+// --- base64 and hex ---
+
+const (
+	lcLoose int = iota
+	lcStrict
+	lcStop
+)
+
+func (vm VM) u8Recv(a Args, name string) Obj {
+	if v := a.this(); v.isKind(KTyped) && Obj(v).elemKind() == etU8 {
+		return Obj(v)
+	}
+	_ = vm.throwTypeK("Method Uint8Array.prototype."+name+" called on incompatible receiver %v", 0, a.this())
+	return 0
+}
+
+// b64Options reads alphabet and, unless last is nil, lastChunkHandling.
+func (vm VM) b64Options(o Value, url *bool, last ?*int) bool {
+	if o == Undefined {
+		return true
+	}
+	if !o.isObj() {
+		_ = vm.throwTypeK("%v is not an object", 0, o)
+		return false
+	}
+	v := vm.getN(Obj(o), nAlphabet)
+	if v == Exc {
+		return false
+	}
+	if v != Undefined {
+		s := ""
+		if v.isStr() {
+			s = vm.goStr(Str(v))
+		}
+		if s != "base64" && s != "base64url" {
+			_ = vm.throwType("Invalid alphabet option")
+			return false
+		}
+		*url = s == "base64url"
+	}
+	if last == nil {
+		return true
+	}
+	v = vm.getN(Obj(o), nLastChunkHandling)
+	if v == Exc {
+		return false
+	}
+	if v == Undefined {
+		return true
+	}
+	s := ""
+	if v.isStr() {
+		s = vm.goStr(Str(v))
+	}
+	switch s {
+	case "loose":
+	case "strict":
+		*last = lcStrict
+	case "stop-before-partial":
+		*last = lcStop
+	default:
+		_ = vm.throwType("Invalid lastChunkHandling option")
+		return false
+	}
+	return true
+}
+
+func u8ToBase64(vm VM, a Args) Value {
+	o := vm.u8Recv(a, "toBase64")
+	if o == 0 {
+		return Exc
+	}
+	url := false
+	if !vm.b64Options(a.at(0), &url, nil) {
+		return Exc
+	}
+	pad := true
+	if a.at(0) != Undefined {
+		v := vm.getN(Obj(a.at(0)), nOmitPadding)
+		if v == Exc {
+			return Exc
+		}
+		pad = !vm.truthy(v)
+	}
+	n := vm.typedCheck(o.v(), "toBase64")
+	if n < 0 {
+		return Exc
+	}
+	size := (n + 2) / 3 * 4
+	if !pad {
+		size = (n*4 + 2) / 3
+	}
+	if size > maxStrLen {
+		return vm.throwRange("Invalid string length")
+	}
+	if n == 0 {
+		return vm.s().empty.v()
+	}
+	s := vm.newStr(size, false)
+	p := uintptr(s) + strData
+	d := vm.dataOf(o)
+	c62, c63 := uint8('+'), uint8('/')
+	if url {
+		c62, c63 = '-', '_'
+	}
+	// First the 6-bit numbers, then all of them to characters.
+	q := p
+	i := 0
+	for ; i+48 <= n; i += 48 {
+		x := bytesAt(d+uintptr(i), 48)
+		y := bytesRW(q, 64)
+		for j := 0; j < 16; j++ {
+			b0, b1, b2 := x[j*3], x[j*3+1], x[j*3+2]
+			y[j*4] = b0 >> 2
+			y[j*4+1] = b0&3<<4 | b1>>4
+			y[j*4+2] = b1&15<<2 | b2>>6
+			y[j*4+3] = b2 & 63
+		}
+		q += 64
+	}
+	for ; i+2 < n; i += 3 {
+		w := uint32(ld8(d+uintptr(i)))<<16 | uint32(ld8(d+uintptr(i)+1))<<8 | uint32(ld8(d+uintptr(i)+2))
+		st32(q, w>>18|w>>4&0x3f00|w<<10&0x3f0000|w<<24&0x3f000000)
+		q += 4
+	}
+	left := n - i
+	if left > 0 {
+		w := uint32(ld8(d+uintptr(i))) << 16
+		if left == 2 {
+			w |= uint32(ld8(d+uintptr(i)+1)) << 8
+		}
+		st8(q, uint8(w>>18))
+		st8(q+1, uint8(w>>12&63))
+		q += 2
+		if left == 2 {
+			st8(q, uint8(w>>6&63))
+			q++
+		}
+	}
+	chars := bytesRW(p, int(q-p))
+	for a := 0; a < len(chars); a++ {
+		x := chars[a]
+		y := x + 'A'
+		if x > 25 {
+			y = x + ('a' - 26)
+		}
+		if x > 51 {
+			y = x - 4
+		}
+		if x == 62 {
+			y = c62
+		}
+		if x == 63 {
+			y = c63
+		}
+		chars[a] = y
+	}
+	if left > 0 && pad {
+		st8(q, '=')
+		if left == 1 {
+			st8(q+1, '=')
+		}
+	}
+	return s.v()
+}
+
+func b64Digit(c uint16, url bool) int {
+	switch {
+	case c >= 'A' && c <= 'Z':
+		return int(c - 'A')
+	case c >= 'a' && c <= 'z':
+		return int(c-'a') + 26
+	case c >= '0' && c <= '9':
+		return int(c-'0') + 52
+	case !url && c == '+' || url && c == '-':
+		return 62
+	case !url && c == '/' || url && c == '_':
+		return 63
+	default:
+		return -1
+	}
+}
+
+func skipSpace(t *const text, i int) int {
+	for i < t.n {
+		c := t.at(i)
+		if c != ' ' && c != '\t' && c != '\n' && c != '\f' && c != '\r' {
+			break
+		}
+		i++
+	}
+	return i
+}
+
+// fromBase64 decodes at most limit bytes; read is how much of the text they
+// took, bad that the rest is wrong.
+func fromBase64(t *const text, url bool, last, limit int, out *Vec[byte]) (read int, bad bool) {
+	if limit == 0 {
+		return 0, false
+	}
+	w := uint32(0)
+	k := 0 // digits in w
+	i := 0
+	for {
+		if k == 0 && !t.two {
+			i = b64Run(t, i, url, limit, out)
+			if len(*out) > 0 {
+				read = max(read, i)
+			}
+			if len(*out) == limit {
+				return read, false
+			}
+		}
+		i = skipSpace(t, i)
+		if i == t.n {
+			if k > 0 {
+				if last == lcStop {
+					return read, false
+				}
+				if last == lcStrict || k == 1 {
+					return read, true
+				}
+				lastChunk(w, k, out)
+			}
+			return t.n, false
+		}
+		c := t.at(i)
+		i++
+		if c == '=' {
+			if k < 2 {
+				return read, true
+			}
+			i = skipSpace(t, i)
+			if k == 2 {
+				if i == t.n {
+					return read, last != lcStop
+				}
+				if t.at(i) == '=' {
+					i = skipSpace(t, i+1)
+				}
+			}
+			if i < t.n {
+				return read, true
+			}
+			if last == lcStrict && (k == 2 && w&15 != 0 || k == 3 && w&3 != 0) {
+				return read, true
+			}
+			lastChunk(w, k, out)
+			return t.n, false
+		}
+		d := b64Digit(c, url)
+		if d < 0 {
+			return read, true
+		}
+		if left := limit - len(*out); left == 1 && k == 2 || left == 2 && k == 3 {
+			return read, false
+		}
+		w = w<<6 | uint32(d)
+		k++
+		if k == 4 {
+			*out = append(*out, byte(w>>16), byte(w>>8), byte(w))
+			w = 0
+			k = 0
+			read = i
+			if len(*out) == limit {
+				return read, false
+			}
+		}
+	}
+}
+
+func u16RW(a uintptr, n int) []uint16 { return unsafe(unsafe.FromAddr[[1 << 39]uint16](a).Raw())[:n] }
+
+// b64Run decodes whole groups of four digits as long as nothing else comes, and
+// returns where it stopped.
+func b64Run(t *const text, i int, url bool, limit int, out *Vec[byte]) int {
+	c62, c63 := uint8('+'), uint8('/')
+	if url {
+		c62, c63 = '-', '_'
+	}
+	var buf [256]uint8
+	var dec [192]uint8
+	b, e := unsafe.Of(&buf[0]).Addr(), unsafe.Of(&dec[0]).Addr()
+	for {
+		n := min(256, t.n-i, (limit-len(*out))/3*4) &^ 3
+		if n <= 0 {
+			return i
+		}
+		p := bytesAt(t.p+uintptr(i), n)
+		bad := uint8(0)
+		for j := 0; j < n; j++ {
+			c := p[j]
+			x := uint8(0x80)
+			if c-'A' < 26 {
+				x = c - 'A'
+			}
+			if c-'a' < 26 {
+				x = c - 'a' + 26
+			}
+			if c-'0' < 10 {
+				x = c - '0' + 52
+			}
+			if c == c62 {
+				x = 62
+			}
+			if c == c63 {
+				x = 63
+			}
+			bad |= x
+			buf[j] = x
+		}
+		if bad&0x80 != 0 {
+			m := 0
+			for buf[m] < 64 {
+				m++
+			}
+			n = m &^ 3
+			if n == 0 {
+				return i
+			}
+		}
+		q := e
+		for j := uintptr(0); j < uintptr(n); j += 4 {
+			w := ld32(b + j)
+			w = w<<18 | w<<4&0x3f000 | w>>10&0xfc0 | w>>24
+			st8(q, uint8(w>>16))
+			st8(q+1, uint8(w>>8))
+			st8(q+2, uint8(w))
+			q += 3
+		}
+		*out = append(*out, dec[:n/4*3]...)
+		i += n
+		if bad&0x80 != 0 {
+			return i
+		}
+	}
+}
+
+func lastChunk(w uint32, k int, out *Vec[byte]) {
+	if k == 2 {
+		*out = append(*out, byte(w>>4))
+		return
+	}
+	*out = append(*out, byte(w>>10), byte(w>>2))
+}
+
+func fromHex(t *const text, limit int, out *Vec[byte]) (read int, bad bool) {
+	if t.n&1 != 0 {
+		return 0, true
+	}
+	for read < t.n && len(*out) < limit {
+		x, y := digitVal(t.at(read)), digitVal(t.at(read+1))
+		if x > 15 || y > 15 {
+			return read, true
+		}
+		*out = append(*out, byte(x<<4|y))
+		read += 2
+	}
+	return read, false
+}
+
+func (vm VM) needString(v Value) bool {
+	if !v.isStr() {
+		_ = vm.throwType("input argument must be a string")
+		return false
+	}
+	return true
+}
+
+const (
+	b64Error = "Found a character that cannot be part of a valid base64 string."
+	hexError = "Input string must contain hex characters in even length"
+)
+
+func (vm VM) bytesArray(b []const byte) Value {
+	r := vm.allocTypedPlain(etU8, int64(len(b)))
+	if r != Exc && len(b) > 0 {
+		copyMem(vm.dataOf(Obj(r)), unsafe.Of(&b[0]).Addr(), len(b))
+	}
+	return r
+}
+
+func u8FromBase64(vm VM, a Args) Value {
+	if !vm.needString(a.at(0)) {
+		return Exc
+	}
+	url := false
+	last := lcLoose
+	if !vm.b64Options(a.at(1), &url, &last) {
+		return Exc
+	}
+	s := vm.flat(Str(a.at(0)))
+	t := vm.textOf(s)
+	out := make(Vec[byte], 0, t.n/4*3+3)
+	_, bad := fromBase64(&t, url, last, maxSafe, &out)
+	if bad {
+		return vm.throwSyntax(b64Error)
+	}
+	return vm.bytesArray(out[:])
+}
+
+func u8FromHex(vm VM, a Args) Value {
+	if !vm.needString(a.at(0)) {
+		return Exc
+	}
+	s := vm.flat(Str(a.at(0)))
+	t := vm.textOf(s)
+	out := make(Vec[byte], 0, t.n/2)
+	_, bad := fromHex(&t, maxSafe, &out)
+	if bad {
+		return vm.throwSyntax(hexError)
+	}
+	return vm.bytesArray(out[:])
+}
+
+func (vm VM) setFrom(o Obj, read int, bad bool, out []const byte, msg string) Value {
+	if len(out) > 0 {
+		copyMem(vm.dataOf(o), unsafe.Of(&out[0]).Addr(), len(out))
+	}
+	if bad {
+		return vm.throwSyntax(msg)
+	}
+	r := vm.newPlain()
+	vm.putN(r, nRead, intN(read))
+	vm.putN(r, nWritten, intN(len(out)))
+	return r.v()
+}
+
+func u8SetFromBase64(vm VM, a Args) Value {
+	o := vm.u8Recv(a, "setFromBase64")
+	if o == 0 || !vm.needString(a.at(0)) {
+		return Exc
+	}
+	url := false
+	last := lcLoose
+	if !vm.b64Options(a.at(1), &url, &last) {
+		return Exc
+	}
+	n := vm.typedWritable(o.v(), "setFromBase64")
+	if n < 0 {
+		return Exc
+	}
+	s := vm.flat(Str(a.at(0)))
+	t := vm.textOf(s)
+	var out Vec[byte]
+	read, bad := fromBase64(&t, url, last, n, &out)
+	return vm.setFrom(o, read, bad, out[:], b64Error)
+}
+
+func u8SetFromHex(vm VM, a Args) Value {
+	o := vm.u8Recv(a, "setFromHex")
+	if o == 0 || !vm.needString(a.at(0)) {
+		return Exc
+	}
+	n := vm.typedWritable(o.v(), "setFromHex")
+	if n < 0 {
+		return Exc
+	}
+	s := vm.flat(Str(a.at(0)))
+	t := vm.textOf(s)
+	var out Vec[byte]
+	read, bad := fromHex(&t, n, &out)
+	return vm.setFrom(o, read, bad, out[:], hexError)
+}
+
+func u8ToHex(vm VM, a Args) Value {
+	o := vm.u8Recv(a, "toHex")
+	if o == 0 {
+		return Exc
+	}
+	n := vm.typedCheck(o.v(), "toHex")
+	if n < 0 {
+		return Exc
+	}
+	if n*2 > maxStrLen {
+		return vm.throwRange("Invalid string length")
+	}
+	if n == 0 {
+		return vm.s().empty.v()
+	}
+	s := vm.newStr(n*2, false)
+	p := uintptr(s) + strData
+	d := vm.dataOf(o)
+	src := bytesAt(d, n)
+	pairs := u16RW(p, n)
+	for i := 0; i < n; i++ {
+		b := uint16(src[i])
+		pairs[i] = b>>4 | b&15<<8
+	}
+	chars := bytesRW(p, n*2)
+	for i := 0; i < len(chars); i++ {
+		x := chars[i]
+		y := x + '0'
+		if x > 9 {
+			y = x + ('a' - 10)
+		}
+		chars[i] = y
+	}
+	return s.v()
+}
+
+// --- DataView ---
+
+func viewCtor(vm VM, a Args) Value {
+	if !a.isNew() {
+		return vm.throwType("Constructor DataView requires 'new'")
+	}
+	x := a.at(0)
+	if !x.isKind(KBuffer) && !x.isKind(KShared) {
+		return vm.throwType("First argument to DataView constructor must be an ArrayBuffer")
+	}
+	b := Obj(x)
+	off, ok := vm.toIndex(a.at(1), "offset")
+	if !ok {
+		return Exc
+	}
+	if b.detached() {
+		return vm.throwDetached("DataView")
+	}
+	have := int64(b.bufLen())
+	if off > have {
+		return vm.throwRange("Start offset " + fmtNum(float64(off)) + " is outside the bounds of the buffer")
+	}
+	n := int64(-1)
+	if a.at(2) != Undefined {
+		n, ok = vm.toIndex(a.at(2), "DataView length")
+		if !ok {
+			return Exc
+		}
+		if off+n > have {
+			return vm.throwRange("Invalid DataView length " + fmtNum(float64(n)))
+		}
+	} else if b.f(bfMax) == Undefined {
+		n = have - off
+	}
+	p := vm.protoFrom(a.newTarget(), rDataViewProto)
+	if p == Exc {
+		return Exc
+	}
+	if b.detached() {
+		return vm.throwDetached("DataView")
+	}
+	have = int64(b.bufLen())
+	if off > have {
+		return vm.throwRange("Start offset " + fmtNum(float64(off)) + " is outside the bounds of the buffer")
+	}
+	if n >= 0 && off+n > have {
+		return vm.throwRange("Invalid DataView length " + fmtNum(float64(n)))
+	}
+	o := vm.newObj(KDataView, p, tyCount)
+	vm.fillView(o, b, off, n)
+	vm.typedUpdate(o)
+	vm.addView(b, o)
+	return o.v()
+}
+
+func dvBuffer(vm VM, a Args) Value {
+	o := vm.recv(a, KDataView, "DataView.prototype.buffer")
+	if o == 0 {
+		return Exc
+	}
+	return o.f(tyBuf)
+}
+
+func dvByteLength(vm VM, a Args) Value {
+	o := vm.recv(a, KDataView, "DataView.prototype.byteLength")
+	if o == 0 {
+		return Exc
+	}
+	n := vm.typedReal(o)
+	if n < 0 {
+		return vm.throwDetached("DataView.prototype.byteLength")
+	}
+	return intN(n)
+}
+
+func dvByteOffset(vm VM, a Args) Value {
+	o := vm.recv(a, KDataView, "DataView.prototype.byteOffset")
+	if o == 0 {
+		return Exc
+	}
+	if vm.typedReal(o) < 0 {
+		return vm.throwDetached("DataView.prototype.byteOffset")
+	}
+	return intN(int(rawP(o.f(tyOff))))
+}
+
+func (vm VM) viewIndex(v Value) (int64, bool) {
+	if v.isInt() && v.int() >= 0 {
+		return int64(v.int()), true
+	}
+	f, ok := vm.toInteger(v)
+	if !ok {
+		return 0, false
+	}
+	if f < 0 || f > maxSafe {
+		_ = vm.throwRange("Offset is outside the bounds of the DataView")
+		return 0, false
+	}
+	return int64(f), true
+}
+
+// viewPlace is the address of size bytes at an index; 0 if it threw.
+func (vm VM) viewPlace(o Obj, i, size int64, name string) uintptr {
+	n := int64(rawP(o.f(tyLen)))
+	if i+size > n {
+		n = int64(vm.typedReal(o))
+		if n < 0 {
+			_ = vm.throwDetached("DataView.prototype." + name)
+			return 0
+		}
+		if i+size > n {
+			_ = vm.throwRange("Offset is outside the bounds of the DataView")
+			return 0
+		}
+	}
+	return Obj(o.f(tyBuf)).bufData() + rawP(o.f(tyOff)) + uintptr(i)
+}
+
+func swapBytes(x uint64, sh uint8) uint64 {
+	x = x>>8&0x00ff00ff00ff00ff | x&0x00ff00ff00ff00ff<<8
+	x = x>>16&0x0000ffff0000ffff | x&0x0000ffff0000ffff<<16
+	x = x>>32 | x<<32
+	return x >> (64 - uint(8)<<sh)
+}
+
+func dvGet(vm VM, a Args) Value {
+	kind := a.fn().f(fnFields).int()
+	o := vm.recvSelf(a, KDataView, "DataView.prototype.")
+	if o == 0 {
+		return Exc
+	}
+	i, ok := vm.viewIndex(a.at(0))
+	if !ok {
+		return Exc
+	}
+	little := vm.truthy(a.at(1))
+	sh := elemShift[int(kind)]
+	p := vm.viewPlace(o, i, 1<<sh, "get")
+	if p == 0 {
+		return Exc
+	}
+	if little || sh == 0 {
+		return vm.loadElem(kind, Value(p), 0)
+	}
+	x := uint64(0)
+	q := unsafe.Of(&x).Addr()
+	copyMem(q, p, 1<<sh)
+	x = swapBytes(x, sh)
+	return vm.loadElem(kind, Value(q), 0)
+}
+
+func dvSet(vm VM, a Args) Value {
+	kind := a.fn().f(fnFields).int()
+	o := vm.recvSelf(a, KDataView, "DataView.prototype.")
+	if o == 0 {
+		return Exc
+	}
+	if o.has(OFFrozen) {
+		return vm.throwImmutable("DataView.prototype.set")
+	}
+	i, ok := vm.viewIndex(a.at(0))
+	if !ok {
+		return Exc
+	}
+	v := vm.toElem(kind, a.at(1))
+	if v == Exc {
+		return Exc
+	}
+	little := vm.truthy(a.at(2))
+	sh := elemShift[int(kind)]
+	p := vm.viewPlace(o, i, 1<<sh, "set")
+	if p == 0 {
+		return Exc
+	}
+	if little || sh == 0 {
+		storeElem(kind, p, 0, v)
+		return Undefined
+	}
+	x := uint64(0)
+	q := unsafe.Of(&x).Addr()
+	storeElem(kind, q, 0, v)
+	x = swapBytes(x, sh)
+	copyMem(p, q, 1<<sh)
+	return Undefined
+}

@@ -1,0 +1,279 @@
+package vm
+
+import (
+	"math"
+
+	"github.com/qizhanchan/goc-jsvm/intl"
+	tmp "github.com/qizhanchan/goc-jsvm/temporal"
+)
+
+// Intl.DurationFormat.
+
+type durState struct {
+	f      intl.DurationFmt
+	locale string
+}
+
+const durStyles = "long|short|narrow|numeric|2-digit"
+
+func (vm VM) setupIntlDuration(o Obj) {
+	c, p := vm.intlClass(o, "DurationFormat", 0, durCtor, rIntlDurationProto)
+	_ = vm.fn(c, "supportedLocalesOf", 1, supportedLocales)
+	_ = vm.fn(p, "format", 1, duFormat)
+	_ = vm.fn(p, "formatToParts", 1, duFormatToParts)
+	_ = vm.fn(p, "resolvedOptions", 0, duResolved)
+}
+
+// durUnit is GetDurationUnitOptions; prev is the style of the unit before, -1
+// for none.
+func (r *optReader) durUnit(u, base, prev int) intl.DurUnit {
+	name := intl.DurUnitName(u) + "s"
+	list := durStyles
+	if u < intl.DurHours {
+		list = "long|short|narrow"
+	} else if u > intl.DurSeconds {
+		list = "long|short|narrow|numeric"
+	}
+	clock := prev >= intl.DurNumeric
+	always := true
+	st := 0
+	if s := r.str(name, list, ""); s != "" {
+		st = wordIndex(durStyles, s)
+	} else if base == intl.DurNumeric {
+		always = u >= intl.DurHours && u <= intl.DurSeconds
+		st = intl.DurShort
+		if u >= intl.DurHours {
+			st = intl.DurNumeric
+		}
+	} else if clock {
+		always = u == intl.DurMinutes || u == intl.DurSeconds
+		st = intl.DurNumeric
+	} else {
+		always = false
+		st = base
+	}
+	if st == intl.DurNumeric && u > intl.DurSeconds {
+		st = intl.DurFraction
+		always = false
+	}
+	def := "auto"
+	if always {
+		def = "always"
+	}
+	always = r.str(name+"Display", "auto|always", def) == "always"
+	if r.bad {
+		return intl.DurUnit{}
+	}
+	if always && st == intl.DurFraction || prev == intl.DurFraction && st != intl.DurFraction || clock && st < intl.DurNumeric {
+		_ = r.vm.throwRange("Invalid option : " + name)
+		r.bad = true
+	}
+	if (prev == intl.DurNumeric || prev == intl.Dur2Digit) && (u == intl.DurMinutes || u == intl.DurSeconds) {
+		st = intl.Dur2Digit
+	}
+	return intl.DurUnit{uint8(st), always}
+}
+
+func durCtor(vm VM, a Args) Value {
+	if !a.isNew() {
+		return vm.throwType("Constructor Intl.DurationFormat requires 'new'")
+	}
+	p := vm.intlProto(a, rIntlDurationProto)
+	if p == Exc {
+		return Exc
+	}
+	st := vm.makeDuration(a.at(0), a.at(1))
+	if st == 0 {
+		return Exc
+	}
+	return vm.newIntl(p, icDuration, st).v()
+}
+
+// makeDuration makes the state of a DurationFormat, 0 if it threw.
+func (vm VM) makeDuration(locales, options Value) uintptr {
+	l, ok := vm.localeList(locales)
+	if !ok {
+		return 0
+	}
+	r := vm.options(options, false)
+	_ = r.str("localeMatcher", "lookup|best fit", "best fit")
+	nu := r.typed("numberingSystem")
+	if r.bad {
+		return 0
+	}
+	res := intl.Resolve(l[:], vm.DefaultLocale(), []const string{"nu"}, []const ?string{nu}, numbersValid)
+	o := intl.DurOptions{L: res.Loc, NS: res.Vals[0], Frac: -1}
+	if o.NS == "" {
+		o.NS = intl.DefaultNS(res.Loc)
+	}
+	o.Style = wordIndex("long|short|narrow|digital", r.str("style", "long|short|narrow|digital", "short"))
+	prev := -1
+	for u := 0; u < intl.DurCount && !r.bad; u++ {
+		o.U[u] = r.durUnit(u, o.Style, prev)
+		prev = int(o.U[u].Style)
+	}
+	o.Frac = r.number("fractionalDigits", 0, 9, -1)
+	if r.bad {
+		return 0
+	}
+	st := durState{f: intl.NewDurationFmt(o), locale: res.Locale}
+	return unsafe.Leak(Box(move st)).Addr()
+}
+
+func (vm VM) badDuration() bool {
+	_ = vm.throwRange("Invalid duration")
+	return false
+}
+
+// durationOf is ToDurationRecord.
+func (vm VM) durationOf(v Value, d *[intl.DurCount]float64) bool {
+	if tmpClass(v) == tcDuration {
+		for i := 0; i < intl.DurCount; i++ {
+			(*d)[i] = tmpAt(v).dur[i]
+		}
+		return true
+	}
+	if v.isStr() {
+		x, ok := tmp.ParseDuration(vm.goStr(Str(v)))
+		if !ok {
+			return vm.badDuration()
+		}
+		for i := 0; i < intl.DurCount; i++ {
+			(*d)[i] = x[i]
+		}
+	} else if !v.isObj() {
+		_ = vm.throwType("Invalid duration")
+		return false
+	} else {
+		any := false
+		// By name.
+		for _, u := range []const int{intl.DurDays, intl.DurHours, intl.DurMicro, intl.DurMilli, intl.DurMinutes, intl.DurMonths, intl.DurNano, intl.DurSeconds, intl.DurWeeks, intl.DurYears} {
+			x := vm.get(Obj(v), vm.atomKey(intl.DurUnitName(u)+"s"), v)
+			if x == Exc {
+				return false
+			}
+			if x == Undefined {
+				continue
+			}
+			any = true
+			n, ok := vm.toNum(x)
+			if !ok {
+				return false
+			}
+			if n != math.Trunc(n) || math.IsInf(n, 0) {
+				return vm.badDuration()
+			}
+			(*d)[u] = n + 0
+		}
+		if !any {
+			_ = vm.throwType("Invalid duration")
+			return false
+		}
+	}
+	pos, neg := false, false
+	for i := 0; i < intl.DurCount; i++ {
+		n := (*d)[i]
+		pos = pos || n > 0
+		neg = neg || n < 0
+		if i < intl.DurDays && math.Abs(n) >= 1<<32 {
+			return vm.badDuration()
+		}
+	}
+	if pos && neg || !intl.DurInRange(d) {
+		return vm.badDuration()
+	}
+	return true
+}
+
+func duFormat(vm VM, a Args) Value {
+	o := vm.intlThis(a, icDuration, "DurationFormat.prototype.format")
+	if o == 0 {
+		return Exc
+	}
+	var d [intl.DurCount]float64
+	if !vm.durationOf(a.at(0), &d) {
+		return Exc
+	}
+	return vm.formatDuration(rawP(o.f(ixPtr)), &d)
+}
+
+func (vm VM) formatDuration(p uintptr, d *const [intl.DurCount]float64) Value {
+	st := unsafe(unsafe.FromAddr[durState](p).Raw())
+	g, l := st.f.Format(d)
+	b := Vec[byte]{}
+	for i := 0; i < len(l); i++ {
+		if l[i].Elem < 0 {
+			b = append(b, l[i].Text...)
+			continue
+		}
+		e := &g[l[i].Elem]
+		for j := 0; j < len(*e); j++ {
+			b = append(b, (*e)[j].Out.B[:]...)
+		}
+	}
+	return vm.strUTF8(b[:]).v()
+}
+
+func duFormatToParts(vm VM, a Args) Value {
+	o := vm.intlThis(a, icDuration, "DurationFormat.prototype.formatToParts")
+	if o == 0 {
+		return Exc
+	}
+	var d [intl.DurCount]float64
+	if !vm.durationOf(a.at(0), &d) {
+		return Exc
+	}
+	g, l := intlAt[durState](o).f.Format(&d)
+	r := vm.newArray(0)
+	put := func(typ string, text []const byte, unit int) {
+		x := vm.newPlain()
+		vm.putN(x, nType, vm.atomValue(typ))
+		vm.putN(x, nValue, vm.strUTF8(text).v())
+		if unit >= 0 {
+			vm.setText(x, "unit", intl.DurUnitName(unit))
+		}
+		vm.push(r, x.v())
+	}
+	for i := 0; i < len(l); i++ {
+		if l[i].Elem < 0 {
+			t := Vec[byte]{}
+			t = append(t, l[i].Text...)
+			put("literal", t[:], -1)
+			continue
+		}
+		e := &g[l[i].Elem]
+		for j := 0; j < len(*e); j++ {
+			q := &(*e)[j]
+			for k := 0; k < len(q.Out.P); k++ {
+				p := q.Out.P[k]
+				put(intl.PartName(p.Type), q.Out.B[int(p.Start):int(p.End)], q.Unit)
+			}
+			if q.Unit < 0 {
+				put("literal", q.Out.B[:], -1)
+			}
+		}
+	}
+	return r.v()
+}
+
+func duResolved(vm VM, a Args) Value {
+	x := vm.intlThis(a, icDuration, "DurationFormat.prototype.resolvedOptions")
+	if x == 0 {
+		return Exc
+	}
+	st := intlAt[durState](x)
+	o := &st.f.O
+	r := vm.newPlain()
+	vm.setText(r, "locale", st.locale)
+	vm.setText(r, "numberingSystem", o.NS)
+	vm.setText(r, "style", wordAt("long|short|narrow|digital", o.Style))
+	for u := 0; u < intl.DurCount; u++ {
+		name := intl.DurUnitName(u) + "s"
+		vm.setText(r, name, wordAt("long|short|narrow|numeric|2-digit|numeric", int(o.U[u].Style)))
+		vm.setText(r, name+"Display", [2]string{"auto", "always"}[int(b2i(o.U[u].Always))])
+	}
+	if o.Frac >= 0 {
+		vm.setInt(r, "fractionalDigits", o.Frac)
+	}
+	return r.v()
+}

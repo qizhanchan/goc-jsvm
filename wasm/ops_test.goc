@@ -1,0 +1,154 @@
+package wasm
+
+import (
+	"encoding/hex"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// opsRun repeats what testdata/tools/gen_ops.js did in V8.
+type opsRun struct {
+	mem  uintptr
+	f    Func
+	name string
+	args Vec[int]
+	r    int
+	acc  bool
+	h    uint32
+	vals [6]Vec[Vec[uint32]]
+}
+
+func (o *opsRun) mix(x uint32) {
+	o.h = (o.h ^ x) * 0x01000193
+	o.h ^= o.h >> 15
+}
+
+func (o *opsRun) canon1(i uintptr) {
+	if p := o.mem + 4*i; ld32(p)&0x7fffffff > 0x7f800000 {
+		st32(p, 0x7fc00000)
+	}
+}
+
+func (o *opsRun) canon2(i uintptr) {
+	if p := o.mem + 4*i; ld64(p)&^(1<<63) > 0x7ff0000000000000 {
+		st64(p, 0x7ff8000000000000)
+	}
+}
+
+func (o *opsRun) step(i int) {
+	if i < len(o.args) {
+		if o.acc && i == 0 {
+			st32(o.mem, 0)
+			o.step(1)
+			return
+		}
+		for k := range len(o.vals[o.args[i]]) {
+			for j, x := range o.vals[o.args[i]][k] {
+				st32(o.mem+uintptr(16*i+4*j), x)
+			}
+			o.step(i + 1)
+		}
+		return
+	}
+	fillMem(o.mem+48, 0, 16)
+	if o.acc {
+		for j := range 16 {
+			st32(o.mem+1024+uintptr(4*j), uint32(j+1)*0x9e3779b1)
+		}
+	}
+	if o.f.Call(0, 0) == OK {
+		o.mix(1)
+	} else {
+		o.mix(0)
+	}
+	switch {
+	case o.r == 3:
+		o.canon1(12)
+	case o.r == 4:
+		o.canon2(12)
+	case o.r == 5 && strings.HasPrefix(o.name, "f32x4"):
+		for k := range uintptr(4) {
+			o.canon1(12 + k)
+		}
+	case o.r == 5 && strings.HasPrefix(o.name, "f64x2"):
+		o.canon2(12)
+		o.canon2(14)
+	}
+	for j := range uintptr(4) {
+		o.mix(ld32(o.mem + 48 + 4*j))
+	}
+	if o.acc {
+		for j := range uintptr(16) {
+			o.mix(ld32(o.mem + 1024 + 4*j))
+		}
+	}
+}
+
+func TestOps(t *testing.T) { modes(t, runOps) }
+
+func runOps(t *testing.T) {
+	b, err := os.ReadFile("testdata/ops.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewStore(StoreConfig{})
+	var o opsRun
+	inst := Instance(0)
+	n, bad := 0, 0
+	for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		f := strings.Fields(l)
+		switch f[0] {
+		case "values":
+			k, _ := strconv.Atoi(f[1])
+			for _, v := range f[2:] {
+				var ws Vec[uint32]
+				for _, x := range strings.Split(v, ",") {
+					w, _ := strconv.ParseUint(x, 10, 64)
+					ws = append(ws, uint32(w))
+				}
+				o.vals[k] = append(o.vals[k], move ws)
+			}
+		case "module":
+			raw, e1 := hex.DecodeString(f[1])
+			if e1 != nil {
+				t.Fatal(e1)
+			}
+			mr, e2 := Compile(move raw)
+			if e2 != nil {
+				t.Fatal(e2)
+			}
+			i, e3 := s.Instantiate(&mr, []const Object{})
+			if e3 != nil {
+				t.Fatal(e3)
+			}
+			_ = i.Start()
+			inst = i
+			o.mem, _ = Memory(uintptr(inst.Lookup("memory"))).Buffer()
+		case "op":
+			o.name = f[1]
+			o.f = Func(uintptr(inst.Lookup(f[1])))
+			o.args.Clear()
+			if f[2] != "-" {
+				for i := range len(f[2]) {
+					o.args = append(o.args, int(f[2][i]-'0'))
+				}
+			}
+			o.r, _ = strconv.Atoi(f[3])
+			o.acc = f[4] == "1"
+			o.h = 0x811c9dc5
+			o.step(0)
+			n++
+			if strconv.FormatUint(uint64(o.h), 16) != f[5] {
+				bad++
+				t.Errorf("%s: other results than V8", o.name)
+			}
+		}
+	}
+	s.Close()
+	if n < 400 {
+		t.Errorf("only %d instructions", n)
+	}
+	t.Logf("%d instructions, %d differ", n, bad)
+}

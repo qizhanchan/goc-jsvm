@@ -1,0 +1,1703 @@
+package vm
+
+import (
+	"cmp"
+	"math"
+	"slices"
+)
+
+// The interpreter.
+
+const (
+	intTerminate uint32 = 1 << iota // stop the script: an exception no script can catch
+	intGC
+	intHost   // call the host
+	intPause  // the debugger wants to stop
+	intStep
+)
+
+// requestInterrupt may be called from any thread.
+func (vm VM) requestInterrupt(bits uint32) {
+	atomicOr32(uintptr(vm)+interruptOffset, bits)
+}
+
+// checkInterrupt runs at loop heads and calls when State.interrupt is set.
+func (vm VM) checkInterrupt() bool {
+	s := vm.s()
+	if s.interrupt&intTerminate != 0 {
+		s.exc = vm.in(rTerminated)
+		return false
+	}
+	if s.interrupt&(intPause|intStep) != 0 {
+		vm.debugStop()
+	}
+	if s.interrupt&intHost != 0 {
+		atomicAnd32(uintptr(vm)+interruptOffset, ^intHost)
+		vm.hostInterrupt()
+	}
+	if s.interrupt&intTerminate != 0 {
+		s.exc = vm.in(rTerminated)
+		return false
+	}
+	return true
+}
+
+func reg(regs uintptr, i uint64) uintptr { return regs + uintptr(i)*8 }
+
+// run executes the frame on top until it returns: machine code if there is some.
+// interp is much larger, and so slower to get into.
+func (vm VM) run() Value {
+	s := vm.s()
+	f := frameAt(s.frame)
+	code := unsafe(unsafe.FromAddr[Code](f.code).Raw())
+	if !vm.callTier(code) {
+		return vm.interp()
+	}
+	s.depth++
+	r := vm.jitRun(f, code)
+	s.depth--
+	return r
+}
+
+// run executes the current frame until it returns.
+func (vm VM) interp() Value {
+	s := vm.s()
+	entry := s.frame
+	var (
+		f      *Frame
+		pc     uintptr
+		regs   uintptr
+		consts uintptr
+		ics    uintptr
+		code   *Code
+	)
+	f = frameAt(entry)
+	code = unsafe(unsafe.FromAddr[Code](f.code).Raw())
+	pc = f.pc
+	regs = f.regs
+	consts = code.consts + valsHdr
+	ics = code.ics
+	s.depth++
+	ret := Undefined
+	for {
+		// action: what to do after leaving the instruction loop.
+		action := 0
+	loop:
+		for {
+			// One value per case: the compiler makes one jump table of that.
+			w := ld64(pc)
+			pc += 8
+			op := w & 0xffff
+			switch op {
+			case opNop:
+				fallthrough
+			case opExt:
+			case opConst:
+				stv(reg(regs, w>>16&0xffff), ldv(consts+uintptr(w>>32)*8))
+			case opInt:
+				stv(reg(regs, w>>16&0xffff), numTag|Value(w>>32))
+			case opUndef:
+				stv(reg(regs, w>>16&0xffff), Undefined)
+			case opNull:
+				stv(reg(regs, w>>16&0xffff), Null)
+			case opTrue:
+				stv(reg(regs, w>>16&0xffff), True)
+			case opFalse:
+				stv(reg(regs, w>>16&0xffff), False)
+			case opEmpty:
+				stv(reg(regs, w>>16&0xffff), Empty)
+			case opMove:
+				v := ldv(reg(regs, w>>32&0xffff))
+				if w>>48 != 0 && v.isObj() && Obj(v).shape(vm).class() == clsVarObj {
+					v = Undefined
+				}
+				stv(reg(regs, w>>16&0xffff), v)
+			case opThis:
+				stv(reg(regs, w>>16&0xffff), ldv(f.args-8))
+			case opSloppyThis:
+				v := ldv(f.args - 8)
+				if !v.isObj() {
+					v = vm.sloppyThis(v)
+				}
+				stv(reg(regs, w>>16&0xffff), v)
+			case opFunc:
+				stv(reg(regs, w>>16&0xffff), Value(f.fn))
+			case opNewTarget:
+				stv(reg(regs, w>>16&0xffff), f.newTarget)
+			case opFieldsOf:
+				stv(reg(regs, w>>16&0xffff), fieldsOf(ldv(reg(regs, w>>32&0xffff))))
+
+			case opNewEnv:
+				parent := f.env
+				if b := w >> 32 & 0xffff; b != noReg {
+					parent = ldv(reg(regs, b))
+				}
+				stv(reg(regs, w>>16&0xffff), Value(vm.newEnv(parent, int(w>>48))))
+			case opGetEnv:
+				stv(reg(regs, w>>16&0xffff), ldv(uintptr(ldv(reg(regs, w>>32&0xffff)))+envHdr+uintptr(w>>48)*8))
+			case opSetEnv:
+				c := uintptr(ldv(reg(regs, w>>16&0xffff)))
+				v := ldv(reg(regs, w>>48))
+				stv(c+envHdr+uintptr(w>>32&0xffff)*8, v)
+				if gcOf(c) >= 2 && v.isCell() {
+					vm.barrierSlow(c)
+				}
+			case opGetUp:
+				c := uintptr(f.env)
+				for n := w >> 32 & 0xffff; n > 0; n-- {
+					c = uintptr(ldv(c + 8))
+				}
+				stv(reg(regs, w>>16&0xffff), ldv(c+envHdr+uintptr(w>>48)*8))
+			case opSetUp:
+				c := uintptr(f.env)
+				for n := w >> 16 & 0xffff; n > 0; n-- {
+					c = uintptr(ldv(c + 8))
+				}
+				v := ldv(reg(regs, w>>48))
+				stv(c+envHdr+uintptr(w>>32&0xffff)*8, v)
+				if gcOf(c) >= 2 && v.isCell() {
+					vm.barrierSlow(c)
+				}
+			case opTDZ:
+				if ldv(reg(regs, w>>16&0xffff)) == Empty {
+					f.pc = pc
+					_ = vm.throwTDZ(ldv(consts + uintptr(w>>32)*8))
+					break loop
+				}
+			case opGetRef:
+				stv(reg(regs, w>>16&0xffff), ldv(uintptr(ldv(reg(regs, w>>32&0xffff)))+8))
+			case opSetRef:
+				c := uintptr(ldv(reg(regs, w>>16&0xffff)))
+				stv(c+8, ldv(reg(regs, w>>32&0xffff)))
+				vm.barrier(c)
+			case opNewRef:
+				stv(reg(regs, w>>16&0xffff), Value(vm.newRef(Empty)))
+			case opGetGlobal:
+				fallthrough
+			case opTypeofGlobal:
+				p := ics + uintptr(w>>32)*icSize
+				ic := icAt(p)
+				v := Exc
+				if ic.kind == icRef {
+					v = ldv(ic.holder + 8)
+					if v == Empty {
+						v = Exc
+					}
+				} else if ic.kind == icSlots {
+					g := uintptr(vm.in(rGlobal))
+					if ld32(g) == ic.shape {
+						v = ldv(ldp(g+objSlots) + uintptr(ic.off))
+					}
+				}
+				if v == Exc {
+					f.pc = pc
+					v = vm.getGlobal(p, uintptr(code.info), uint16(w) == opTypeofGlobal)
+					if v == Exc {
+						break loop
+					}
+				}
+				if uint16(w) == opTypeofGlobal {
+					v = vm.typeOf(v)
+				}
+				stv(reg(regs, w>>16&0xffff), v)
+			case opSetGlobal:
+				f.pc = pc
+				if !vm.setGlobal(ics+uintptr(w>>32)*icSize, ldv(reg(regs, w>>16&0xffff)), code.flags&cfStrict != 0) {
+					break loop
+				}
+			case opGetProp:
+				v := ldv(reg(regs, w>>32&0xffff))
+				p := ics + uintptr(w>>48)*icSize
+				r := Exc
+				if v.isCell() {
+					ic := icAt(p)
+					if ld32(uintptr(v)) == ic.shape {
+						if ic.kind == icInline {
+							r = ldv(uintptr(v) + uintptr(ic.off))
+						} else if ic.kind == icSlots {
+							r = ldv(ldp(uintptr(v)+objSlots) + uintptr(ic.off))
+						} else if ic.kind == icProtoSlots && ic.epoch == s.epoch {
+							r = ldv(ldp(ic.holder+objSlots) + uintptr(ic.off))
+						} else if ic.kind == icProtoInline && ic.epoch == s.epoch {
+							r = ldv(ic.holder + uintptr(ic.off))
+						}
+					}
+				}
+				if r == Exc {
+					f.pc = pc
+					r = vm.getIC(v, p, code.info)
+					if r == Exc {
+						break loop
+					}
+				}
+				stv(reg(regs, w>>16&0xffff), r)
+			case opGetLen:
+				v := ldv(reg(regs, w>>32&0xffff))
+				r := Exc
+				if v.isCell() {
+					k := kindOf(uintptr(v))
+					if k == KArray {
+						r = Obj(v).f(0)
+					} else if k == KStr {
+						r = intV(int32(Str(v).len()))
+					}
+				}
+				if r == Exc {
+					f.pc = pc
+					r = vm.getIC(v, ics+uintptr(w>>48)*icSize, code.info)
+					if r == Exc {
+						break loop
+					}
+				}
+				stv(reg(regs, w>>16&0xffff), r)
+			case opSetProp:
+				o := ldv(reg(regs, w>>16&0xffff))
+				v := ldv(reg(regs, w>>32&0xffff))
+				p := ics + uintptr(w>>48)*icSize
+				ic := icAt(p)
+				if o.isCell() && ld32(uintptr(o)) == ic.shape && ic.kind == icInline {
+					stv(uintptr(o)+uintptr(ic.off), v)
+					if v.isCell() && gcOf(uintptr(o)) >= 2 {
+						vm.barrierSlow(uintptr(o))
+					}
+				} else {
+					f.pc = pc
+					if !vm.setIC(o, v, p, code.info, code.flags&cfStrict != 0) {
+						break loop
+					}
+				}
+			case opDefField:
+				o := ldv(reg(regs, w>>16&0xffff))
+				v := ldv(reg(regs, w>>32&0xffff))
+				p := ics + uintptr(w>>48)*icSize
+				ic := icAt(p)
+				c := uintptr(o)
+				if ld32(c) == ic.shape && ic.kind == icAddInline {
+					stv(c+uintptr(ic.off), v)
+					st32(c, ic.newShape)
+					if gcOf(c) >= 2 {
+						vm.barrierSlow(c)
+					}
+				} else {
+					f.pc = pc
+					vm.defIC(Obj(o), v, p)
+				}
+			case opGetElem:
+				a := ldv(reg(regs, w>>32&0xffff))
+				k := ldv(reg(regs, w>>48))
+				r := Empty
+				if k.isInt() && a.isCell() {
+					c := uintptr(a)
+					if kindOf(c) >= KObject && flagsOf(c)&(OFExotic|OFSparse) == 0 {
+						e := ldp(c + objElems)
+						if uint32(k) < ld32(e+8) {
+							r = ldv(e + valsHdr + uintptr(uint32(k))*8)
+						}
+					}
+				}
+				if r == Empty {
+					f.pc = pc
+					vm.noteElem(code.prof+(pc-code.ins)/8-1, a, k, true)
+					r = vm.getElem(a, k)
+					if r == Exc {
+						break loop
+					}
+				}
+				stv(reg(regs, w>>16&0xffff), r)
+			case opSetElem:
+				a := ldv(reg(regs, w>>16&0xffff))
+				k := ldv(reg(regs, w>>32&0xffff))
+				v := ldv(reg(regs, w>>48))
+				done := false
+				if k.isInt() && a.isCell() {
+					c := uintptr(a)
+					if kindOf(c) >= KObject && flagsOf(c)&(OFExotic|OFSparse|OFFrozen) == 0 {
+						e := ldp(c + objElems)
+						if uint32(k) < ld32(e+8) {
+							p := e + valsHdr + uintptr(uint32(k))*8
+							if ldv(p) != Empty {
+								stv(p, v)
+								if v.isCell() && gcOf(e) >= 2 {
+									vm.barrierSlow(e)
+								}
+								done = true
+							}
+						}
+					}
+				}
+				if !done {
+					f.pc = pc
+					vm.noteElem(code.prof+(pc-code.ins)/8-1, a, k, false)
+					if !vm.setElem(a, k, v, code.flags&cfStrict != 0) {
+						break loop
+					}
+				}
+			case opAdd:
+				a := ldv(reg(regs, w>>32&0xffff))
+				b := ldv(reg(regs, w>>48))
+				r := Exc
+				if a&b >= numTag {
+					if x := int64(int32(a)) + int64(int32(b)); x == int64(int32(x)) {
+						r = intV(int32(x))
+					} else {
+						r = dblV(float64(x))
+						st8(code.prof+(pc-code.ins)/8-1, pfOverflow|ld8(code.prof+(pc-code.ins)/8-1))
+					}
+				} else if a.isNum() && b.isNum() {
+					r = numV(a.num() + b.num())
+					st8(code.prof+(pc-code.ins)/8-1, pfDouble|ld8(code.prof+(pc-code.ins)/8-1))
+				} else {
+					f.pc = pc
+					t := pfOther
+					if a.isStr() && b.isStr() {
+						t = pfString
+						r = vm.concat(Str(a), Str(b))
+					} else {
+						r = vm.opAdd(a, b)
+					}
+					st8(code.prof+(pc-code.ins)/8-1, t|ld8(code.prof+(pc-code.ins)/8-1))
+					if r == Exc {
+						break loop
+					}
+				}
+				stv(reg(regs, w>>16&0xffff), r)
+			case opSub:
+				a := ldv(reg(regs, w>>32&0xffff))
+				b := ldv(reg(regs, w>>48))
+				r := Exc
+				if a&b >= numTag {
+					if x := int64(int32(a)) - int64(int32(b)); x == int64(int32(x)) {
+						r = intV(int32(x))
+					} else {
+						r = dblV(float64(x))
+						st8(code.prof+(pc-code.ins)/8-1, pfOverflow|ld8(code.prof+(pc-code.ins)/8-1))
+					}
+				} else if a.isNum() && b.isNum() {
+					r = numV(a.num() - b.num())
+					st8(code.prof+(pc-code.ins)/8-1, pfDouble|ld8(code.prof+(pc-code.ins)/8-1))
+				} else {
+					f.pc = pc
+					st8(code.prof+(pc-code.ins)/8-1, pfOther|ld8(code.prof+(pc-code.ins)/8-1))
+					r = vm.arith(opSub, a, b)
+					if r == Exc {
+						break loop
+					}
+				}
+				stv(reg(regs, w>>16&0xffff), r)
+			case opMul:
+				a := ldv(reg(regs, w>>32&0xffff))
+				b := ldv(reg(regs, w>>48))
+				r := Exc
+				if a&b >= numTag {
+					x := int64(int32(a)) * int64(int32(b))
+					if x == int64(int32(x)) && (x != 0 || int32(a)|int32(b) >= 0) {
+						r = intV(int32(x))
+					} else {
+						r = numV(float64(int32(a)) * float64(int32(b)))
+						st8(code.prof+(pc-code.ins)/8-1, pfOverflow|ld8(code.prof+(pc-code.ins)/8-1))
+					}
+				} else if a.isNum() && b.isNum() {
+					r = numV(a.num() * b.num())
+					st8(code.prof+(pc-code.ins)/8-1, pfDouble|ld8(code.prof+(pc-code.ins)/8-1))
+				} else {
+					f.pc = pc
+					st8(code.prof+(pc-code.ins)/8-1, pfOther|ld8(code.prof+(pc-code.ins)/8-1))
+					r = vm.arith(opMul, a, b)
+					if r == Exc {
+						break loop
+					}
+				}
+				stv(reg(regs, w>>16&0xffff), r)
+			case opDiv:
+				fallthrough
+			case opMod:
+				fallthrough
+			case opExp:
+				a := ldv(reg(regs, w>>32&0xffff))
+				b := ldv(reg(regs, w>>48))
+				r := Exc
+				if a.isNum() && b.isNum() {
+					if uint16(w) == opDiv {
+						r = numV(a.num() / b.num())
+						if !r.isInt() {
+							st8(code.prof+(pc-code.ins)/8-1, pfDouble|ld8(code.prof+(pc-code.ins)/8-1))
+						}
+					} else if uint16(w) == opMod && a&b >= numTag && int32(a) >= 0 && int32(b) > 0 {
+						r = intV(int32(a) % int32(b))
+					} else {
+						if !a.isInt() || !b.isInt() {
+							st8(code.prof+(pc-code.ins)/8-1, pfDouble|ld8(code.prof+(pc-code.ins)/8-1))
+						} else {
+							st8(code.prof+(pc-code.ins)/8-1, pfOverflow|ld8(code.prof+(pc-code.ins)/8-1))
+						}
+						r = vm.arith(int(uint16(w)), a, b)
+					}
+				} else {
+					f.pc = pc
+					st8(code.prof+(pc-code.ins)/8-1, pfOther|ld8(code.prof+(pc-code.ins)/8-1))
+					r = vm.arith(int(uint16(w)), a, b)
+					if r == Exc {
+						break loop
+					}
+				}
+				stv(reg(regs, w>>16&0xffff), r)
+			case opAnd:
+				fallthrough
+			case opOr:
+				fallthrough
+			case opXor:
+				fallthrough
+			case opShl:
+				fallthrough
+			case opSar:
+				fallthrough
+			case opShr:
+				a := ldv(reg(regs, w>>32&0xffff))
+				b := ldv(reg(regs, w>>48))
+				r := Exc
+				if a&b >= numTag {
+					switch w & 0xffff {
+					case opAnd:
+						r = a & b
+					case opOr:
+						r = numTag | Value(uint32(a)|uint32(b))
+					case opXor:
+						r = numTag | Value(uint32(a)^uint32(b))
+					case opShl:
+						r = intV(int32(a) << (uint32(b) & 31))
+					case opSar:
+						r = intV(int32(a) >> (uint32(b) & 31))
+					default:
+						r = u32V(uint32(a) >> (uint32(b) & 31))
+					}
+				} else {
+					f.pc = pc
+					t := bitProf(a, b)
+					if a.isNum() && b.isNum() {
+						t = pfDouble
+					}
+					st8(code.prof+(pc-code.ins)/8-1, t|ld8(code.prof+(pc-code.ins)/8-1))
+					r = vm.arith(int(uint16(w)), a, b)
+					if r == Exc {
+						break loop
+					}
+				}
+				stv(reg(regs, w>>16&0xffff), r)
+			case opAddI:
+				fallthrough
+			case opSubI:
+				a := ldv(reg(regs, w>>32&0xffff))
+				k := int64(int16(w >> 48))
+				if uint16(w) == opSubI {
+					k = -k
+				}
+				r := Exc
+				if a.isInt() {
+					if x := int64(int32(a)) + k; x == int64(int32(x)) {
+						r = intV(int32(x))
+					} else {
+						r = dblV(float64(x))
+						st8(code.prof+(pc-code.ins)/8-1, pfOverflow|ld8(code.prof+(pc-code.ins)/8-1))
+					}
+				} else if a.isNum() {
+					if uint16(w) == opSubI {
+						r = numV(a.dbl() - float64(-k))
+					} else {
+						r = numV(a.dbl() + float64(k))
+					}
+					st8(code.prof+(pc-code.ins)/8-1, pfDouble|ld8(code.prof+(pc-code.ins)/8-1))
+				} else {
+					f.pc = pc
+					st8(code.prof+(pc-code.ins)/8-1, pfOther|ld8(code.prof+(pc-code.ins)/8-1))
+					if uint16(w) == opAddI {
+						r = vm.opAdd(a, intV(int32(k)))
+					} else {
+						r = vm.arith(opSub, a, intV(int32(-k)))
+					}
+					if r == Exc {
+						break loop
+					}
+				}
+				stv(reg(regs, w>>16&0xffff), r)
+			case opAndI:
+				fallthrough
+			case opOrI:
+				fallthrough
+			case opShlI:
+				fallthrough
+			case opSarI:
+				fallthrough
+			case opShrI:
+				a := ldv(reg(regs, w>>32&0xffff))
+				k := int32(int16(w >> 48))
+				r := Exc
+				x := int32(0)
+				if a.isNum() {
+					if a.isInt() {
+						x = int32(a)
+					} else {
+						x = f2i32(a.dbl())
+						st8(code.prof+(pc-code.ins)/8-1, pfDouble|ld8(code.prof+(pc-code.ins)/8-1))
+					}
+					switch w & 0xffff {
+					case opAndI:
+						r = intV(x & k)
+					case opOrI:
+						r = intV(x | k)
+					case opShlI:
+						r = intV(x << (uint32(k) & 31))
+					case opSarI:
+						r = intV(x >> (uint32(k) & 31))
+					default:
+						r = u32V(uint32(x) >> (uint32(k) & 31))
+					}
+				} else {
+					f.pc = pc
+					st8(code.prof+(pc-code.ins)/8-1, bitProf(a, Undefined)|ld8(code.prof+(pc-code.ins)/8-1))
+					r = vm.arith(immToReg(int(uint16(w))), a, intV(k))
+					if r == Exc {
+						break loop
+					}
+				}
+				stv(reg(regs, w>>16&0xffff), r)
+			case opInc:
+				fallthrough
+			case opDec:
+				a := ldv(reg(regs, w>>32&0xffff))
+				k := int64(1)
+				if uint16(w) == opDec {
+					k = -1
+				}
+				r := Exc
+				if a.isInt() {
+					if x := int64(int32(a)) + k; x == int64(int32(x)) {
+						r = intV(int32(x))
+					} else {
+						r = dblV(float64(x))
+						st8(code.prof+(pc-code.ins)/8-1, pfOverflow|ld8(code.prof+(pc-code.ins)/8-1))
+					}
+				} else {
+					f.pc = pc
+					t := pfOther
+					if a.isNum() {
+						t = pfDouble
+					}
+					st8(code.prof+(pc-code.ins)/8-1, t|ld8(code.prof+(pc-code.ins)/8-1))
+					r = vm.incDec(a, k)
+					if r == Exc {
+						break loop
+					}
+				}
+				stv(reg(regs, w>>16&0xffff), r)
+			case opNeg:
+				a := ldv(reg(regs, w>>32&0xffff))
+				r := Exc
+				if a.isInt() && int32(a) != 0 && int32(a) != -1<<31 {
+					r = intV(-int32(a))
+				} else {
+					f.pc = pc
+					t := pfDouble
+					if !a.isNum() {
+						t = pfOther
+					}
+					st8(code.prof+(pc-code.ins)/8-1, t|ld8(code.prof+(pc-code.ins)/8-1))
+					r = vm.neg(a)
+					if r == Exc {
+						break loop
+					}
+				}
+				stv(reg(regs, w>>16&0xffff), r)
+			case opPlus:
+				fallthrough
+			case opToNumeric:
+				a := ldv(reg(regs, w>>32&0xffff))
+				if !a.isNum() {
+					f.pc = pc
+					st8(code.prof+(pc-code.ins)/8-1, pfOther|ld8(code.prof+(pc-code.ins)/8-1))
+					if uint16(w) == opPlus {
+						a = vm.toNumber(a)
+					} else {
+						a = vm.toNumeric(a)
+					}
+					if a == Exc {
+						break loop
+					}
+				}
+				stv(reg(regs, w>>16&0xffff), a)
+			case opBitNot:
+				a := ldv(reg(regs, w>>32&0xffff))
+				r := Exc
+				if a.isInt() {
+					r = intV(^int32(a))
+				} else {
+					f.pc = pc
+					t := bitProf(a, Undefined)
+					if a.isNum() {
+						t = pfDouble
+					}
+					st8(code.prof+(pc-code.ins)/8-1, t|ld8(code.prof+(pc-code.ins)/8-1))
+					r = vm.bitNot(a)
+					if r == Exc {
+						break loop
+					}
+				}
+				stv(reg(regs, w>>16&0xffff), r)
+			case opNot:
+				a := ldv(reg(regs, w>>32&0xffff))
+				if a.isBool() {
+					stv(reg(regs, w>>16&0xffff), a^1)
+				} else {
+					stv(reg(regs, w>>16&0xffff), boolV(!vm.truthy(a)))
+				}
+			case opTypeof:
+				stv(reg(regs, w>>16&0xffff), vm.typeOf(ldv(reg(regs, w>>32&0xffff))))
+			case opEq:
+				fallthrough
+			case opNe:
+				a := ldv(reg(regs, w>>32&0xffff))
+				b := ldv(reg(regs, w>>48))
+				r := a == b
+				if a&b < numTag {
+					if !sameClass(a, b) {
+						at := code.prof + (pc-code.ins)/8 - 1
+						st8(at, ld8(at)|pfOther)
+					}
+					f.pc = pc
+					ok := true
+					r, ok = vm.looseEq(a, b)
+					if !ok {
+						break loop
+					}
+				}
+				stv(reg(regs, w>>16&0xffff), boolV(r == (uint16(w) == opEq)))
+			case opSEq:
+				fallthrough
+			case opSNe:
+				a := ldv(reg(regs, w>>32&0xffff))
+				b := ldv(reg(regs, w>>48))
+				r := a == b
+				if a&b < numTag {
+					r = vm.strictEq(a, b)
+				}
+				stv(reg(regs, w>>16&0xffff), boolV(r == (uint16(w) == opSEq)))
+			case opLt:
+				fallthrough
+			case opLe:
+				fallthrough
+			case opGt:
+				fallthrough
+			case opGe:
+				a := ldv(reg(regs, w>>32&0xffff))
+				b := ldv(reg(regs, w>>48))
+				k := int(op) - opLt
+				r := 0
+				if a&b >= numTag {
+					x, y := int32(a), int32(b)
+					switch k {
+					case 0:
+						r = b2i(x < y)
+					case 1:
+						r = b2i(x <= y)
+					case 2:
+						r = b2i(x > y)
+					default:
+						r = b2i(x >= y)
+					}
+				} else {
+					f.pc = pc
+					t := pfOther
+					if a.isNum() && b.isNum() {
+						t = pfDouble
+					}
+					at := code.prof + (pc-code.ins)/8 - 1
+					st8(at, ld8(at)|t)
+					r = vm.compareOp(k, a, b)
+					if r < 0 {
+						break loop
+					}
+				}
+				stv(reg(regs, w>>16&0xffff), boolV(r != 0))
+			case opToStr:
+				v := ldv(reg(regs, w>>32&0xffff))
+				if !v.isStr() {
+					f.pc = pc
+					if w>>48 != 0 {
+						v = vm.toPrim(v, hintDefault)
+						if v == Exc {
+							break loop
+						}
+					}
+					v = vm.toStr(v)
+					if v == Exc {
+						break loop
+					}
+				}
+				stv(reg(regs, w>>16&0xffff), v)
+			case opConcat:
+				f.pc = pc
+				r := vm.concatN(reg(regs, w>>32&0xffff), int(w>>48))
+				if r == Exc {
+					break loop
+				}
+				stv(reg(regs, w>>16&0xffff), r)
+
+			case opJmp:
+				pc += uintptr(int64(int32(w>>32)) * 8)
+			case opLoop:
+				if s.interrupt != 0 {
+					f.pc = pc
+					if !vm.checkInterrupt() {
+						break loop
+					}
+				}
+				code.heat--
+				if code.heat < 0 && s.jitOn != 0 {
+					f.pc = pc
+					vm.tierUp(code)
+					if code.entry != 0 {
+						action = 2
+						break loop
+					}
+				}
+			case opJT:
+				v := ldv(reg(regs, w>>16&0xffff))
+				if v == True || v != False && vm.truthy(v) {
+					pc += uintptr(int64(int32(w>>32)) * 8)
+				}
+			case opJF:
+				v := ldv(reg(regs, w>>16&0xffff))
+				if v == False || v != True && !vm.truthy(v) {
+					pc += uintptr(int64(int32(w>>32)) * 8)
+				}
+			case opJNullish:
+				if ldv(reg(regs, w>>16&0xffff)).isNullish() {
+					pc += uintptr(int64(int32(w>>32)) * 8)
+				}
+			case opJNotNullish:
+				if !ldv(reg(regs, w>>16&0xffff)).isNullish() {
+					pc += uintptr(int64(int32(w>>32)) * 8)
+				}
+			case opJUndef:
+				if ldv(reg(regs, w>>16&0xffff)) == Undefined {
+					pc += uintptr(int64(int32(w>>32)) * 8)
+				}
+			case opJNotUndef:
+				if ldv(reg(regs, w>>16&0xffff)) != Undefined {
+					pc += uintptr(int64(int32(w>>32)) * 8)
+				}
+			case opJLt:
+				fallthrough
+			case opJLe:
+				fallthrough
+			case opJGt:
+				fallthrough
+			case opJGe:
+				fallthrough
+			case opJNLt:
+				fallthrough
+			case opJNLe:
+				fallthrough
+			case opJNGt:
+				fallthrough
+			case opJNGe:
+				a := ldv(reg(regs, w>>16&0xffff))
+				b := ldv(reg(regs, w>>32&0xffff))
+				k := int(uint16(w)) - opJLt
+				r := 0
+				if a&b >= numTag {
+					x, y := int32(a), int32(b)
+					switch k & 3 {
+					case 0:
+						r = b2i(x < y)
+					case 1:
+						r = b2i(x <= y)
+					case 2:
+						r = b2i(x > y)
+					default:
+						r = b2i(x >= y)
+					}
+				} else {
+					f.pc = pc
+					t := pfOther
+					if a.isNum() && b.isNum() {
+						t = pfDouble
+					}
+					st8(code.prof+(pc-code.ins)/8-1, t|ld8(code.prof+(pc-code.ins)/8-1))
+					r = vm.compareOp(k&3, a, b)
+					if r < 0 {
+						break loop
+					}
+				}
+				if (r != 0) == (k < 4) {
+					pc += uintptr(int64(int16(w>>48)) * 8)
+				}
+			case opJEq:
+				fallthrough
+			case opJNe:
+				a := ldv(reg(regs, w>>16&0xffff))
+				b := ldv(reg(regs, w>>32&0xffff))
+				r := a == b
+				if a&b < numTag {
+					if !sameClass(a, b) {
+						at := code.prof + (pc-code.ins)/8 - 1
+						st8(at, ld8(at)|pfOther)
+					}
+					f.pc = pc
+					ok := true
+					r, ok = vm.looseEq(a, b)
+					if !ok {
+						break loop
+					}
+				}
+				if r == (uint16(w) == opJEq) {
+					pc += uintptr(int64(int16(w>>48)) * 8)
+				}
+			case opJSEq:
+				fallthrough
+			case opJSNe:
+				a := ldv(reg(regs, w>>16&0xffff))
+				b := ldv(reg(regs, w>>32&0xffff))
+				r := a == b
+				if a&b < numTag {
+					r = vm.strictEq(a, b)
+				}
+				if r == (uint16(w) == opJSEq) {
+					pc += uintptr(int64(int16(w>>48)) * 8)
+				}
+			case opSwitchInt:
+				v := ldv(reg(regs, w>>16&0xffff))
+				if k := uint64(uint32(v) - uint32(w>>32)); v >= numTag && k < ld64(pc)>>16&0xffff {
+					pc += 16 + uintptr(k)*8
+					pc += uintptr(int64(int32(ld64(pc-8)>>32)) * 8)
+				} else {
+					pc = switchOther(code, w, pc, v)
+				}
+
+			case opCall:
+				x := ld64(pc)
+				pc += 8
+				f.pc = pc
+				base := reg(regs, w>>16&0xffff)
+				argc := int(w >> 32 & 0xffff)
+				fv := ldv(base)
+				if fv.isCell() && kindOf(uintptr(fv)) == KFunc {
+					info := Obj(fv).info()
+					ic := icAt(ics + uintptr(x>>32)*icSize)
+					if ic.holder != info {
+						vm.callFeedback(ic, info, code.info)
+					}
+					if ldp(info+inNative) == 0 {
+						if !vm.push_(base, argc, Undefined, int(w>>48), 0) {
+							break loop
+						}
+						action = 5
+						break loop
+					}
+					r := vm.callNative(Obj(fv), base, argc, Undefined)
+					s.sp = regs + uintptr(code.nregs)*8
+					if r == Exc {
+						break loop
+					}
+					stv(reg(regs, w>>48), r)
+					continue
+				}
+				icAt(ics + uintptr(x>>32)*icSize).seen = 1
+				if !isCallable(fv) {
+					_ = vm.throwCallee(fv, false)
+					break loop
+				}
+				r := vm.invoke(base, argc, Undefined)
+				s.sp = regs + uintptr(code.nregs)*8
+				if r == Exc {
+					break loop
+				}
+				stv(reg(regs, w>>48), r)
+			case opNew:
+				x := ld64(pc)
+				pc += 8
+				f.pc = pc
+				base := reg(regs, w>>16&0xffff)
+				argc := int(w >> 32 & 0xffff)
+				fv := ldv(base)
+				icAt(ics + uintptr(x>>32)*icSize).seen = 1
+				if !isCtor(fv) {
+					_ = vm.throwCallee(fv, true)
+					break loop
+				}
+				if kindOf(uintptr(fv)) == KFunc {
+					info := Obj(fv).info()
+					ic := icAt(ics + uintptr(x>>32)*icSize)
+					if ic.key != fv {
+						vm.newFeedback(ic, fv, code.info)
+					}
+					if ldp(info+inNative) == 0 {
+						if !vm.push_(base, argc, fv, int(w>>48), 0) {
+							break loop
+						}
+						action = 5
+						break loop
+					}
+				}
+				r := vm.invoke(base, argc, fv)
+				s.sp = regs + uintptr(code.nregs)*8
+				if r == Exc {
+					break loop
+				}
+				stv(reg(regs, w>>48), r)
+			case opRet:
+				ret = ldv(reg(regs, w>>16&0xffff))
+				action = 3
+				break loop
+			case opRetUndef:
+				ret = Undefined
+				action = 3
+				break loop
+			case opCtorRet:
+				ret = ldv(reg(regs, w>>16&0xffff))
+				if !ret.isObj() {
+					f.pc = pc
+					if ret != Undefined {
+						if f.flags&frRealm != 0 {
+							s.realm = f.realm
+						}
+						_ = vm.throwType("Derived constructors may only return object or undefined")
+						break loop
+					}
+					ret = ldv(reg(regs, w>>32&0xffff))
+					if ret == Empty {
+						if f.flags&frRealm != 0 {
+							s.realm = f.realm
+						}
+						_ = vm.throwThis()
+						break loop
+					}
+				}
+				action = 3
+				break loop
+			case opThrow:
+				f.pc = pc
+				_ = vm.throw(ldv(reg(regs, w>>16&0xffff)))
+				break loop
+			case opThrowMsg:
+				f.pc = pc
+				vm.throwKind(int(w>>16&0xffff), ldv(consts+uintptr(w>>32)*8))
+				break loop
+
+			case opGenStart:
+				f.pc = pc
+				ret = vm.genStart(f, code, w>>48 != 0)
+				if ret == Exc {
+					break loop
+				}
+				action = 4
+				break loop
+			case opYield:
+				f.pc = pc
+				ret = ldv(reg(regs, w>>16&0xffff))
+				vm.suspend(f, code, int(w>>48))
+				action = 4
+				break loop
+			case opAwait:
+				f.pc = pc
+				ret = vm.awaitOp(f, code, ldv(reg(regs, w>>16&0xffff)))
+				if ret == Exc {
+					break loop
+				}
+				action = 4
+				break loop
+			default:
+				// A copy, so that pc itself can stay in a register.
+				at := pc
+				n := vm.slowOp(f, code, w, &at)
+				pc = at
+				if !n {
+					break loop
+				}
+			}
+		}
+		if action == 5 {
+			// A frame was pushed.
+			f = frameAt(s.frame)
+			code = unsafe(unsafe.FromAddr[Code](f.code).Raw())
+			action = 1
+			if vm.callTier(code) {
+				action = 2
+			}
+		}
+		if action == 2 {
+			// The rest of the frame as machine code.
+			dst := f.dst
+			ret = vm.jitRun(f, code)
+			if s.frame < entry {
+				s.depth--
+				return ret
+			}
+			action = 0
+			if ret != Exc {
+				action = 1
+				stv(frameAt(s.frame).regs+uintptr(dst)*8, ret)
+			}
+		}
+		if action == 3 {
+			// Return.
+			if f.flags&frNew != 0 && !ret.isObj() && code.flags&cfDerived == 0 {
+				ret = ldv(f.args - 8)
+			}
+			if code.flags&cfAsync != 0 {
+				ret = vm.asyncReturn(f, code, ret)
+				if ret == Exc {
+					action = 0
+				}
+			} else if f.co != Empty {
+				vm.genDone(f)
+			}
+		}
+		if action == 0 {
+			// An exception: find who catches it, dropping frames on the way.
+			for {
+				f = frameAt(s.frame)
+				code = unsafe(unsafe.FromAddr[Code](f.code).Raw())
+				if t := vm.findHandler(f, code); t {
+					action = 1
+					break
+				}
+				if code.flags&cfAsync != 0 && s.interrupt&intTerminate == 0 {
+					ret = vm.asyncThrow(f, code)
+					if ret != Exc {
+						action = 3
+						break
+					}
+				}
+				if f.co != Empty {
+					vm.genDone(f)
+				}
+				vm.pop(f)
+				if s.frame < entry {
+					s.depth--
+					return Exc
+				}
+			}
+		}
+		if action >= 3 {
+			fl := f.flags
+			dst := f.dst
+			vm.pop(f)
+			if s.frame < entry {
+				s.depth--
+				return ret
+			}
+			_ = fl
+			f = frameAt(s.frame)
+			stv(f.regs+uintptr(dst)*8, ret)
+		}
+		// Go on in the current frame.
+		f = frameAt(s.frame)
+		code = unsafe(unsafe.FromAddr[Code](f.code).Raw())
+		pc = f.pc
+		regs = f.regs
+		consts = code.consts + valsHdr
+		ics = code.ics
+	}
+}
+
+// pop drops the current frame.
+func (vm VM) pop(f *const Frame) {
+	s := vm.s()
+	s.frame -= frameSize
+	if f.flags&frRealm != 0 {
+		s.realm = f.realm
+	}
+	c := frameAt(s.frame)
+	if c.code != 0 {
+		cd := unsafe(unsafe.FromAddr[Code](c.code).Raw())
+		s.sp = c.regs + uintptr(cd.nregs)*8
+	}
+}
+
+// findHandler moves the frame to the handler for the pending exception.
+func (vm VM) findHandler(f *Frame, code *const Code) bool {
+	if code.flags&cfHasTry == 0 && len(code.dataRef().handlers) == 0 {
+		return false
+	}
+	s := vm.s()
+	if s.exc == vm.in(rTerminated) {
+		return false
+	}
+	at := uint32((f.pc-code.ins)/8) - 1
+	d := code.dataRef()
+	for _, h := range d.handlers {
+		if at >= h.start && at < h.end {
+			stv(f.regs+uintptr(h.reg)*8, vm.takeExc())
+			f.pc = code.ins + uintptr(h.target)*8
+			s.sp = f.regs + uintptr(code.nregs)*8
+			return true
+		}
+	}
+	return false
+}
+
+func immToReg(op int) int {
+	switch op {
+	case opAndI:
+		return opAnd
+	case opOrI:
+		return opOr
+	case opShlI:
+		return opShl
+	case opSarI:
+		return opSar
+	default:
+		return opShr
+	}
+}
+
+func (vm VM) sloppyThis(v Value) Value {
+	if v.isNullish() {
+		return vm.in(rGlobalThis)
+	}
+	return vm.toObj(v)
+}
+
+func (vm VM) newEnv(parent Value, n int) uintptr {
+	c := vm.alloc(envHdr+n*8, header(uint32(n), KEnv, 0, 0))
+	stv(c+8, parent)
+	for i := uintptr(0); i < uintptr(n); i++ {
+		stv(c+envHdr+i*8, Empty)
+	}
+	return c
+}
+
+func (vm VM) copyEnv(e uintptr) uintptr {
+	n := int(ld32(e))
+	c := vm.alloc(envHdr+n*8, header(uint32(n), KEnv, 0, 0))
+	copyMem(c+8, e+8, 8+n*8)
+	return c
+}
+
+func (vm VM) newRef(v Value) uintptr {
+	c := vm.alloc(16, header(0, KRef, 0, 0))
+	stv(c+8, v)
+	return c
+}
+
+func (vm VM) incDec(a Value, k int64) Value {
+	a = vm.toNumeric(a)
+	if a == Exc {
+		return Exc
+	}
+	if a.isBig() {
+		return vm.bigArith(opAdd, a, vm.bigFromI64(k))
+	}
+	return numV(a.num() + float64(k))
+}
+
+func (vm VM) neg(a Value) Value {
+	a = vm.toNumeric(a)
+	if a == Exc {
+		return Exc
+	}
+	if a.isBig() {
+		return vm.bigArith(opSub, vm.newBig(0, false), a)
+	}
+	return numV(-a.num())
+}
+
+func (vm VM) bitNot(a Value) Value {
+	a = vm.toNumeric(a)
+	if a == Exc {
+		return Exc
+	}
+	if a.isBig() {
+		return vm.bigArith(opSub, vm.bigFromI64(-1), a)
+	}
+	return intV(^f2i32(a.num()))
+}
+
+// compareOp: k is 0 <, 1 <=, 2 >, 3 >=. 1, 0, or -1 when it threw.
+func (vm VM) compareOp(k int, a, b Value) int {
+	if a.isNum() && b.isNum() {
+		x, y := a.num(), b.num()
+		switch k {
+		case 0:
+			return b2i(x < y)
+		case 1:
+			return b2i(x <= y)
+		case 2:
+			return b2i(x > y)
+		default:
+			return b2i(x >= y)
+		}
+	}
+	if a.isBig() && b.isBig() {
+		c := vm.bigCmp(a, b)
+		switch k {
+		case 0:
+			return b2i(c < 0)
+		case 1:
+			return b2i(c <= 0)
+		case 2:
+			return b2i(c > 0)
+		default:
+			return b2i(c >= 0)
+		}
+	}
+	r := 0
+	switch k {
+	case 0:
+		r = vm.less(a, b, true)
+	case 1:
+		r = vm.less(b, a, false)
+	case 2:
+		r = vm.less(b, a, false)
+	default:
+		r = vm.less(a, b, true)
+	}
+	if r < 0 {
+		return -1
+	}
+	if k == 1 || k == 3 {
+		return b2i(r == 0)
+	}
+	return b2i(r == 1)
+}
+
+func (vm VM) concatN(p uintptr, n int) Value {
+	total := 0
+	two := uint8(0)
+	r := Exc
+	for i := 0; i < n; i++ {
+		v := ldv(p + uintptr(i)*8)
+		total += Str(v).len()
+		two |= Str(v).flags() & SF2
+	}
+	if total < 64 || n > 4 && total < 1024 {
+		s := vm.newStr(total, two != 0)
+		at := uintptr(s) + strData
+		for i := 0; i < n; i++ {
+			x := Str(ldv(p + uintptr(i)*8))
+			vm.copyChars(at, two != 0, x)
+			at += uintptr(x.len() << two)
+		}
+		return s.v()
+	}
+	r = ldv(p)
+	for i := 1; i < n; i++ {
+		r = vm.concat(Str(r), Str(ldv(p+uintptr(i)*8)))
+		if r == Exc {
+			return Exc
+		}
+	}
+	return r
+}
+
+// newFeedback notes a constructor called with new: its code like
+// callFeedback, and in key the function itself while it is always the same.
+func (vm VM) newFeedback(ic *IC, f Value, owner uintptr) {
+	info := Obj(f).info()
+	if ic.key == Undefined {
+		ic.key = f
+	} else {
+		ic.key = Null
+	}
+	if ic.holder != info {
+		vm.callFeedback(ic, info, owner)
+	} else {
+		vm.barrier(owner)
+	}
+}
+
+func (vm VM) callFeedback(ic *IC, info uintptr, owner uintptr) {
+	if ic.kind == icNone {
+		ic.kind = icGetter
+		ic.holder = info
+		vm.barrier(owner)
+		return
+	}
+	// More than one callee: the entry no longer tells.
+	ic.flag = 1
+	ic.holder = info
+	vm.barrier(owner)
+}
+
+var _ = math.Pi
+
+// slowOp runs an instruction that is not worth a place in run; false if it
+// threw. It may move pc. Machine code uses it too.
+// switchOther is the opSwitchInt w, with the opExt word behind it at pc, for
+// any v: it returns where to go on, and notes that v is no int32.
+func switchOther(code *const Code, w uint64, pc uintptr, v Value) uintptr {
+	x := ld64(pc)
+	if !v.isInt() {
+		if v.isNum() {
+			orProf(code, pc, pfDouble)
+		} else {
+			orProf(code, pc, pfOther)
+		}
+	}
+	// A double is strictly equal to a label if it is that integer; -0 is 0.
+	if v.isNum() {
+		if f := v.num(); f >= -2147483648 && f <= 2147483647 && float64(int32(f)) == f {
+			if k := uint32(int32(f)) - uint32(w>>32); k < uint32(iA(x)) {
+				at := pc + 16 + uintptr(k)*8
+				return at + uintptr(int64(iBC(ld64(at-8)))*8)
+			}
+		}
+	}
+	return pc + 8 + uintptr(int64(iBC(x))*8)
+}
+
+// switchVals is the opSwitchVals w with its opExt word at pc for the value v:
+// where to go on. That is behind the opExt word unless the table tells more.
+func (vm VM) switchVals(code *const Code, w uint64, pc uintptr, v Value) uintptr {
+	n := iA(ld64(pc))
+	first := pc + 8
+	slot := int(iBC(w))
+	t := valsAt(code.consts, slot)
+	if !t.isCell() {
+		tries := code.prof + (pc-code.ins)/8 - 1
+		if ld8(tries) >= switchTries {
+			return first
+		}
+		t = vm.switchTable(code, first, n)
+		if t == Empty {
+			st8(tries, ld8(tries)+1)
+			return first
+		}
+		vm.valsSet(code.consts, slot, t)
+	}
+	lo, hi := 0, valsLen(uintptr(t))/2
+	for lo < hi {
+		m := (lo + hi) / 2
+		if x := valsAt(uintptr(t), 2*m); x == v {
+			return code.ins + uintptr(valsAt(uintptr(t), 2*m+1).int())*8
+		} else if x < v {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	if sameOnly(v) {
+		// Equal to no label: the jump behind them.
+		return first + uintptr(n)*16
+	}
+	return first
+}
+
+// switchTable makes the table of an opSwitchVals with n labels, the first at
+// pc: pairs of a value and the instruction to go on at, in the order of the
+// values' bits. All labels must be constants of scripts that have their
+// values, or null, true and false: then looking at them changes nothing and
+// gives the same forever. Those that can be equal to something else than
+// themselves, strings and numbers, are not in the table. Empty: not now.
+func (vm VM) switchTable(code *const Code, pc uintptr, n int) Value {
+	var cases Vec[swCase]
+	for i := 0; i < n; i++ {
+		at := pc + uintptr(i)*16
+		load, test := ld64(at), ld64(at+8)
+		if iop(test) != opJSEq {
+			return Empty // the debugger has it
+		}
+		v := Empty
+		switch iop(load) {
+		case opGetGlobal:
+			k := Key(icAt(code.ics + uintptr(iBC(load))*icSize).key)
+			if r := vm.lexRef(k); r != 0 && vm.lexConst(k) {
+				v = ldv(r + 8)
+			}
+		case opNull:
+			v = Null
+		case opTrue:
+			v = True
+		case opFalse:
+			v = False
+		default:
+		}
+		if v == Empty {
+			return Empty
+		}
+		seen := !sameOnly(v)
+		for k := 0; k < len(cases) && !seen; k++ {
+			seen = cases[k].v == v
+		}
+		if !seen {
+			cases = append(cases, swCase{v, int32((at+16-code.ins)/8) + int32(int16(iC(test)))})
+		}
+	}
+	slices.SortFunc(cases[:], func(p, q swCase) int { return cmp.Compare(p.v, q.v) })
+	// The constants keep their values alive.
+	t := vm.rawVals(2 * len(cases))
+	for i := 0; i < len(cases); i++ {
+		stv(t+valsHdr+uintptr(i)*16, cases[i].v)
+		stv(t+valsHdr+uintptr(i)*16+8, intV(cases[i].to))
+	}
+	return Value(t)
+}
+
+func (vm VM) slowOp(f *Frame, code *const Code, w uint64, pcp *uintptr) bool {
+	s := vm.s()
+	pc := *pcp
+	regs := f.regs
+	consts := code.consts + valsHdr
+	switch int(uint16(w)) {
+	case opSwitchInt:
+		pc = switchOther(code, w, pc, ldv(reg(regs, w>>16&0xffff)))
+	case opSwitchVals:
+		pc = vm.switchVals(code, w, pc, ldv(reg(regs, w>>16&0xffff)))
+	case opCopyEnv:
+		a := reg(regs, w>>16&0xffff)
+		stv(a, Value(vm.copyEnv(uintptr(ldv(a)))))
+	case opThrowConst:
+		f.pc = pc
+		if w>>16&0xffff != 0 {
+			_ = vm.throwType("Assignment to using variable.")
+		} else {
+			_ = vm.throwType("Assignment to constant variable.")
+		}
+		return false
+	case opDeclGlobals:
+		f.pc = pc
+		if !vm.declGlobals(code.dataRef()) {
+			return false
+		}
+	case opDeclFunc:
+		f.pc = pc
+		if !vm.declFunc(ldv(consts+uintptr(w>>32)*8), ldv(reg(regs, w>>16&0xffff)), code.dataRef()) {
+			return false
+		}
+	case opInitGlobalLex:
+		vm.initLex(ldv(consts+uintptr(w>>32)*8), ldv(reg(regs, w>>16&0xffff)))
+	case opWithHas:
+		fallthrough
+	case opVarHas:
+		f.pc = pc
+		r := vm.withHas(ldv(reg(regs, w>>32&0xffff)), ldv(consts+uintptr(w>>48)*8), uint16(w) == opWithHas)
+		if r == Exc {
+			return false
+		}
+		stv(reg(regs, w>>16&0xffff), r)
+	case opNewVarObj:
+		stv(reg(regs, w>>16&0xffff), vm.newObjShape(KObject, vm.rootShape(Null, 0, clsVarObj), 0, 0).v())
+
+	case opDefElem:
+		f.pc = pc
+		k, ok := vm.toKey(ldv(reg(regs, w>>32&0xffff)))
+		if !ok || !vm.createDataProp(Obj(ldv(reg(regs, w>>16&0xffff))), k, ldv(reg(regs, w>>48))) {
+			return false
+		}
+	case opDef:
+		x := ld64(pc)
+		pc += 8
+		f.pc = pc
+		if !vm.defElement(Obj(ldv(reg(regs, w>>16&0xffff))), ldv(reg(regs, w>>32&0xffff)), ldv(reg(regs, w>>48)), iA(x)) {
+			return false
+		}
+	case opSetElemS:
+		f.pc = pc
+		if !vm.setElem(ldv(reg(regs, w>>16&0xffff)), ldv(reg(regs, w>>32&0xffff)), ldv(reg(regs, w>>48)), true) {
+			return false
+		}
+	case opSetGlobalS:
+		f.pc = pc
+		if !vm.setGlobal(code.ics+uintptr(w>>32)*icSize, ldv(reg(regs, w>>16&0xffff)), true) {
+			return false
+		}
+	case opDelElem, opDelElemS:
+		f.pc = pc
+		r := vm.delElem(ldv(reg(regs, w>>32&0xffff)), ldv(reg(regs, w>>48)), uint16(w) == opDelElemS || code.flags&cfStrict != 0)
+		if r == Exc {
+			return false
+		}
+		stv(reg(regs, w>>16&0xffff), r)
+	case opDelName:
+		f.pc = pc
+		r := vm.delGlobal(ldv(consts + uintptr(w>>32)*8))
+		if r == Exc {
+			return false
+		}
+		stv(reg(regs, w>>16&0xffff), r)
+	case opGetSuper:
+		x := ld64(pc)
+		pc += 8
+		f.pc = pc
+		r := vm.getSuper(Obj(ldv(reg(regs, w>>32&0xffff))), ldv(reg(regs, w>>48)), ldv(reg(regs, x>>16&0xffff)), x>>32&0xffff != 0)
+		if r == Exc {
+			return false
+		}
+		stv(reg(regs, w>>16&0xffff), r)
+	case opSetSuper:
+		x := ld64(pc)
+		pc += 8
+		f.pc = pc
+		if !vm.setSuper(Obj(ldv(reg(regs, w>>16&0xffff))), ldv(reg(regs, w>>32&0xffff)), ldv(reg(regs, w>>48)), ldv(reg(regs, x>>16&0xffff)), x>>48 != 0 || code.flags&cfStrict != 0, x>>32&0xffff != 0) {
+			return false
+		}
+	case opToKey:
+		v := ldv(reg(regs, w>>32&0xffff))
+		if w>>48 != 0 {
+			f.pc = pc
+			v = vm.toObj(v)
+			if v == Exc {
+				return false
+			}
+		} else if !v.isInt() && !v.isStr() && !v.isSym() {
+			f.pc = pc
+			k, ok := vm.toKey(v)
+			if !ok {
+				return false
+			}
+			v = vm.keyValue(k)
+		}
+		stv(reg(regs, w>>16&0xffff), v)
+	case opIn:
+		f.pc = pc
+		r := vm.opIn_(ldv(reg(regs, w>>32&0xffff)), ldv(reg(regs, w>>48)))
+		if r == Exc {
+			return false
+		}
+		stv(reg(regs, w>>16&0xffff), r)
+	case opInstanceOf:
+		f.pc = pc
+		v, c := ldv(reg(regs, w>>32&0xffff)), ldv(reg(regs, w>>48))
+		r := int(vm.instFast(v, c))
+		if r == 2 {
+			orProf(code, pc, pfOther)
+			r = vm.instanceOf(v, c)
+			if r < 0 {
+				return false
+			}
+		}
+		stv(reg(regs, w>>16&0xffff), boolV(r != 0))
+	case opNewPriv:
+		stv(reg(regs, w>>16&0xffff), Value(vm.newSymbol(ldv(consts+uintptr(w>>32)*8), symPrivate)))
+	case opGetPriv:
+		x := iBC(ld64(pc))
+		pc += 8
+		f.pc = pc
+		o, k := ldv(reg(regs, w>>32&0xffff)), Key(ldv(reg(regs, w>>48)))
+		r := Exc
+		if x >= 0 {
+			r = vm.getPrivIC(o, k, code.ics+uintptr(x)*icSize, code.info)
+		} else {
+			r = vm.getPriv(o, k)
+		}
+		if r == Exc {
+			return false
+		}
+		stv(reg(regs, w>>16&0xffff), r)
+	case opSetPriv:
+		x := iBC(ld64(pc))
+		pc += 8
+		f.pc = pc
+		o, k, v := ldv(reg(regs, w>>16&0xffff)), Key(ldv(reg(regs, w>>32&0xffff))), ldv(reg(regs, w>>48))
+		ok := false
+		if x >= 0 {
+			ok = vm.setPrivIC(o, k, v, code.ics+uintptr(x)*icSize, code.info)
+		} else {
+			ok = vm.setPriv(o, k, v)
+		}
+		if !ok {
+			return false
+		}
+	case opInitField:
+		f.pc = pc
+		if !vm.initField(Obj(ldv(reg(regs, w>>16&0xffff))), ldv(reg(regs, w>>32&0xffff)), code.ics+uintptr(w>>48)*icSize) {
+			return false
+		}
+	case opInitElem:
+		x := ld64(pc)
+		pc += 8
+		f.pc = pc
+		if !vm.initElem(Obj(ldv(reg(regs, w>>16&0xffff))), ldv(reg(regs, w>>32&0xffff)), ldv(reg(regs, w>>48)), iA(x)) {
+			return false
+		}
+	case opDefPriv:
+		x := ld64(pc)
+		pc += 8
+		f.pc = pc
+		o, k, v := Obj(ldv(reg(regs, w>>16&0xffff))), Key(ldv(reg(regs, w>>32&0xffff))), ldv(reg(regs, w>>48))
+		ok := false
+		if i := iBC(x); i >= 0 {
+			ok = vm.defPrivIC(o, k, v, iA(x), code.ics+uintptr(i)*icSize, code.info)
+		} else {
+			ok = vm.defPriv(o, k, v, iA(x))
+		}
+		if !ok {
+			return false
+		}
+	case opHasPriv:
+		f.pc = pc
+		o := ldv(reg(regs, w>>48))
+		if !o.isObj() {
+			_ = vm.throwTypeK("Cannot use 'in' operator to search for '%k' in %v", Key(ldv(reg(regs, w>>32&0xffff))), o)
+			return false
+		}
+		stv(reg(regs, w>>16&0xffff), boolV(Obj(o).shape(vm).find(Key(ldv(reg(regs, w>>32&0xffff)))) >= 0))
+	case opCheckObj:
+		if v := ldv(reg(regs, w>>16&0xffff)); v.isNullish() {
+			f.pc = pc
+			_ = vm.throwPattern(v)
+			return false
+		}
+
+	case opEvalCall:
+		x := ld64(pc)
+		pc += 8
+		f.pc = pc
+		base := reg(regs, w>>16&0xffff)
+		argc := int(w >> 32 & 0xffff)
+		r := Undefined
+		spread := argc == 0xffff
+		if spread && isCallable(ldv(base)) && ldv(base) != vm.in(rEval) {
+			r = vm.callOther(opCallSpread, base, 1)
+		} else if ldv(base) == vm.in(rEval) {
+			v := Undefined
+			if spread {
+				if l := Obj(ldv(base + 16)); l.arrLen() > 0 {
+					v = valsAt(l.elems(), 0)
+				}
+			} else if argc > 0 {
+				v = ldv(base + 16)
+			}
+			r = vm.directEval(v, f, code, iBC(x)&^evalStrict, iA(x), iBC(x)&evalStrict != 0)
+		} else if !isCallable(ldv(base)) {
+			r = vm.throwCallee(ldv(base), false)
+		} else {
+			r = vm.invoke(base, argc, Undefined)
+		}
+		s.sp = regs + uintptr(code.nregs)*8
+		if r == Exc {
+			return false
+		}
+		stv(reg(regs, w>>48), r)
+	case opCallSpread:
+		fallthrough
+	case opNewSpread:
+		fallthrough
+	case opSuperSpread:
+		fallthrough
+	case opSuperCall:
+		f.pc = pc
+		r := vm.callOther(int(uint16(w)), reg(regs, w>>16&0xffff), int(w>>32&0xffff))
+		s.sp = regs + uintptr(code.nregs)*8
+		if r == Exc {
+			return false
+		}
+		stv(reg(regs, w>>48), r)
+	case opDebugger:
+		f.pc = pc
+		vm.debuggerStmt()
+		if s.interrupt&intTerminate != 0 {
+			s.exc = vm.in(rTerminated)
+			return false
+		}
+	case opBreak:
+		// The instruction is back in its place: run it.
+		f.pc = pc
+		*pcp = pc - 8
+		return vm.debugBreak(f, code, pc-8)
+	default:
+		return vm.rareOp(f, code, w, pcp)
+	}
+	*pcp = pc
+	return true
+}

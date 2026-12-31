@@ -1,0 +1,172 @@
+package asm
+
+// ftype is the type field of a scalar floating-point instruction.
+func ftype(r FReg) uint32 {
+	switch r.Size() {
+	case 3:
+		return 1 << 22
+	case 2:
+		return 0
+	case 1:
+		return 3 << 22
+	}
+	badReg()
+	return 0
+}
+
+func (a *Asm) fop3(op uint32, d, n, m FReg) {
+	if ((d^n)|(d^m))&^31 != 0 {
+		badReg()
+	}
+	a.Emit(op | ftype(d) | d.Num() | n.Num()<<5 | m.Num()<<16)
+}
+
+func (a *Asm) fop2(op uint32, d, n FReg) {
+	if (d^n)&^31 != 0 {
+		badReg()
+	}
+	a.Emit(op | ftype(d) | d.Num() | n.Num()<<5)
+}
+
+// Scalar arithmetic, on S, D or (with FEAT_FP16) H registers.
+func (a *Asm) Fadd(d, n, m FReg)  { a.fop3(0x1e202800, d, n, m) }
+func (a *Asm) Fsub(d, n, m FReg)  { a.fop3(0x1e203800, d, n, m) }
+func (a *Asm) Fmul(d, n, m FReg)  { a.fop3(0x1e200800, d, n, m) }
+func (a *Asm) Fdiv(d, n, m FReg)  { a.fop3(0x1e201800, d, n, m) }
+func (a *Asm) Fnmul(d, n, m FReg) { a.fop3(0x1e208800, d, n, m) }
+
+// Fmax and Fmin give NaN if either operand is one and order -0 below +0, as
+// Math.max and wasm do; Fmaxnm and Fminnm prefer the number to a quiet NaN.
+func (a *Asm) Fmax(d, n, m FReg)   { a.fop3(0x1e204800, d, n, m) }
+func (a *Asm) Fmin(d, n, m FReg)   { a.fop3(0x1e205800, d, n, m) }
+func (a *Asm) Fmaxnm(d, n, m FReg) { a.fop3(0x1e206800, d, n, m) }
+func (a *Asm) Fminnm(d, n, m FReg) { a.fop3(0x1e207800, d, n, m) }
+
+func (a *Asm) fop4(op uint32, d, n, m, ra FReg) {
+	if (d^ra)&^31 != 0 {
+		badReg()
+	}
+	a.fop3(op|ra.Num()<<10, d, n, m)
+}
+
+// Fused, rounded once: Fmadd ra+n*m, Fmsub ra-n*m, Fnmadd -ra-n*m, Fnmsub -ra+n*m.
+func (a *Asm) Fmadd(d, n, m, ra FReg)  { a.fop4(0x1f000000, d, n, m, ra) }
+func (a *Asm) Fmsub(d, n, m, ra FReg)  { a.fop4(0x1f008000, d, n, m, ra) }
+func (a *Asm) Fnmadd(d, n, m, ra FReg) { a.fop4(0x1f200000, d, n, m, ra) }
+func (a *Asm) Fnmsub(d, n, m, ra FReg) { a.fop4(0x1f208000, d, n, m, ra) }
+
+func (a *Asm) Fmov(d, n FReg)  { a.fop2(0x1e204000, d, n) }
+func (a *Asm) Fabs(d, n FReg)  { a.fop2(0x1e20c000, d, n) }
+func (a *Asm) Fneg(d, n FReg)  { a.fop2(0x1e214000, d, n) }
+func (a *Asm) Fsqrt(d, n FReg) { a.fop2(0x1e21c000, d, n) }
+
+// Rounding to an integral value: N to nearest, ties to even; P up; M down;
+// Z towards zero; A to nearest, ties away from zero; X and I by FPCR, X
+// signalling inexact.
+func (a *Asm) Frintn(d, n FReg) { a.fop2(0x1e244000, d, n) }
+func (a *Asm) Frintp(d, n FReg) { a.fop2(0x1e24c000, d, n) }
+func (a *Asm) Frintm(d, n FReg) { a.fop2(0x1e254000, d, n) }
+func (a *Asm) Frintz(d, n FReg) { a.fop2(0x1e25c000, d, n) }
+func (a *Asm) Frinta(d, n FReg) { a.fop2(0x1e264000, d, n) }
+func (a *Asm) Frintx(d, n FReg) { a.fop2(0x1e274000, d, n) }
+func (a *Asm) Frinti(d, n FReg) { a.fop2(0x1e27c000, d, n) }
+
+// Fcvt converts between H, S and D, by the views given.
+func (a *Asm) Fcvt(d, n FReg) {
+	if d.Size() == n.Size() {
+		bad("fcvt between equal sizes")
+	}
+	a.Emit(0x1e224000 | ftype(n) | ftype(d)>>7 | d.Num() | n.Num()<<5)
+}
+
+// Fcmp compares; Fcmpe also raises invalid for a quiet NaN. See Cond for what
+// the conditions mean afterwards.
+func (a *Asm) Fcmp(n, m FReg)  { a.fcmp(0, n, m) }
+func (a *Asm) Fcmpe(n, m FReg) { a.fcmp(0x10, n, m) }
+
+func (a *Asm) fcmp(op uint32, n, m FReg) {
+	if (n^m)&^31 != 0 {
+		badReg()
+	}
+	a.Emit(0x1e202000 | op | ftype(n) | n.Num()<<5 | m.Num()<<16)
+}
+
+// Fcmp0 compares with zero.
+func (a *Asm) Fcmp0(n FReg)  { a.Emit(0x1e202008 | ftype(n) | n.Num()<<5) }
+func (a *Asm) Fcmpe0(n FReg) { a.Emit(0x1e202018 | ftype(n) | n.Num()<<5) }
+
+func (a *Asm) Fccmp(n, m FReg, nzcv uint32, c Cond) {
+	if (n^m)&^31 != 0 {
+		badReg()
+	}
+	if nzcv > 15 {
+		bad("flags out of range")
+	}
+	a.Emit(0x1e200400 | ftype(n) | n.Num()<<5 | m.Num()<<16 | uint32(c)<<12 | nzcv)
+}
+
+// Fcsel is d = c ? n : m.
+func (a *Asm) Fcsel(d, n, m FReg, c Cond) { a.fop3(0x1e200c00|uint32(c)<<12, d, n, m) }
+
+// Between general and floating-point registers.
+
+func (a *Asm) fromGP(op uint32, d FReg, n Reg) {
+	ck1(n)
+	a.Emit(op | ftype(d) | n.sf() | d.Num() | n.Num()<<5)
+}
+
+func (a *Asm) toGP(op uint32, d Reg, n FReg) {
+	ck1(d)
+	a.Emit(op | ftype(n) | d.sf() | d.Num() | n.Num()<<5)
+}
+
+// Scvtf and Ucvtf convert a signed or unsigned integer.
+func (a *Asm) Scvtf(d FReg, n Reg) { a.fromGP(0x1e220000, d, n) }
+func (a *Asm) Ucvtf(d FReg, n Reg) { a.fromGP(0x1e230000, d, n) }
+
+// The conversions to integers saturate and give 0 for NaN. The letter before
+// s or u is the rounding, as for Frint.
+func (a *Asm) Fcvtzs(d Reg, n FReg) { a.toGP(0x1e380000, d, n) }
+func (a *Asm) Fcvtzu(d Reg, n FReg) { a.toGP(0x1e390000, d, n) }
+func (a *Asm) Fcvtns(d Reg, n FReg) { a.toGP(0x1e200000, d, n) }
+func (a *Asm) Fcvtnu(d Reg, n FReg) { a.toGP(0x1e210000, d, n) }
+func (a *Asm) Fcvtas(d Reg, n FReg) { a.toGP(0x1e240000, d, n) }
+func (a *Asm) Fcvtau(d Reg, n FReg) { a.toGP(0x1e250000, d, n) }
+func (a *Asm) Fcvtps(d Reg, n FReg) { a.toGP(0x1e280000, d, n) }
+func (a *Asm) Fcvtpu(d Reg, n FReg) { a.toGP(0x1e290000, d, n) }
+func (a *Asm) Fcvtms(d Reg, n FReg) { a.toGP(0x1e300000, d, n) }
+func (a *Asm) Fcvtmu(d Reg, n FReg) { a.toGP(0x1e310000, d, n) }
+
+// Fjcvtzs is JavaScript's ToInt32 of a D register (FEAT_JSCVT, see HasJSCVT).
+// Z is set if the conversion was exact and the operand not -0.
+func (a *Asm) Fjcvtzs(d Reg, n FReg) {
+	ckW(d)
+	if n.Size() != 3 {
+		badReg()
+	}
+	a.Emit(0x1e7e0000 | d.Num() | n.Num()<<5)
+}
+
+// FmovFromGP and FmovToGP move the bits: W with S, X with D (or W with H).
+func (a *Asm) FmovFromGP(d FReg, n Reg) { ckFmov(d, n); a.fromGP(0x1e270000, d, n) }
+func (a *Asm) FmovToGP(d Reg, n FReg)   { ckFmov(n, d); a.toGP(0x1e260000, d, n) }
+
+func ckFmov(f FReg, r Reg) {
+	if f.Size() != 1 && (f.Size() == 3) != r.Is64() {
+		badReg()
+	}
+}
+
+// FmovHiFromGP and FmovHiToGP move the upper 64 bits of a vector register,
+// leaving the lower half alone.
+func (a *Asm) FmovHiFromGP(d FReg, n Reg) { ckX(n); a.Emit(0x9eaf0000 | d.Num() | n.Num()<<5) }
+func (a *Asm) FmovHiToGP(d Reg, n FReg)   { ckX(d); a.Emit(0x9eae0000 | d.Num() | n.Num()<<5) }
+
+// FmovI loads a constant for which IsFloatImm holds; LoadFloat takes any.
+func (a *Asm) FmovI(d FReg, v float64) {
+	i, ok := floatImm(v)
+	if !ok {
+		bad("not a floating-point immediate")
+	}
+	a.Emit(0x1e201000 | ftype(d) | i<<13 | d.Num())
+}

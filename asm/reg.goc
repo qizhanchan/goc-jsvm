@@ -1,0 +1,378 @@
+package asm
+
+// Reg is a general register together with the width it is used at: X3 and W3
+// are the same register. The first operand's width picks the 32- or 64-bit
+// form of an instruction, as in assembly text; mixing widths where the
+// instruction does not allow it panics.
+//
+// Register 31 is two things: the zero register (XZR, WZR) and the stack
+// pointer (SP, WSP). They are different Regs, so using one where the
+// instruction means the other panics instead of being silently misread.
+type Reg uint8
+
+const (
+	X0 Reg = 0 + iota
+	X1
+	X2
+	X3
+	X4
+	X5
+	X6
+	X7
+	X8
+	X9
+	X10
+	X11
+	X12
+	X13
+	X14
+	X15
+	X16
+	X17
+	X18
+	X19
+	X20
+	X21
+	X22
+	X23
+	X24
+	X25
+	X26
+	X27
+	X28
+	X29
+	X30
+	XZR
+)
+
+const (
+	W0 Reg = 32 + iota
+	W1
+	W2
+	W3
+	W4
+	W5
+	W6
+	W7
+	W8
+	W9
+	W10
+	W11
+	W12
+	W13
+	W14
+	W15
+	W16
+	W17
+	W18
+	W19
+	W20
+	W21
+	W22
+	W23
+	W24
+	W25
+	W26
+	W27
+	W28
+	W29
+	W30
+	WZR
+)
+
+const (
+	SP  Reg = 95  // the 64-bit stack pointer
+	WSP Reg = 127 // its low half
+
+	FP = X29 // frame pointer
+	LR = X30 // link register
+
+	// IP0 is the assembler's own scratch register: macros that need one
+	// (large immediates and offsets, CallAbs, far literals) overwrite it.
+	// Generated code must not keep a value in it across a macro.
+	IP0 = X16
+	// IP1 is never touched by the assembler.
+	IP1 = X17
+)
+
+// W returns the 32-bit view of the register.
+func (r Reg) W() Reg { return r | 32 }
+
+// X returns the 64-bit view of the register.
+func (r Reg) X() Reg { return r &^ 32 }
+
+// Is64 reports whether r is a 64-bit view.
+func (r Reg) Is64() bool { return r&32 == 0 }
+
+// Num returns the register number, 0 to 31.
+func (r Reg) Num() uint32 { return uint32(r) & 31 }
+
+// Same reports whether a and b are the same register, whatever their widths.
+func (r Reg) Same(o Reg) bool { return (r^o)&^32 == 0 }
+
+// XReg returns the 64-bit register numbered n, 0 to 30.
+func XReg(n int) Reg {
+	if uint(n) > 30 {
+		bad("register number out of range")
+	}
+	return Reg(n)
+}
+
+// FReg is a floating-point and vector register together with the width it is
+// used at: D3 and S3 are the low 64 and 32 bits of Q3. Vector instructions
+// take any view, since their arrangement argument says what they do; V3 is
+// another name of Q3 for them.
+type FReg uint8
+
+const (
+	S0 FReg = 64 + iota
+	S1
+	S2
+	S3
+	S4
+	S5
+	S6
+	S7
+	S8
+	S9
+	S10
+	S11
+	S12
+	S13
+	S14
+	S15
+	S16
+	S17
+	S18
+	S19
+	S20
+	S21
+	S22
+	S23
+	S24
+	S25
+	S26
+	S27
+	S28
+	S29
+	S30
+	S31
+)
+
+const (
+	D0 FReg = 96 + iota
+	D1
+	D2
+	D3
+	D4
+	D5
+	D6
+	D7
+	D8
+	D9
+	D10
+	D11
+	D12
+	D13
+	D14
+	D15
+	D16
+	D17
+	D18
+	D19
+	D20
+	D21
+	D22
+	D23
+	D24
+	D25
+	D26
+	D27
+	D28
+	D29
+	D30
+	D31
+)
+
+const (
+	Q0 FReg = 128 + iota
+	Q1
+	Q2
+	Q3
+	Q4
+	Q5
+	Q6
+	Q7
+	Q8
+	Q9
+	Q10
+	Q11
+	Q12
+	Q13
+	Q14
+	Q15
+	Q16
+	Q17
+	Q18
+	Q19
+	Q20
+	Q21
+	Q22
+	Q23
+	Q24
+	Q25
+	Q26
+	Q27
+	Q28
+	Q29
+	Q30
+	Q31
+)
+
+const (
+	V0 FReg = 128 + iota
+	V1
+	V2
+	V3
+	V4
+	V5
+	V6
+	V7
+	V8
+	V9
+	V10
+	V11
+	V12
+	V13
+	V14
+	V15
+	V16
+	V17
+	V18
+	V19
+	V20
+	V21
+	V22
+	V23
+	V24
+	V25
+	V26
+	V27
+	V28
+	V29
+	V30
+	V31
+)
+
+// B, H, S, D and Q return the 8-, 16-, 32-, 64- and 128-bit views.
+func (r FReg) B() FReg { return r & 31 }
+func (r FReg) H() FReg { return r&31 | 32 }
+func (r FReg) S() FReg { return r&31 | 64 }
+func (r FReg) D() FReg { return r&31 | 96 }
+func (r FReg) Q() FReg { return r&31 | 128 }
+
+// Num returns the register number, 0 to 31.
+func (r FReg) Num() uint32 { return uint32(r) & 31 }
+
+// Size returns the log2 of the view's size in bytes: 0 for B to 4 for Q.
+func (r FReg) Size() uint32 { return uint32(r) >> 5 }
+
+// Same reports whether a and b are the same register, whatever their widths.
+func (r FReg) Same(o FReg) bool { return (r^o)&31 == 0 }
+
+// DReg returns the 64-bit view of the register numbered n, 0 to 31.
+func DReg(n int) FReg {
+	if uint(n) > 31 {
+		bad("register number out of range")
+	}
+	return FReg(n) | 96
+}
+
+// Cond is a condition of B.cond, CSEL and the like.
+type Cond uint8
+
+const (
+	EQ Cond = iota // equal
+	NE             // not equal; after Fcmp also unordered
+	HS             // unsigned >=, carry set
+	LO             // unsigned <, carry clear; after Fcmp less than, false when unordered
+	MI             // negative; after Fcmp less than, false when unordered
+	PL             // not negative
+	VS             // overflow; after Fcmp unordered
+	VC             // no overflow; after Fcmp ordered
+	HI             // unsigned >; after Fcmp greater or unordered
+	LS             // unsigned <=; after Fcmp less or equal, false when unordered
+	GE             // signed >=; after Fcmp false when unordered
+	LT             // signed <; after Fcmp less or unordered
+	GT             // signed >; after Fcmp false when unordered
+	LE             // signed <=; after Fcmp less, equal or unordered
+	AL             // always
+
+	CS = HS
+	CC = LO
+)
+
+// Not returns the opposite condition.
+func (c Cond) Not() Cond {
+	if c >= AL {
+		bad("AL has no opposite")
+	}
+	return c ^ 1
+}
+
+// Shift is how a register operand is shifted.
+type Shift uint8
+
+const (
+	LSL Shift = iota
+	LSR
+	ASR
+	ROR // logical instructions only
+)
+
+// Extend is how an index or a second operand is extended.
+type Extend uint8
+
+const (
+	UXTB Extend = iota
+	UXTH
+	UXTW
+	UXTX
+	SXTB
+	SXTH
+	SXTW
+	SXTX
+)
+
+// Width is the size of a memory access or of a vector lane where a register
+// does not say it.
+type Width uint8
+
+const (
+	Byte Width = iota
+	Half
+	Word
+	Dword
+)
+
+// Arr is the arrangement of a vector operand: lane count and size. Bit 0 is
+// set for 128-bit arrangements, the rest is the log2 of the lane size.
+type Arr uint8
+
+const (
+	T8B Arr = iota
+	T16B
+	T4H
+	T8H
+	T2S
+	T4S
+	T1D
+	T2D
+)
+
+func (t Arr) q() uint32    { return uint32(t&1) << 30 }
+func (t Arr) size() uint32 { return uint32(t >> 1) }
+
+func bad(what string) {
+	panic("asm: " + what)
+}

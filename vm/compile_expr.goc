@@ -1,0 +1,1907 @@
+package vm
+
+import (
+	"strings"
+	"math"
+
+	"github.com/qizhanchan/goc-jsvm/syntax"
+)
+
+// expr evaluates an expression into want, or anywhere if want is -1: then the
+// result may be a variable's own register, which must not be written.
+func (c *fnc) expr(id syntax.NodeID, want int32) int32 {
+	n := c.node(id)
+	switch n.Kind {
+	case syntax.KNumber:
+		return c.loadConst(numV(n.Num), want)
+	case syntax.KString:
+		name := c.atom(n.Str)
+		return c.loadConst(name, want)
+	case syntax.KNull:
+		return c.simple(opNull, want)
+	case syntax.KTrue:
+		return c.simple(opTrue, want)
+	case syntax.KFalse:
+		return c.simple(opFalse, want)
+	case syntax.KThis:
+		return c.getThis(want)
+	case syntax.KIdent:
+		if n.A == 0 && c.text(n.Str) == "undefined" && n.Flags&syntax.FDynamic == 0 && c.outerFind("undefined") {
+			return c.simple(opUndef, want)
+		}
+		m := c.next
+		r := c.refOf(id)
+		if r.kind == rkDyn {
+			d := want
+			if d < 0 {
+				d = c.tmp()
+			}
+			_ = c.get(&r, d)
+			return c.settle(m, d, want)
+		}
+		return c.get(&r, want)
+	case syntax.KBigInt:
+		t := c.vm.textOf(c.vm.str(c.text(n.Str)))
+		return c.loadConst(c.vm.textToBig(&t), want)
+	case syntax.KRegExp:
+		d := c.dst(want)
+		c.at(id)
+		// An entry of its own, see reLiteral.
+		c.vm.push(c.consts, c.vm.str(c.text(n.Str)).v())
+		konst := int32(c.consts.arrLen()) - 1
+		name2 := c.atom(n.A)
+		konst2 := c.constV(name2)
+		if c.once == id {
+			_ = c.emit(opRegExpOnce, int(d), int(konst), int(konst2))
+		} else if c.onceKind > 0 && c.onceArg == id {
+			_ = c.emit(opRegExpArg, int(d), int(konst), int(konst2))
+			_ = c.emit(opExt, int(c.onceBase), int(c.onceKind-1), 0)
+			c.onceKind = 0
+		} else {
+			_ = c.emit(opRegExp, int(d), int(konst), int(konst2))
+		}
+		return d
+	case syntax.KTemplate:
+		return c.template(&n, want)
+	case syntax.KTagged:
+		return c.tagged(id, &n, want)
+	case syntax.KNewTarget:
+		return c.newTarget(want)
+	case syntax.KImportMeta:
+		return c.simple(opImportMeta, want)
+	case syntax.KArray:
+		return c.array(&n, want)
+	case syntax.KObject:
+		return c.object(&n, want)
+	case syntax.KFunction:
+		return c.closure(n.A, want)
+	case syntax.KClass:
+		return c.class(id, want, 0)
+	case syntax.KUnary:
+		return c.unary(id, &n, want)
+	case syntax.KUpdate:
+		return c.update(id, &n, want)
+	case syntax.KBinary:
+		return c.binary(id, &n, want)
+	case syntax.KLogical:
+		d := c.temp(want)
+		_ = c.expr(n.A, d)
+		end := newLabel()
+		c.jump(logicalJump(n.Op), d, &end)
+		_ = c.expr(n.B, d)
+		c.bind(&end)
+		return c.done(d, want)
+	case syntax.KAssign:
+		return c.assign(id, &n, want)
+	case syntax.KCond:
+		d := c.temp(want)
+		end := newLabel()
+		for {
+			els := newLabel()
+			c.cond(n.A, &els, false)
+			_ = c.expr(n.B, d)
+			c.jump(opJmp, 0, &end)
+			c.bind(&els)
+			m := c.node(n.C)
+			if m.Kind != syntax.KCond {
+				break
+			}
+			n = m // chains can be long
+		}
+		_ = c.expr(n.C, d)
+		c.bind(&end)
+		return c.done(d, want)
+	case syntax.KCall:
+		return c.call(id, &n, want, nil)
+	case syntax.KNew:
+		return c.newExpr(id, &n, want)
+	case syntax.KMember, syntax.KIndex, syntax.KPrivateMember:
+		return c.member(id, &n, want)
+	case syntax.KPrivateIn:
+		d := c.temp(want)
+		m := c.next
+		k := c.private(n.A)
+		o := c.expr(n.B, -1)
+		c.at(id)
+		_ = c.emit(opHasPriv, int(d), int(k), int(o))
+		c.next = m
+		return c.done(d, want)
+	case syntax.KOptChain:
+		d := c.temp(want)
+		short := newLabel()
+		end := newLabel()
+		c.chain(n.A, d, &short)
+		c.jump(opJmp, 0, &end)
+		c.bind(&short)
+		_ = c.emit(opUndef, int(d), 0, 0)
+		c.bind(&end)
+		return c.done(d, want)
+	case syntax.KSeq:
+		for i := 0; i < int(n.N)-1; i++ {
+			c.void(c.kid(&n, i))
+		}
+		return c.expr(c.kid(&n, int(n.N)-1), want)
+	case syntax.KYield:
+		if n.Flags&syntax.FDelegate != 0 {
+			return c.yieldStar(id, &n, want)
+		}
+		return c.yield(id, &n, want)
+	case syntax.KAwait:
+		d := c.temp(want)
+		_ = c.expr(n.A, d)
+		c.at(id)
+		_ = c.emit(opAwait, int(d), 0, 0)
+		return c.done(d, want)
+	case syntax.KImportCall:
+		d := c.temp(want)
+		m := c.next
+		a := c.operand(n.A, n.B)
+		b := int32(noReg)
+		if n.B != 0 {
+			b = c.expr(n.B, -1)
+		}
+		c.at(id)
+		_ = c.emit(opImport, int(d), int(a), int(b))
+		phase := 0
+		if n.Op == syntax.ImportSource {
+			phase = 1
+		} else if n.Op == syntax.ImportDefer {
+			phase = 2
+		}
+		_ = c.emit(opExt, phase, 0, 0)
+		c.next = m
+		return c.done(d, want)
+	default:
+		panic("goc-jsvm: expression kind")
+	}
+}
+
+func (c *const fnc) outerFind(name string) bool {
+	s := c.outer
+	for s != nil {
+		if s.find(name) >= 0 || s.kind == ssWith || s.kind == ssEvalVars {
+			return false
+		}
+		s = parentOf(s)
+	}
+	return true
+}
+
+func (c *fnc) simple(op int, want int32) int32 {
+	d := c.dst(want)
+	_ = c.emit(op, int(d), 0, 0)
+	return d
+}
+
+// temp is a register that may be written before the operands are all read:
+// want, unless that is a variable's.
+func (c *fnc) temp(want int32) int32 {
+	if want >= 0 && want >= c.varTop() {
+		return want
+	}
+	return c.tmp()
+}
+
+func (c *fnc) done(d, want int32) int32 {
+	if want >= 0 && d != want {
+		c.mov(want, d)
+		c.next = d
+		return want
+	}
+	return d
+}
+
+// settle gives back the temporaries above the mark, keeping a result in the
+// first of them.
+func (c *fnc) settle(m, d, want int32) int32 {
+	if want >= 0 {
+		c.next = m
+		return want
+	}
+	if d != m {
+		c.mov(m, d)
+	}
+	c.next = m + 1
+	return m
+}
+
+func (c *fnc) void(id syntax.NodeID) {
+	m := c.next
+	n := c.node(id)
+	switch n.Kind {
+	case syntax.KUpdate:
+		if n.Flags&syntax.FPrefix == 0 {
+			n.Flags |= syntax.FPrefix
+			_ = c.update(id, &n, -1)
+			c.next = m
+			return
+		}
+	case syntax.KLogical:
+		end := newLabel()
+		t := c.expr(n.A, -1)
+		c.jump(logicalJump(n.Op), t, &end)
+		c.next = m
+		c.void(n.B)
+		c.bind(&end)
+		return
+	case syntax.KCond:
+		end := newLabel()
+		for {
+			els := newLabel()
+			c.cond(n.A, &els, false)
+			c.void(n.B)
+			c.jump(opJmp, 0, &end)
+			c.bind(&els)
+			m := c.node(n.C)
+			if m.Kind != syntax.KCond {
+				break
+			}
+			n = m
+		}
+		c.void(n.C)
+		c.bind(&end)
+		return
+	default:
+	}
+	_ = c.expr(id, -1)
+	c.next = m
+}
+
+func logicalJump(op syntax.Op) int {
+	switch op {
+	case syntax.TAndAnd:
+		return opJF
+	case syntax.TOrOr:
+		return opJT
+	default:
+		return opJNotNullish
+	}
+}
+
+// exprNamed is expr for a place that names anonymous functions; the parser has
+// put the name there already.
+func (c *fnc) exprNamed(id syntax.NodeID, want int32) { _ = c.expr(id, want) }
+
+// --- operators ---
+
+func binaryOp(op syntax.Op) int {
+	switch op {
+	case syntax.TPlus:
+		return opAdd
+	case syntax.TMinus:
+		return opSub
+	case syntax.TStar:
+		return opMul
+	case syntax.TSlash:
+		return opDiv
+	case syntax.TPercent:
+		return opMod
+	case syntax.TStarStar:
+		return opExp
+	case syntax.TAnd:
+		return opAnd
+	case syntax.TOr:
+		return opOr
+	case syntax.TXor:
+		return opXor
+	case syntax.TShl:
+		return opShl
+	case syntax.TSar:
+		return opSar
+	case syntax.TShr:
+		return opShr
+	case syntax.TEq:
+		return opEq
+	case syntax.TNe:
+		return opNe
+	case syntax.TEqStrict:
+		return opSEq
+	case syntax.TNeStrict:
+		return opSNe
+	case syntax.TLt:
+		return opLt
+	case syntax.TLe:
+		return opLe
+	case syntax.TGt:
+		return opGt
+	case syntax.TGe:
+		return opGe
+	case syntax.TIn:
+		return opIn
+	case syntax.TInstanceof:
+		return opInstanceOf
+	default:
+		panic("goc-jsvm: binary operator")
+	}
+}
+
+func immOp(op int) int {
+	switch op {
+	case opAdd:
+		return opAddI
+	case opSub:
+		return opSubI
+	case opAnd:
+		return opAndI
+	case opOr:
+		return opOrI
+	case opShl:
+		return opShlI
+	case opSar:
+		return opSarI
+	case opShr:
+		return opShrI
+	default:
+		return -1
+	}
+}
+
+// small tells whether a node is an integer that fits an instruction.
+func (c *const fnc) small(id syntax.NodeID) (int, bool) {
+	n := &c.t.Nodes[int(id)]
+	if n.Kind != syntax.KNumber || n.Num < -32768 || n.Num > 32767 || n.Num != math.Trunc(n.Num) || n.Num == 0 && math.Signbit(n.Num) {
+		return 0, false
+	}
+	return int(n.Num), true
+}
+
+func (c *fnc) binary(id syntax.NodeID, n *const syntax.Node, want int32) int32 {
+	op := binaryOp(n.Op)
+	m := c.next
+	if op == opAdd {
+		if k := c.concatParts(id); k > 2 {
+			d := c.tmp()
+			base := c.next
+			c.parts(id)
+			c.at(id)
+			_ = c.emit(opConcat, int(d), int(base), int(c.next-base))
+			return c.finishOp(m, d, want)
+		}
+	}
+	d := want
+	if d < 0 {
+		d = c.tmp()
+	}
+	if i, ok := c.small(n.B); ok && immOp(op) >= 0 {
+		a := c.expr(n.A, -1)
+		c.at(id)
+		_ = c.emit(immOp(op), int(d), int(a), i)
+	} else {
+		a := c.operand(n.A, n.B)
+		b := c.expr(n.B, -1)
+		c.at(id)
+		_ = c.emit(op, int(d), int(a), int(b))
+	}
+	if want >= 0 {
+		c.next = m
+	} else {
+		c.next = m + 1
+	}
+	return d
+}
+
+func (c *fnc) finishOp(m, d, want int32) int32 {
+	if want >= 0 {
+		c.mov(want, d)
+		c.next = m
+		return want
+	}
+	c.next = d + 1
+	return d
+}
+
+// concatParts counts the operands of a chain of + that is surely a string
+// concatenation from its second operand on: 'a' + b + 'c'….
+func (c *const fnc) concatParts(id syntax.NodeID) int {
+	n := &c.t.Nodes[int(id)]
+	k := 1
+	for n.Kind == syntax.KBinary && n.Op == syntax.TPlus {
+		k++
+		a := &c.t.Nodes[int(n.A)]
+		b := &c.t.Nodes[int(n.B)]
+		if a.Kind == syntax.KString || b.Kind == syntax.KString && !(a.Kind == syntax.KBinary && a.Op == syntax.TPlus) || a.Kind == syntax.KTemplate {
+			return k
+		}
+		n = a
+	}
+	return 0
+}
+
+func (c *fnc) parts(id syntax.NodeID) {
+	n := c.node(id)
+	a := c.node(n.A)
+	b := c.node(n.B)
+	if a.Kind == syntax.KString || b.Kind == syntax.KString && !(a.Kind == syntax.KBinary && a.Op == syntax.TPlus) || a.Kind == syntax.KTemplate {
+		c.part(n.A)
+	} else {
+		c.parts(n.A)
+	}
+	c.part(n.B)
+}
+
+func (c *fnc) part(id syntax.NodeID) {
+	t := c.tmp()
+	_ = c.expr(id, t)
+	if k := c.node(id).Kind; k != syntax.KString && k != syntax.KTemplate {
+		c.at(id)
+		_ = c.emit(opToStr, int(t), int(t), 1)
+	}
+}
+
+func (c *fnc) unary(id syntax.NodeID, n *const syntax.Node, want int32) int32 {
+	if n.Op == syntax.TDelete {
+		return c.del(id, n, want)
+	}
+	if n.Op == syntax.TVoid {
+		c.void(n.A)
+		return c.simple(opUndef, want)
+	}
+	if n.Op == syntax.TMinus && c.node(n.A).Kind == syntax.KNumber {
+		return c.loadConst(numV(-c.node(n.A).Num), want)
+	}
+	if n.Op == syntax.TTypeof {
+		x := c.node(n.A)
+		if x.Kind == syntax.KIdent {
+			d := c.temp(want)
+			m := c.next
+			r := c.refOf(n.A)
+			if r.kind == rkGlobal {
+				ic := c.ic(r.name, opTypeofGlobal)
+				_ = c.emitBC(opTypeofGlobal, int(d), ic)
+				c.next = m
+				return c.done(d, want)
+			}
+			if r.kind == rkDyn && r.sub == rkGlobal {
+				l := newLabel()
+				end := newLabel()
+				c.jump(opJUndef, r.obj, &l)
+				c.getProp(d, r.obj, r.name)
+				_ = c.emit(opTypeof, int(d), int(d), 0)
+				c.jump(opJmp, 0, &end)
+				c.bind(&l)
+				ic2 := c.ic(r.name, opTypeofGlobal)
+				_ = c.emitBC(opTypeofGlobal, int(d), ic2)
+				c.bind(&end)
+				c.next = m
+				return c.done(d, want)
+			}
+			v := c.get(&r, -1)
+			_ = c.emit(opTypeof, int(d), int(v), 0)
+			c.next = m
+			return c.done(d, want)
+		}
+	}
+	m := c.next
+	d := want
+	if d < 0 {
+		d = c.tmp()
+	}
+	a := c.expr(n.A, -1)
+	op := opNot
+	switch n.Op {
+	case syntax.TNot:
+	case syntax.TTilde:
+		op = opBitNot
+	case syntax.TPlus:
+		op = opPlus
+	case syntax.TMinus:
+		op = opNeg
+	default:
+		op = opTypeof
+	}
+	c.at(id)
+	_ = c.emit(op, int(d), int(a), 0)
+	if want >= 0 {
+		c.next = m
+	} else {
+		c.next = m + 1
+	}
+	return d
+}
+
+func (c *fnc) del(id syntax.NodeID, n *const syntax.Node, want int32) int32 {
+	x := c.node(n.A)
+	switch x.Kind {
+	case syntax.KIdent:
+		d := c.temp(want)
+		m := c.next
+		r := c.refOf(n.A)
+		if r.kind == rkDyn {
+			l := newLabel()
+			end := newLabel()
+			c.jump(opJUndef, r.obj, &l)
+			key := c.strKey(r.name)
+			k := c.loadConst(key, -1)
+			_ = c.emit(c.strictly(opDelElem, opDelElemS), int(d), int(r.obj), int(k))
+			c.jump(opJmp, 0, &end)
+			c.bind(&l)
+			if r.sub == rkGlobal {
+				name := c.atomOf(r.name)
+				konst := c.constV(name)
+				_ = c.emitBC(opDelName, int(d), konst)
+			} else {
+				_ = c.emit(opFalse, int(d), 0, 0)
+			}
+			c.bind(&end)
+		} else if r.kind == rkGlobal {
+			name2 := c.atomOf(r.name)
+			name := c.constV(name2)
+			_ = c.emitBC(opDelName, int(d), name)
+		} else {
+			_ = c.emit(opFalse, int(d), 0, 0)
+		}
+		c.next = m
+		return c.done(d, want)
+	case syntax.KMember, syntax.KIndex:
+		d := c.temp(want)
+		m := c.next
+		if c.node(x.A).Kind == syntax.KSuper {
+			_ = c.getThis(-1)
+			if x.Kind == syntax.KIndex {
+				_ = c.expr(x.B, -1)
+			}
+			c.throwMsg(2, "Unsupported reference to 'super'")
+			return c.done(d, want)
+		}
+		o := c.stable(x.A, 0)
+		k := int32(0)
+		if x.Kind == syntax.KMember {
+			key2 := c.strKey(c.text(x.Str))
+			k = c.loadConst(key2, -1)
+		} else {
+			k = c.expr(x.B, -1)
+		}
+		c.at(n.A)
+		_ = c.emit(c.strictly(opDelElem, opDelElemS), int(d), int(o), int(k))
+		c.next = m
+		return c.done(d, want)
+	case syntax.KOptChain:
+		d := c.temp(want)
+		m := c.next
+		short := newLabel()
+		end := newLabel()
+		y := c.node(x.A)
+		if y.Kind == syntax.KMember || y.Kind == syntax.KIndex {
+			o := c.tmp()
+			c.chain(y.A, o, &short)
+			if y.Flags&syntax.FOptional != 0 {
+				c.jump(opJNullish, o, &short)
+			}
+			k := int32(0)
+			if y.Kind == syntax.KMember {
+				key3 := c.strKey(c.text(y.Str))
+				k = c.loadConst(key3, -1)
+			} else {
+				k = c.expr(y.B, -1)
+			}
+			_ = c.emit(c.strictly(opDelElem, opDelElemS), int(d), int(o), int(k))
+		} else {
+			c.void(n.A)
+			_ = c.emit(opTrue, int(d), 0, 0)
+		}
+		c.jump(opJmp, 0, &end)
+		c.bind(&short)
+		_ = c.emit(opTrue, int(d), 0, 0)
+		c.bind(&end)
+		c.next = m
+		return c.done(d, want)
+	default:
+		c.void(n.A)
+		return c.simple(opTrue, want)
+	}
+}
+
+func (c *fnc) update(id syntax.NodeID, n *const syntax.Node, want int32) int32 {
+	op := opInc
+	if n.Op == syntax.TDec {
+		op = opDec
+	}
+	x := c.node(n.A)
+	prefix := n.Flags&syntax.FPrefix != 0
+	if x.Kind == syntax.KIdent && x.A != 0 && x.Flags&(syntax.FDynamic|syntax.FTDZ) == 0 && c.loc(int(x.A)).kind == vlReg && !c.constVar(x.A) {
+		r := c.loc(int(x.A)).idx
+		c.at(id)
+		if prefix {
+			_ = c.emit(op, int(r), int(r), 0)
+			if want >= 0 {
+				c.mov(want, r)
+				return want
+			}
+			// The value must not change with a later assignment.
+			return r
+		}
+		d := c.temp(want)
+		_ = c.emit(opToNumeric, int(d), int(r), 0)
+		_ = c.emit(op, int(r), int(d), 0)
+		return c.done(d, want)
+	}
+	d := c.temp(want)
+	m := c.next
+	r := c.refOf(n.A)
+	v := c.tmp()
+	c.keyOnce(&r)
+	_ = c.get(&r, v)
+	c.at(id)
+	if prefix {
+		_ = c.emit(op, int(d), int(v), 0)
+		c.set(&r, d)
+	} else {
+		_ = c.emit(opToNumeric, int(d), int(v), 0)
+		_ = c.emit(op, int(v), int(d), 0)
+		c.set(&r, v)
+	}
+	c.next = m
+	return c.done(d, want)
+}
+
+// keyOnce converts a computed key now, since it is used twice.
+func (c *fnc) keyOnce(r *ref) {
+	if r.kind != rkElem && r.kind != rkSuper {
+		return
+	}
+	k := c.node(r.n)
+	if k.Kind == syntax.KIndex {
+		x := c.node(k.B).Kind
+		if x == syntax.KNumber || x == syntax.KString {
+			return
+		}
+		if r.kind == rkElem {
+			// GetValue looks at the object first.
+			_ = c.emit(opCheckObj, int(r.obj), 0, 0)
+		}
+		if r.kind == rkSuper {
+			// So is the object super stands for.
+			b := c.tmp()
+			_ = c.emit(opSuperBase, int(b), int(r.obj), 0)
+			r.obj = b
+			r.slot = 1
+		}
+		t := c.tmp()
+		_ = c.emit(opToKey, int(t), int(r.key), 0)
+		r.key = t
+	}
+}
+
+func (c *const fnc) constVar(v syntax.VarID) bool {
+	switch c.t.Vars[int(v)].Kind {
+	case syntax.VarConst, syntax.VarImport, syntax.VarClassName, syntax.VarFuncName, syntax.VarUsing:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *fnc) assign(id syntax.NodeID, n *const syntax.Node, want int32) int32 {
+	x := c.node(n.A)
+	if n.Op == syntax.TAssign {
+		if x.Kind == syntax.KArrayPattern || x.Kind == syntax.KObjectPattern {
+			m := c.next
+			v := want
+			if v < 0 {
+				v = c.tmp()
+			}
+			if v < c.varTop() {
+				v = c.tmp()
+			}
+			_ = c.expr(n.B, v)
+			c.pat = patFrom{psAssign, n.B, 0}
+			c.bindTarget(n.A, v)
+			return c.settle2(m, v, want)
+		}
+		if x.Kind == syntax.KIdent && x.A != 0 && x.Flags&(syntax.FDynamic|syntax.FTDZ) == 0 && c.loc(int(x.A)).kind == vlReg && !c.constVar(x.A) {
+			r := c.loc(int(x.A)).idx
+			if c.late(n.B) {
+				_ = c.expr(n.B, r)
+			} else {
+				m := c.next
+				v := c.expr(n.B, -1)
+				c.mov(r, v)
+				c.next = m
+			}
+			if want >= 0 {
+				c.mov(want, r)
+				return want
+			}
+			return r
+		}
+		m := c.next
+		r := c.refOf(n.A)
+		if r.kind == rkElem || r.kind == rkProp {
+			if !c.pure(n.B) {
+				r.obj = c.ownVar(r.obj)
+				if r.kind == rkElem {
+					r.key = c.ownVar(r.key)
+				}
+			}
+		}
+		v := c.expr(n.B, -1)
+		c.set(&r, v)
+		if want >= 0 {
+			c.mov(want, v)
+			c.next = m
+			return want
+		}
+		if v < m {
+			c.next = m
+			return v
+		}
+		return c.settle(m, v, -1)
+	}
+	if n.Op == syntax.TAndAnd || n.Op == syntax.TOrOr || n.Op == syntax.TQuestQuest {
+		d := c.temp(want)
+		m := c.next
+		r := c.refOf(n.A)
+		c.keyOnce(&r)
+		_ = c.get(&r, d)
+		end := newLabel()
+		c.jump(logicalJump(n.Op), d, &end)
+		_ = c.expr(n.B, d)
+		c.set(&r, d)
+		c.bind(&end)
+		c.next = m
+		return c.done(d, want)
+	}
+	op := binaryOp(n.Op)
+	if x.Kind == syntax.KIdent && x.A != 0 && x.Flags&(syntax.FDynamic|syntax.FTDZ) == 0 && c.loc(int(x.A)).kind == vlReg && !c.constVar(x.A) {
+		r := c.loc(int(x.A)).idx
+		m := c.next
+		if i, ok := c.small(n.B); ok && immOp(op) >= 0 {
+			c.at(id)
+			_ = c.emit(immOp(op), int(r), int(r), i)
+		} else {
+			a := r
+			if !c.pure(n.B) {
+				a = c.tmp()
+				c.mov(a, r)
+			}
+			b := c.expr(n.B, -1)
+			c.at(id)
+			_ = c.emit(op, int(r), int(a), int(b))
+		}
+		c.next = m
+		if want >= 0 {
+			c.mov(want, r)
+			return want
+		}
+		return r
+	}
+	d := c.temp(want)
+	m := c.next
+	r := c.refOf(n.A)
+	c.keyOnce(&r)
+	if (r.kind == rkElem || r.kind == rkProp) && !c.pure(n.B) {
+		r.obj = c.ownVar(r.obj)
+		if r.kind == rkElem {
+			r.key = c.ownVar(r.key)
+		}
+	}
+	t := c.tmp()
+	v := c.get(&r, t)
+	if i, ok := c.small(n.B); ok && immOp(op) >= 0 {
+		c.at(id)
+		_ = c.emit(immOp(op), int(d), int(v), i)
+	} else {
+		b := c.expr(n.B, -1)
+		c.at(id)
+		_ = c.emit(op, int(d), int(v), int(b))
+	}
+	c.set(&r, d)
+	c.next = m
+	return c.done(d, want)
+}
+
+// settle2 is settle for a value that may be want already.
+func (c *fnc) settle2(m, d, want int32) int32 {
+	if want >= 0 {
+		c.mov(want, d)
+		c.next = m
+		return want
+	}
+	return c.settle(m, d, -1)
+}
+
+func (c *fnc) ownVar(r int32) int32 {
+	if r < c.varTop() {
+		t := c.tmp()
+		c.mov(t, r)
+		return t
+	}
+	return r
+}
+
+// late: the code for the expression writes its result last, after all its
+// operands are read, and has no internal jumps that skip the write.
+func (c *const fnc) late(id syntax.NodeID) bool {
+	n := &c.t.Nodes[int(id)]
+	switch n.Kind {
+	case syntax.KNumber, syntax.KString, syntax.KNull, syntax.KTrue, syntax.KFalse, syntax.KMember, syntax.KIndex, syntax.KCall, syntax.KFunction, syntax.KIdent, syntax.KBigInt, syntax.KRegExp:
+		return n.Flags&syntax.FDynamic == 0
+	case syntax.KBinary:
+		return true
+	case syntax.KUnary:
+		return n.Op != syntax.TDelete
+	default:
+		return false
+	}
+}
+
+// --- conditions ---
+
+// cond jumps to l if the truth of the expression is when.
+func (c *fnc) cond(id syntax.NodeID, l *label, when bool) {
+	n := c.node(id)
+	m := c.next
+	switch n.Kind {
+	case syntax.KUnary:
+		if n.Op == syntax.TNot {
+			c.cond(n.A, l, !when)
+			return
+		}
+	case syntax.KLogical:
+		if n.Op == syntax.TAndAnd {
+			if when {
+				skip := newLabel()
+				c.cond(n.A, &skip, false)
+				c.cond(n.B, l, true)
+				c.bind(&skip)
+			} else {
+				c.cond(n.A, l, false)
+				c.cond(n.B, l, false)
+			}
+			return
+		}
+		if n.Op == syntax.TOrOr {
+			if when {
+				c.cond(n.A, l, true)
+				c.cond(n.B, l, true)
+			} else {
+				skip := newLabel()
+				c.cond(n.A, &skip, true)
+				c.cond(n.B, l, false)
+				c.bind(&skip)
+			}
+			return
+		}
+	case syntax.KBinary:
+		op := -1
+		switch n.Op {
+		case syntax.TLt:
+			op = opJLt
+		case syntax.TLe:
+			op = opJLe
+		case syntax.TGt:
+			op = opJGt
+		case syntax.TGe:
+			op = opJGe
+		case syntax.TEq:
+			op = opJEq
+		case syntax.TNe:
+			op = opJNe
+		case syntax.TEqStrict:
+			op = opJSEq
+		case syntax.TNeStrict:
+			op = opJSNe
+		default:
+		}
+		if op >= 0 {
+			if !when {
+				switch {
+				case op <= opJGe:
+					op += opJNLt - opJLt
+				case op == opJEq:
+					op = opJNe
+				case op == opJNe:
+					op = opJEq
+				case op == opJSEq:
+					op = opJSNe
+				default:
+					op = opJSEq
+				}
+			}
+			// x == null
+			if (op == opJEq || op == opJNe) && c.node(n.B).Kind == syntax.KNull {
+				a := c.expr(n.A, -1)
+				if op == opJEq {
+					c.jump(opJNullish, a, l)
+				} else {
+					c.jump(opJNotNullish, a, l)
+				}
+				c.next = m
+				return
+			}
+			a := c.operand(n.A, n.B)
+			b := c.expr(n.B, -1)
+			c.at(id)
+			c.jump2(op, a, b, l)
+			c.next = m
+			return
+		}
+	case syntax.KTrue:
+		if when {
+			c.jump(opJmp, 0, l)
+		}
+		return
+	case syntax.KFalse:
+		if !when {
+			c.jump(opJmp, 0, l)
+		}
+		return
+	default:
+	}
+	r := c.expr(id, -1)
+	if when {
+		c.jump(opJT, r, l)
+	} else {
+		c.jump(opJF, r, l)
+	}
+	c.next = m
+}
+
+// --- members and calls ---
+
+func (c *fnc) member(id syntax.NodeID, n *const syntax.Node, want int32) int32 {
+	m := c.next
+	d := want
+	if d < 0 {
+		d = c.tmp()
+	}
+	r := c.refOf(id)
+	_ = c.get(&r, d)
+	if want >= 0 {
+		c.next = m
+	} else {
+		c.next = m + 1
+	}
+	return d
+}
+
+// chain compiles the inside of an optional chain into d.
+func (c *fnc) chain(id syntax.NodeID, d int32, short *label) {
+	n := c.node(id)
+	switch n.Kind {
+	case syntax.KMember, syntax.KIndex, syntax.KPrivateMember:
+		if c.node(n.A).Kind == syntax.KSuper {
+			_ = c.expr(id, d)
+			return
+		}
+		c.chain(n.A, d, short)
+		if n.Flags&syntax.FOptional != 0 {
+			c.jump(opJNullish, d, short)
+		}
+		c.at(id)
+		m := c.next
+		if n.Kind == syntax.KMember {
+			c.getProp(d, d, c.text(n.Str))
+		} else if n.Kind == syntax.KIndex {
+			k := c.expr(n.B, -1)
+			_ = c.emit(opGetElem, int(d), int(d), int(k))
+		} else {
+			k := c.private(n.B)
+			_ = c.emit(opGetPriv, int(d), int(d), int(k))
+			c.extIC(0)
+		}
+		c.next = m
+	case syntax.KCall:
+		_ = c.call(id, &n, d, short)
+	default:
+		_ = c.expr(id, d)
+	}
+}
+
+// spreads counts the arguments that are spread.
+func (c *const fnc) spreads(n *const syntax.Node) int {
+	k := 0
+	for i := 0; i < int(n.N); i++ {
+		if c.t.Nodes[int(c.kid(n, i))].Kind == syntax.KSpread {
+			k++
+		}
+	}
+	return k
+}
+
+func (c *const fnc) hasSpread(n *const syntax.Node) bool {
+	for i := 0; i < int(n.N); i++ {
+		if c.t.Nodes[int(c.kid(n, i))].Kind == syntax.KSpread {
+			return true
+		}
+	}
+	return false
+}
+
+// callee puts the function in base and its this in base+1.
+func (c *fnc) callee(id syntax.NodeID, base int32, short ?*label) {
+	n := c.node(id)
+	switch n.Kind {
+	case syntax.KMember, syntax.KIndex, syntax.KPrivateMember:
+		if c.node(n.A).Kind == syntax.KSuper {
+			m := c.next
+			r := c.refOf(id)
+			_ = c.get(&r, base)
+			c.mov(base+1, r.this)
+			c.next = m
+			return
+		}
+		if short != nil {
+			c.chain(n.A, base+1, short)
+			if n.Flags&syntax.FOptional != 0 {
+				c.jump(opJNullish, base+1, short)
+			}
+		} else {
+			_ = c.expr(n.A, base+1)
+		}
+		m := c.next
+		c.at(id)
+		if n.Kind == syntax.KMember {
+			c.getProp(base, base+1, c.text(n.Str))
+		} else if n.Kind == syntax.KIndex {
+			k := c.expr(n.B, -1)
+			c.at(id)
+			_ = c.emit(opGetElem, int(base), int(base+1), int(k))
+		} else {
+			k := c.private(n.B)
+			_ = c.emit(opGetPriv, int(base), int(base+1), int(k))
+			c.extIC(0)
+		}
+		c.next = m
+	case syntax.KIdent:
+		if n.Flags&syntax.FDynamic != 0 || n.A == 0 {
+			m := c.next
+			r := c.refOf(id)
+			if r.kind == rkDyn {
+				_ = c.get(&r, base)
+				// this is the with object, but not an eval's variable object.
+				_ = c.emit(opMove, int(base+1), int(r.obj), 1)
+				c.next = m
+				return
+			}
+			_ = c.get(&r, base)
+			c.next = m
+		} else {
+			_ = c.expr(id, base)
+		}
+		_ = c.emit(opUndef, int(base+1), 0, 0)
+	case syntax.KOptChain:
+		// (a?.b)(): this is kept.
+		x := c.node(n.A)
+		if x.Kind == syntax.KMember || x.Kind == syntax.KIndex || x.Kind == syntax.KPrivateMember {
+			s := newLabel()
+			end := newLabel()
+			c.callee(n.A, base, &s)
+			c.jump(opJmp, 0, &end)
+			c.bind(&s)
+			_ = c.emit(opUndef, int(base), 0, 0)
+			_ = c.emit(opUndef, int(base+1), 0, 0)
+			c.bind(&end)
+			return
+		}
+		_ = c.expr(id, base)
+		_ = c.emit(opUndef, int(base+1), 0, 0)
+	default:
+		if short != nil {
+			c.chain(id, base, short)
+		} else {
+			_ = c.expr(id, base)
+		}
+		_ = c.emit(opUndef, int(base+1), 0, 0)
+	}
+}
+
+func (c *fnc) callIC() int32 {
+	return c.newIC(icInit{Undefined, 1}, 0)
+}
+
+// args puts the arguments behind base+1, or in an array at base+2 if there is
+// a spread.
+func (c *fnc) args(id syntax.NodeID, n *const syntax.Node, base int32) bool {
+	if c.hasSpread(n) {
+		a := c.tmp()
+		_ = c.emitBC(opNewArray, int(a), 0)
+		for i := 0; i < int(n.N); i++ {
+			m := c.next
+			k := c.kid(n, i)
+			x := c.node(k)
+			if x.Kind == syntax.KSpread {
+				v := c.expr(x.A, -1)
+				c.at(x.A)
+				if i == int(n.N)-1 && c.spreads(n) == 1 {
+					c.at(id)
+					c.noteErr(ekSpread, x.A, 0, vtValue)
+				}
+				_ = c.emit(opArrSpread, int(a), int(v), 0)
+			} else {
+				v := c.expr(k, -1)
+				_ = c.emit(opArrPush, int(a), int(v), 0)
+			}
+			c.next = m
+		}
+		return true
+	}
+	for i := 0; i < int(n.N); i++ {
+		t := c.tmp()
+		_ = c.expr(c.kid(n, i), t)
+	}
+	_ = base
+	return false
+}
+
+func (c *fnc) call(id syntax.NodeID, n *const syntax.Node, want int32, short ?*label) int32 {
+	x := c.node(n.A)
+	if x.Kind == syntax.KSuper {
+		return c.superCall(id, n, want)
+	}
+	if c.script.lib {
+		if d, ok := c.intrinsic(n, want); ok {
+			return d
+		}
+	}
+	m := c.next
+	d := want
+	if d < 0 {
+		d = c.tmp()
+	}
+	base := c.tmps(2)
+	c.noteOnce(x)
+	c.callee(n.A, base, short)
+	if n.Flags&syntax.FOptional != 0 && short != nil {
+		c.jump(opJNullish, base, short)
+	}
+	c.noteArg(x, n, base)
+	spread := c.args(id, n, base)
+	c.onceKind = 0
+	c.at(id)
+	c.callText(n.A)
+	if n.Flags&syntax.FEval != 0 {
+		argc := int(n.N)
+		if spread {
+			argc = 0xffff
+		}
+		s := c.static()
+		k := int32(-1)
+		if s != nil {
+			c.data.scopes = append(c.data.scopes, s)
+			k = int32(len(c.data.scopes) - 1)
+			if c.strictly(0, 1) != 0 {
+				k |= evalStrict
+			}
+		}
+		_ = c.emit(opEvalCall, int(base), argc, int(d))
+		_ = c.emitBC(opExt, int(c.curEnv()), k)
+	} else if spread {
+		_ = c.emit(opCallSpread, int(base), 0, int(d))
+	} else {
+		_ = c.emit(opCall, int(base), int(n.N), int(d))
+		ic := c.callIC()
+		_ = c.emitBC(opExt, 0, ic)
+	}
+	if want >= 0 {
+		c.next = m
+	} else {
+		c.next = m + 1
+	}
+	return d
+}
+
+// noteOnce finds the literal in /a/.test(x) and /a/.exec(x): nobody else gets to
+// see that object, and without g and y it does not change.
+func (c *fnc) noteOnce(callee *const syntax.Node) {
+	if callee.Kind != syntax.KMember {
+		return
+	}
+	o := c.node(callee.A)
+	if m := c.t.Strs[int(callee.Str)]; o.Kind != syntax.KRegExp || m != "test" && m != "exec" {
+		return
+	}
+	if f := c.t.Strs[int(o.A)]; strings.ContainsAny(f, "gy") {
+		return
+	}
+	c.once = callee.A
+}
+
+// noteArg finds the literal in s.match(/a/), s.replace(/a/, x) and s.search(/a/):
+// if s is a string and the method the original one, nobody else gets to see that
+// object either, which opRegExpArg finds out. base has the callee and this.
+func (c *fnc) noteArg(callee, call *const syntax.Node, base int32) {
+	c.onceKind = 0
+	if callee.Kind != syntax.KMember || call.N == 0 {
+		return
+	}
+	kind := int32(0)
+	switch c.t.Strs[int(callee.Str)] {
+	case "match":
+		kind = 1
+	case "replace":
+		kind = 2
+	case "search":
+		kind = 3
+	default:
+		return
+	}
+	k := c.kid(call, 0)
+	o := c.node(k)
+	if o.Kind != syntax.KRegExp || strings.ContainsAny(c.t.Strs[int(o.A)], "gy") {
+		return
+	}
+	c.onceArg, c.onceBase, c.onceKind = k, base, kind
+}
+
+// callText remembers where the callee is written, for "x is not a function".
+func (c *fnc) callText(callee syntax.NodeID) {
+	n := &c.t.Nodes[int(callee)]
+	c.data.callText = append(c.data.callText, posEntry{uint32(len(c.ins)), n.Pos}, posEntry{uint32(len(c.ins)), n.End})
+}
+
+func (c *fnc) newExpr(id syntax.NodeID, n *const syntax.Node, want int32) int32 {
+	m := c.next
+	d := want
+	if d < 0 {
+		d = c.tmp()
+	}
+	base := c.tmps(2)
+	_ = c.expr(n.A, base)
+	_ = c.emit(opMove, int(base+1), int(base), 0)
+	spread := c.args(id, n, base)
+	c.at(id)
+	c.callText(n.A)
+	if spread {
+		_ = c.emit(opNewSpread, int(base), 0, int(d))
+	} else {
+		_ = c.emit(opNew, int(base), int(n.N), int(d))
+		ic := c.callIC()
+		_ = c.emitBC(opExt, 0, ic)
+	}
+	if want >= 0 {
+		c.next = m
+	} else {
+		c.next = m + 1
+	}
+	return d
+}
+
+func (c *fnc) superCall(id syntax.NodeID, n *const syntax.Node, want int32) int32 {
+	d := c.temp(want)
+	m := c.next
+	base := c.tmps(2)
+	{
+		f := c.theFunc()
+		c.mov(base, f)
+		c.next = f
+		_ = c.newTarget(base + 1)
+	}
+	_ = c.emit(opCheckSuper, int(base), int(base), 0)
+	spread := c.args(id, n, base)
+	c.at(id)
+	op := opSuperCall
+	if spread {
+		op = opSuperSpread
+	}
+	_ = c.emit(op, int(base), int(n.N), int(d))
+	// Bind this.
+	if c.thisReg >= 0 {
+		t := c.rawThis()
+		_ = c.emit(opBindThis, int(t), 0, 0)
+		if c.thisEnv {
+			_ = c.emit(opSetEnv, int(c.thisReg), 0, int(d))
+		} else {
+			c.mov(c.thisReg, d)
+		}
+	} else {
+		hops := 0
+		s := c.outer
+		for s != nil {
+			if i := s.find(pvThis); i >= 0 {
+				t := c.tmp()
+				_ = c.emit(opGetUp, int(t), hops, int(s.vars[i].slot))
+				_ = c.emit(opBindThis, int(t), 0, 0)
+				_ = c.emit(opSetUp, hops, int(s.vars[i].slot), int(d))
+				break
+			}
+			if s.hasEnv {
+				hops++
+			}
+			s = parentOf(s)
+		}
+	}
+	if own := c.fn.Flags&syntax.FnCtor != 0; !own || c.hasFields {
+		c.makeFields(d, own)
+	}
+	c.next = m
+	return c.done(d, want)
+}
+
+// --- templates, arrays, objects ---
+
+func (c *fnc) template(n *const syntax.Node, want int32) int32 {
+	if n.N == 1 {
+		name := c.atom(c.node(c.kid(n, 0)).Str)
+		return c.loadConst(name, want)
+	}
+	m := c.next
+	d := want
+	if d < 0 {
+		d = c.tmp()
+	}
+	base := c.next
+	for i := 0; i < int(n.N); i++ {
+		k := c.kid(n, i)
+		x := c.node(k)
+		if x.Kind == syntax.KTemplateStr {
+			if x.Str == 0 {
+				continue
+			}
+			name2 := c.atom(x.Str)
+			t2 := c.tmp()
+			_ = c.loadConst(name2, t2)
+			continue
+		}
+		t := c.tmp()
+		_ = c.expr(k, t)
+		c.at(k)
+		_ = c.emit(opToStr, int(t), int(t), 0)
+	}
+	_ = c.emit(opConcat, int(d), int(base), int(c.next-base))
+	if want >= 0 {
+		c.next = m
+	} else {
+		c.next = m + 1
+	}
+	return d
+}
+
+func (c *fnc) tagged(id syntax.NodeID, n *const syntax.Node, want int32) int32 {
+	m := c.next
+	d := want
+	if d < 0 {
+		d = c.tmp()
+	}
+	base := c.tmps(2)
+	c.callee(n.A, base, nil)
+	q := c.node(n.B)
+	cooked := c.vm.newArray(0)
+	raw := c.vm.newArray(0)
+	for i := 0; i < int(q.N); i += 2 {
+		x := c.node(c.kid(&q, i))
+		if x.Str < 0 {
+			c.vm.push(cooked, Undefined)
+		} else {
+			c.vm.push(cooked, c.atom(x.Str))
+		}
+		c.vm.push(raw, c.atom(x.A))
+	}
+	rec := c.vm.newRec(cooked.v(), raw.v(), Undefined)
+	c.vm.push(c.consts, Value(rec))
+	t := c.tmp()
+	_ = c.emitBC(opTemplate, int(t), int32(c.consts.arrLen())-1)
+	args := 1
+	for i := 1; i < int(q.N); i += 2 {
+		x2 := c.kid(&q, i)
+		t2 := c.tmp()
+		_ = c.expr(x2, t2)
+		args++
+	}
+	c.atPos(c.t.Nodes[int(n.B)].Pos)
+	c.callText(n.A)
+	_ = c.emit(opCall, int(base), args, int(d))
+	ic := c.callIC()
+	_ = c.emitBC(opExt, 0, ic)
+	if want >= 0 {
+		c.next = m
+	} else {
+		c.next = m + 1
+	}
+	return d
+}
+
+// literal is the constant a node stands for, Empty if it is none.
+func (c *fnc) literal(id syntax.NodeID) Value {
+	if id == 0 {
+		return Empty
+	}
+	n := c.node(id)
+	switch n.Kind {
+	case syntax.KNumber:
+		return numV(n.Num)
+	case syntax.KString:
+		return c.atom(n.Str)
+	case syntax.KNull:
+		return Null
+	case syntax.KTrue:
+		return True
+	case syntax.KFalse:
+		return False
+	case syntax.KUnary:
+		if n.Op == syntax.TMinus && c.node(n.A).Kind == syntax.KNumber {
+			return numV(-c.node(n.A).Num)
+		}
+		return Empty
+	default:
+		return Empty
+	}
+}
+
+func (c *fnc) array(n *const syntax.Node, want int32) int32 {
+	d := c.temp(want)
+	m := c.next
+	k := 0
+	for k < int(n.N) && c.literal(c.kid(n, k)) != Empty {
+		k++
+	}
+	if k >= 3 {
+		a := c.vm.newVals(k, k, Empty)
+		for i := 0; i < k; i++ {
+			c.vm.valsSet(a, i, c.literal(c.kid(n, i)))
+		}
+		c.vm.push(c.consts, Value(a))
+		_ = c.emitBC(opArrayLit, int(d), int32(c.consts.arrLen())-1)
+	} else {
+		k = 0
+		_ = c.emitBC(opNewArray, int(d), n.N)
+	}
+	for i := k; i < int(n.N); i++ {
+		x := c.kid(n, i)
+		if x == 0 {
+			_ = c.emit(opArrHole, int(d), 0, 0)
+			continue
+		}
+		e := c.node(x)
+		if e.Kind == syntax.KSpread {
+			v := c.expr(e.A, -1)
+			c.at(e.A)
+			c.noteErr(ekIter, e.A, 0, vtValue)
+			_ = c.emit(opArrSpread, int(d), int(v), 0)
+		} else {
+			v := c.expr(x, -1)
+			_ = c.emit(opArrPush, int(d), int(v), 0)
+		}
+		c.next = m
+	}
+	return c.done(d, want)
+}
+
+// propKey evaluates a property's key; name is its text when it is a constant
+// that is not an index.
+func (c *fnc) propKey(id syntax.NodeID, computed bool) (reg int32, name string, constant bool) {
+	n := c.node(id)
+	if !computed {
+		switch n.Kind {
+		case syntax.KString, syntax.KIdent:
+			s := c.text(n.Str)
+			if !c.vm.keyOfText(s).isIdx() {
+				return -1, s, true
+			}
+			key := c.strKey(s)
+			return c.loadConst(key, -1), "", false
+		case syntax.KNumber:
+			s := fmtNum(n.Num)
+			if !c.vm.keyOfText(s).isIdx() {
+				key2 := c.strKey(s) // functions are named by it when they are defined
+				return c.loadConst(key2, -1), "", false
+			}
+			return c.loadConst(numV(n.Num), -1), "", false
+		case syntax.KBigInt:
+			key3 := c.strKey(c.text(n.Str))
+			return c.loadConst(key3, -1), "", false
+		default:
+		}
+	}
+	t := c.tmp()
+	_ = c.expr(id, t)
+	c.at(id)
+	_ = c.emit(opToKey, int(t), int(t), 0)
+	return t, "", false
+}
+
+func (c *fnc) object(n *const syntax.Node, want int32) int32 {
+	d := c.temp(want)
+	m := c.next
+	fields := 0
+	for i := 0; i < int(n.N); i++ {
+		x := &c.t.Nodes[int(c.kid(n, i))]
+		if x.Kind == syntax.KProperty && x.Flags&syntax.FComputed == 0 && x.Op != syntax.PropProto {
+			fields++
+		}
+	}
+	if fields == 0 && n.N == 0 {
+		fields = defaultInline
+	}
+	_ = c.emit(opNewObject, int(d), min(fields, 32), 0)
+	for i := 0; i < int(n.N); i++ {
+		p := c.kid(n, i)
+		x := c.node(p)
+		if x.Kind == syntax.KSpread {
+			v := c.expr(x.A, -1)
+			c.at(p)
+			_ = c.emit(opCopyData, int(d), int(v), noReg)
+			c.next = m
+			continue
+		}
+		if x.Op == syntax.PropProto {
+			v := c.expr(x.B, -1)
+			_ = c.emit(opSetHome, int(d), int(v), 1)
+			c.next = m
+			continue
+		}
+		key, name, constant := c.propKey(x.A, x.Flags&syntax.FComputed != 0)
+		v := c.tmp()
+		// The static fields of a class can see its name.
+		if !constant && c.node(x.B).Kind == syntax.KClass && c.node(x.B).Flags&syntax.FAnonFunc != 0 {
+			c.classKey = key + 1
+		}
+		_ = c.expr(x.B, v)
+		c.classKey = 0
+		c.at(p)
+		method := x.Op == syntax.PropMethod || x.Op == syntax.PropGet || x.Op == syntax.PropSet
+		if method && c.needsHome(x.B) {
+			_ = c.emit(opSetHome, int(v), int(d), 0)
+		}
+		if x.Op == syntax.PropGet || x.Op == syntax.PropSet {
+			if constant {
+				key2 := c.strKey(name)
+				key = c.loadConst(key2, -1)
+			}
+			f := defGet | defEnum
+			if x.Op == syntax.PropSet {
+				f = defSet | defEnum
+			}
+			if !constant {
+				f |= defName
+			}
+			_ = c.emit(opDef, int(d), int(key), int(v))
+			_ = c.emit(opExt, f, 0, 0)
+		} else if constant {
+			ic := c.ic(name, opDefField)
+			_ = c.emit(opDefField, int(d), int(v), int(ic))
+		} else {
+			f := defEnum
+			if method || c.node(x.B).Flags&syntax.FAnonFunc != 0 {
+				f |= defName
+			}
+			if f == defEnum {
+				_ = c.emit(opDefElem, int(d), int(key), int(v))
+			} else {
+				_ = c.emit(opDef, int(d), int(key), int(v))
+				_ = c.emit(opExt, f, 0, 0)
+			}
+		}
+		c.next = m
+	}
+	return c.done(d, want)
+}
+
+// needsHome: the function uses super.
+func (c *const fnc) needsHome(id syntax.NodeID) bool {
+	n := &c.t.Nodes[int(id)]
+	return n.Kind == syntax.KFunction && c.t.Funcs[int(n.A)].Flags&(syntax.FnUsesSuper|syntax.FnHasEval|syntax.FnCapturesThis) != 0
+}
+
+// --- functions and classes ---
+
+func (c *fnc) closure(f syntax.FuncID, want int32) int32 {
+	d := c.dst(want)
+	vm := c.vm
+	info := vm.newInfo(c, f)
+	c.vm.push(c.consts, Value(info))
+	_ = c.emitBC(opClosure, int(d), int32(c.consts.arrLen())-1)
+	_ = c.emit(opExt, int(c.curEnv()), 0, 0)
+	return d
+}
+
+// privDesc describes a private name: of a method also the class, for errors.
+func (c *fnc) privDesc(v syntax.Var, n syntax.Node) string {
+	s := c.text(v.Name)
+	if v.Flags&(syntax.VPrivMethod|syntax.VPrivGet|syntax.VPrivSet) == 0 {
+		return s
+	}
+	cls := c.text(n.Str)
+	if cls == "" || n.Flags&syntax.FAnonFunc != 0 {
+		cls = "anonymous"
+	}
+	if v.Flags&syntax.VPrivStatic != 0 {
+		return s + "\x00s" + cls
+	}
+	return s + "\x00i" + cls
+}
+
+// class compiles a class; outer is the binding to initialize for a declaration.
+func (c *fnc) class(id syntax.NodeID, want int32, outer syntax.VarID) int32 {
+	n := c.node(id)
+	d := c.temp(want)
+	m := c.next
+	nameKey := c.classKey - 1
+	c.classKey = 0
+	wasStrict := c.strict
+	c.strict = true // all of a class is
+	ctl := c.next
+	_ = ctl
+	if n.Scope != 0 {
+		c.enter(n.Scope, ssBlock, 0)
+		s := c.t.Scopes[int(n.Scope)]
+		for i := 0; i < int(s.N); i++ {
+			v := c.t.ScopeVars[int(s.L)+i]
+			if c.t.Vars[int(v)].Kind == syntax.VarPrivate {
+				q := c.next
+				t := c.tmp()
+				x2 := c.privDesc(c.t.Vars[int(v)], n)
+				name2 := c.atomOf(x2)
+				konst := c.constV(name2)
+				_ = c.emitBC(opNewPriv, int(t), konst)
+				c.initVar(v, t)
+				c.next = q
+			}
+		}
+	}
+	base := c.tmps(2)
+	super := int32(noReg)
+	if n.B != 0 {
+		super = c.tmp()
+		hides := n.Scope != 0 && len(c.scopes) > 0
+		at := len(c.scopes) - 1
+		if hides {
+			c.scopes[at].noPriv = true
+		}
+		_ = c.expr(n.B, super)
+		if hides {
+			c.scopes[at].noPriv = false
+			c.scopes[at].static = nil
+		}
+	}
+	// Instance fields, private methods first.
+	fields := int32(-1)
+	hasFields := false
+	elems := Vec[classElem]{}
+	pubs, privs := 0, 0
+	for i := 0; i < int(n.N); i++ {
+		x := &c.t.Nodes[int(c.kid(&n, i))]
+		if x.Flags&syntax.FStatic != 0 {
+			continue
+		}
+		if x.Op == syntax.PropField || x.Op == syntax.PropAccessor || x.A != 0 && c.t.Nodes[int(x.A)].Kind == syntax.KPrivateName {
+			hasFields = true
+			if x.A != 0 && c.t.Nodes[int(x.A)].Kind == syntax.KPrivateName {
+				privs++
+			} else {
+				pubs++
+			}
+		}
+	}
+	vm := c.vm
+	info := vm.newClassInfo(c, &n, hasFields)
+	if hasFields {
+		needSlots(info, privs+max(pubs, ownSlots(info)-1)+1)
+	}
+	c.vm.push(c.consts, Value(info))
+	if n.B != 0 {
+		c.at(n.B)
+	} else {
+		c.at(id)
+	}
+	_ = c.emit(opClass, int(base), int(super), 0)
+	_ = c.emitBC(opExt, int(c.curEnv()), int32(c.consts.arrLen())-1)
+	ctor, proto := base, base+1
+	if nameKey >= 0 {
+		_ = c.emit(opSetName, int(ctor), int(nameKey), 0)
+	}
+	if hasFields {
+		fields = c.tmp()
+		_ = c.emitBC(opNewArray, int(fields), 0)
+	}
+	// Static elements run after all is defined: their keys and functions wait.
+	statics := c.tmp()
+	anyStatic := false
+	for i := 0; i < int(n.N); i++ {
+		x := &c.t.Nodes[int(c.kid(&n, i))]
+		if x.Op == syntax.PropBlock || x.Flags&syntax.FStatic != 0 && (x.Op == syntax.PropField || x.Op == syntax.PropAccessor) {
+			anyStatic = true
+		}
+	}
+	if anyStatic {
+		_ = c.emitBC(opNewArray, int(statics), 0)
+	}
+	// Private methods come before fields when an instance is made.
+	for pass := 0; pass < 2; pass++ {
+		for i := 0; i < int(n.N); i++ {
+			p := c.kid(&n, i)
+			x := c.node(p)
+			priv := x.A != 0 && c.node(x.A).Kind == syntax.KPrivateName
+			method := x.Op == syntax.PropMethod || x.Op == syntax.PropGet || x.Op == syntax.PropSet
+			if (priv && method) != (pass == 0) {
+				continue
+			}
+			static := x.Flags&syntax.FStatic != 0
+			target := proto
+			if static {
+				target = ctor
+			}
+			q := c.next
+			c.at(p)
+			if x.Op == syntax.PropBlock {
+				k := c.simple(opUndef, -1)
+				f := c.closure(c.node(x.B).A, -1)
+				_ = c.emit(opSetHome, int(f), int(ctor), 0)
+				c.element(statics, elBlock, k, f)
+				c.next = q
+				continue
+			}
+			if priv {
+				k := c.private(x.A)
+				f := c.tmp()
+				lit := Empty
+				if !static && !method {
+					lit = c.initLiteral(x.B)
+				}
+				if x.B != 0 && lit == Empty {
+					_ = c.expr(x.B, f)
+					_ = c.emit(opSetHome, int(f), int(target), 0)
+				} else {
+					_ = c.emit(opUndef, int(f), 0, 0)
+				}
+				kind := elPrivField
+				switch x.Op {
+				case syntax.PropMethod:
+					kind = elPrivMethod
+				case syntax.PropGet:
+					kind = elPrivGet
+				case syntax.PropSet:
+					kind = elPrivSet
+				default:
+				}
+				if static && kind != elPrivField {
+					_ = c.emit(opDefPriv, int(ctor), int(k), int(f))
+					_ = c.emitBC(opExt, kind-elPrivField, -1)
+				} else if static {
+					c.element(statics, kind, k, f)
+				} else {
+					c.element(fields, kind, k, f)
+					elems = append(elems, classElem{kind: kind, name: Empty, lit: lit, fn: x.B != 0})
+				}
+				c.next = q
+				continue
+			}
+			key, name, constant := c.propKey(x.A, x.Flags&syntax.FComputed != 0)
+			if constant {
+				key2 := c.strKey(name)
+				key = c.loadConst(key2, -1)
+			}
+			f := c.tmp()
+			lit := Empty
+			if !static && !method {
+				lit = c.initLiteral(x.B)
+			}
+			if x.B != 0 && lit == Empty {
+				_ = c.expr(x.B, f)
+				_ = c.emit(opSetHome, int(f), int(target), 0)
+			} else {
+				_ = c.emit(opUndef, int(f), 0, 0)
+			}
+			if method {
+				fl := 0
+				if x.Op == syntax.PropGet {
+					fl = defGet
+				} else if x.Op == syntax.PropSet {
+					fl = defSet
+				}
+				if !constant {
+					fl |= defName
+				}
+				_ = c.emit(opDef, int(target), int(key), int(f))
+				_ = c.emit(opExt, fl, 0, 0)
+			} else {
+				kind := elField
+				if x.B != 0 && !constant && c.initNamesFunc(x.B) {
+					kind = elFieldNamed
+				}
+				if static {
+					c.element(statics, kind, key, f)
+				} else {
+					c.element(fields, kind, key, f)
+					kn := Empty
+					if constant {
+						kn = c.strKey(name)
+					}
+					elems = append(elems, classElem{kind: kind, name: kn, lit: lit, fn: x.B != 0})
+				}
+			}
+			c.next = q
+		}
+	}
+	if n.D != 0 {
+		c.initVar(n.D, ctor)
+	}
+	if hasFields {
+		if len(elems) > 20000 {
+			c.many = true
+			elems.Clear()
+		}
+		// Not shared with an equal constant.
+		c.vm.push(c.consts, Value(c.vm.fieldInit(c.script, elems[:], n.Pos)))
+		q := c.next
+		t := c.tmp()
+		_ = c.emitBC(opConst, int(t), int32(c.consts.arrLen())-1)
+		_ = c.emit(opArrPush, int(fields), int(t), 0)
+		_ = c.emit(opSetFields, int(ctor), int(fields), 0)
+		c.next = q
+	}
+	if anyStatic {
+		c.at(id)
+		_ = c.emit(opInitFields, int(ctor), 0, int(statics))
+	}
+	c.mov(d, ctor)
+	if n.Scope != 0 {
+		c.leave()
+	}
+	c.next = m
+	c.strict = wasStrict
+	if outer != 0 {
+		c.initVar(outer, d)
+	}
+	return c.done(d, want)
+}
+
+// initLiteral is the constant a field's initializer gives, Empty if it takes a
+// function.
+func (c *fnc) initLiteral(id syntax.NodeID) Value {
+	if id == 0 {
+		return Empty
+	}
+	f := c.t.Funcs[int(c.node(id).A)]
+	if f.NBody != 1 {
+		return Empty
+	}
+	v := c.literal(c.node(c.t.Lists[int(f.Body)]).A)
+	if v.isCell() {
+		// The list of the elements is not where the collector looks.
+		_ = c.constV(v)
+	}
+	return v
+}
+
+// Kinds of class elements in the arrays opInitFields runs.
+const (
+	elField = iota
+	elFieldNamed // the value may be an anonymous function to be named by the key
+	elBlock
+	elPrivField
+	elPrivMethod
+	elPrivGet
+	elPrivSet
+)
+
+func (c *fnc) element(list int32, kind int, k, f int32) {
+	m := c.next
+	t := c.tmp()
+	_ = c.emitBC(opInt, int(t), int32(kind))
+	_ = c.emit(opArrPush, int(list), int(t), 0)
+	_ = c.emit(opArrPush, int(list), int(k), 0)
+	_ = c.emit(opArrPush, int(list), int(f), 0)
+	c.next = m
+}
+
+// initNamesFunc: the field initializer's expression is an anonymous function.
+func (c *const fnc) initNamesFunc(id syntax.NodeID) bool {
+	n := &c.t.Nodes[int(id)]
+	f := &c.t.Funcs[int(n.A)]
+	if f.NBody != 1 {
+		return false
+	}
+	b := &c.t.Nodes[int(c.t.Lists[int(f.Body)])]
+	return b.A != 0 && c.t.Nodes[int(b.A)].Flags&syntax.FAnonFunc != 0
+}

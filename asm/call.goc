@@ -1,0 +1,66 @@
+package asm
+
+// Calling generated code. A CodeSpace address becomes a C function pointer:
+//
+//	f := unsafe(unsafe.Cast[func(int64, float64) int64](Code(p)))
+//	r := unsafe(f(1, 2.5))
+//
+// The other way round, FuncAddr(unsafe.FuncOf(f)) is the address of a goc
+// function for CallAbs. Both follow the C calling convention: X0 to X7 and D0
+// to D7 for arguments, X0 or D0 for the result, X19 to X28 and D8 to D15
+// preserved, X18 never touched. A panic must not cross generated code.
+//
+// Call0 to Call6 are for the common case of integers and addresses.
+
+// Code returns an address as a pointer to cast to a function.
+func Code(p uintptr) unsafe.Ptr[byte] { return unsafe.FromAddr[byte](p) }
+
+// FuncAddr returns the address of a goc function with a C-compatible signature,
+// given as unsafe.FuncOf(f).
+func FuncAddr[F any](f unsafe.Ptr[F]) uintptr { return f.Addr() }
+
+unsafe func Call0(p uintptr) uint64 {
+	f := unsafe(unsafe.Cast[func() uint64](Code(p)))
+	return unsafe(f())
+}
+
+unsafe func Call1(p uintptr, a0 uint64) uint64 {
+	f := unsafe(unsafe.Cast[func(uint64) uint64](Code(p)))
+	return unsafe(f(a0))
+}
+
+unsafe func Call2(p uintptr, a0, a1 uint64) uint64 {
+	f := unsafe(unsafe.Cast[func(uint64, uint64) uint64](Code(p)))
+	return unsafe(f(a0, a1))
+}
+
+unsafe func Call3(p uintptr, a0, a1, a2 uint64) uint64 {
+	f := unsafe(unsafe.Cast[func(uint64, uint64, uint64) uint64](Code(p)))
+	return unsafe(f(a0, a1, a2))
+}
+
+unsafe func Call4(p uintptr, a0, a1, a2, a3 uint64) uint64 {
+	f := unsafe(unsafe.Cast[func(uint64, uint64, uint64, uint64) uint64](Code(p)))
+	return unsafe(f(a0, a1, a2, a3))
+}
+
+unsafe func Call5(p uintptr, a0, a1, a2, a3, a4 uint64) uint64 {
+	f := unsafe(unsafe.Cast[func(uint64, uint64, uint64, uint64, uint64) uint64](Code(p)))
+	return unsafe(f(a0, a1, a2, a3, a4))
+}
+
+unsafe func Call6(p uintptr, a0, a1, a2, a3, a4, a5 uint64) uint64 {
+	f := unsafe(unsafe.Cast[func(uint64, uint64, uint64, uint64, uint64, uint64) uint64](Code(p)))
+	return unsafe(f(a0, a1, a2, a3, a4, a5))
+}
+
+// CallF1 and CallF2 are for functions on float64.
+unsafe func CallF1(p uintptr, x float64) float64 {
+	f := unsafe(unsafe.Cast[func(float64) float64](Code(p)))
+	return unsafe(f(x))
+}
+
+unsafe func CallF2(p uintptr, x, y float64) float64 {
+	f := unsafe(unsafe.Cast[func(float64, float64) float64](Code(p)))
+	return unsafe(f(x, y))
+}

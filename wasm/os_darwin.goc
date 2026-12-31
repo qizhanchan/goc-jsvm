@@ -1,0 +1,19 @@
+package wasm
+
+const mapReserve = 0x1042 // PRIVATE | ANON | NORESERVE
+
+unsafe @extern("pthread_self")
+unsafe func cPthreadSelf() uintptr
+
+unsafe @extern("pthread_get_stackaddr_np")
+unsafe func cStackAddr(t uintptr) uintptr
+
+unsafe @extern("pthread_get_stacksize_np")
+unsafe func cStackSize(t uintptr) uint64
+
+// stackBounds returns the calling thread's stack, lowest address first.
+func stackBounds() (uintptr, uintptr) {
+	t := unsafe(cPthreadSelf())
+	hi := unsafe(cStackAddr(t))
+	return hi - uintptr(unsafe(cStackSize(t))), hi
+}

@@ -1,0 +1,705 @@
+package temporal
+
+import (
+	"math"
+
+	"github.com/qizhanchan/goc-jsvm/intl"
+)
+
+// Dur is a duration: ten integral numbers of one sign, years first.
+type Dur [10]float64
+
+func (d *const Dur) Sign() int {
+	for i := 0; i < 10; i++ {
+		if (*d)[i] < 0 {
+			return -1
+		}
+		if (*d)[i] > 0 {
+			return 1
+		}
+	}
+	return 0
+}
+
+func (d *const Dur) Neg() Dur {
+	var r Dur
+	for i := 0; i < 10; i++ {
+		r[i] = 0 - (*d)[i]
+	}
+	return r
+}
+
+// timeOf adds up the parts from a unit down to nanoseconds.
+func (d *const Dur) timeOf(from int) (Int, bool) {
+	var n Int
+	for i := from; i < 10; i++ {
+		x := (*d)[i]
+		if math.Abs(x)*float64(unitNs[i]) > 1e26 {
+			return n, false
+		}
+		n = n.Add(FromFloat(x).MulI(unitNs[i]))
+	}
+	return n, true
+}
+
+var maxTime = I(1 << 53).MulI(nsSec) // too much
+
+func timeFits(n Int) bool { return n.Abs().Cmp(maxTime) < 0 }
+
+// Valid is IsValidDuration.
+func (d *const Dur) Valid() bool {
+	s := d.Sign()
+	for i := 0; i < 10; i++ {
+		x := (*d)[i]
+		if x-x != 0 || x < 0 && s > 0 || x > 0 && s < 0 || i < Day && math.Abs(x) >= 1<<32 {
+			return false
+		}
+	}
+	n, ok := d.timeOf(Day)
+	return ok && timeFits(n)
+}
+
+// Largest is DefaultTemporalLargestUnit.
+func (d *const Dur) Largest() int {
+	for i := 0; i < 9; i++ {
+		if (*d)[i] != 0 {
+			return i
+		}
+	}
+	return Nano
+}
+
+// Part is an internal duration: days and more, and exact time.
+type Part struct {
+	Date DateDur
+	T    Int
+}
+
+func (p Part) sign() int {
+	if s := p.Date.Sign(); s != 0 {
+		return s
+	}
+	return p.T.Sign()
+}
+
+func (d *const Dur) date() DateDur {
+	return DateDur{int64((*d)[0]), int64((*d)[1]), int64((*d)[2]), int64((*d)[3])}
+}
+
+// Part is ToInternalDurationRecord.
+func (d *const Dur) Part() Part {
+	n, _ := d.timeOf(Hour)
+	return Part{d.date(), n}
+}
+
+// Part24 is ToInternalDurationRecordWith24HourDays.
+func (d *const Dur) Part24() Part {
+	n, _ := d.timeOf(Day)
+	x := d.date()
+	x.D = 0
+	return Part{x, n}
+}
+
+// DateOnly is ToDateDurationRecordWithoutTime.
+func (d *const Dur) DateOnly() DateDur {
+	p := d.Part24()
+	q, _ := p.T.DivMod(I(NsDay))
+	p.Date.D = q.Small()
+	return p.Date
+}
+
+// ToDur is TemporalDurationFromInternal.
+func (p Part) ToDur(largest int) (Dur, bool) {
+	r := Dur{float64(p.Date.Y), float64(p.Date.M), float64(p.Date.W)}
+	n := p.T
+	from := max(largest, Day)
+	if from == Day {
+		// The days are whole ones already.
+		q, rest := n.DivMod(I(NsDay))
+		r[Day] = float64(p.Date.D + q.Small())
+		n = rest
+		from = Hour
+	} else {
+		r[Day] = float64(p.Date.D)
+	}
+	for u := from; u <= Nano; u++ {
+		q, rest := n.DivMod(I(unitNs[u]))
+		r[u] = q.Float()
+		n = rest
+	}
+	return r, r.Valid()
+}
+
+func larger(a, b int) int { return min(a, b) }
+
+// --- relative to a day ---
+
+// Rel is the start of a duration: a local time, and a zone if there is one.
+type Rel struct {
+	DT   DateTime
+	Zone *const intl.Zone
+	Has  bool // the zone
+	Cal  Cal
+	Ns   Int // the time itself, with a zone
+}
+
+func (r *const Rel) epoch(d DateTime) (Int, bool) {
+	if r.Has {
+		return EpochFor(r.Zone, d, Compatible)
+	}
+	if !d.InLimits() {
+		return Int{}, false
+	}
+	return d.EpochNs(), true
+}
+
+type nudge struct {
+	p        Part
+	ns       Int
+	expanded bool
+}
+
+type window struct {
+	r1, r2     int64
+	from, till Int
+	a, b       DateDur
+}
+
+func trunc(n, inc int64) int64 { return n / inc * inc }
+
+func (r *const Rel) window(p Part, s int, origin Int, inc int64, unit int, shift bool) (window, bool) {
+	var w window
+	step := inc * int64(s)
+	n := int64(0)
+	d := p.Date
+	switch unit {
+	case Year:
+		n = d.Y
+	case Month:
+		n = d.M
+	case Week:
+		x, ok := r.Cal.Add(r.DT.Date, DateDur{d.Y, d.M, 0, 0}, false)
+		if !ok {
+			return w, false
+		}
+		y := x.AddDays(d.D)
+		if !y.InLimits() {
+			return w, false
+		}
+		n = d.W + r.Cal.Until(x, y, Week).W
+	default:
+		n = d.D
+	}
+	w.r1 = trunc(n, inc)
+	if shift {
+		w.r1 += step
+	}
+	w.r2 = w.r1 + step
+	switch unit {
+	case Year:
+		w.a = DateDur{w.r1, 0, 0, 0}
+		w.b = DateDur{w.r2, 0, 0, 0}
+	case Month:
+		w.a = DateDur{d.Y, w.r1, 0, 0}
+		w.b = DateDur{d.Y, w.r2, 0, 0}
+	case Week:
+		w.a = DateDur{d.Y, d.M, w.r1, 0}
+		w.b = DateDur{d.Y, d.M, w.r2, 0}
+	default:
+		w.a = DateDur{d.Y, d.M, d.W, w.r1}
+		w.b = DateDur{d.Y, d.M, d.W, w.r2}
+	}
+	w.from = origin
+	if w.a.Sign() != 0 {
+		x, ok := r.Cal.Add(r.DT.Date, w.a, false)
+		if !ok {
+			return w, false
+		}
+		w.from, ok = r.epoch(DateTime{x, r.DT.T})
+		if !ok {
+			return w, false
+		}
+	}
+	x, ok := r.Cal.Add(r.DT.Date, w.b, false)
+	if !ok {
+		return w, false
+	}
+	w.till, ok = r.epoch(DateTime{x, r.DT.T})
+	return w, ok
+}
+
+// fit finds the window with the end of the duration.
+func (r *const Rel) fit(p Part, s int, origin, dest Int, inc int64, unit int) (window, bool, bool) {
+	w, ok := r.window(p, s, origin, inc, unit, false)
+	if !ok {
+		return w, false, false
+	}
+	if dest.Cmp(w.from)*s < 0 || dest.Cmp(w.till)*s > 0 {
+		w, ok = r.window(p, s, origin, inc, unit, true)
+		return w, true, ok
+	}
+	return w, false, true
+}
+
+func (r *const Rel) nudgeCalendar(p Part, s int, origin, dest Int, inc int64, unit, mode int) (nudge, bool) {
+	w, expanded, ok := r.fit(p, s, origin, dest, inc, unit)
+	if !ok {
+		return nudge{}, false
+	}
+	if s < 0 {
+		mode = Opposite(mode)
+	}
+	num := dest.Sub(w.from).Abs()
+	den := w.till.Sub(w.from).Abs()
+	if den.Sign() == 0 {
+		return nudge{}, false
+	}
+	far := num.Cmp(den) >= 0 || num.Sign() != 0 && up(mode, num.Add(num).Cmp(den), w.r1/inc&1 != 0)
+	if far {
+		return nudge{Part{w.b, Int{}}, w.till, true}, true
+	}
+	return nudge{Part{w.a, Int{}}, w.from, expanded}, true
+}
+
+func (r *const Rel) nudgeZoned(p Part, s int, inc int64, unit, mode int) (nudge, bool) {
+	a, ok := r.Cal.Add(r.DT.Date, p.Date, false)
+	if !ok {
+		return nudge{}, false
+	}
+	from, ok1 := r.epoch(DateTime{a, r.DT.T})
+	till, ok2 := r.epoch(DateTime{a.AddDays(int64(s)), r.DT.T})
+	if !ok1 || !ok2 {
+		return nudge{}, false
+	}
+	span := till.Sub(from)
+	if span.Sign() != s {
+		return nudge{}, false
+	}
+	step := I(inc * unitNs[unit])
+	t := p.T.Round(step, mode)
+	over := t.Sub(span)
+	o := nudge{p: p}
+	if over.Sign() != -s {
+		t = over.Round(step, mode)
+		o.expanded = true
+		o.p.Date.D += int64(s)
+		o.ns = till.Add(t)
+	} else {
+		o.ns = from.Add(t)
+	}
+	o.p.T = t
+	return o, true
+}
+
+func nudgeTime(p Part, dest Int, largest int, inc int64, unit, mode int) (nudge, bool) {
+	t := p.T.Add(I(p.Date.D).MulI(NsDay))
+	r := t.Round(I(inc).MulI(unitNs[unit]), mode)
+	if !timeFits(r) {
+		return nudge{}, false
+	}
+	q1, _ := t.DivMod(I(NsDay))
+	q2, rest := r.DivMod(I(NsDay))
+	o := nudge{p: p, ns: dest.Add(r.Sub(t))}
+	o.expanded = q2.Sub(q1).Sign() == t.Sign() && t.Sign() != 0
+	o.p.Date.D = 0
+	o.p.T = r
+	if largest <= Day {
+		o.p.Date.D = q2.Small()
+		o.p.T = rest
+	}
+	return o, true
+}
+
+func (r *const Rel) bubble(o nudge, s int, largest, smallest int) (Part, bool) {
+	p := o.p
+	for u := smallest - 1; u >= largest; u-- {
+		if u == Week && largest != Week {
+			continue
+		}
+		var e DateDur
+		switch u {
+		case Year:
+			e = DateDur{p.Date.Y + int64(s), 0, 0, 0}
+		case Month:
+			e = DateDur{p.Date.Y, p.Date.M + int64(s), 0, 0}
+		default:
+			e = DateDur{p.Date.Y, p.Date.M, p.Date.W + int64(s), 0}
+		}
+		x, ok := r.Cal.Add(r.DT.Date, e, false)
+		if !ok {
+			return p, false
+		}
+		n, ok2 := r.epoch(DateTime{x, r.DT.T})
+		if !ok2 {
+			return p, false
+		}
+		if o.ns.Sub(n).Sign() == -s {
+			break
+		}
+		p = Part{e, Int{}}
+	}
+	return p, true
+}
+
+// Rounding is what the options of a rounding say.
+type Rounding struct {
+	Largest, Smallest int
+	Inc               int64
+	Mode              int
+}
+
+func (r Rounding) nothing() bool { return r.Smallest == Nano && r.Inc == 1 }
+
+// round is RoundRelativeDuration.
+func (r *const Rel) round(p Part, origin, dest Int, o Rounding) (Part, bool) {
+	s := 1
+	if p.sign() < 0 {
+		s = -1
+	}
+	var n nudge
+	ok := false
+	if o.Smallest < Day || r.Has && o.Smallest == Day {
+		n, ok = r.nudgeCalendar(p, s, origin, dest, o.Inc, o.Smallest, o.Mode)
+	} else if r.Has {
+		n, ok = r.nudgeZoned(p, s, o.Inc, o.Smallest, o.Mode)
+	} else {
+		n, ok = nudgeTime(p, dest, o.Largest, o.Inc, o.Smallest, o.Mode)
+	}
+	if !ok {
+		return p, false
+	}
+	if n.expanded && o.Smallest != Week {
+		return r.bubble(n, s, o.Largest, larger(o.Smallest, Day))
+	}
+	return n.p, true
+}
+
+// total is TotalRelativeDuration.
+func (r *const Rel) total(p Part, origin, dest Int, unit int) (float64, bool) {
+	if unit < Day || r.Has && unit == Day {
+		s := 1
+		if p.sign() < 0 {
+			s = -1
+		}
+		w, _, ok := r.fit(p, s, origin, dest, 1, unit)
+		if !ok {
+			return 0, false
+		}
+		num := dest.Sub(w.from).Abs()
+		den := w.till.Sub(w.from).Abs()
+		if den.Sign() == 0 {
+			return 0, false
+		}
+		return Ratio(I(w.r1).Mul(den).Add(num.MulI(int64(s))), den), true
+	}
+	return Ratio(p.T.Add(I(p.Date.D).MulI(NsDay)), I(unitNs[unit])), true
+}
+
+// --- differences ---
+
+// diffPlain is DifferenceISODateTime.
+func diffPlain(a, b DateTime, c Cal, largest int) Part {
+	t := b.T.Ns1() - a.T.Ns1()
+	till := b.Date
+	if s := b.Date.Cmp(a.Date); s != 0 && sign64(t) == -s {
+		till = till.AddDays(int64(-s))
+		t += int64(s) * NsDay
+	}
+	d := c.Until(a.Date, till, larger(largest, Day))
+	r := Part{d, I(t)}
+	if largest > Day {
+		r.T = r.T.Add(I(d.D).MulI(NsDay))
+		r.Date.D = 0
+	}
+	return r
+}
+
+// DiffPlain is DifferencePlainDateTimeWithRounding.
+func DiffPlain(a, b DateTime, c Cal, o Rounding) (Part, bool) {
+	if a.Cmp(b) == 0 {
+		return Part{}, true
+	}
+	if !a.InLimits() || !b.InLimits() {
+		return Part{}, false
+	}
+	p := diffPlain(a, b, c, o.Largest)
+	if o.nothing() {
+		return p, true
+	}
+	r := Rel{DT: a, Cal: c, Zone: intl.SharedZone("UTC")}
+	return r.round(p, a.EpochNs(), b.EpochNs(), o)
+}
+
+// TotalPlain is DifferencePlainDateTimeWithTotal.
+func TotalPlain(a, b DateTime, c Cal, unit int) (float64, bool) {
+	if a.Cmp(b) == 0 {
+		return 0, true
+	}
+	if !a.InLimits() || !b.InLimits() {
+		return 0, false
+	}
+	p := diffPlain(a, b, c, unit)
+	if unit == Nano {
+		return p.T.Float(), true
+	}
+	r := Rel{DT: a, Cal: c, Zone: intl.SharedZone("UTC")}
+	return r.total(p, a.EpochNs(), b.EpochNs(), unit)
+}
+
+// diffZoned is DifferenceZonedDateTime.
+func diffZoned(a, b Int, z *const intl.Zone, c Cal, largest int) (Part, bool) {
+	if a.Cmp(b) == 0 {
+		return Part{}, true
+	}
+	x, y := Local(z, a), Local(z, b)
+	if x.Date.Cmp(y.Date) == 0 {
+		return Part{DateDur{}, b.Sub(a)}, true
+	}
+	s := b.Cmp(a)
+	fix := 0
+	last := 1
+	if s > 0 {
+		last = 2
+	}
+	if sign64(y.T.Ns1()-x.T.Ns1()) == -s {
+		fix++
+	}
+	var t Int
+	var mid Date
+	for ; ; fix++ {
+		if fix > last {
+			return Part{}, false
+		}
+		mid = y.Date.AddDays(int64(-fix * s))
+		n, ok := EpochFor(z, DateTime{mid, x.T}, Compatible)
+		if !ok {
+			return Part{}, false
+		}
+		t = b.Sub(n)
+		if t.Sign() != -s {
+			break
+		}
+	}
+	return Part{c.Until(x.Date, mid, larger(largest, Day)), t}, true
+}
+
+// DiffZoned is DifferenceZonedDateTimeWithRounding.
+func DiffZoned(a, b Int, z *const intl.Zone, c Cal, o Rounding) (Part, bool) {
+	if o.Largest > Day {
+		return DiffInstant(a, b, o)
+	}
+	p, ok := diffZoned(a, b, z, c, o.Largest)
+	if !ok || o.nothing() {
+		return p, ok
+	}
+	r := Rel{DT: Local(z, a), Zone: z, Has: true, Cal: c, Ns: a}
+	return r.round(p, a, b, o)
+}
+
+// TotalZoned is DifferenceZonedDateTimeWithTotal.
+func TotalZoned(a, b Int, z *const intl.Zone, c Cal, unit int) (float64, bool) {
+	if unit > Day {
+		return Ratio(b.Sub(a), I(unitNs[unit])), true
+	}
+	p, ok := diffZoned(a, b, z, c, unit)
+	if !ok {
+		return 0, false
+	}
+	r := Rel{DT: Local(z, a), Zone: z, Has: true, Cal: c, Ns: a}
+	return r.total(p, a, b, unit)
+}
+
+// DiffInstant is DifferenceInstant.
+func DiffInstant(a, b Int, o Rounding) (Part, bool) {
+	t := b.Sub(a).Round(I(o.Inc).MulI(unitNs[o.Smallest]), o.Mode)
+	return Part{DateDur{}, t}, timeFits(t)
+}
+
+// DiffDate is the difference of PlainDate and PlainYearMonth.
+func DiffDate(a, b Date, c Cal, o Rounding) (Part, bool) {
+	if a.Cmp(b) == 0 {
+		return Part{}, true
+	}
+	p := Part{c.Until(a, b, o.Largest), Int{}}
+	if o.Smallest == Day && o.Inc == 1 {
+		return p, true
+	}
+	r := Rel{DT: DateTime{a, Time{}}, Cal: c, Zone: intl.SharedZone("UTC")}
+	return r.round(p, DateTime{a, Time{}}.EpochNs(), DateTime{b, Time{}}.EpochNs(), o)
+}
+
+// RoundTimeDur rounds without a start; days have 24 hours.
+func RoundTimeDur(d *const Dur, o Rounding) (Dur, bool) {
+	p := d.Part24()
+	if o.Smallest == Day {
+		n := p.T.Round(I(o.Inc).MulI(NsDay), o.Mode)
+		q, _ := n.DivMod(I(NsDay))
+		p = Part{DateDur{D: q.Small()}, Int{}}
+	} else {
+		p.T = p.T.Round(I(o.Inc).MulI(unitNs[o.Smallest]), o.Mode)
+		if !timeFits(p.T) {
+			return Dur{}, false
+		}
+	}
+	return p.ToDur(o.Largest)
+}
+
+// TotalTimeDur is the total without a start.
+func TotalTimeDur(d *const Dur, unit int) float64 { return Ratio(d.Part24().T, I(unitNs[unit])) }
+
+// End adds a duration to the start.
+func (r *const Rel) End(d *const Dur) (Int, bool) {
+	if r.Has {
+		return AddZoned(r.Ns, r.Zone, r.Cal, d.Part(), false)
+	}
+	p := d.Part24()
+	days, rest := p.T.Add(I(r.DT.T.Ns1())).FloorDiv(I(NsDay))
+	p.Date.D = days.Small()
+	x, ok := r.Cal.Add(r.DT.Date, p.Date, false)
+	if !ok {
+		return Int{}, false
+	}
+	e := DateTime{x, TimeOf(rest.Small())}
+	return e.EpochNs(), true // the limits are looked at if it is not the start itself
+}
+
+// Round is Duration.round with a start.
+func (r *const Rel) Round(d *const Dur, o Rounding) (Dur, bool) {
+	e, ok := r.End(d)
+	if !ok {
+		return Dur{}, false
+	}
+	var p Part
+	largest := o.Largest
+	if r.Has {
+		p, ok = DiffZoned(r.Ns, e, r.Zone, r.Cal, o)
+		if largest <= Day {
+			largest = Hour
+		}
+	} else {
+		p, ok = DiffPlain(r.DT, FromEpochNs(e), r.Cal, o)
+	}
+	if !ok {
+		return Dur{}, false
+	}
+	return p.ToDur(largest)
+}
+
+// Total is Duration.total with a start.
+func (r *const Rel) Total(d *const Dur, unit int) (float64, bool) {
+	e, ok := r.End(d)
+	if !ok {
+		return 0, false
+	}
+	if r.Has {
+		return TotalZoned(r.Ns, e, r.Zone, r.Cal, unit)
+	}
+	return TotalPlain(r.DT, FromEpochNs(e), r.Cal, unit)
+}
+
+// Compare is Duration.compare; a start is needed for units from weeks up.
+func Compare(a, b *const Dur, r *const Rel, has bool) (int, bool) {
+	big := a.Largest() < Day || b.Largest() < Day
+	if has && r.Has && (a.Largest() <= Day || b.Largest() <= Day) {
+		x, ok := r.End(a)
+		y, ok2 := r.End(b)
+		return x.Cmp(y), ok && ok2
+	}
+	x, _ := a.timeOf(Hour)
+	y, _ := b.timeOf(Hour)
+	dx, dy := a.date(), b.date()
+	if big {
+		if !has {
+			return 0, false
+		}
+		p, ok := r.Cal.Add(r.DT.Date, dx, false)
+		q, ok2 := r.Cal.Add(r.DT.Date, dy, false)
+		if !ok || !ok2 {
+			return 0, false
+		}
+		dx.D = p.Days() - r.DT.Days()
+		dy.D = q.Days() - r.DT.Days()
+	}
+	x = x.Add(I(dx.D).MulI(NsDay))
+	y = y.Add(I(dy.D).MulI(NsDay))
+	return x.Cmp(y), timeFits(x) && timeFits(y)
+}
+
+// Sum is AddDurations without a start; false too if there are weeks or more.
+func Sum(a, b *const Dur) (Dur, bool) {
+	l := min(a.Largest(), b.Largest())
+	if l < Day {
+		return Dur{}, false
+	}
+	x, _ := a.timeOf(Day)
+	y, _ := b.timeOf(Day)
+	x = x.Add(y)
+	if !timeFits(x) {
+		return Dur{}, false
+	}
+	return Part{DateDur{}, x}.ToDur(l)
+}
+
+// AddZoned is AddZonedDateTime.
+func AddZoned(ns Int, z *const intl.Zone, c Cal, p Part, reject bool) (Int, bool) {
+	if p.Date.Sign() != 0 {
+		l := Local(z, ns)
+		d, ok := c.Add(l.Date, p.Date, reject)
+		if !ok {
+			return ns, false
+		}
+		m, ok2 := EpochFor(z, DateTime{d, l.T}, Compatible)
+		if !ok2 {
+			return ns, false
+		}
+		ns = m
+	}
+	ns = ns.Add(p.T)
+	return ns, ValidEpoch(ns)
+}
+
+// DiffMonth is DiffDate for months: their units go with whole months.
+func DiffMonth(a, b Date, c Cal, o Rounding) (Part, bool) {
+	p := Part{c.Until(a, b, o.Largest), Int{}}
+	p.Date.D = 0
+	if o.Smallest == Month && o.Inc == 1 {
+		return p, true
+	}
+	r := Rel{DT: DateTime{a, Time{}}, Cal: c, Zone: intl.SharedZone("UTC")}
+	return r.round(p, DateTime{a, Time{}}.EpochNs(), DateTime{b, Time{}}.EpochNs(), o)
+}
+
+// Add is AddDateTime with a duration.
+func (d DateTime) Add(by *const Dur, c Cal, reject bool) (DateTime, bool) {
+	p := by.Part24()
+	days, rest := p.T.Add(I(d.T.Ns1())).FloorDiv(I(NsDay))
+	p.Date.D = days.Small()
+	x, ok := c.Add(d.Date, p.Date, reject)
+	r := DateTime{x, TimeOf(rest.Small())}
+	return r, ok && r.InLimits()
+}
+
+// Add adds the part from hours down, around the clock.
+func (t Time) Add(by *const Dur) Time {
+	n, _ := by.timeOf(Hour)
+	_, r := n.Add(I(t.Ns1())).FloorDiv(I(NsDay))
+	return TimeOf(r.Small())
+}
+
+// RoundSeconds rounds the time for a string with a number of digits.
+func (d *const Dur) RoundSeconds(unit int, inc int64, mode int) (Dur, bool) {
+	p := d.Part()
+	p.T = p.T.Round(I(inc*unitNs[unit]), mode)
+	if !timeFits(p.T) {
+		return Dur{}, false
+	}
+	l := d.Largest()
+	if l > Second {
+		l = Second
+	}
+	r, ok := p.ToDur(max(l, Day))
+	return r, ok
+}
+
+// NoRel is a start still to be filled in.
+func NoRel() Rel { return Rel{Zone: intl.SharedZone("UTC")} }

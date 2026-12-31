@@ -1,0 +1,250 @@
+package asm
+
+import (
+	"sync/atomic"
+	"testing"
+	"thread"
+	"time"
+)
+
+// constant returns code for a function that returns v and is about n words long.
+func constant(a *Asm, v uint64, n int) {
+	a.Reset()
+	a.LoadConst(X0, v)
+	a.Ret()
+	for range n {
+		a.Udf(0)
+	}
+}
+
+func TestBlocks(t *testing.T) {
+	const size = 1 << 20
+	b := newBlocks(size)
+	g := gen{seed: 11}
+	type obj struct{ off, size int }
+	var live Vec[obj]
+	owner := make(Vec[byte], size/Granule)
+	for step := range 40000 {
+		if g.rnd(100) < 55 {
+			top := 1 << uint(g.rnd(15))
+			n := 1 + g.rnd(top)
+			align := Granule << uint(g.rnd(6))
+			off, _ := b.alloc(n, align)
+			if off < 0 {
+				continue
+			}
+			if off%align != 0 || off+n > size {
+				t.Fatalf("alloc(%d, %d) = %d", n, align, off)
+			}
+			for i := off / Granule; i < (off+n+Granule-1)/Granule; i++ {
+				if owner[i] != 0 {
+					t.Fatalf("step %d: overlap at %d", step, i)
+				}
+				owner[i] = 1
+			}
+			live = append(live, obj{off: off, size: n})
+		} else if len(live) > 0 {
+			k := g.rnd(len(live))
+			o := live[k]
+			live[k] = live[len(live)-1]
+			live.Truncate(len(live) - 1)
+			if b.sizeOf(o.off) < o.size {
+				t.Fatal("wrong size")
+			}
+			b.free(o.off)
+			for i := o.off / Granule; i < (o.off+o.size+Granule-1)/Granule; i++ {
+				owner[i] = 0
+			}
+		}
+	}
+	used := 0
+	for _, x := range owner {
+		used += int(x) * Granule
+	}
+	if b.used != used {
+		t.Errorf("used is %d, want %d", b.used, used)
+	}
+	for _, o := range live {
+		b.free(o.off)
+	}
+	// All one block again.
+	if off, _ := b.alloc(size, Granule); off != 0 || b.used != size {
+		t.Errorf("the space is in pieces: %d, %d used", off, b.used)
+	}
+}
+
+func TestSpace(t *testing.T) {
+	if !Available() {
+		t.Log("no executable memory here")
+		return
+	}
+	s := NewCodeSpace(1 << 20) ?? panic("no space")
+	stressSpace(t, &s, 1)
+	var a Asm
+	constant(&a, 1, 1<<18)
+	if s.Install(&a) != 0 {
+		t.Error("more than fits was installed")
+	}
+	// Freed pages are given back and can be used again.
+	for round := range 20 {
+		constant(&a, uint64(round), 200000)
+		p := s.Install(&a)
+		if p == 0 || !s.Contains(p) || s.SizeOf(p) < a.Size() {
+			t.Fatal("not installed")
+		}
+		if r := unsafe(Call0(p)); r != uint64(round) {
+			t.Errorf("got %d", r)
+		}
+		s.Free(p)
+	}
+}
+
+// stressSpace has threads install, run, patch and free code at the same time.
+func stressSpace(t *testing.T, s *const CodeSpace, seed uint64) {
+	threads := 8
+	var calls, wrong atomic.Int64
+	thread.Parallel(threads, func(id int) {
+		g := gen{seed: seed*1000 + uint64(id) + 1}
+		var a Asm
+		type obj struct {
+			p   uintptr
+			lit uintptr
+			v   uint64
+		}
+		var live Vec[obj]
+		for range 6000 {
+			switch {
+			case len(live) < 4 || len(live) < 40 && g.rnd(2) == 0:
+				v := g.rnd64()
+				a.Reset()
+				l := a.LoadPatchable(X0, v)
+				a.Ret()
+				for range g.rnd(300) {
+					a.Udf(0)
+				}
+				p := s.InstallAt(&a, Granule<<uint(g.rnd(4)))
+				if p == 0 {
+					continue
+				}
+				live = append(live, obj{p: p, lit: p + uintptr(a.LitOffset(l)), v: v})
+			case g.rnd(3) == 0:
+				k := g.rnd(len(live))
+				v := g.rnd64()
+				s.Patch64(live[k].lit, v)
+				live[k].v = v
+			default:
+				k := g.rnd(len(live))
+				s.Free(live[k].p)
+				live[k] = live[len(live)-1]
+				live.Truncate(len(live) - 1)
+			}
+			for _, o := range live {
+				if unsafe(Call0(o.p)) != o.v {
+					wrong.Add(1)
+				}
+				calls.Add(1)
+			}
+		}
+		for _, o := range live {
+			s.Free(o.p)
+		}
+	})
+	if wrong.Load() != 0 {
+		t.Errorf("%d of %d calls went wrong", wrong.Load(), calls.Load())
+	}
+	if s.Used() != 0 {
+		t.Errorf("%d bytes still used", s.Used())
+	}
+	t.Logf("%d calls", calls.Load())
+}
+
+// Threads run a function while another keeps changing where its branch goes.
+func TestPatchWhileRunning(t *testing.T) {
+	if !Available() {
+		return
+	}
+	s := NewCodeSpace(DefaultSpace) ?? panic("no space")
+	patchWhileRunning(t, &s)
+}
+
+func patchWhileRunning(t *testing.T, s *const CodeSpace) {
+	var a Asm
+	var targets [2]uintptr
+	for i := range 2 {
+		constant(&a, uint64(i+1), 0)
+		targets[i] = s.Install(&a)
+	}
+	a.Reset()
+	f := a.Prologue(Frame{})
+	call := a.CallCode(targets[0])
+	a.Epilogue(f)
+	p := s.Install(&a)
+	at := p + uintptr(call)*4
+	var stop atomic.Bool
+	var wrong, ones, twos atomic.Int64
+	const patches = 20000
+	thread.Parallel(4, func(id int) {
+		if id == 0 {
+			for i := range patches {
+				if !s.PatchBranch(at, targets[i&1], true) {
+					wrong.Add(1)
+				}
+			}
+			stop.Store(true)
+			return
+		}
+		for !stop.Load() {
+			switch unsafe(Call0(p)) {
+			case 1:
+				ones.Add(1)
+			case 2:
+				twos.Add(1)
+			default:
+				wrong.Add(1)
+			}
+		}
+	})
+	if wrong.Load() != 0 {
+		t.Errorf("%d wrong", wrong.Load())
+	}
+	// The last patch is seen by a later call.
+	if r := unsafe(Call0(p)); r != 2 {
+		t.Errorf("after the last patch: %d", r)
+	}
+	t.Logf("%d patches, %d and %d calls", patches, ones.Load(), twos.Load())
+}
+
+// How fast it assembles and installs; the numbers show with -v.
+func TestSpeed(t *testing.T) {
+	var a Asm
+	start := time.Now()
+	n := 0
+	for range 200 {
+		a.Reset()
+		for i := range 1000 {
+			l := a.NewLabel()
+			a.Ldr(X1, Ptr(X19, int64(i&63)*8))
+			a.Tbnz(X1, 3, l)
+			a.AddI(X1, X1, 8)
+			a.Str(X1, Ptr(X19, 16))
+			a.Bind(l)
+			a.CmpI(X1, 100)
+		}
+		a.Ret()
+		a.Finish()
+		n += len(a.code)
+	}
+	d := time.Since(start)
+	t.Logf("%.2f ns per instruction assembled", float64(d.Nanoseconds())/float64(n))
+	if !Available() {
+		return
+	}
+	s := NewCodeSpace(DefaultSpace) ?? panic("no space")
+	constant(&a, 5, 100)
+	start = time.Now()
+	for range 10000 {
+		s.Free(s.Install(&a))
+	}
+	d = time.Since(start)
+	t.Logf("%.0f ns to install and free %d bytes", float64(d.Nanoseconds())/10000, a.Size())
+}

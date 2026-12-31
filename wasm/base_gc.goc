@@ -1,0 +1,540 @@
+package wasm
+
+import (
+	"github.com/qizhanchan/goc-jsvm/asm"
+	"sync/atomic"
+)
+
+// Structs and arrays in the baseline compiler. What takes registers and leaves
+// the operand stack alone is also what the optimizing compiler uses.
+
+// heapClasses is Heap.Class and heapSmall Heap.MaxSmall of the process: all its
+// embedders have the same heap.
+var heapClasses atomic.Uint64
+var heapSmall atomic.Int64
+
+// noCells stands for the free lists of a store that has none.
+var noCells = alloc(256 * 8)
+
+// nullCheck traps if r is null. Where memory has guard pages an access at a small
+// offset does that itself: the next instruction has to be it.
+func (b *baseline) nullCheck(r uint8, off int64) {
+	if b.guard && off < 4096 {
+		b.memSite()
+		b.sites[len(b.sites)-1].null = true
+		return
+	}
+	l := b.trapLabel(TrapNullRef)
+	b.a.Cbz(gr(r, tI64), l)
+}
+
+// fieldAt is the address of a field; x17 is used if it is far.
+func (b *baseline) fieldAt(r uint8, off int64, t ValType) asm.Mem {
+	if asm.IsMemOffset(off, 1<<t.sizeLog()) {
+		return asm.Ptr(gr(r, tI64), off)
+	}
+	b.a.LoadConst(asm.X17, uint64(off))
+	b.a.Add(asm.X17, asm.X17, gr(r, tI64))
+	return asm.Ptr(asm.X17, 0)
+}
+
+func (b *baseline) loadStorage(d uint8, t ValType, signed bool, at asm.Mem) {
+	switch k := codeOf(t.unpacked()); {
+	case isFP(k):
+		b.a.LdrF(fr(d, k), at)
+	case t == I8 && signed:
+		b.a.Ldrsb(gr(d, tI32), at)
+	case t == I16 && signed:
+		b.a.Ldrsh(gr(d, tI32), at)
+	case t == I8:
+		b.a.Ldrb(gr(d, tI32), at)
+	case t == I16:
+		b.a.Ldrh(gr(d, tI32), at)
+	default:
+		b.a.Ldr(gr(d, k), at)
+	}
+}
+
+// storeStorage stores register r, regNone for zero.
+func (b *baseline) storeStorage(r uint8, t ValType, at asm.Mem) {
+	k := codeOf(t.unpacked())
+	if r != regNone && isFP(k) {
+		b.a.StrF(fr(r, k), at)
+		return
+	}
+	x := asm.WZR
+	if r != regNone {
+		x = gr(r, tI32)
+	}
+	switch t.sizeLog() {
+	case 0:
+		b.a.Strb(x, at)
+	case 1:
+		b.a.Strh(x, at)
+	case 2:
+		b.a.Str(x, at)
+	default:
+		b.a.Str(x.X(), at)
+	}
+}
+
+func (b *baseline) getField(d, r uint8, off int64, t ValType, signed bool) {
+	if !asm.IsMemOffset(off, 1<<t.sizeLog()) || off >= 4096 {
+		b.nullCheck(r, 1<<20)
+		at := b.fieldAt(r, off, t)
+		b.loadStorage(d, t, signed, at)
+		return
+	}
+	b.nullCheck(r, off)
+	b.loadStorage(d, t, signed, asm.Ptr(gr(r, tI64), off))
+}
+
+func (b *baseline) setField(r, v uint8, off int64, t ValType) {
+	if !asm.IsMemOffset(off, 1<<t.sizeLog()) || off >= 4096 {
+		b.nullCheck(r, 1<<20)
+		at := b.fieldAt(r, off, t)
+		b.storeStorage(v, t, at)
+	} else {
+		b.nullCheck(r, off)
+		b.storeStorage(v, t, asm.Ptr(gr(r, tI64), off))
+	}
+	if t.IsRef() && v != regNone {
+		b.writeBarrier(r, v)
+	}
+}
+
+func (b *baseline) writeBarrier(r, v uint8) {
+	b.a.Ldrb(asm.W17, asm.Ptr(gr(r, tI64), goMark))
+	b.a.CmpI(asm.W17, goOld)
+	l := b.a.NewLabel()
+	back := b.a.NewLabel()
+	b.ools = append(b.ools, ool{kind: oolBarrier, label: l, back: back, pos: int32(b.pos), try: b.try, inl: b.inl, from: int32(v), to: int32(r)})
+	b.a.Bcond(asm.HS, l)
+	b.a.Bind(back)
+}
+
+func (b *baseline) arrayLen(d, r uint8) {
+	b.nullCheck(r, goLen)
+	b.a.Ldr(gr(d, tI32), asm.Ptr(gr(r, tI64), goLen))
+}
+
+// element checks an index and leaves the address of the element in x17.
+func (b *baseline) element(r, i uint8, t ValType) asm.Mem {
+	b.arrayLen(17, r)
+	b.a.Cmp(asm.W17, gr(i, tI32))
+	l := b.trapLabel(TrapArray)
+	b.a.Bcond(asm.LS, l)
+	b.a.AddExt(asm.X17, gr(r, tI64), gr(i, tI32), asm.UXTW, t.sizeLog())
+	return asm.Ptr(asm.X17, goElems)
+}
+
+// newCell makes an object of a type with size bytes in register d; x16 and x17
+// are used. Every other register keeps its value.
+func (b *baseline) newCell(d uint8, rt uintptr, size int) {
+	r := gr(d, tI64)
+	l := b.a.NewLabel()
+	back := b.a.NewLabel()
+	b.ools = append(b.ools, ool{kind: oolNewCell, label: l, back: back, pos: int32(b.pos), try: b.try, inl: b.inl, from: int32(size), to: int32(d)})
+	if classes := uintptr(heapClasses.Load()); classes != 0 && size <= int(heapSmall.Load()) {
+		list := asm.Ptr(asm.X16, int64(ld8(classes+uintptr((size+15)>>4)))*8)
+		b.a.Ldr(asm.X17, asm.Ptr(asm.X28, oStore))
+		b.a.Ldr(asm.X16, asm.Ptr(asm.X17, sFree))
+		b.a.Ldr(r, list)
+		b.a.Cbz(r, l)
+		b.a.Ldr(asm.X17, asm.Ptr(r, 8))
+		b.a.Str(asm.X17, list)
+		b.a.Ldr(asm.X17, asm.Ptr(asm.X28, oStore))
+		b.a.Ldp(asm.X16, asm.X17, asm.Ptr(asm.X17, sHeader))
+		b.a.Str(asm.X16, asm.Ptr(r, 0))
+		b.a.Str(asm.X17, asm.Ptr(r, goWord))
+	} else {
+		b.a.B(l)
+	}
+	b.a.Bind(back)
+	b.a.LoadConst(asm.X17, uint64(rt))
+	b.a.Str(asm.X17, asm.Ptr(r, goRTT))
+}
+
+// initField stores a value from wherever it is in a new object.
+func (b *baseline) initField(d uint8, v vslot, off int64, t ValType) {
+	r := v.reg
+	switch {
+	case v.loc == lConst && v.c == 0 && t != V128:
+		r = regNone
+	case v.loc != lReg:
+		r = rScratch
+		if isFP(v.kind) {
+			r = 63
+		}
+		if v.loc == lConst {
+			b.loadConst(r, v.kind, v.c)
+		} else {
+			b.loadReg(r, v.kind, v.off)
+		}
+	}
+	if !asm.IsMemOffset(off, 1<<t.sizeLog()) {
+		// x17 may have the value.
+		b.a.LoadConst(asm.X16, uint64(off))
+		b.a.Add(asm.X16, asm.X16, gr(d, tI64))
+		b.storeStorage(r, t, asm.Ptr(asm.X16, 0))
+		return
+	}
+	b.storeStorage(r, t, asm.Ptr(gr(d, tI64), off))
+}
+
+const maxInlineNew = 32 // fields or elements
+
+// inlineNew reports whether an instruction that makes an object is compiled to
+// code that does it.
+func (m *const Module) inlineNew(op int, a, n uint32) bool {
+	switch op {
+	case opStructNew, opStructNewDefault:
+		return len(m.types[int(a)].fields) <= maxInlineNew
+	case opArrayNewFixed:
+		return n <= maxInlineNew
+	}
+	return false
+}
+
+// newObject makes one from the values, which are the last of b.s: all fields, or
+// none for the default ones.
+func (b *baseline) newObject(m *const Module, d uint8, op int, a, n uint32) {
+	t := &m.types[int(a)]
+	if op == opArrayNewFixed {
+		e := t.fields[0].t
+		b.newCell(d, t.rtt, goElems+int(n)<<e.sizeLog())
+		b.a.MovImm(asm.W17, uint64(n))
+		b.a.Str(asm.X17, asm.Ptr(gr(d, tI64), goLen))
+		first := len(b.s) - int(n)
+		for i := range int(n) {
+			v := b.s[first+i]
+			b.initField(d, v, goElems+int64(i)<<e.sizeLog(), e)
+		}
+		return
+	}
+	b.newCell(d, t.rtt, int(t.size))
+	first := len(b.s) - len(t.fields)
+	for i := range len(t.fields) {
+		v := vslot{kind: codeOf(t.fields[i].t.unpacked()), loc: lConst}
+		if op == opStructNew {
+			v = b.s[first+i]
+		}
+		if v.kind == tV128 && v.loc == lConst {
+			b.a.Str(asm.XZR, asm.Ptr(gr(d, tI64), int64(t.offs[i])))
+			b.a.Str(asm.XZR, asm.Ptr(gr(d, tI64), int64(t.offs[i])+8))
+			continue
+		}
+		b.initField(d, v, int64(t.offs[i]), t.fields[i].t)
+	}
+}
+
+// isObject goes to no if v, which is not null, is not a struct or array.
+func (b *baseline) isObject(v uint8, no asm.Label) {
+	b.a.LsrI(asm.X17, gr(v, tI64), 48)
+	b.a.Cbnz(asm.X17, no)
+	b.a.Tbnz(gr(v, tI64), 1, no)
+	b.a.Ldrb(asm.W17, asm.Ptr(gr(v, tI64), goKind))
+	b.a.CmpI(asm.W17, GCKind)
+	b.a.Bcond(asm.NE, no)
+}
+
+// typeTest goes to no, or to yes, or on, which means yes. If known, v is null, a
+// struct or an array.
+func (b *baseline) typeTest(v uint8, t ValType, known bool, yes, no asm.Label) {
+	x := gr(v, tI64)
+	if t.Nullable() {
+		b.a.Cbz(x, yes)
+	} else {
+		b.a.Cbz(x, no)
+	}
+	h := t.heap()
+	switch h {
+	case hAny, hExtern, hFunc, hExn:
+		return
+	case hNone, hNoFunc, hNoExtern, hNoExn:
+		b.a.B(no)
+		return
+	case hI31:
+		b.a.LsrI(asm.X17, x, 48)
+		b.a.MovImm(asm.W16, 0xfffe)
+		b.a.Cmp(asm.W17, asm.W16)
+		b.a.Bcond(asm.NE, no)
+		b.a.EorSh(asm.W17, x.W(), x.W(), asm.LSL, 1)
+		b.a.Tbnz(asm.W17, 31, no)
+		return
+	case hStruct, hArray:
+		if !known {
+			b.isObject(v, no)
+		}
+		b.a.Ldr(asm.X17, asm.Ptr(x, goRTT))
+		b.a.Ldr(asm.W17, asm.Ptr(asm.X17, rtArray))
+		if h == hStruct {
+			b.a.Cbnz(asm.W17, no)
+		} else {
+			b.a.Cbz(asm.W17, no)
+		}
+		return
+	}
+	if h < hAbstract {
+		final, rt := canonFinal(h)
+		if t.IsFunc() && final {
+			b.a.Ldr(asm.W17, asm.Ptr(x, fSig))
+			b.a.MovImm(asm.W16, uint64(h))
+			b.a.Cmp(asm.W17, asm.W16)
+			b.a.Bcond(asm.NE, no)
+			return
+		}
+		if !t.IsFunc() {
+			depth := int64(ld32(rt + rtDepth))
+			if final || depth < rtInline {
+				if !known {
+					b.isObject(v, no)
+				}
+				b.a.Ldr(asm.X17, asm.Ptr(x, goRTT))
+				if !final {
+					b.a.Ldr(asm.X17, asm.Ptr(asm.X17, rtSupers+8*depth))
+				}
+				b.a.LoadConst(asm.X16, uint64(rt))
+				b.a.Cmp(asm.X17, asm.X16)
+				b.a.Bcond(asm.NE, no)
+				return
+			}
+		}
+	}
+	b.a.Str(x, asm.PreIdx(asm.SP, -16))
+	b.a.MovImm(asm.W17, uint64(uint32(t)))
+	b.a.CallCode(b.stubs.refIs)
+	b.a.AddI(asm.SP, asm.SP, 16)
+	b.a.Cbz(asm.W17, no)
+}
+
+// testType puts 1 or 0 into d.
+func (b *baseline) testType(d, v uint8, t ValType, known bool) {
+	yes := b.a.NewLabel()
+	no := b.a.NewLabel()
+	end := b.a.NewLabel()
+	b.typeTest(v, t, known, yes, no)
+	b.a.Bind(yes)
+	b.a.MovImm(gr(d, tI32), 1)
+	b.a.B(end)
+	b.a.Bind(no)
+	b.a.MovImm(gr(d, tI32), 0)
+	b.a.Bind(end)
+}
+
+func (b *baseline) castType(v uint8, t ValType, known bool) {
+	yes := b.a.NewLabel()
+	no := b.trapLabel(TrapCast)
+	b.typeTest(v, t, known, yes, no)
+	b.a.Bind(yes)
+}
+
+// box31 is ref.i31.
+func (b *baseline) box31(d, x uint8) {
+	b.a.Sbfx(gr(d, tI32), gr(x, tI32), 0, 31)
+	b.a.OrrI(gr(d, tI64), gr(d, tI64), i31Tag)
+}
+
+// intern is any.convert_extern: numbers may have to change.
+func (b *baseline) intern(d, x uint8) {
+	b.a.LsrI(asm.X17, gr(x, tI64), 48)
+	b.a.SubI(asm.W17, asm.W17, 2)
+	b.a.MovImm(asm.W16, 0xfffc)
+	b.a.Cmp(asm.W17, asm.W16)
+	if d != x {
+		b.a.Mov(gr(d, tI64), gr(x, tI64))
+	}
+	l := b.a.NewLabel()
+	back := b.a.NewLabel()
+	b.ools = append(b.ools, ool{kind: oolIntern, label: l, back: back, pos: int32(b.pos), try: b.try, inl: b.inl, to: int32(d)})
+	b.a.Bcond(asm.LO, l)
+	b.a.Bind(back)
+}
+
+func (b *baseline) gc(m *const Module, op int) {
+	if op == opBrOnCast || op == opBrOnCastFail {
+		d, t := b.r.castImm(m)
+		k := len(b.ctl) - 1 - d
+		v := b.popReg()
+		x := b.alloc(tI32)
+		b.testType(x, v, t, false)
+		b.a.CmpI(gr(x, tI32), 0)
+		b.cond = asm.NE
+		if op == opBrOnCastFail {
+			b.cond = asm.EQ
+		}
+		b.pushReg(tRef, v)
+		b.brIf(m, k, vslot{}, true)
+		return
+	}
+	at := b.r.pos
+	x, y := b.r.gcImm(m, op)
+	switch op {
+	case opStructGet, opStructGetS, opStructGetU:
+		d := &m.types[int(x)]
+		t := d.fields[int(y)].t
+		r := b.popReg()
+		to := b.alloc(codeOf(t.unpacked()))
+		b.getField(to, r, int64(d.offs[int(y)]), t, op == opStructGetS)
+		b.pushReg(codeOf(t.unpacked()), to)
+	case opStructSet:
+		d := &m.types[int(x)]
+		v := b.popStored()
+		r := b.popReg()
+		b.setField(r, v, int64(d.offs[int(y)]), d.fields[int(y)].t)
+	case opArrayGet, opArrayGetS, opArrayGetU:
+		t := m.types[int(x)].fields[0].t
+		i := b.popReg()
+		r := b.popReg()
+		from := b.element(r, i, t)
+		to := b.alloc(codeOf(t.unpacked()))
+		b.loadStorage(to, t, op == opArrayGetS, from)
+		b.pushReg(codeOf(t.unpacked()), to)
+	case opArraySet:
+		t := m.types[int(x)].fields[0].t
+		v := b.popStored()
+		i := b.popReg()
+		r := b.popReg()
+		to := b.element(r, i, t)
+		b.storeStorage(v, t, to)
+		if t.IsRef() && v != regNone {
+			b.writeBarrier(r, v)
+		}
+	case opArrayLen:
+		r := b.popReg()
+		d := b.alloc(tI32)
+		b.arrayLen(d, r)
+		b.pushReg(tI32, d)
+	case opRefTest, opRefTestNull:
+		v := b.popReg()
+		d := b.alloc(tI32)
+		b.testType(d, v, ValType(x), false)
+		b.pushReg(tI32, d)
+	case opRefCast, opRefCastNull:
+		v := b.popReg()
+		b.castType(v, ValType(x), false)
+		b.pushReg(tRef, v)
+	case opExternConvertAny:
+	case opAnyConvertExtern:
+		v := b.popReg()
+		d := b.alloc(tRef)
+		b.intern(d, v)
+		b.pushReg(tRef, d)
+	case opRefI31:
+		v := b.popReg()
+		d := b.alloc(tRef)
+		b.box31(d, v)
+		b.pushReg(tRef, d)
+	case opI31GetS, opI31GetU:
+		v := b.popReg()
+		l := b.trapLabel(TrapNullRef)
+		b.a.Cbz(gr(v, tI64), l)
+		d := b.alloc(tI32)
+		if op == opI31GetS {
+			b.a.Mov(gr(d, tI32), gr(v, tI32))
+		} else {
+			b.a.AndI(gr(d, tI32), gr(v, tI32), 0x7fffffff)
+		}
+		b.pushReg(tI32, d)
+	default:
+		if m.inlineNew(op, x, y) {
+			d := b.alloc(tRef)
+			b.newObject(m, d, op, x, y)
+			n := int(y)
+			if op != opArrayNewFixed {
+				n = 0
+				if op == opStructNew {
+					n = len(m.types[int(x)].fields)
+				}
+			}
+			for range n {
+				_ = b.popSlot()
+			}
+			b.pushReg(tRef, d)
+			return
+		}
+		b.r.pos = at
+		b.gcCall(m, op)
+	}
+}
+
+// popStored pops a value that is stored next: regNone stands for zero.
+func (b *baseline) popStored() uint8 {
+	if v := b.s[len(b.s)-1]; v.loc == lConst && v.c == 0 && v.kind != tV128 {
+		_ = b.popSlot()
+		return regNone
+	}
+	return b.popReg()
+}
+
+// gcCall has the runtime do an instruction.
+func (b *baseline) gcCall(m *const Module, op int) {
+	x, y := b.r.gcImm(m, op)
+	words, res := m.gcEffect(op, x, y)
+	n := 0
+	for w := words; w > 0; n++ {
+		w -= codeWords(b.s[len(b.s)-1-n].kind)
+	}
+	size := int32(max(words, 2)*8+15) &^ 15
+	b.beforeCall(n)
+	b.a.LoadConst(asm.X17, uint64(size))
+	b.a.SubExt(asm.SP, asm.SP, asm.X17, asm.UXTX, 0)
+	b.adj += size
+	off := int64(0)
+	first := len(b.s) - n
+	for i := range n {
+		v := b.s[first+i]
+		r := v.reg
+		if v.loc != lReg {
+			r = rScratch
+			if isFP(v.kind) {
+				r = 63
+			}
+			if v.loc == lConst {
+				b.loadConst(r, v.kind, v.c)
+			} else {
+				b.loadReg(r, v.kind, v.off)
+			}
+		}
+		at := asm.Ptr(asm.SP, off)
+		if !asm.IsMemOffset(off, codeWords(v.kind)*8) {
+			// x17 may have the value.
+			b.a.LoadConst(asm.X16, uint64(off))
+			b.a.AddExt(asm.X16, asm.SP, asm.X16, asm.UXTX, 0)
+			at = asm.Ptr(asm.X16, 0)
+		}
+		if isFP(v.kind) {
+			b.a.StrF(fr(r, v.kind), at)
+		} else {
+			b.a.Str(gr(r, v.kind).X(), at)
+		}
+		off += int64(codeWords(v.kind)) * 8
+	}
+	for range n {
+		_ = b.popSlot()
+	}
+	b.a.Mov(asm.X0, asm.X28)
+	b.a.MovImm(asm.W1, uint64(op))
+	b.a.LoadConst(asm.X2, uint64(8*words))
+	b.a.AddExt(asm.X2, asm.SP, asm.X2, asm.UXTX, 0)
+	b.a.MovImm(asm.W3, uint64(words))
+	b.a.MovImm(asm.W4, uint64(x))
+	b.a.MovImm(asm.W5, uint64(y))
+	b.helper(asm.FuncAddr(unsafe.FuncOf(rtGC)))
+	l := b.a.NewLabel()
+	b.ools = append(b.ools, ool{kind: oolTrapW0, label: l, pos: int32(b.pos), try: b.try, inl: b.inl})
+	b.a.Cbnz(asm.W0, l)
+	if res != Bottom {
+		k := codeOf(res)
+		d := b.alloc(k)
+		if isFP(k) {
+			b.a.LdrF(fr(d, k), asm.Ptr(asm.SP, 0))
+		} else {
+			b.a.Ldr(gr(d, k), asm.Ptr(asm.SP, 0))
+		}
+		b.pushReg(k, d)
+	}
+	b.a.LoadConst(asm.X17, uint64(size))
+	b.a.AddExt(asm.SP, asm.SP, asm.X17, asm.UXTX, 0)
+	b.adj -= size
+}

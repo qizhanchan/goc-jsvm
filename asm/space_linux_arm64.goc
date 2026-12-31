@@ -1,0 +1,127 @@
+package asm
+
+unsafe @extern("mmap")
+unsafe func cMmap(addr uintptr, n uint, prot int32, flags int32, fd int32, off int64) uintptr
+
+unsafe @extern("munmap")
+unsafe func cMunmap(addr uintptr, n uint) int32
+
+unsafe @extern("mprotect")
+unsafe func cMprotect(addr uintptr, n uint, prot int32) int32
+
+unsafe @extern("madvise")
+unsafe func cMadvise(addr uintptr, n uint, advice int32) int32
+
+unsafe @extern("memfd_create")
+unsafe func cMemfd(name unsafe.Ptr[byte], flags uint32) int32
+
+unsafe @extern("ftruncate")
+func cFtruncate(fd int32, n int64) int32
+
+unsafe @extern("close")
+func cClose(fd int32) int32
+
+unsafe @extern("getpagesize")
+func cPagesize() int32
+
+unsafe @extern("getauxval")
+func cAuxval(kind uint64) uint64
+
+unsafe @extern("__clear_cache")
+unsafe func cClearCache(from, to uintptr)
+
+const (
+	protRead  = 1
+	protWrite = 2
+	protExec  = 4
+
+	failed = ^uintptr(0)
+)
+
+func pageSize() int { return int(cPagesize()) }
+
+func mapCode(size int) mapping {
+	if m := mapDual(size); m.base != 0 {
+		return m
+	}
+	return mapProtect(size)
+}
+
+// mapDual maps one memory object twice.
+func mapDual(size int) mapping {
+	name := [6]byte{'g', 'o', 'c', 'j', 's', 0}
+	fd := unsafe(cMemfd(unsafe.Of(&name[0]), 1)) // MFD_CLOEXEC
+	if fd < 0 {
+		return mapping{}
+	}
+	defer cClose(fd)
+	if cFtruncate(fd, int64(size)) != 0 {
+		return mapping{}
+	}
+	const flags = 0x4001 // SHARED|NORESERVE
+	w := unsafe(cMmap(0, uint(size), protRead|protWrite, flags, fd, 0))
+	if w == failed {
+		return mapping{}
+	}
+	x := unsafe(cMmap(0, uint(size), protRead|protExec, flags, fd, 0))
+	if x == failed {
+		unsafe(cMunmap(w, uint(size)))
+		return mapping{}
+	}
+	return mapping{base: x, alias: w - x, mode: modeDual}
+}
+
+// mapProtect maps private memory whose pages protect switches.
+func mapProtect(size int) mapping {
+	p := unsafe(cMmap(0, uint(size), protRead|protExec, 0x4022, -1, 0)) // PRIVATE|ANON|NORESERVE
+	if p == failed {
+		return mapping{}
+	}
+	return mapping{base: p, mode: modeProtect}
+}
+
+func unmapCode(s *const CodeSpace) {
+	unsafe(cMunmap(s.base, uint(s.size)))
+	if s.alias != 0 {
+		unsafe(cMunmap(s.base+s.alias, uint(s.size)))
+	}
+}
+
+func jitWrite(on bool) {}
+
+// protect opens the pages for writing or closes them. Other threads may be
+// running code in them, so they stay executable meanwhile; if the system does
+// not allow all three at once, there is no safe way and it panics.
+func protect(s *const CodeSpace, p uintptr, n int, write bool) {
+	mask := uintptr(s.page - 1)
+	from := p &^ mask
+	size := (p + uintptr(n) + mask)&^mask - from
+	prot := int32(protRead | protExec)
+	if write {
+		prot |= protWrite
+	}
+	if unsafe(cMprotect(from, uint(size), prot)) != 0 {
+		bad("the system does not let the code be written")
+	}
+}
+
+// release gives back whole pages of a free range; they come back by themselves.
+func release(s *const CodeSpace, off, n int) {
+	if s.mode == modeDual {
+		unsafe(cMadvise(s.base+s.alias+uintptr(off), uint(n), 9)) // MADV_REMOVE
+	} else {
+		unsafe(cMadvise(s.base+uintptr(off), uint(n), 4)) // MADV_DONTNEED
+	}
+}
+
+func reuse(s *const CodeSpace, off, n int) {}
+
+func flushCode(p uintptr, n int) { unsafe(cClearCache(p, p+uintptr(n))) }
+
+func hwcap(bit uint) bool { return cAuxval(16)>>bit&1 != 0 }
+
+// HasLSE, HasJSCVT and HasDotProd report optional instructions: the atomics
+// Ldadd to Casp, Fjcvtzs, and VSdot.
+func HasLSE() bool     { return hwcap(8) }
+func HasJSCVT() bool   { return hwcap(13) }
+func HasDotProd() bool { return hwcap(20) }

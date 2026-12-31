@@ -1,0 +1,453 @@
+package wasm
+
+import (
+	"github.com/qizhanchan/goc-jsvm/asm"
+	"mem"
+	"fmt"
+	"os"
+	"sync"
+	"sync/atomic"
+	"thread"
+)
+
+// codeState is what functions were turned into so far. Threads that share the
+// module share it.
+type codeState struct {
+	fns   uintptr // per function the address of its ifunc, 0 before it first runs
+	codes uintptr // per function the address of its code, 0 before it is compiled
+	n     int
+	counts uintptr // per function an int32, see tier.goc
+	bases  uintptr // per function *fcode of the baseline compiler
+	tiers  uintptr // per function ts…
+	space sync.Lazy[?Box[codeSpace]]
+	done  sync.Mutex[Vec[uintptr]] // *fcode, by address
+}
+
+// codeSpace holds the code of a module. In its middle, in reach of all of it,
+// is the jump table with a branch per function: to the code, or before there
+// is any to a piece that has it compiled.
+type codeSpace struct {
+	code  asm.CodeSpace
+	jumps uintptr
+	near  stubAddrs // jumps to the stubs, in reach of a BL
+}
+
+// fcode is the compiled code of a function.
+type fcode struct {
+	start, end uintptr
+	index      int
+	sites      Vec[site]
+	tries      Vec[itry]
+	clauses    Vec[iclause]
+	inls       Vec[inlineAt]
+	osr        Vec[osrLoop]
+	feeds      Vec[callFeed]
+}
+
+func newCodeState() codeState { return codeState{done: sync.NewMutex(Vec[uintptr]{})} }
+
+unsafe @extern("gocjs_wasm_add_range")
+unsafe func cAddRange(lo, hi uintptr) int32
+
+unsafe @extern("gocjs_wasm_remove_range")
+unsafe func cRemoveRange(lo uintptr)
+
+unsafe @extern("gocjs_wasm_install")
+unsafe func cInstall(stub uintptr) int32
+
+func installHandler() bool { return compiles() && unsafe(cInstall(theStubs().fault)) != 0 }
+
+const (
+	tierInterp uint8 = 1 + iota
+	tierBaseline
+	tierUp  // the baseline compiler, then for hot functions the optimizing one
+	tierOpt // every function by the optimizing compiler at once, for tests
+)
+
+var theTier atomic.Uint32 // 0: not chosen yet
+
+// tier is how functions run: GOCJS_WASM=interp chooses the interpreter, which
+// is also what there is without executable memory. It is the same for all
+// modules; only tests change it, between stores.
+func tier() uint8 {
+	if t := theTier.Load(); t != 0 {
+		return uint8(t)
+	}
+	t := tierUp
+	if os.Getenv("GOCJS_WASM") == "interp" || !asm.Available() || !asm.HasLSE() {
+		t = tierInterp
+	} else if os.Getenv("GOCJS_WASM") == "opt" {
+		t = tierOpt
+	} else if os.Getenv("GOCJS_WASM") == "baseline" {
+		t = tierBaseline
+	}
+	_ = theTier.CompareAndSwap(0, uint32(t))
+	return uint8(theTier.Load())
+}
+
+func compiles() bool { return tier() != tierInterp }
+
+drop (c *codeState) {
+	for i := range c.n {
+		if p := ldp(c.fns + uintptr(i)*8); p != 0 {
+			mem.Drop(unsafe(unsafe.Adopt(unsafe.FromAddr[ifunc](p))))
+		}
+	}
+	release(c.fns)
+	release(c.codes)
+	release(c.bases)
+	release(c.counts)
+	release(c.tiers)
+	c.done.With(func(v *Vec[uintptr]) {
+		for _, p := range *v {
+			mem.Drop(unsafe(unsafe.Adopt(unsafe.FromAddr[fcode](p))))
+		}
+	})
+}
+
+drop (c *fcode) {
+	for i := range len(c.osr) {
+		release(c.osr[i].word)
+	}
+	for i := range len(c.feeds) {
+		release(c.feeds[i].word)
+	}
+}
+
+drop (c *codeSpace) { unsafe(cRemoveRange(c.code.Base())) }
+
+func (c *codeState) init(n int) {
+	c.fns = alloc(n * 8)
+	c.codes = alloc(n * 8)
+	c.bases = alloc(n * 8)
+	c.counts = alloc(n*4 + 8)
+	c.tiers = alloc(n*4 + 8)
+	for i := range n {
+		st32(c.counts+uintptr(i)*4, tierStart)
+	}
+	c.n = n
+}
+
+// ifuncAt returns the translation of a function, making it the first time.
+func (m *const Module) ifuncAt(i int) uintptr {
+	at := atom64(m.code.fns + uintptr(i)*8)
+	if p := at.Load(); p != 0 {
+		return uintptr(p)
+	}
+	p := unsafe.Leak(Box(translate(m, i))).Addr()
+	if !at.CompareAndSwap(0, uint64(p)) {
+		mem.Drop(unsafe(unsafe.Adopt(unsafe.FromAddr[ifunc](p))))
+		return uintptr(at.Load())
+	}
+	return p
+}
+
+// codeSpace returns the space, made when the module is first instantiated.
+func (m *const Module) codeSpace() *const codeSpace {
+	b := m.code.space.Get(func() ?Box[codeSpace] { return m.newSpace() })
+	if *b != nil {
+		return b
+	}
+	panic("wasm: out of code memory")
+}
+
+func (m *const Module) newSpace() ?Box[codeSpace] {
+	n := len(m.funcs) - m.impFuncs
+	body := 0
+	if n > 0 {
+		body = int(m.funcs[len(m.funcs)-1].end - m.funcs[m.impFuncs].start)
+	}
+	size := min(max(body*40+n*64, 1<<20), 256<<20)
+	size = (size + 1<<16 - 1) &^ (1<<16 - 1)
+	made := asm.NewCodeSpace(size)
+	if made == nil {
+		return nil
+	}
+	space := move made
+	lazy := theStubs().lazy
+	var a asm.Asm
+	var labels Vec[asm.Label]
+	a.Contig(n)
+	for range n {
+		l := a.NewLabel()
+		labels = append(labels, l)
+		a.B(l)
+	}
+	common := a.NewLabel()
+	for i := range n {
+		a.Bind(labels[i])
+		f := uint32(i + m.impFuncs)
+		a.Movz(asm.W17, f&0xffff, 0)
+		a.Movk(asm.W17, f>>16, 16)
+		a.B(common)
+	}
+	a.Bind(common)
+	a.JumpAbs(lazy)
+	jump := func(a *asm.Asm, to uintptr) uintptr {
+		at := uintptr(a.Pos() * 4)
+		_ = a.JumpAbs(to)
+		return at
+	}
+	s := theStubs()
+	var near stubAddrs
+	near.trap = jump(&a, s.addrs.trap)
+	near.unwind = jump(&a, s.addrs.unwind)
+	near.barrier = jump(&a, s.addrs.barrier)
+	near.newCell = jump(&a, s.addrs.newCell)
+	near.refIs = jump(&a, s.addrs.refIs)
+	near.intern = jump(&a, s.addrs.intern)
+	a.Finish()
+	// Half of the space first, so that the table comes to lie in the middle.
+	half := uintptr(0)
+	if size > 100<<20 {
+		half = space.Alloc(size/2, asm.Granule)
+	}
+	jumps := space.Install(&a)
+	if half != 0 {
+		space.Free(half)
+	}
+	if jumps == 0 {
+		return nil
+	}
+	if unsafe(cAddRange(space.Base(), space.Base()+uintptr(size))) == 0 {
+		return nil
+	}
+	near.trap += jumps
+	near.unwind += jumps
+	near.barrier += jumps
+	near.newCell += jumps
+	near.refIs += jumps
+	near.intern += jumps
+	return Box(codeSpace{code: move space, jumps: jumps, near: near})
+}
+
+func (c *const codeState) attach(m *const Module, inst uintptr) {
+	if compiles() {
+		stp(inst+iJump, m.codeSpace().jumps)
+		stp(inst+iCounters, c.counts)
+	}
+}
+
+// entry is where compiled code calls a function of the module.
+func (c *const codeState) entry(m *const Module, f int) uintptr {
+	if !compiles() {
+		return 0
+	}
+	return m.codeSpace().jumps + uintptr(f-m.impFuncs)*4
+}
+
+func hostEntry(sig uint32) uintptr {
+	if !compiles() {
+		return 0
+	}
+	return sigStub(sig, true)
+}
+
+func (m *const Module) newBaseline() baseline {
+	sp := m.codeSpace()
+	var b baseline
+	b.jumps = sp.jumps
+	b.stubs = sp.near
+	b.guard = guards()
+	b.tiering = tier() == tierUp
+	return move b
+}
+
+// compiled compiles a function, unless a thread has, and returns its code.
+func (m *const Module) compiled(f int) uintptr {
+	if p := atom64(m.code.codes + uintptr(f)*8).Load(); p != 0 {
+		return uintptr(p)
+	}
+	if tier() == tierOpt && m.optimize(f) {
+		return uintptr(atom64(m.code.codes + uintptr(f)*8).Load())
+	}
+	b := m.newBaseline()
+	return m.compileWith(&b, f)
+}
+
+// optimize compiles a function with the optimizing compiler and has it called
+// from now on; false if it does not take the function.
+func (m *const Module) optimize(f int) bool {
+	var g graph
+	return m.optimizeWith(&g, f, nil)
+}
+
+// optimizeWith makes the code for calls, or for a loop of the function that is
+// running.
+func (m *const Module) optimizeWith(g *graph, f int, osr ?*const osrLoop) bool {
+	g.b.jumps = m.codeSpace().jumps
+	g.b.stubs = m.codeSpace().near
+	g.b.guard = guards()
+	if !g.build(m, f, guards(), osr) {
+		return false
+	}
+	g.schedule()
+	if !g.allocate(m) {
+		return false
+	}
+	g.emit(m, osr)
+	sp := m.codeSpace()
+	done := false
+	m.code.done.With(func(v *Vec[uintptr]) {
+		r := sp.code.Install(&g.b.a)
+		if r == 0 {
+			return // no room: the code there is will do
+		}
+		done = true
+		dumpCode(f, r, g.b.a.Size())
+		c := fcodeOf(&g.b, r, f)
+		c.inls = append(c.inls, g.inls...)
+		p := unsafe.Leak(Box(move c)).Addr()
+		v.Insert(lowerCode((*v)[:], r), p)
+		if osr != nil {
+			atom64(osr.word).Store(uint64(r))
+			return
+		}
+		atom64(m.code.codes + uintptr(f)*8).Store(uint64(r))
+		if !sp.code.PatchBranch(sp.jumps+uintptr(f-m.impFuncs)*4, r, false) {
+			panic("wasm: code out of reach")
+		}
+	})
+	return done
+}
+
+// With GOCJS_WASMDUMP=directory code is written to files there, the latest per
+// function index, and listed on standard error, for a disassembler and to read
+// profiles.
+var dumpDir = os.Getenv("GOCJS_WASMDUMP")
+
+func dumpCode(f int, start uintptr, size int) {
+	if dumpDir == "" {
+		return
+	}
+	var b Vec[byte]
+	for i := range size {
+		b = append(b, ld8(start+uintptr(i)))
+	}
+	e := os.Stderr()
+	fmt.Fprintln(&e, "MAP", f, uint64(start), size)
+	_ = os.WriteFile(dumpDir+"/f"+itoa(f), string(b[:]), 0o644)
+}
+
+func fcodeOf(b *const baseline, start uintptr, f int) fcode {
+	c := fcode{start: start, end: start + uintptr(b.a.Size()), index: f}
+	c.sites = append(c.sites, b.sites...)
+	c.tries = append(c.tries, b.tries...)
+	c.clauses = append(c.clauses, b.clauses...)
+	return move c
+}
+
+func (m *const Module) compileWith(b *baseline, f int) uintptr {
+	at := atom64(m.code.codes + uintptr(f)*8)
+	sp := m.codeSpace()
+	b.function(m, f)
+	r := uintptr(0)
+	m.code.done.With(func(v *Vec[uintptr]) {
+		r = uintptr(at.Load())
+		if r != 0 {
+			return // another thread was faster
+		}
+		r = install(&sp.code, &b.a)
+		dumpCode(f, r, b.a.Size())
+		c := fcodeOf(b, r, f)
+		c.osr = mem.Take(&b.osr)
+		c.feeds = mem.Take(&b.feeds)
+		p := unsafe.Leak(Box(move c)).Addr()
+		v.Insert(lowerCode((*v)[:], r), p)
+		atom64(m.code.bases + uintptr(f)*8).Store(uint64(p))
+		at.Store(uint64(r))
+		if !sp.code.PatchBranch(sp.jumps+uintptr(f-m.impFuncs)*4, r, false) {
+			panic("wasm: code out of reach")
+		}
+	})
+	return r
+}
+
+// CompileAll compiles every function now, on so many threads, 0 meaning as
+// many as is sensible. Without it a function is compiled when it is first
+// called. It may run on a thread of its own while the module is in use.
+func (m *const Module) CompileAll(threads int) {
+	if !compiles() {
+		return
+	}
+	if threads <= 0 {
+		threads = min(thread.NumCPU(), 8)
+	}
+	_ = m.codeSpace()
+	var next atomic.Int64
+	next.Store(int64(m.impFuncs))
+	thread.Parallel(threads, func(w int) {
+		b := m.newBaseline()
+		for {
+			i := int(next.Add(16)) - 16
+			if i >= len(m.funcs) {
+				return
+			}
+			for f := i; f < min(i+16, len(m.funcs)); f++ {
+				if atom64(m.code.codes+uintptr(f)*8).Load() == 0 {
+					_ = m.compileWith(&b, f)
+				}
+			}
+		}
+	})
+}
+
+// CodeSize returns the bytes of machine code made so far.
+func (m *const Module) CodeSize() int {
+	n := 0
+	m.code.done.With(func(v *Vec[uintptr]) {
+		for _, p := range *v {
+			n += int(fcodeAt(p).end - fcodeAt(p).start)
+		}
+	})
+	return n
+}
+
+// lowerCode returns how many of the functions start at or below an address.
+func lowerCode(v []const uintptr, pc uintptr) int {
+	lo, hi := 0, len(v)
+	for lo < hi {
+		k := (lo + hi) / 2
+		if fcodeAt(v[k]).start <= pc {
+			lo = k + 1
+		} else {
+			hi = k
+		}
+	}
+	return lo
+}
+
+func fcodeAt(p uintptr) *const fcode { return unsafe(unsafe.FromAddr[fcode](p).Raw()) }
+
+// find returns the function that has a site at an address (with bit 0 set for
+// a memory access), the site, and the address of the fcode; -1 if there is
+// none.
+func (c *const codeState) find(pc uintptr) (int, site, uintptr) {
+	p := uintptr(0)
+	c.done.With(func(v *Vec[uintptr]) {
+		if k := lowerCode((*v)[:], pc); k > 0 {
+			p = (*v)[k-1]
+		}
+	})
+	if p == 0 {
+		return -1, site{inl: -1}, 0
+	}
+	f := fcodeAt(p)
+	if pc >= f.end {
+		return -1, site{inl: -1}, 0
+	}
+	off := uint32(pc - f.start)
+	lo, hi := 0, len(f.sites)
+	for lo < hi {
+		k := (lo + hi) / 2
+		if f.sites[k].off < off {
+			lo = k + 1
+		} else {
+			hi = k
+		}
+	}
+	if lo == len(f.sites) || f.sites[lo].off != off {
+		return -1, site{inl: -1}, 0
+	}
+	return f.index, f.sites[lo], p
+}

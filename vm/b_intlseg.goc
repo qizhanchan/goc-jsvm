@@ -1,0 +1,156 @@
+package vm
+
+import "github.com/qizhanchan/goc-jsvm/intl"
+
+// Intl.Segmenter.
+
+type segState struct {
+	locale string
+	kind   int
+	greek  bool
+}
+
+// segText is a text being segmented: a Segments object or an iterator. The text
+// is in ixRef.
+type segText struct {
+	b  intl.Breaker
+	at int
+}
+
+const granularities = "grapheme|word|sentence"
+
+func (vm VM) setupIntlSegmenter(o Obj) {
+	c, p := vm.intlClass(o, "Segmenter", 0, segCtor, rIntlSegmenterProto)
+	_ = vm.fn(c, "supportedLocalesOf", 1, supportedLocales)
+	_ = vm.fn(p, "segment", 1, segSegment)
+	_ = vm.fn(p, "resolvedOptions", 0, segResolved)
+
+	q := vm.protoObj(rIntlSegmentsProto, vm.in(rObjectProto))
+	_ = vm.fn(q, "containing", 1, segContaining)
+	_ = vm.fnSym(q, syIterator, "[Symbol.iterator]", 0, segIterate)
+
+	q = vm.protoObj(rIntlSegIterProto, vm.in(rIteratorProto))
+	_ = vm.fn(q, "next", 0, segNext)
+	vm.tag(q, "Segmenter String Iterator")
+}
+
+func segCtor(vm VM, a Args) Value {
+	if !a.isNew() {
+		return vm.throwType("Constructor Intl.Segmenter requires 'new'")
+	}
+	p := vm.intlProto(a, rIntlSegmenterProto)
+	if p == Exc {
+		return Exc
+	}
+	l, ok := vm.localeList(a.at(0))
+	if !ok {
+		return Exc
+	}
+	r := vm.options(a.at(1), false)
+	_ = r.str("localeMatcher", "lookup|best fit", "best fit")
+	k := r.str("granularity", granularities, "grapheme")
+	if r.bad {
+		return Exc
+	}
+	res := intl.Resolve(l[:], vm.DefaultLocale(), []const string{}, []const ?string{}, collValid)
+	t, _ := intl.ParseTag(res.Locale)
+	st := segState{locale: res.Locale, kind: wordIndex(granularities, k), greek: t.Lang == "el"}
+	return vm.newIntl(p, icSegmenter, unsafe.Leak(Box(st)).Addr()).v()
+}
+
+func segResolved(vm VM, a Args) Value {
+	o := vm.intlThis(a, icSegmenter, "Segmenter.prototype.resolvedOptions")
+	if o == 0 {
+		return Exc
+	}
+	st := intlAt[segState](o)
+	r := vm.newPlain()
+	vm.setText(r, "locale", st.locale)
+	vm.setText(r, "granularity", wordAt(granularities, st.kind))
+	return r.v()
+}
+
+func segSegment(vm VM, a Args) Value {
+	o := vm.intlThis(a, icSegmenter, "Segmenter.prototype.segment")
+	if o == 0 {
+		return Exc
+	}
+	s := vm.toStr(a.at(0))
+	if s == Exc {
+		return Exc
+	}
+	st := intlAt[segState](o)
+	return vm.newSegText(icSegments, rIntlSegmentsProto, st.kind, st.greek, s)
+}
+
+func (vm VM) newSegText(class, proto, kind int, greek bool, s Value) Value {
+	x := segText{b: intl.NewBreaker(kind, greek)}
+	o := vm.newIntl(vm.in(proto), class, unsafe.Leak(Box(move x)).Addr())
+	o.setF(vm, ixRef, s)
+	return o.v()
+}
+
+// segmentData is the object for a segment.
+func (vm VM) segmentData(s Str, x *const segText, from, to int) Value {
+	r := vm.newPlain()
+	vm.setProp(r, "segment", vm.substr(s, from, to).v())
+	vm.setProp(r, "index", intV(int32(from)))
+	vm.setProp(r, "input", s.v())
+	if x.b.Kind == intl.SegWord {
+		vm.setProp(r, "isWordLike", boolV(x.b.Word))
+	}
+	return r.v()
+}
+
+func segContaining(vm VM, a Args) Value {
+	o := vm.intlThis(a, icSegments, "Segments.prototype.containing")
+	if o == 0 {
+		return Exc
+	}
+	n, ok := vm.toInteger(a.at(0))
+	if !ok {
+		return Exc
+	}
+	s := Str(o.f(ixRef))
+	t := vm.textOf(s)
+	if n < 0 || n >= float64(t.n) {
+		return Undefined
+	}
+	x := intlAt[segText](o)
+	from, to := 0, 0
+	if t.two {
+		from, to = x.b.Around(t.u16(), int(n))
+	} else {
+		from, to = x.b.Around(t.b8(), int(n))
+	}
+	return vm.segmentData(s, x, from, to)
+}
+
+func segIterate(vm VM, a Args) Value {
+	o := vm.intlThis(a, icSegments, "Segments.prototype[Symbol.iterator]")
+	if o == 0 {
+		return Exc
+	}
+	x := intlAt[segText](o)
+	return vm.newSegText(icSegmentIter, rIntlSegIterProto, x.b.Kind, x.b.Greek, o.f(ixRef))
+}
+
+func segNext(vm VM, a Args) Value {
+	o := vm.intlThis(a, icSegmentIter, "Segment Iterator.prototype.next")
+	if o == 0 {
+		return Exc
+	}
+	s := Str(o.f(ixRef))
+	t := vm.textOf(s)
+	x := intlAt[segText](o)
+	from := x.at
+	if from >= t.n {
+		return vm.iterResult(Undefined, true)
+	}
+	if t.two {
+		x.at = x.b.Next(t.u16(), from)
+	} else {
+		x.at = x.b.Next(t.b8(), from)
+	}
+	return vm.iterResult(vm.segmentData(s, x, from, x.at), false)
+}

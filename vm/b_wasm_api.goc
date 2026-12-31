@@ -1,0 +1,587 @@
+package vm
+
+import (
+	"mem"
+	"strconv"
+
+	"github.com/qizhanchan/goc-jsvm/wasm"
+)
+
+// The WebAssembly JavaScript API over package wasm: its state, the objects and
+// the values that cross. Calls are in b_wasm_call.goc, instances in
+// b_wasm_inst.goc, Memory, Table, Global, Tag and Exception in b_wasm_obj.goc.
+//
+// Every VM with wasm code has one wasm.Store. An object of the store and its
+// JavaScript wrapper, a KWasm, know each other (wfObj, Object.User) and live and
+// die together, so a wrapper is the same whenever it is asked for:
+//
+//   - A full collection marks both heaps in one go: reaching a wrapper marks the
+//     object (traceWasm), reaching an object its wrapper and the externrefs in it
+//     (wasmRoots, wasmReached). What wasm code on the native stack uses is found
+//     conservatively, like everything else there.
+//   - A small collection takes the whole store as alive. Externrefs in it are
+//     visited each time, for there is no write barrier; wrappers made since the
+//     last collection are in wasmState.fresh, older ones are old already.
+//
+// An externref is the Value itself, null is 0.
+
+// Fields of a KWasm.
+const (
+	wfClass = iota
+	wfObj   // raw: the object of the store; for a module its *wasm.ModuleRef
+	wfAux   // an instance's exports, a memory's buffer, the callable of a Suspending; raw *wsig of a function
+	wfValue // what a suspended call goes on with
+	wfCount
+)
+
+const (
+	wcModule int32 = iota
+	wcInstance
+	wcTable
+	wcMemory
+	wcGlobal
+	wcTag
+	wcExn
+	wcFunc // of the function object that has it in fnFields
+	wcSuspending
+	wcCall // see b_wasm_jspi.goc
+	wcCount
+)
+
+var wasmNames = [int(wcCount)]string{"Module", "Instance", "Table", "Memory", "Global", "Tag", "Exception", "", "Suspending", ""}
+
+type wasmState struct {
+	store wasm.Store
+	fresh Vec[Value]   // see above
+	sigs  Vec[uintptr] // *wsig by wasm.Func.SigID
+	ext   int          // what the memories count for in heap.ext
+	trace Vec[wasm.Frame] // of the trap whose error is being made
+	trapped bool
+	streams wasmStreams
+	// Calls on stacks of their own, see b_wasm_jspi.goc.
+	co       uintptr      // *wasmCo that runs, 0: none
+	calls    Vec[uintptr] // all of them
+	stacks   Vec[uintptr] // free ones
+	traced   Vec[Obj]     // wrappers met by a full collection, see wasmRoots
+	held     Vec[uintptr] // functions and exceptions that structs and arrays have, likewise
+	header   uint64       // of structs and arrays
+	mainHigh uintptr      // State.stackHigh of the thread's own stack
+}
+
+func (vm VM) ws() *wasmState {
+	x := vm.x()
+	if x.wasm == 0 {
+		vm.wasmInit()
+	}
+	return unsafe(unsafe.FromAddr[wasmState](x.wasm).Raw())
+}
+
+func (vm VM) store() wasm.Store { return vm.ws().store }
+
+func (vm VM) wasmInit() {
+	h := wasm.Hooks{Ctx: uintptr(vm), MemoryGrown: unsafe.FuncOf(wasmGrown), Interrupt: unsafe.FuncOf(wasmInterrupt), Pressure: unsafe.FuncOf(wasmPressure)}
+	hp := vm.wasmHeap()
+	s := wasm.NewStore(wasm.StoreConfig{Heap: hp, Hooks: h, InterruptWord: uintptr(vm) + interruptOffset, StackLimit: vm.s().stackLow, CannotBlock: vm.x().extra.mail.noBlock})
+	vm.x().wasm = unsafe.Leak(Box(wasmState{store: s, header: hp.Header, mainHigh: vm.s().stackHigh})).Addr()
+}
+
+func (vm VM) wasmClose() {
+	x := vm.x()
+	vm.forgetCompiles()
+	if x.wasm == 0 {
+		return
+	}
+	w := unsafe(unsafe.Adopt(unsafe.FromAddr[wasmState](x.wasm)))
+	x.wasm = 0
+	w.closeStacks()
+	w.store.Close()
+	for _, p := range w.sigs {
+		if p != 0 {
+			b := unsafe(unsafe.Adopt(unsafe.FromAddr[wsig](p)))
+			b.pw = 0
+		}
+	}
+}
+
+func wasmInterrupt(ctx uintptr) uint32 {
+	vm := VM(ctx)
+	if vm.checkInterrupt() {
+		return 0
+	}
+	return vm.store().Abort(0)
+}
+
+func wasmPressure(ctx uintptr) { VM(ctx).s().budget -= 1 << 20 }
+
+// --- collection ---
+
+func (vm VM) wasmRef_(v uint64) { vm.markWord(uintptr(v)) }
+
+// wasmReached goes on from an object of the store that was marked.
+func (vm VM) wasmReached(o wasm.Object) {
+	vm.markV(Value(o.User()))
+	if o.Kind() == wasm.KindFunc {
+		if id, ok := wasm.Func(uintptr(o)).Host(); ok {
+			vm.markV(Value(id))
+		}
+	}
+}
+
+// wasmRoots runs with the roots of a collection; lo is where the native stack ends.
+func (vm VM) wasmRoots(lo uintptr, full, precise bool) {
+	if vm.x().wasm == 0 {
+		return
+	}
+	w := vm.ws()
+	s := vm.s()
+	vm.mark(vm.shapeAt(uint32(w.header)))
+	if !full {
+		for _, v := range w.fresh {
+			vm.markV(v)
+		}
+		w.fresh.Clear()
+		for _, p := range vm.wasmStacks(false) {
+			vm.markWords(p.lo, p.hi)
+		}
+		w.store.VisitRefs(func(v uint64) { vm.wasmRef_(v) })
+		return
+	}
+	w.fresh.Clear()
+	// A collection that marks in pieces comes here at its start and again at its
+	// end, when the store is marked anew: what was stored in it since has no
+	// barrier. Wrappers that were traced before are not met again.
+	traced := mem.Take(&w.traced)
+	held := mem.Take(&w.held)
+	st := w.store
+	st.BeginMark(func(v uint64) { vm.wasmRef_(v) }, func(o wasm.Object) { vm.wasmReached(o) })
+	for _, o := range traced {
+		vm.traceWasm(o)
+	}
+	for _, o := range held {
+		vm.markWasmObject(o)
+	}
+	for _, p := range vm.wasmStacks(true) {
+		vm.markStack(p)
+	}
+	if precise {
+		return
+	}
+	st.MarkWords(lo, s.stackHigh, func(v uint64) { vm.wasmRef_(v) }, func(o wasm.Object) { vm.wasmReached(o) })
+	st.MarkWords(s.jsStack, s.sp+64, func(v uint64) { vm.wasmRef_(v) }, func(o wasm.Object) { vm.wasmReached(o) })
+}
+
+func (vm VM) traceWasm(o Obj) {
+	if vm.x().wasm == 0 {
+		return // only prototypes so far; making the state would allocate
+	}
+	if !vm.h().full {
+		return
+	}
+	w := vm.ws()
+	w.traced = append(w.traced, o)
+	c := o.f(wfClass).int()
+	if c == wcCall {
+		if p := rawP(o.f(wfObj)); p != 0 {
+			vm.traceCo(p)
+		}
+		return
+	}
+	if p := rawP(o.f(wfObj)); p != 0 && c != wcModule && c != wcSuspending {
+		vm.store().Mark(wasm.Object(p), func(v uint64) { vm.wasmRef_(v) }, func(o wasm.Object) { vm.wasmReached(o) })
+	}
+}
+
+// wasmSweep frees what a full collection did not reach in the store.
+func (vm VM) wasmSweep() {
+	if vm.x().wasm == 0 {
+		return
+	}
+	w := vm.ws()
+	w.traced.Clear()
+	w.held.Clear()
+	w.store.Sweep(func(u uint64) {})
+	n := w.store.Footprint()
+	vm.h().ext += n - w.ext
+	w.ext = n
+}
+
+func (vm VM) finalizeWasm(o Obj) {
+	if o.f(wfClass) == intV(wcCall) {
+		vm.freeCo(o)
+	}
+	if o.f(wfClass) == intV(wcModule) {
+		if p := rawP(o.f(wfObj)); p != 0 {
+			b := unsafe(unsafe.Adopt(unsafe.FromAddr[wasm.ModuleRef](p)))
+			_ = b.Get()
+		}
+	}
+}
+
+// wasmTook notes n more bytes of memories.
+func (vm VM) wasmTook(n int) {
+	vm.ws().ext += n
+	vm.h().ext += n
+	vm.s().budget -= int64(n / 4)
+}
+
+// --- wrappers ---
+
+func (vm VM) newWasm(class int32, p uintptr, proto Value) Obj {
+	o := vm.newObj(KWasm, proto, wfCount)
+	stv(uintptr(o)+objFields+wfClass*8, intV(class))
+	stv(uintptr(o)+objFields+wfObj*8, rawV(p))
+	return o
+}
+
+// wrapWasm makes the wrapper of an object that has none.
+func (vm VM) wrapWasm(class int32, p uintptr, proto Value) Obj {
+	o := vm.newWasm(class, p, proto)
+	vm.wasmBind(wasm.Object(p), o.v())
+	return o
+}
+
+func (vm VM) wasmBind(o wasm.Object, v Value) {
+	o.SetUser(uint64(v))
+	w := vm.ws()
+	w.fresh = append(w.fresh, v)
+}
+
+// wasmObj is the wrapper of an object of the store.
+func (vm VM) wasmObj(class int32, p uintptr) Value {
+	if u := wasm.Object(p).User(); u != 0 {
+		return Value(u)
+	}
+	return vm.wrapWasm(class, p, vm.in(wasmProto(class))).v()
+}
+
+func wasmProto(class int32) int {
+	switch class {
+	case wcModule:
+		return rWasmModuleProto
+	case wcInstance:
+		return rWasmInstanceProto
+	case wcTable:
+		return rWasmTableProto
+	case wcMemory:
+		return rWasmMemoryProto
+	case wcGlobal:
+		return rWasmGlobalProto
+	case wcTag:
+		return rWasmTagProto
+	case wcExn:
+		return rWasmExceptionProto
+	default:
+		return rWasmSuspendingProto
+	}
+}
+
+func isWasm(v Value, class int32) bool { return v.isKind(KWasm) && Obj(v).f(wfClass) == intV(class) }
+
+func wasmPtr(v Value) uintptr { return rawP(Obj(v).f(wfObj)) }
+
+// wasmTag is the tag of a wrapper; that of WebAssembly.JSTag is found when first
+// asked for, so that a realm does not need a store.
+func (vm VM) wasmTag(v Value) wasm.Tag {
+	if wasmPtr(v) == 0 {
+		t := vm.store().HostTag()
+		stv(uintptr(v)+objFields+wfObj*8, rawV(uintptr(t)))
+		if o := wasm.Object(uintptr(t)); o.User() == 0 {
+			vm.wasmBind(o, v)
+		}
+	}
+	return wasm.Tag(wasmPtr(v))
+}
+
+// wasmHostTag is the wrapper of WebAssembly.JSTag's tag, wherever it came from.
+func (vm VM) wasmTagObj(t uintptr) Value {
+	if wasm.Tag(t) == vm.store().HostTag() {
+		_ = vm.wasmTag(vm.in(rWasmJSTag))
+	}
+	return vm.wasmObj(wcTag, t)
+}
+
+// wasmFn is the exported function object of a function.
+func (vm VM) wasmFn(f wasm.Func) Value {
+	o := wasm.Object(uintptr(f))
+	if u := o.User(); u != 0 {
+		return Value(u)
+	}
+	g := vm.wasmSig(f.SigID())
+	x := vm.nativeV(vm.atomValue(strconv.Itoa(f.Index())), int32(len(wsigAt(g).params)), wasmNative, 0)
+	r := vm.newWasm(wcFunc, uintptr(f), Null)
+	stv(uintptr(r)+objFields+wfAux*8, rawV(g))
+	x.setF(vm, fnFields, r.v())
+	x.setF(vm, fnHome, rawV(uintptr(f)))
+	stp(x.info()+inData, uintptr(f))
+	if e := vm.wasmNativeStub(g); e != 0 {
+		stp(x.info()+inNative, e)
+	}
+	vm.wasmBind(o, x.v())
+	return x.v()
+}
+
+// wasmFnOf is the function behind an exported function object, 0 for other values.
+func wasmFnOf(v Value) wasm.Func {
+	if v.isKind(KFunc) {
+		if r := Obj(v).f(fnFields); isWasm(r, wcFunc) && Obj(v).f(fnHome) != Undefined {
+			return wasm.Func(wasmPtr(r))
+		}
+	}
+	return 0
+}
+
+// --- values ---
+
+// A wsig is a signature as calls use it.
+type wsig struct {
+	params, results Vec[wasm.ValType]
+	pw, rw          int  // words
+	bad             bool // no call between JavaScript and wasm is possible
+	native, host    uintptr // machine code, see b_wasm_jit.goc; 1: there is none
+}
+
+func wsigAt(p uintptr) *wsig { return unsafe(unsafe.FromAddr[wsig](p).Raw()) }
+
+func (vm VM) wasmSig(id uint32) uintptr {
+	w := vm.ws()
+	for len(w.sigs) <= int(id) {
+		w.sigs = append(w.sigs, 0)
+	}
+	if p := w.sigs[int(id)]; p != 0 {
+		return p
+	}
+	t := wasm.SigOf(id)
+	g := wsig{pw: t.ParamWords(), rw: t.ResultWords()}
+	for _, v := range t.Params {
+		g.bad = g.bad || !wasmCrosses(v)
+		g.params = append(g.params, v)
+	}
+	for _, v := range t.Results {
+		g.bad = g.bad || !wasmCrosses(v)
+		g.results = append(g.results, v)
+	}
+	p := unsafe.Leak(Box(move g)).Addr()
+	w.sigs[int(id)] = p
+	return p
+}
+
+func wasmCrosses(t wasm.ValType) bool { return t != wasm.V128 && !t.IsExn() }
+
+func (vm VM) throwWasmTypes() Value {
+	return vm.throwType("type incompatibility when transforming from/to JS")
+}
+
+// wasmToJS is ToJSValue of the word v.
+func (vm VM) wasmToJS(t wasm.ValType, v uint64) Value {
+	switch t {
+	case wasm.I32:
+		return intV(int32(uint32(v)))
+	case wasm.I64:
+		return vm.bigFromI64(int64(v))
+	case wasm.F32:
+		return numV(float64(f32frombits(uint32(v))))
+	case wasm.F64:
+		return numV(f64frombits(v))
+	}
+	if v == 0 {
+		return Null
+	}
+	if t.IsHeap() {
+		return Value(v)
+	}
+	return vm.wasmFn(wasm.Func(uintptr(v)))
+}
+
+// wasmFromJS is ToWebAssemblyValue; false if it threw.
+func (vm VM) wasmFromJS(t wasm.ValType, v Value, out uintptr) bool {
+	switch t {
+	case wasm.I32:
+		if v.isInt() {
+			st64(out, uint64(uint32(v)))
+			return true
+		}
+		i, ok := vm.toInt32(v)
+		st64(out, uint64(uint32(i)))
+		return ok
+	case wasm.I64:
+		b := vm.toBig(v)
+		if b == Exc {
+			return false
+		}
+		st64(out, bigLow64(b))
+		return true
+	case wasm.F32:
+		f, ok := vm.toNum(v)
+		st64(out, uint64(f32bits(float32(f))))
+		return ok
+	case wasm.F64:
+		f, ok := vm.toNum(v)
+		st64(out, f64bits(f))
+		return ok
+	}
+	r, msg := vm.wasmRef(t, v)
+	st64(out, r)
+	if msg != "" {
+		_ = vm.throwWasmTypes()
+	}
+	return msg == ""
+}
+
+// wasmRef converts to a reference type; the text is V8's reason why it cannot.
+func (vm VM) wasmRef(t wasm.ValType, v Value) (uint64, string) {
+	if t.IsExn() {
+		if t.Nullable() {
+			return 0, "invalid type (ref null " + t.HeapName() + ")"
+		}
+		return 0, "invalid type (ref " + t.HeapName() + ")"
+	}
+	if v == Null && t.Nullable() {
+		return 0, ""
+	}
+	if t.OnlyNull() {
+		return 0, "only null allowed for null types"
+	}
+	if t.IsExtern() {
+		if v == Null {
+			return 0, "null is not allowed for (ref extern)"
+		}
+		return uint64(v), ""
+	}
+	if t.IsAny() {
+		return vm.wasmAny(t, v)
+	}
+	f := wasmFnOf(v)
+	if t.Indexed() {
+		if f == 0 {
+			return 0, "JS object does not match expected wasm type"
+		}
+		if !f.Matches(t) {
+			return 0, "assigned exported function has to be a subtype of the expected type"
+		}
+		return uint64(f), ""
+	}
+	if f == 0 {
+		return 0, "function-typed object must be null (if nullable) or a Wasm function object"
+	}
+	return uint64(f), ""
+}
+
+// wasmDefault is what a missing value of a reference type means.
+func wasmDefault(t wasm.ValType) uint64 {
+	if t.IsExtern() {
+		return uint64(Undefined)
+	}
+	return 0
+}
+
+// --- errors ---
+
+// wasmErr throws an error whose text begins with the name of the API function.
+func (vm VM) wasmErr(proto int, what, msg string) Value {
+	return vm.throw(vm.newError(proto, what+": "+msg).v())
+}
+
+func (vm VM) wasmTypeErr(what, msg string) Value { return vm.wasmErr(rTypeErrorProto, what, msg) }
+
+// wasmThis is the receiver of a method, 0 if it is something else.
+func (vm VM) wasmThis(a Args, class int32, what string) Obj {
+	if isWasm(a.this(), class) {
+		return Obj(a.this())
+	}
+	_ = vm.wasmTypeErr(what, "Receiver is not a WebAssembly."+wasmNames[int(class)])
+	return 0
+}
+
+func wasmCompileErrorCtor(vm VM, a Args) Value { return vm.errorNew(a, rWasmCompileErrorProto, 0) }
+func wasmLinkErrorCtor(vm VM, a Args) Value    { return vm.errorNew(a, rWasmLinkErrorProto, 0) }
+func wasmRuntimeErrorCtor(vm VM, a Args) Value { return vm.errorNew(a, rWasmRuntimeErrorProto, 0) }
+func wasmSuspendErrorCtor(vm VM, a Args) Value { return vm.errorNew(a, rWasmSuspendErrorProto, 0) }
+
+// --- the namespace object ---
+
+func (vm VM) setupWasm() {
+	op := vm.in(rObjectProto)
+	w := vm.newObj(KObject, op, 0)
+	vm.setIn(rWebAssembly, w.v())
+	vm.tag(w, "WebAssembly")
+	vm.global("WebAssembly", w.v())
+	vm.wasmMethod(w, "compile", 1, wasmCompile)
+	vm.wasmMethod(w, "validate", 1, wasmValidate)
+	vm.wasmMethod(w, "instantiate", 1, wasmInstantiate)
+
+	_ = vm.wasmClass(w, wcModule, 1, wasmModuleCtor)
+	c := Obj(vm.plainGet(w, vm.atomKey("Module")))
+	vm.wasmMethod(c, "imports", 1, wasmModuleImports)
+	vm.wasmMethod(c, "exports", 1, wasmModuleExports)
+	vm.wasmMethod(c, "customSections", 2, wasmCustomSections)
+
+	p := vm.wasmClass(w, wcInstance, 1, wasmInstanceCtor)
+	vm.wasmGetter(p, "exports", wasmInstanceExports, Undefined)
+
+	p = vm.wasmClass(w, wcTable, 1, wasmTableCtor)
+	vm.wasmGetter(p, "length", wasmTableLength, Undefined)
+	vm.wasmMethod(p, "grow", 1, wasmTableGrow)
+	vm.wasmMethod(p, "set", 1, wasmTableSet)
+	vm.wasmMethod(p, "get", 1, wasmTableGet)
+
+	p = vm.wasmClass(w, wcMemory, 1, wasmMemoryCtor)
+	vm.wasmMethod(p, "grow", 1, wasmMemoryGrow)
+	vm.wasmGetter(p, "buffer", wasmMemoryBuffer, Undefined)
+	vm.wasmMethod(p, "toFixedLengthBuffer", 0, wasmFixedBuffer)
+	vm.wasmMethod(p, "toResizableBuffer", 0, wasmResizableBuffer)
+
+	p = vm.wasmClass(w, wcGlobal, 1, wasmGlobalCtor)
+	vm.wasmMethod(p, "valueOf", 0, wasmGlobalValueOf)
+	vm.wasmGetter(p, "value", wasmGlobalGet, vm.native("set value", 1, wasmGlobalSet).v())
+
+	p = vm.wasmClass(w, wcTag, 1, wasmTagCtor)
+	t := vm.newWasm(wcTag, 0, p.v())
+	vm.setIn(rWasmJSTag, t.v())
+	vm.putA(w, vm.atomKey("JSTag"), t.v(), AC)
+
+	p = vm.wasmClass(w, wcExn, 2, wasmExceptionCtor)
+	vm.wasmMethod(p, "getArg", 2, wasmExceptionArg)
+	vm.wasmMethod(p, "is", 1, wasmExceptionIs)
+	vm.wasmGetter(p, "stack", wasmExceptionStack, Undefined)
+
+	mk := func(name string, slot int, f NativeFn) {
+		q := vm.protoObj(slot, vm.in(rErrorProto))
+		d := vm.ctor(name, 1, f, q.v())
+		vm.changeProto(d, vm.in(rError))
+		vm.putA(q, vm.nm(nName), vm.atomValue(name), AWC)
+		vm.putA(q, vm.nm(nMessage), vm.s().empty.v(), AWC)
+		vm.putA(w, vm.atomKey(name), d.v(), AWC)
+	}
+	mk("CompileError", rWasmCompileErrorProto, wasmCompileErrorCtor)
+	mk("LinkError", rWasmLinkErrorProto, wasmLinkErrorCtor)
+	mk("RuntimeError", rWasmRuntimeErrorProto, wasmRuntimeErrorCtor)
+	vm.setupSuspending(w)
+}
+
+func (vm VM) wasmMethod(o Obj, name string, length int32, f NativeFn) {
+	vm.putA(o, vm.atomKey(name), vm.native(name, length, f).v(), AttrAll)
+}
+
+func (vm VM) wasmGetter(o Obj, name string, f NativeFn, set Value) {
+	d := Desc{Undefined, vm.native("get "+name, 0, f).v(), set, DGet | DSet | AE | AC, AE | AC}
+	_, _ = vm.defineOwn(o, vm.atomKey(name), &d)
+}
+
+// wasmClass makes a class and returns its prototype.
+func (vm VM) wasmClass(w Obj, class, length int32, f NativeFn) Obj {
+	name := wasmNames[int(class)]
+	p := vm.protoObj(wasmProto(class), vm.in(rObjectProto))
+	c := vm.ctor(name, length, f, p.v())
+	vm.tag(p, "WebAssembly."+name)
+	vm.putA(w, vm.atomKey(name), c.v(), AWC)
+	return p
+}
+
+// wasmNew checks that a constructor was called with new.
+func (vm VM) wasmNew(a Args, name string) bool {
+	if !a.isNew() {
+		_ = vm.wasmTypeErr("WebAssembly."+name+"()", "WebAssembly."+name+" must be invoked with 'new'")
+		return false
+	}
+	return true
+}

@@ -1,0 +1,50 @@
+package vm
+
+import "math"
+
+var inf = math.Inf(1)
+
+func f32frombits(u uint32) float32 { return math.Float32frombits(u) }
+func f64frombits(u uint64) float64 { return math.Float64frombits(u) }
+func f32bits(f float32) uint32     { return math.Float32bits(f) }
+func f64bits(f float64) uint64     { return math.Float64bits(f) }
+
+// f16ToF64 widens a half-precision number.
+func f16ToF64(h uint16) float64 {
+	sign := 1.0
+	if h&0x8000 != 0 {
+		sign = -1
+	}
+	e := int(h >> 10 & 31)
+	m := float64(h & 1023)
+	switch e {
+	case 0:
+		return sign * m * 0x1p-24
+	case 31:
+		if m != 0 {
+			return math.NaN()
+		}
+		return sign * inf
+	default:
+		return sign * (1024 + m) * math.Ldexp(1, e-25)
+	}
+}
+
+// f64ToF16 rounds to the nearest half-precision number, ties to even.
+func f64ToF16(f float64) uint16 {
+	b := math.Float64bits(f)
+	sign := uint16(b >> 48 & 0x8000)
+	a := math.Abs(f)
+	if f != f {
+		return 0x7e00
+	}
+	if a >= 65520 {
+		return sign | 0x7c00
+	}
+	if a < 0x1p-14 {
+		return sign | uint16(math.RoundToEven(a*0x1p24))
+	}
+	e := int(b>>52&0x7ff) - 1023
+	m := math.RoundToEven(math.Ldexp(a, 10-e))
+	return sign | uint16(int(m)-1024+(e+15)<<10)
+}

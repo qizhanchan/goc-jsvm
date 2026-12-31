@@ -1,0 +1,326 @@
+package wasm
+
+func (v *validator) typeOf(m *const Module, kind typeKind) int {
+	at := v.r.pos
+	word := "struct"
+	if kind == defArray {
+		word = "array"
+	}
+	i := int(v.r.u32(word + " index"))
+	if !v.r.failed && (i >= len(m.types) || m.types[i].kind != kind) {
+		v.r.fail(at, "invalid "+word+" index: "+itoa(i))
+	}
+	if v.r.failed {
+		return -1
+	}
+	return i
+}
+
+func (v *validator) field(m *const Module) (int, int) {
+	s := v.typeOf(m, defStruct)
+	if s < 0 {
+		return -1, 0
+	}
+	at := v.r.pos
+	i := int(v.r.u32("field index"))
+	if !v.r.failed && i >= len(m.types[s].fields) {
+		v.r.fail(at, "invalid field index: "+itoa(i))
+	}
+	if v.r.failed {
+		return -1, 0
+	}
+	return s, i
+}
+
+// sameHierarchy: whether a cast between two heap types is possible at all.
+func sameHierarchy(m *const Module, a, b uint32) bool { return topOf(m, a) == topOf(m, b) }
+
+func topOf(m *const Module, h uint32) uint32 {
+	if h < hAbstract {
+		if m.types[int(h)].kind == defFunc {
+			return hFunc
+		}
+		return hAny
+	}
+	switch h {
+	case hFunc, hNoFunc:
+		return hFunc
+	case hExtern, hNoExtern:
+		return hExtern
+	case hExn, hNoExn:
+		return hExn
+	}
+	return hAny
+}
+
+func (v *validator) gc(m *const Module, op int) {
+	name := func() string { return opName(op) }
+	switch op {
+	case opStructNew:
+		if s := v.typeOf(m, defStruct); s >= 0 {
+			var ts Vec[ValType]
+			for _, f := range m.types[s].fields {
+				ts = append(ts, f.t.unpacked())
+			}
+			if v.popArgs(m, ts[:]) {
+				v.push(refType(uint32(s), false))
+			}
+		}
+	case opStructNewDefault:
+		if s := v.typeOf(m, defStruct); s >= 0 {
+			for i, f := range m.types[s].fields {
+				if !f.t.defaultable() {
+					v.fail(name() + ": struct type " + itoa(s) + " has field " + itoa(i) + " of non-defaultable type " + f.t.String())
+					return
+				}
+			}
+			v.push(refType(uint32(s), false))
+		}
+	case opStructGet, opStructGetS, opStructGetU:
+		s, i := v.field(m)
+		if s < 0 {
+			return
+		}
+		t := m.types[s].fields[i].t
+		if packed := t == I8 || t == I16; packed != (op != opStructGet) {
+			if packed {
+				v.fail("struct.get: Field " + itoa(i) + " of type " + itoa(s) + " has type " + t.String() + ". Use struct.get_s or struct.get_u instead.")
+			} else {
+				v.fail(name() + ": Field " + itoa(i) + " of type " + itoa(s) + " has type " + t.String() + ". Use struct.get instead.")
+			}
+			return
+		}
+		if v.pop1(m, refType(uint32(s), true)) {
+			v.push(t.unpacked())
+		}
+	case opStructSet:
+		s, i := v.field(m)
+		if s < 0 {
+			return
+		}
+		f := m.types[s].fields[i]
+		if !f.mut {
+			v.fail("struct.set: Field " + itoa(i) + " of type " + itoa(s) + " is immutable.")
+			return
+		}
+		_ = v.pop3(m, 2, refType(uint32(s), true), f.t.unpacked(), Bottom)
+	case opArrayNew, opArrayNewDefault, opArrayNewFixed:
+		a := v.typeOf(m, defArray)
+		if a < 0 {
+			return
+		}
+		t := m.types[a].fields[0].t
+		ok := false
+		switch op {
+		case opArrayNew:
+			ok = v.pop3(m, 2, t.unpacked(), I32, Bottom)
+		case opArrayNewDefault:
+			if !t.defaultable() {
+				v.fail(name() + ": array type " + itoa(a) + " has non-defaultable element type " + t.String())
+				return
+			}
+			ok = v.pop1(m, I32)
+		default:
+			n := int(v.r.u32("array.new_fixed length"))
+			if v.r.failed {
+				return
+			}
+			if n > maxNewFixed {
+				v.fail("Requested length " + itoa(n) + " for array.new_fixed too large, maximum is " + itoa(maxNewFixed))
+				return
+			}
+			var ts Vec[ValType]
+			for range n {
+				ts = append(ts, t.unpacked())
+			}
+			ok = v.popArgs(m, ts[:])
+		}
+		if ok {
+			v.push(refType(uint32(a), false))
+		}
+	case opArrayNewData, opArrayInitData, opArrayNewElem, opArrayInitElem:
+		v.arraySegment(m, op)
+	case opArrayGet, opArrayGetS, opArrayGetU, opArraySet:
+		a := v.typeOf(m, defArray)
+		if a < 0 {
+			return
+		}
+		f := m.types[a].fields[0]
+		r := refType(uint32(a), true)
+		if op == opArraySet {
+			if !f.mut {
+				v.fail("array.set: Array type " + itoa(a) + " is immutable")
+				return
+			}
+			_ = v.pop3(m, 3, r, I32, f.t.unpacked())
+			return
+		}
+		if packed := f.t == I8 || f.t == I16; packed != (op != opArrayGet) {
+			if packed {
+				v.fail("array.get: Array type " + itoa(a) + " has type " + f.t.String() + ". Use array.get_s or array.get_u instead.")
+			} else {
+				v.fail(name() + ": Array type " + itoa(a) + " has type " + f.t.String() + ". Use array.get instead.")
+			}
+			return
+		}
+		if v.pop3(m, 2, r, I32, Bottom) {
+			v.push(f.t.unpacked())
+		}
+	case opArrayLen:
+		if v.pop1(m, refType(hArray, true)) {
+			v.push(I32)
+		}
+	case opArrayFill:
+		a := v.typeOf(m, defArray)
+		if a < 0 {
+			return
+		}
+		f := m.types[a].fields[0]
+		if !f.mut {
+			v.fail("array.init: Array type #" + itoa(a) + " is immutable")
+			return
+		}
+		_ = v.popArgs(m, [4]ValType{refType(uint32(a), true), I32, f.t.unpacked(), I32}[:])
+	case opArrayCopy:
+		d := v.typeOf(m, defArray)
+		if d < 0 {
+			return
+		}
+		if !m.types[d].fields[0].mut {
+			v.fail("array.copy: immediate destination array type #" + itoa(d) + " is immutable")
+			return
+		}
+		s := v.typeOf(m, defArray)
+		if s < 0 {
+			return
+		}
+		if !valSub(m.types[:], m.types[s].fields[0].t, m.types[d].fields[0].t) {
+			v.fail("array.copy: source array's #" + itoa(s) + " element type is not a subtype of destination array's #" + itoa(d) + " element type")
+			return
+		}
+		_ = v.popArgs(m, [5]ValType{refType(uint32(d), true), I32, refType(uint32(s), true), I32, I32}[:])
+	case opRefTest, opRefTestNull, opRefCast, opRefCastNull:
+		h := v.r.heapType(len(m.types))
+		if v.r.failed {
+			return
+		}
+		x := v.popAny()
+		if v.r.failed {
+			return
+		}
+		if x.t != Bottom && (!x.t.IsRef() || !sameHierarchy(m, x.t.heap(), h)) {
+			v.r.fail(int(x.pc), "Invalid types for "+name()+": "+v.nameAt(int(x.pc))+" of type "+x.t.String()+" has to be in the same reference type hierarchy as "+refType(h, false).String())
+			return
+		}
+		if op == opRefTest || op == opRefTestNull {
+			v.push(I32)
+		} else {
+			v.push(refType(h, op == opRefCastNull))
+		}
+	case opBrOnCast, opBrOnCastFail:
+		v.brOnCast(m, op)
+	case opAnyConvertExtern:
+		x := v.popAny()
+		if v.check(m, 0, x, ExternRef) && !v.r.failed {
+			v.push(refType(hAny, x.t.Nullable() || x.t == Bottom))
+		}
+	case opExternConvertAny:
+		x := v.popAny()
+		if v.check(m, 0, x, refType(hAny, true)) && !v.r.failed {
+			v.push(refType(hExtern, x.t.Nullable() || x.t == Bottom))
+		}
+	case opRefI31:
+		if v.pop1(m, I32) {
+			v.push(refType(hI31, false))
+		}
+	case opI31GetS, opI31GetU:
+		if v.pop1(m, refType(hI31, true)) {
+			v.push(I32)
+		}
+	}
+}
+
+const maxNewFixed = 10000
+
+func (v *validator) arraySegment(m *const Module, op int) {
+	name := opName(op)
+	a := v.typeOf(m, defArray)
+	if a < 0 {
+		return
+	}
+	f := m.types[a].fields[0]
+	init := op == opArrayInitData || op == opArrayInitElem
+	if init && !f.mut {
+		v.fail(name + " can only be used with mutable arrays, found array type #" + itoa(a) + " instead")
+		return
+	}
+	if op == opArrayNewData || op == opArrayInitData {
+		if f.t.IsRef() {
+			v.fail(name + " can only be used with numeric-type arrays, found array type #" + itoa(a) + " instead")
+			return
+		}
+		if !v.dataIndex(m) {
+			return
+		}
+	} else {
+		if !f.t.IsRef() {
+			v.fail(name + " can only be used with reference-type arrays, found array type #" + itoa(a) + " instead")
+			return
+		}
+		e := v.elemIndex(m)
+		if e < 0 {
+			return
+		}
+		if t := m.elems[e].t; !valSub(m.types[:], t, f.t) {
+			v.fail(name + ": segment type " + t.String() + " is not a subtype of array element type " + f.t.String())
+			return
+		}
+	}
+	if init {
+		_ = v.popArgs(m, [4]ValType{refType(uint32(a), true), I32, I32, I32}[:])
+	} else if v.pop3(m, 2, I32, I32, Bottom) {
+		v.push(refType(uint32(a), false))
+	}
+}
+
+func (v *validator) brOnCast(m *const Module, op int) {
+	at := v.r.pos
+	flags := v.r.u8()
+	if flags > 3 && !v.r.failed {
+		v.r.fail(at, "invalid br_on_cast flags "+itoa(int(flags)))
+	}
+	t := v.label()
+	if t < 0 {
+		return
+	}
+	from := refType(v.r.heapType(len(m.types)), flags&1 != 0)
+	to := refType(v.r.heapType(len(m.types)), flags&2 != 0)
+	if v.r.failed {
+		return
+	}
+	if !valSub(m.types[:], to, from) {
+		v.fail("invalid types for " + opName(op) + ": " + to.String() + " is not a subtype of " + from.String())
+		return
+	}
+	if !v.pop1(m, from) {
+		return
+	}
+	if v.labelArity(m, &v.ctl[t]) == 0 {
+		v.fail(opName(op) + " must target a branch of arity at least 1")
+		return
+	}
+	// What is left if the cast fails; a null went along if it could.
+	rest := from
+	if to.Nullable() {
+		rest = from.nonNull()
+	}
+	taken, stays := to, rest
+	if op == opBrOnCastFail {
+		taken, stays = rest, to
+	}
+	v.push(taken)
+	if v.merge(m, t, mBr, false, true, true) {
+		_ = v.popAny()
+		v.push(stays)
+	}
+}

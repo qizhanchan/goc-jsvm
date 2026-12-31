@@ -1,0 +1,379 @@
+package intl
+
+// The names of time zones, as ICU's TimeZoneFormat gives them.
+
+const (
+	znSpecific = iota // PST
+	znGeneric         // PT
+	znOffset          // GMT-8
+)
+
+// zoneNamer writes the zone of one formatter.
+type zoneNamer struct {
+	l      Loc
+	z      *const Zone
+	id     string // of CLDR
+	digits [10]string
+}
+
+func newZoneNamer(l Loc, z *const Zone, digits [10]string) zoneNamer {
+	id := ""
+	if !z.fixed {
+		id = cldrZone(z.Name)
+		if id == "UTC" {
+			id = "Etc/UTC"
+		}
+	} else if z.types[0].off == 0 {
+		id = "Etc/GMT"
+	}
+	return zoneNamer{l, z, id, digits}
+}
+
+func colons(id string) string {
+	b := Vec[byte]{}
+	for i := 0; i < len(id); i++ {
+		if id[i] == '/' {
+			b = append(b, ':')
+		} else {
+			b = append(b, id[i])
+		}
+	}
+	return string(b)
+}
+
+func (n *const zoneNamer) own(key string) string { return named(n.l.str(dZone, "z/"+colons(n.id)+"/"+key)) }
+
+// named takes the data's mark for no name as none.
+func named(s string) string {
+	if s == "∅∅∅" {
+		return ""
+	}
+	return s
+}
+
+func (n *const zoneNamer) meta(mz, key string) string {
+	if mz == "" {
+		return ""
+	}
+	return named(n.l.str(dZone, "z/meta:"+mz+"/"+key))
+}
+
+// metaZone is the metazone at a time in seconds.
+func (n *const zoneNamer) metaZone(t int64) string {
+	v := supp("mz/" + n.id)
+	if v == nil {
+		return ""
+	}
+	m := floorDiv(t, 60)
+	for _, r := range split(v, ';') {
+		f := split(r, ',')
+		if m >= int64(atoi(f[1])) && (f[2] == "" || m < int64(atoi(f[2]))) {
+			return f[0]
+		}
+	}
+	return ""
+}
+
+// name writes the name of the zone at a time in seconds.
+func (n *const zoneNamer) name(t int64, kind int, long bool) string {
+	off, dst := n.z.At(t)
+	w := "s"
+	if long {
+		w = "l"
+	}
+	if n.id != "" {
+		switch kind {
+		case znSpecific:
+			k := w + "s"
+			if dst {
+				k = w + "d"
+			}
+			r := n.own(k)
+			if r == "" {
+				mz := n.metaZone(t)
+				r = n.meta(mz, k)
+				if r == "" && off == 0 && (mz == "British" || mz == "Irish") {
+					r = n.meta("GMT", k) // as in CLDR 48.1
+				}
+			}
+			if r != "" {
+				return r
+			}
+		case znGeneric:
+			r := n.generic(t, off, dst, w)
+			if r == "" {
+				r = n.location()
+			}
+			if r != "" {
+				return r
+			}
+		}
+	}
+	return n.offset(off, long)
+}
+
+func (n *const zoneNamer) generic(t int64, off int32, dst bool, w string) string {
+	if r := n.own(w + "g"); r != "" {
+		return r
+	}
+	mz := n.metaZone(t)
+	if mz == "" {
+		return ""
+	}
+	if !dst {
+		// Half a year around without daylight time?
+		const near = 184 * 86400
+		std := true
+		if b, d, ok := n.z.around(t, false); ok && t-b < near && d {
+			std = false
+		} else if a, d, ok := n.z.around(t, true); ok && a-t < near && d {
+			std = false
+		}
+		if std {
+			r := n.own(w + "s")
+			if r == "" {
+				r = n.meta(mz, w+"s")
+			}
+			if r != "" && lower(r) != lower(n.meta(mz, w+"g")) {
+				return r
+			}
+		}
+	}
+	name := n.meta(mz, w+"g")
+	if name == "" {
+		return ""
+	}
+	golden := reference(mz, regionOf2(n.l))
+	if golden != "" && golden != n.id {
+		// The golden zone at the same local time.
+		g := SharedZone(supp("zi/"+golden) ?? golden)
+		o, d := g.At(t)
+		for i := 0; i < 2; i++ {
+			o, d = g.At(t + int64(off) - int64(o))
+		}
+		if o != off || d != dst {
+			return n.partial(mz, name)
+		}
+	}
+	return name
+}
+
+// regionOf2 is the region ICU takes for a locale's zone names.
+func regionOf2(l Loc) string {
+	t, ok := ParseTag(hyphens(l.Name()))
+	if !ok {
+		return "001"
+	}
+	return regionOf(&t)
+}
+
+func hyphens(s string) string {
+	if s == "root" {
+		return "und"
+	}
+	b := Vec[byte]{}
+	for i := 0; i < len(s); i++ {
+		if s[i] == '_' {
+			b = append(b, '-')
+		} else {
+			b = append(b, s[i])
+		}
+	}
+	return string(b)
+}
+
+func reference(mz, region string) string { return supp("mm/"+mz+"/"+region) ?? supp("mm/"+mz+"/001") ?? "" }
+
+func zoneRegion(id string) string {
+	z := zoneTable()
+	i := z.find(id)
+	if i < 0 {
+		return ""
+	}
+	r := z.regions[i]
+	if r == "001" {
+		return ""
+	}
+	return r
+}
+
+// city is the exemplar city of the zone.
+func (n *const zoneNamer) city() string {
+	if c := n.own("ec"); c != "" {
+		return c
+	}
+	id := n.id
+	if len(id) > 4 && id[:4] == "Etc/" {
+		return ""
+	}
+	at := -1
+	for i := 0; i < len(id); i++ {
+		if id[i] == '/' {
+			at = i
+		}
+	}
+	if at < 0 {
+		return ""
+	}
+	return replaceByte(id[at+1:], '_', ' ')
+}
+
+func replaceByte(s string, a, b byte) string {
+	o := Vec[byte]{}
+	for i := 0; i < len(s); i++ {
+		if s[i] == a {
+			o = append(o, b)
+		} else {
+			o = append(o, s[i])
+		}
+	}
+	return string(o)
+}
+
+func (n *const zoneNamer) country(r string) string { return n.l.get(dName, "r/"+r) ?? r }
+
+func (n *const zoneNamer) location() string {
+	r := zoneRegion(n.id)
+	if r == "" {
+		return ""
+	}
+	where := ""
+	if supp("zp/"+r) == n.id || singleZone(r) {
+		where = n.country(r)
+	} else {
+		where = n.city()
+	}
+	return fill2(n.l.get(dZone, "z/regionFormat") ?? "{0}", where, "")
+}
+
+// singleZone tells whether a region has one zone only.
+func singleZone(r string) bool {
+	z := zoneTable()
+	c := 0
+	for i := 0; i < len(z.names); i++ {
+		if z.regions[i] == r && indexByte(z.names[i], '/') >= 0 && cldrZone(z.names[i]) == z.names[i] {
+			c++
+		}
+	}
+	return c == 1
+}
+
+func (n *const zoneNamer) partial(mz, name string) string {
+	r := zoneRegion(n.id)
+	where := ""
+	if r != "" && reference(mz, r) == n.id {
+		where = n.country(r)
+	} else {
+		where = n.city()
+	}
+	if where == "" {
+		where = n.id
+	}
+	return fill2(n.l.get(dZone, "z/fallbackFormat") ?? "{1} ({0})", where, name)
+}
+
+// offset writes GMT+8, or GMT+08:00.
+func (n *const zoneNamer) offset(off int32, long bool) string {
+	f := split(n.l.get(dZone, "z/hourFormat") ?? "+HH:mm;-HH:mm", ';')
+	p := f[0]
+	o := int(off)
+	if o < 0 {
+		o = -o
+		if len(f) > 1 {
+			p = f[1]
+		}
+	}
+	h, m, s := o/3600, o/60%60, o%60
+	b := Vec[byte]{}
+	sep := ""
+	for i := 0; i < len(p); i++ {
+		switch p[i] {
+		case 'H':
+			if i+1 < len(p) && p[i+1] == 'H' {
+				i++
+			}
+			if h >= 10 || long {
+				b = append(b, n.digits[h/10]...)
+			}
+			b = append(b, n.digits[h%10]...)
+			j := i + 1
+			for j < len(p) && p[j] != 'm' {
+				j++
+			}
+			sep = p[i+1 : j]
+			if m == 0 && s == 0 && !long {
+				// The hour alone ends the pattern.
+				return fill2(n.l.get(dZone, "z/gmtFormat") ?? "GMT{0}", string(b), "")
+			}
+		case 'm':
+			if i+1 < len(p) && p[i+1] == 'm' {
+				i++
+			}
+			b = append(b, n.digits[m/10]...)
+			b = append(b, n.digits[m%10]...)
+			if s != 0 {
+				b = append(b, sep...)
+				b = append(b, n.digits[s/10]...)
+				b = append(b, n.digits[s%10]...)
+			}
+		default:
+			b = append(b, p[i])
+		}
+	}
+	return fill2(n.l.get(dZone, "z/gmtFormat") ?? "GMT{0}", string(b), "")
+}
+
+// around finds the transition next to a time, before it (or at it) or after,
+// and whether there is daylight time on its other side.
+func (z *const Zone) around(t int64, after bool) (int64, bool, bool) {
+	n := len(z.trans)
+	if z.rule.ok && z.rule.dst && (n == 0 || t >= z.trans[n-1]) {
+		r := &z.rule
+		y, _, _ := Civil(floorDiv(t+int64(r.std), 86400))
+		best := int64(0)
+		ok := false
+		dst := false
+		for i := int64(-1); i <= 1; i++ {
+			a := r.start.when(y+i) - int64(r.std)
+			b := r.end.when(y+i) - int64(r.sum)
+			for k, x := range [2]int64{a, b} {
+				if after && x > t && (!ok || x < best) || !after && x <= t && (!ok || x > best) {
+					best = x
+					ok = true
+					dst = (k == 0) == after
+				}
+			}
+		}
+		if ok && (after || n == 0 || best > z.trans[n-1]) {
+			return best, dst, true
+		}
+	}
+	lo, hi := 0, n
+	for lo < hi {
+		m := (lo + hi) / 2
+		if z.trans[m] <= t {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	if after {
+		if lo >= n {
+			return 0, false, false
+		}
+		return z.trans[lo], z.types[int(z.idx[lo])].dst, true
+	}
+	if lo == 0 {
+		return 0, false, false
+	}
+	if lo == 1 {
+		return z.trans[0], false, true
+	}
+	return z.trans[lo-1], z.types[int(z.idx[lo-2])].dst, true
+}
+
+// ZoneLongName is the name Date.prototype.toString shows.
+func ZoneLongName(l Loc, zone string, t int64) string {
+	n := newZoneNamer(l, SharedZone(zone), digitsOf("latn") ?? [10]string{})
+	return n.name(t, znSpecific, true)
+}

@@ -1,0 +1,406 @@
+// Package intl has the data and the algorithms of ECMA-402: locales, plural
+// rules, the formatting of numbers, dates, lists, names and durations,
+// collation and segmentation. It knows nothing of the engine.
+//
+// The data comes from CLDR and the Unicode Character Database through
+// tools/genintl; see data/LICENSE. It is compressed and read when asked for.
+package intl
+
+import (
+	_ "embed"
+	"sync/atomic"
+)
+
+//go:embed data/locales.bin
+var binLocales []const byte
+
+//go:embed data/main.bin
+var binMain []const byte
+
+//go:embed data/cal.bin
+var binCal []const byte
+
+//go:embed data/curr.bin
+var binCurr []const byte
+
+//go:embed data/unit.bin
+var binUnit []const byte
+
+//go:embed data/name.bin
+var binName []const byte
+
+//go:embed data/zone.bin
+var binZone []const byte
+
+//go:embed data/supp.bin
+var binSupp []const byte
+
+//go:embed data/likely.bin
+var binLikely []const byte
+
+// The files of locale data.
+const (
+	dMain = iota
+	dCal
+	dCurr
+	dUnit
+	dName
+	dZone
+	dSupp
+	dLikely
+	domCount
+
+	localeDoms = dSupp
+	maxLocales = 1100
+	maxChunks  = 400
+)
+
+func domBytes(d int) []const byte {
+	switch d {
+	case dMain:
+		return binMain
+	case dCal:
+		return binCal
+	case dCurr:
+		return binCurr
+	case dUnit:
+		return binUnit
+	case dName:
+		return binName
+	case dZone:
+		return binZone
+	case dSupp:
+		return binSupp
+	}
+	return binLikely
+}
+
+// What is loaded stays for the life of the process and is shared by all
+// threads; two that load the same at once both do the work and one result is
+// lost.
+
+type pool struct {
+	data Vec[byte]
+	off  Vec[uint32]
+}
+
+// domain is the list of keys of a file and where its chunks are.
+type domain struct {
+	keys   pool
+	chunks Vec[chunkRef]
+}
+
+type chunkRef struct {
+	at, n, raw int32
+}
+
+type table struct {
+	ids Vec[uint16]
+	val pool
+}
+
+type localeRef struct {
+	name   string
+	alias  bool
+	parent int16 // or what it is an alias of
+	chunk  [localeDoms]int16
+	at     [localeDoms]int32
+}
+
+type directory struct {
+	loc Vec[localeRef]
+}
+
+var gDirectory atomic.Uintptr
+var gDomain [domCount]atomic.Uintptr
+var gChunk [domCount * maxChunks]atomic.Uintptr
+var gTable [domCount * maxLocales]atomic.Uintptr
+
+func varint(b []const byte, at *int) int {
+	v := 0
+	s := uint(0)
+	for {
+		c := b[*at]
+		*at++
+		v |= int(c&0x7f) << s
+		if c < 0x80 {
+			return v
+		}
+		s += 7
+	}
+}
+
+func dir() *const directory {
+	if p := gDirectory.Load(); p != 0 {
+		return unsafe(unsafe.FromAddr[directory](p).Raw())
+	}
+	var d directory
+	b := binLocales
+	at := 0
+	n := varint(b, &at)
+	for i := 0; i < n; i++ {
+		l := varint(b, &at)
+		r := localeRef{name: string(b[at : at+l])}
+		at += l
+		r.alias = varint(b, &at) == 1
+		r.parent = int16(varint(b, &at))
+		if !r.alias {
+			r.parent--
+			for k := 0; k < localeDoms; k++ {
+				r.chunk[k] = int16(varint(b, &at) - 1)
+				if r.chunk[k] >= 0 {
+					r.at[k] = int32(varint(b, &at))
+				}
+			}
+		}
+		d.loc = append(d.loc, r)
+	}
+	p := unsafe.Leak(Box(move d)).Addr()
+	gDirectory.Store(p)
+	return unsafe(unsafe.FromAddr[directory](p).Raw())
+}
+
+func dom(d int) *const domain {
+	if p := gDomain[d].Load(); p != 0 {
+		return unsafe(unsafe.FromAddr[domain](p).Raw())
+	}
+	var o domain
+	b := domBytes(d)
+	at := 0
+	raw := varint(b, &at)
+	n := varint(b, &at)
+	{
+		k := inflate(b[at:at+n], raw)
+		at += n
+		i := 0
+		c := varint(k, &i)
+		last := 0
+		for ; c > 0; c-- {
+			share := varint(k, &i)
+			rest := varint(k, &i)
+			start := len(o.keys.data)
+			o.keys.off = append(o.keys.off, uint32(start))
+			for j := 0; j < share; j++ {
+				o.keys.data = append(o.keys.data, o.keys.data[last+j])
+			}
+			o.keys.data = append(o.keys.data, k[i:i+rest]...)
+			i += rest
+			last = start
+		}
+		o.keys.off = append(o.keys.off, uint32(len(o.keys.data)))
+	}
+	c := varint(b, &at)
+	for i := 0; i < c; i++ {
+		r := varint(b, &at)
+		o.chunks = append(o.chunks, chunkRef{raw: int32(r), n: int32(varint(b, &at))})
+	}
+	for i := 0; i < c; i++ {
+		o.chunks[i].at = int32(at)
+		at += int(o.chunks[i].n)
+	}
+	p := unsafe.Leak(Box(move o)).Addr()
+	gDomain[d].Store(p)
+	return unsafe(unsafe.FromAddr[domain](p).Raw())
+}
+
+func chunk(d, c int) []const byte {
+	var g *const atomic.Uintptr = &gChunk[d*maxChunks+c]
+	p := g.Load()
+	if p == 0 {
+		r := dom(d).chunks[c]
+		p = unsafe.Leak(Box(inflate(domBytes(d)[int(r.at):int(r.at+r.n)], int(r.raw)))).Addr()
+		g.Store(p)
+	}
+	return unsafe(unsafe.FromAddr[Vec[byte]](p).Raw())[:]
+}
+
+// load returns the table of a locale, nil when it has nothing of its own.
+func load(d, loc int) ?*const table {
+	c, start := 0, 0
+	if d < localeDoms {
+		r := &dir().loc[loc]
+		if r.chunk[d] < 0 {
+			return nil
+		}
+		c, start = int(r.chunk[d]), int(r.at[d])
+	}
+	var g *const atomic.Uintptr = &gTable[d*maxLocales+loc]
+	if p := g.Load(); p != 0 {
+		return unsafe(unsafe.FromAddr[table](p).Raw())
+	}
+	b := chunk(d, c)
+	at := start
+	n := varint(b, &at)
+	t := table{ids: make(Vec[uint16], 0, n)}
+	t.val.off = make(Vec[uint32], 0, n+1)
+	id, sum := 0, 0
+	for i := 0; i < n; i++ {
+		id += varint(b, &at)
+		t.ids = append(t.ids, uint16(id))
+		t.val.off = append(t.val.off, uint32(sum))
+		sum += varint(b, &at)
+	}
+	t.val.off = append(t.val.off, uint32(sum))
+	t.val.data = append(t.val.data, b[at:at+sum]...)
+	p := unsafe.Leak(Box(move t)).Addr()
+	g.Store(p)
+	return unsafe(unsafe.FromAddr[table](p).Raw())
+}
+
+func (p *const pool) at(i int) []const byte { return p.data[int(p.off[i]):int(p.off[i+1])] }
+
+func cmpBytes(a []const byte, b string) int {
+	n := min(len(a), len(b))
+	for i := 0; i < n; i++ {
+		if a[i] != b[i] {
+			return int(a[i]) - int(b[i])
+		}
+	}
+	return len(a) - len(b)
+}
+
+// search is the first key not below k.
+func (d *const domain) search(k string) int {
+	lo, hi := 0, len(d.keys.off)-1
+	for lo < hi {
+		m := (lo + hi) / 2
+		if cmpBytes(d.keys.at(m), k) < 0 {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	return lo
+}
+
+func (d *const domain) find(k string) int {
+	i := d.search(k)
+	if i < len(d.keys.off)-1 && cmpBytes(d.keys.at(i), k) == 0 {
+		return i
+	}
+	return -1
+}
+
+func (t *const table) find(id int) int {
+	lo, hi := 0, len(t.ids)
+	for lo < hi {
+		m := (lo + hi) / 2
+		if int(t.ids[m]) < id {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	if lo < len(t.ids) && int(t.ids[lo]) == id {
+		return lo
+	}
+	return -1
+}
+
+// lookup finds the value of a key by its number, over the parents of a locale.
+func lookup(d, loc, id int) ?string {
+	for loc >= 0 {
+		if t := load(d, loc); t != nil {
+			if i := t.find(id); i >= 0 {
+				return string(t.val.at(i))
+			}
+		}
+		if d >= localeDoms {
+			return nil
+		}
+		loc = int(dir().loc[loc].parent)
+	}
+	return nil
+}
+
+// Loc is a locale with data: an index in the directory.
+type Loc int
+
+// get is the value of a key, nil when the data has none.
+func (l Loc) get(d int, key string) ?string {
+	id := dom(d).find(key)
+	if id < 0 {
+		return nil
+	}
+	return lookup(d, int(l), id)
+}
+
+func (l Loc) str(d int, key string) string { return l.get(d, key) ?? "" }
+
+// each calls f with the rest of every key that starts with prefix, and its
+// value.
+func (l Loc) each(d int, prefix string, f func(k, v string)) {
+	o := dom(d)
+	for i := o.search(prefix); i < len(o.keys.off)-1; i++ {
+		k := o.keys.at(i)
+		if len(k) < len(prefix) || cmpBytes(k[:len(prefix)], prefix) != 0 {
+			return
+		}
+		if v := lookup(d, int(l), i); v != nil {
+			f(string(k[len(prefix):]), v)
+		}
+	}
+}
+
+// supp is an entry of the supplemental data.
+func supp(key string) ?string { return Loc(0).get(dSupp, key) }
+
+// findLoc is the locale with exactly this name (with underscores), following
+// aliases, or -1.
+func findLoc(name string) Loc {
+	d := dir()
+	i := indexLoc(name)
+	if i >= 0 && d.loc[i].alias {
+		return Loc(int(d.loc[i].parent))
+	}
+	return Loc(i)
+}
+
+func indexLoc(name string) int {
+	d := dir()
+	lo, hi := 0, len(d.loc)
+	for lo < hi {
+		m := (lo + hi) / 2
+		if d.loc[m].name < name {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	if lo < len(d.loc) && d.loc[lo].name == name {
+		return lo
+	}
+	return -1
+}
+
+func (l Loc) Name() string { return dir().loc[int(l)].name }
+
+// split cuts a value that is a list.
+func split(s string, sep byte) Vec[string] {
+	o := Vec[string]{}
+	from := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == sep {
+			o = append(o, s[from:i])
+			from = i + 1
+		}
+	}
+	return append(o, s[from:])
+}
+
+func atoi(s string) int {
+	n := 0
+	i := 0
+	neg := false
+	if len(s) > 0 && s[0] == '-' {
+		neg = true
+		i = 1
+	}
+	for ; i < len(s) && s[i] >= '0' && s[i] <= '9'; i++ {
+		n = n*10 + int(s[i]-'0')
+	}
+	if neg {
+		return -n
+	}
+	return n
+}

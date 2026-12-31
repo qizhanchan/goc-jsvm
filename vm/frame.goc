@@ -1,0 +1,538 @@
+package vm
+
+import "github.com/qizhanchan/goc-jsvm/syntax"
+
+// Frame is an activation. Frames are in an array of their own; the registers
+// are on the JS stack:
+//
+//	callee | this | arguments … | registers
+//
+// The parameters are the first registers, where the arguments are, unless the
+// function needs the extra arguments: then they are copied behind them.
+type Frame struct {
+	regs      uintptr
+	args      uintptr // argument 0; this and the callee are before it
+	fn        uintptr // the function object
+	code      uintptr // *Code, 0 for a native function
+	pc        uintptr // the next instruction
+	env       Value
+	newTarget Value // undefined for a call
+	co        Value // the coroutine this frame is of, Empty if none yet
+	argc      int32
+	dst       int32 // where the caller wants the result
+	flags     uint32
+	pad       uint32
+	realm     uintptr // the caller's, if frRealm
+	_         uintptr
+}
+
+// A multiple of 16: the second tier stores the parts of frames two words at a time.
+const frameSize = 96
+
+// Frame flags.
+const (
+	frNew    uint32 = 1 << iota // construct: the result is this unless it is an object
+	frRealm // the caller is in another realm; next to frNew: tested with it on every return
+	frEntry                     // the interpreter that runs it returns with it
+	frNative
+	frJIT
+	frHost
+	frInlined // of the second tier: its arguments are not in memory
+	frNoThis  // nor is this: undefined, null or what it constructs
+)
+
+func frameAt(p uintptr) *Frame { return unsafe(unsafe.FromAddr[Frame](p).Raw()) }
+
+// Args is the frame of a native function.
+type Args uintptr
+
+func (a Args) f() *Frame { return frameAt(uintptr(a)) }
+func (a Args) len() int  { return int(a.f().argc) }
+
+// at is an argument, undefined if it was not passed.
+func (a Args) at(i int) Value {
+	f := a.f()
+	if i >= int(f.argc) {
+		return Undefined
+	}
+	return ldv(f.args + uintptr(i)*8)
+}
+
+func (a Args) this() Value      { return ldv(a.f().args - 8) }
+func (a Args) fn() Obj          { return Obj(a.f().fn) }
+func (a Args) newTarget() Value { return a.f().newTarget }
+func (a Args) isNew() bool      { return a.f().newTarget != Undefined }
+
+// NativeFn is the type of built-in functions. They must be plain functions:
+// only the entry of the function value is kept (rawFn).
+type NativeFn = func(vm VM, a Args) Value
+
+// Fields of a KFunc.
+const (
+	fnInfo = iota
+	fnEnv
+	fnHome
+	fnFields // instance fields of a class; anything for native functions
+	fnShape  // the shape of the objects it constructs
+	fnCount
+)
+
+func (o Obj) info() uintptr { return uintptr(o.f(fnInfo)) }
+
+// makeFunc makes the closure of an info.
+func (vm VM) makeFunc(info uintptr, env Value) Obj {
+	f := infoFlags(info)
+	of := OFCallable
+	if f&ifCtor != 0 {
+		of |= OFCtor
+	}
+	p := rFuncShape
+	if f&(ifAsync|ifGen) != 0 {
+		switch f & (ifAsync | ifGen) {
+		case ifAsync:
+			p = rAsyncFuncShape
+		case ifGen:
+			p = rGenFuncShape
+		default:
+			p = rAsyncGenFuncShape
+		}
+	}
+	realm := ldp(info + inRealm)
+	shape := Shape(ldv(realm + valsHdr + uintptr(p)*8))
+	o := vm.newObjShape(KFunc, shape, fnCount, of)
+	c := uintptr(o) + objFields
+	stv(c+fnInfo*8, Value(info))
+	stv(c+fnEnv*8, env)
+	return o
+}
+
+// lazyHas: k is one of the properties fillFunc will make.
+func (vm VM) lazyHas(o Obj, k Key) bool {
+	if k == vm.nm(nLength) || k == vm.nm(nName) {
+		return true
+	}
+	if k == vm.nm(nPrototype) {
+		return infoFlags(o.info())&ifProto != 0
+	}
+	return (k == vm.nm(nCaller) || k == vm.nm(nArguments)) && sloppyFunc(infoFlags(o.info()))
+}
+
+// sloppyFunc: old functions have their own caller and arguments, see b_callers.goc.
+func sloppyFunc(f uint32) bool {
+	return f&(ifCtor|ifProto|ifStrict|ifClass|ifGen|ifNative|ifHost) == ifCtor|ifProto
+}
+
+// fillFunc gives a function its length, name and prototype properties.
+func (vm VM) fillFunc(o Obj) {
+	info := o.info()
+	s := o.shape(vm)
+	f := infoFlags(info)
+	o.setShape(vm, vm.rootShape(s.proto(), 0, clsFunc))
+	vm.addProp(o, vm.nm(nLength), intV(int32(ld32(info+inLength))), AC)
+	name := ldv(info + inName)
+	if f&(ifGetter|ifSetter) != 0 {
+		p := "get "
+		if f&ifSetter != 0 {
+			p = "set "
+		}
+		if n := vm.concat(vm.str(p), Str(name)); n != Exc {
+			name = n
+		}
+	}
+	vm.addProp(o, vm.nm(nName), name, AC)
+	if sloppyFunc(f) {
+		realm := ldp(info + inRealm)
+		vm.addProp(o, vm.nm(nArguments), valsAt(realm, rFuncArgsAcc), AA)
+		vm.addProp(o, vm.nm(nCaller), valsAt(realm, rFuncCallerAcc), AA)
+	}
+	if f&ifProto != 0 {
+		realm := ldp(info + inRealm)
+		if f&ifGen != 0 {
+			i := rGeneratorProto
+			if f&ifAsync != 0 {
+				i = rAsyncGeneratorProto
+			}
+			p := vm.newPlainProto(valsAt(realm, i))
+			vm.addProp(o, vm.nm(nPrototype), p.v(), AW)
+			return
+		}
+		p := vm.newPlainProto(valsAt(realm, rObjectProto))
+		vm.addProp(p, vm.nm(nConstructor), o.v(), AWC)
+		vm.addProp(o, vm.nm(nPrototype), p.v(), AW)
+	}
+}
+
+// throwClassCall: a class was called without new.
+func (vm VM) throwClassCall(info uintptr) {
+	s := vm.s()
+	old := s.realm
+	s.realm = ldp(info + inRealm)
+	if n := vm.goStr(Str(ldv(info + inName))); n != "" {
+		_ = vm.throwType("Class constructor " + n + " cannot be invoked without 'new'")
+	} else {
+		_ = vm.throwType("Class constructors cannot be invoked without 'new'")
+	}
+	s.realm = old
+}
+
+// setFuncName is SetFunctionName for a function without a name of its own.
+func (vm VM) setFuncName(o Obj, k Key, prefix string) {
+	n := vm.keyValue(k)
+	if k.isSym() {
+		d := Sym(k).desc()
+		if !d.isStr() {
+			n = vm.s().empty.v()
+		} else if isPrivateKey(k) {
+			n = vm.str(vm.privText(k)).v()
+		} else {
+			n = vm.str("[" + vm.goStr(Str(d)) + "]").v()
+		}
+	}
+	if prefix != "" {
+		n = vm.concat(vm.str(prefix), Str(n))
+		if n == Exc {
+			return
+		}
+	}
+	if o.shape(vm).flags()&SLazy != 0 {
+		vm.fillFunc(o)
+	}
+	s := o.shape(vm)
+	if i := s.find(vm.nm(nName)); i >= 0 && prAttrs(s.props(), i)&AA == 0 {
+		vm.replace(o, s, prSlot(s.props(), i), n)
+	} else if i < 0 {
+		vm.addProp(o, vm.nm(nName), n, AC)
+	}
+}
+
+// native makes a built-in function.
+func (vm VM) native(name string, length int32, f NativeFn) Obj {
+	return vm.nativeV(vm.atomValue(name), length, f, 0)
+}
+
+func (vm VM) atomValue(s string) Value { return vm.intern(vm.str(s)).v() }
+
+func (vm VM) nativeV(name Value, length int32, f NativeFn, flags uint32) Obj {
+	info := vm.allocInfo(name, ifNative|flags, length)
+	stp(info+inNative, rawFn(f))
+	return vm.makeFunc(info, Undefined)
+}
+
+// stackOverflow: no room for another native activation.
+func (vm VM) stackLowNow() bool {
+	var x uint64
+	return unsafe.Of(&x).Addr() < vm.s().stackLow
+}
+
+func (vm VM) throwOverflow() Value {
+	return vm.throwUncatchable(vm.newError(rRangeErrorProto, "Maximum call stack size exceeded"))
+}
+
+// --- calling from goc code ---
+
+// call calls f with this and arguments.
+func (vm VM) call(f, this Value, args ...Value) Value {
+	s := vm.s()
+	base := s.sp
+	n := len(args)
+	if base+uintptr(n+2)*8 > s.spLimit || vm.stackLowNow() {
+		return vm.throwOverflow()
+	}
+	stv(base, f)
+	stv(base+8, this)
+	for i := 0; i < n; i++ {
+		stv(base+16+uintptr(i)*8, args[i])
+	}
+	r := vm.invoke(base, n, Undefined)
+	s.sp = base
+	return r
+}
+
+// callList calls with the elements of a dense array the engine made.
+func (vm VM) callList(f, this Value, a Obj, newTarget Value) Value {
+	s := vm.s()
+	base := s.sp
+	n := int(a.arrLen())
+	if base+uintptr(n+2)*8 > s.spLimit || vm.stackLowNow() {
+		return vm.throwOverflow()
+	}
+	stv(base, f)
+	stv(base+8, this)
+	copyMem(base+16, a.elems()+valsHdr, n*8)
+	r := vm.invoke(base, n, newTarget)
+	s.sp = base
+	return r
+}
+
+func (vm VM) construct(f Value, newTarget Value, args ...Value) Value {
+	s := vm.s()
+	base := s.sp
+	n := len(args)
+	if base+uintptr(n+2)*8 > s.spLimit || vm.stackLowNow() {
+		return vm.throwOverflow()
+	}
+	stv(base, f)
+	stv(base+8, Undefined)
+	for i := 0; i < n; i++ {
+		stv(base+16+uintptr(i)*8, args[i])
+	}
+	r := vm.invoke(base, n, newTarget)
+	s.sp = base
+	return r
+}
+
+// invoke calls the function at base (then this, then argc arguments); with a
+// newTarget it constructs. It may write over all of that.
+func (vm VM) invoke(base uintptr, argc int, newTarget Value) Value {
+	s := vm.s()
+	f := ldv(base)
+	s.sp = base + 16 + uintptr(argc)*8
+	if !f.isObj() {
+		return vm.throwNotFunction(f)
+	}
+	o := Obj(f)
+	switch o.kind() {
+	case KFunc:
+		info := o.info()
+		if ldp(info+inNative) != 0 {
+			return vm.callNative(o, base, argc, newTarget)
+		}
+		if vm.stackLowNow() {
+			return vm.throwOverflow()
+		}
+		if !vm.push_(base, argc, newTarget, 0, frEntry) {
+			return Exc
+		}
+		return vm.run()
+	case KBound:
+		return vm.callBound(o, base, argc, newTarget)
+	case KProxy:
+		return vm.proxyCall(o, base, argc, newTarget)
+	case KHost:
+		if o.has(OFCallable) {
+			return Null // document.all(…)
+		}
+		return vm.throwNotFunction(f)
+	default:
+		if o.has(OFCallable) {
+			return vm.callNative(o, base, argc, newTarget)
+		}
+		return vm.throwNotFunction(f)
+	}
+}
+
+// callNative runs a built-in function.
+func (vm VM) callNative(o Obj, base uintptr, argc int, newTarget Value) Value {
+	s := vm.s()
+	info := o.info()
+	fl := infoFlags(info)
+	if newTarget != Undefined && fl&ifCtor == 0 {
+		return vm.throwTypeK("%v is not a constructor", 0, o.v())
+	}
+	if s.frame >= s.frameEnd || base+uintptr(argc+18)*8 > s.spLimit || vm.stackLowNow() {
+		return vm.throwOverflow()
+	}
+	p := s.frame + frameSize
+	f := frameAt(p)
+	f.args = base + 16
+	f.regs = base + 16
+	f.fn = uintptr(o)
+	f.code = 0
+	f.pc = 0
+	f.env = Undefined
+	f.newTarget = newTarget
+	f.co = Empty
+	f.argc = int32(argc)
+	f.flags = frNative
+	s.frame = p
+	s.sp = base + 16 + uintptr(argc)*8
+	old := s.realm
+	s.realm = ldp(info + inRealm)
+	r := callRaw(ldp(info+inNative), vm, Args(p))
+	s.realm = old
+	s.frame = p - frameSize
+	return r
+}
+
+// push_ makes the frame of a script function whose callee, this and arguments
+// are at base.
+func (vm VM) push_(base uintptr, argc int, newTarget Value, dst int, flags uint32) bool {
+	s := vm.s()
+	o := Obj(ldv(base))
+	info := o.info()
+	if ldp(info+inCode) == 0 {
+		if !vm.ensureCode(info) {
+			return false
+		}
+	}
+	c := codeOf(info)
+	cf := c.flags
+	args := base + 16
+	regs := args
+	np := int(c.nparams)
+	if newTarget != Undefined {
+		if cf&(cfCtorBase|cfDerived) == 0 {
+			_ = vm.throwTypeK("%v is not a constructor", 0, o.v())
+			return false
+		}
+		flags |= frNew
+	} else if cf&cfClassCtor != 0 {
+		vm.throwClassCall(info)
+		return false
+	}
+	extras := cf&cfExtras != 0
+	if argc > np {
+		extras = extras || s.keepArgs != 0 // for f.arguments
+	}
+	if extras {
+		regs = args + uintptr(argc)*8
+	}
+	if regs+uintptr(c.nregs)*8 > s.spLimit || s.frame >= s.frameEnd {
+		_ = vm.throwOverflow()
+		return false
+	}
+	if extras {
+		for i := 0; i < np; i++ {
+			v := Undefined
+			if i < argc {
+				v = ldv(args + uintptr(i)*8)
+			}
+			stv(regs+uintptr(i)*8, v)
+		}
+	} else {
+		for i := argc; i < np; i++ {
+			stv(regs+uintptr(i)*8, Undefined)
+		}
+	}
+	if newTarget != Undefined && cf&cfCtorBase != 0 {
+		s.sp = regs + uintptr(c.nregs)*8
+		t := vm.newThis(o, info, newTarget)
+		if t == Exc {
+			return false
+		}
+		stv(base+8, t)
+	}
+	p := s.frame + frameSize
+	f := frameAt(p)
+	f.regs = regs
+	f.args = args
+	f.fn = uintptr(o)
+	f.code = ldp(info + inCode)
+	f.pc = c.ins
+	f.env = o.f(fnEnv)
+	f.newTarget = newTarget
+	f.co = Empty
+	f.argc = int32(argc)
+	f.dst = int32(dst)
+	r := ldp(info + inRealm)
+	if r != s.realm {
+		flags |= frRealm
+		f.realm = s.realm
+		s.realm = r
+	}
+	f.flags = flags
+	s.frame = p
+	s.sp = regs + uintptr(c.nregs)*8
+	return true
+}
+
+// newThis makes the object a base constructor fills.
+func (vm VM) newThis(o Obj, info uintptr, newTarget Value) Value {
+	proto := Undefined
+	if newTarget == o.v() && o.shape(vm).flags()&SLazy != 0 {
+		vm.fillFunc(o)
+	}
+	nt := Obj(newTarget)
+	if nt.kind() == KFunc {
+		s := nt.shape(vm)
+		if s.flags()&SLazy == 0 {
+			// prototype comes third, or anywhere.
+			t := s.props()
+			i := 2
+			if s.count() <= 2 || prKey(t, 2) != vm.nm(nPrototype) {
+				i = s.find(vm.nm(nPrototype))
+			}
+			if i >= 0 && prAttrs(t, i)&AA == 0 {
+				proto = nt.slot(s, prSlot(t, i))
+			}
+		}
+	}
+	if proto == Undefined {
+		proto = vm.getN(nt, nPrototype)
+		if proto == Exc {
+			return Exc
+		}
+	}
+	if !proto.isObj() {
+		r := vm.realmOf(nt)
+		if r == 0 {
+			return Exc
+		}
+		proto = valsAt(r, rObjectProto)
+	}
+	c := o.f(fnShape)
+	if nt.kind() == KFunc && ldp(nt.info()+inNative) == 0 {
+		c = nt.f(fnShape) // so subclasses do not take turns
+	}
+	if !c.isKind(KShape) || Shape(c).proto() != proto {
+		if nt.kind() != KFunc || ldp(nt.info()+inNative) != 0 {
+			nt = o
+		}
+		c = Value(vm.rootShape(proto, slotsFor(o, nt), clsPlain))
+		nt.setF(vm, fnShape, c)
+	}
+	return vm.newObjShape(KObject, Shape(c), Shape(c).inlineCap(), 0).v()
+}
+
+// realmOf is GetFunctionRealm; 0 if it threw.
+func (vm VM) realmOf(o Obj) uintptr {
+	for {
+		switch o.kind() {
+		case KFunc:
+			return ldp(o.info() + inRealm)
+		case KBound:
+			o = Obj(o.f(boundTarget))
+		case KProxy:
+			if o.f(prxTarget) == Null {
+				_ = vm.throwType("Cannot perform 'get' on a proxy that has been revoked")
+				return 0
+			}
+			o = Obj(o.f(prxTarget))
+		default:
+			return vm.s().realm
+		}
+	}
+}
+
+// protoFrom is GetPrototypeFromConstructor for built-in constructors.
+func (vm VM) protoFrom(newTarget Value, def int) Value {
+	if newTarget == Undefined {
+		return vm.in(def)
+	}
+	p := vm.getN(Obj(newTarget), nPrototype)
+	if p == Exc || p.isObj() {
+		return p
+	}
+	r := vm.realmOf(Obj(newTarget))
+	if r == 0 {
+		return Exc
+	}
+	return valsAt(r, def)
+}
+
+// rawFn is the entry of a function as function values have it: like C's, but
+// with an environment, here unused, before the parameters. The address that
+// unsafe.FuncOf gives is of a wrapper that costs several times the call.
+func rawFn[F any](f F) uintptr {
+	p := unsafe.Of(&f).Addr()
+	if ldp(p) != 0 {
+		panic("goc-jsvm: a closure where a plain function is needed")
+	}
+	return ldp(p + 8)
+}
+
+func callRaw(entry uintptr, vm VM, a Args) Value {
+	w := [2]uintptr{0, entry}
+	f := unsafe(unsafe.FromAddr[NativeFn](unsafe.Of(&w).Addr()).Raw())
+	return (*f)(vm, a)
+}

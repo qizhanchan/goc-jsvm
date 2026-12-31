@@ -1,0 +1,304 @@
+package wasm
+
+import (
+	"github.com/qizhanchan/goc-jsvm/asm"
+	"os"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"thread"
+	"time"
+)
+
+// The embedding interface, on testdata/api.wat (wat2wasm --enable-threads).
+
+type apiHost struct {
+	s     Store
+	inst  Instance
+	grown int
+	polls int
+	word  uint64 // the interrupt word
+	stop  bool
+}
+
+func apiHostOf(ctx uintptr) *apiHost { return unsafe(unsafe.FromAddr[apiHost](ctx).Raw()) }
+
+func (h *const apiHost) fn(name string) Func { return Func(uintptr(h.inst.Lookup(name))) }
+
+func call1(f Func, x uint64) (uint64, Status) {
+	r := x
+	p := unsafe.Of(&r).Addr()
+	st := f.Call(p, p)
+	return ld64(p), st
+}
+
+func apiImport(ctx uintptr, id uint64, args, results unsafe.Ptr[uint64]) uint32 {
+	h := apiHostOf(ctx)
+	x := uint32(unsafe(args.Load()))
+	switch x {
+	case 1: // an exception of the module's tag
+		return h.s.Throw(h.s.NewExn(Tag(uintptr(h.inst.Lookup("e"))), []const uint64{30, 12}))
+	case 2:
+		return h.s.ThrowValue(777)
+	case 3:
+		return h.s.Abort(888)
+	case 4: // a trap further in passes through
+		_, st := call1(h.fn("div"), 0)
+		return uint32(st)
+	case 5: // and is swallowed
+		_, _ = call1(h.fn("div"), 0)
+	case 6: // an exception of wasm passes through
+		_, st := call1(h.fn("throw"), 9)
+		return uint32(st)
+	case 7:
+		r, _ := call1(h.fn("host"), 100)
+		x = uint32(r)
+	}
+	unsafe(results.Store(uint64(x) * 2))
+	return 0
+}
+
+func apiGrown(ctx, memory uintptr) { apiHostOf(ctx).grown++ }
+
+func apiPoll(ctx uintptr) uint32 {
+	h := apiHostOf(ctx)
+	h.polls++
+	if h.stop {
+		return h.s.Abort(4321)
+	}
+	atom32(unsafe.Of(&h.word).Addr()).Store(0)
+	return 0
+}
+
+func apiBytes(t *testing.T) Vec[byte] {
+	b, err := os.ReadFile("testdata/api.wasm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return move b
+}
+
+// newAPI leaves the host at an address that stays.
+func newAPI(mr *const ModuleRef, mem ?SharedMemory) uintptr {
+	p := unsafe.Leak(Box(apiHost{s: 0, inst: 0}))
+	ctx := p.Addr()
+	h := apiHostOf(ctx)
+	h.s = NewStore(StoreConfig{InterruptWord: unsafe.Of(&h.word).Addr(), Hooks: Hooks{Ctx: ctx, MemoryGrown: unsafe.FuncOf(apiGrown), Interrupt: unsafe.FuncOf(apiPoll)}})
+	m := Memory(0)
+	if mem != nil {
+		m = h.s.AdoptMemory(mem)
+	} else {
+		m, _ = h.s.NewMemory(ExternType{Min: 1, Max: 100, HasMax: true, Shared: true})
+	}
+	f := h.s.NewImportFunc(mr.Get(), 0, unsafe.FuncOf(apiImport), ctx, 0)
+	i, err := h.s.Instantiate(mr, []const Object{Object(f), Object(m)})
+	if err != nil {
+		panic(err.Error())
+	}
+	h.inst = i
+	if i.Start() != OK {
+		panic(h.s.TrapMessage())
+	}
+	return ctx
+}
+
+func expect(t *testing.T, ctx uintptr, name string, x uint64, r uint64, st Status) {
+	g, have := call1(apiHostOf(ctx).fn(name), x)
+	if have != st || st == OK && g != r {
+		t.Errorf("%s(%d) = %d, status %d; want %d, %d", name, x, g, int(have), r, int(st))
+	}
+}
+
+func TestAPI(t *testing.T) { modes(t, runAPI) }
+
+func runAPI(t *testing.T) {
+	mr, err := Compile(apiBytes(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := newAPI(&mr, nil)
+	h := apiHostOf(ctx)
+	s := h.s
+	expect(t, ctx, "fact", 20, 2432902008176640000, OK)
+	expect(t, ctx, "host", 10, 21, OK)
+	expect(t, ctx, "host", 7, 403, OK)
+	expect(t, ctx, "catch", 1, 42, OK)
+	expect(t, ctx, "catch", 6, 14, OK)
+	expect(t, ctx, "catch", 2, 0, Thrown)
+	if s.Exn().Tag() != s.HostTag() || s.Exn().Word(0) != 777 {
+		t.Error("the embedder's exception got lost")
+	}
+	expect(t, ctx, "catch", 3, 0, Aborted)
+	if s.HostValue() != 888 {
+		t.Error("the embedder's word got lost")
+	}
+	expect(t, ctx, "catch", 5, 10, OK)
+	expect(t, ctx, "catch", 4, 0, Trapped)
+	if s.TrapMessage() != "divide by zero" {
+		t.Error(s.TrapMessage())
+	}
+	expect(t, ctx, "throw", 6, 0, Thrown)
+	if x := s.Exn(); x.Len() != 2 || x.Word(0) != 6 || x.Word(1) != 5 {
+		t.Error("payload")
+	}
+	expect(t, ctx, "div", 0, 0, Trapped)
+	if tr := s.Trace(); len(tr) != 2 || tr[0].Func != tr[1].Func+1 || tr[0].Offset <= tr[1].Offset {
+		t.Error("trace has ", len(tr), " frames")
+	}
+	for range 3 {
+		expect(t, ctx, "inf", 0, 0, Trapped)
+		if s.Trap() != TrapStackOverflow {
+			t.Error("not a stack overflow: " + s.TrapMessage())
+		}
+	}
+	expect(t, ctx, "even", 1000000, 1, OK)
+	expect(t, ctx, "even", 1000001, 0, OK)
+	expect(t, ctx, "tailhost", 21, 42, OK)
+	expect(t, ctx, "calltail", 21, 42, OK)
+
+	// The way of the JIT.
+	if c, code, enter := h.fn("fact").EntryPoint(); enter != 0 {
+		x := uint64(6)
+		p := uint64(unsafe.Of(&x).Addr())
+		if st := unsafe(asm.Call4(enter, uint64(c), uint64(code), p, p)); uint32(st) != 0 || ld64(uintptr(p)) != 720 {
+			t.Error("entry point")
+		}
+	}
+
+	// Memory: the host sees what changes, addresses stay.
+	mem := Memory(uintptr(h.inst.Lookup("own")))
+	base, size := mem.Buffer()
+	expect(t, ctx, "load", 65532, 0, OK)
+	expect(t, ctx, "load", 65533, 0, Trapped)
+	expect(t, ctx, "load", 0xffffffff, 0, Trapped)
+	expect(t, ctx, "grow", 1, 1, OK)
+	b2, n2 := mem.Buffer()
+	if b2 != base || size != 65536 || n2 != 131072 || apiHostOf(ctx).grown != 1 {
+		t.Error("grow: ", size, " ", n2, " told ", apiHostOf(ctx).grown)
+	}
+	expect(t, ctx, "load", 65533, 0, OK)
+	expect(t, ctx, "grow", 9, 0xffffffff, OK)
+
+	// Many arguments and results, on the stack too.
+	var a [24]uint64
+	for i := range 21 {
+		a[i] = uint64(i*1000 + 1)
+	}
+	var r [24]uint64
+	if apiHostOf(ctx).fn("many").Call(unsafe.Of(&a[0]).Addr(), unsafe.Of(&r[0]).Addr()) != OK {
+		t.Error("many")
+	}
+	for i := range 13 {
+		w := a[i]
+		if i == 12 {
+			w = a[20]
+		}
+		if r[i] != w {
+			t.Errorf("many: result %d is %d", i, r[i])
+		}
+	}
+
+	// Loops look at the interrupt word: once to go on, then to stop.
+	word := unsafe.Of(&h.word).Addr()
+	thread.Both(func() {
+		time.Sleep(20 * time.Millisecond)
+		atom32(word).Store(1)
+		time.Sleep(20 * time.Millisecond)
+		apiHostOf(ctx).stop = true
+		atom32(word).Store(1)
+	}, func() { expect(t, ctx, "spin", 0, 0, Aborted) })
+	if s.HostValue() != 4321 || apiHostOf(ctx).polls != 2 {
+		t.Error("interrupts: ", apiHostOf(ctx).polls)
+	}
+	apiHostOf(ctx).stop = false
+	atom32(word).Store(0)
+
+	runMarks(t, ctx)
+	s.Close()
+}
+
+type seen struct {
+	refs, objs Vec[uint64]
+}
+
+func runMarks(t *testing.T, ctx uintptr) {
+	h := apiHostOf(ctx)
+	s := h.s
+	_ = Table(uintptr(h.inst.Lookup("x"))).Set(2, 5001)
+	Global(uintptr(h.inst.Lookup("g"))).Set(5002)
+	keep := s.NewGlobal(ExternRef, true, 5003, 0)
+	Object(s.NewGlobal(ExternRef, true, 5004, 0)).SetUser(42) // garbage
+	Object(keep).SetUser(43)
+	x := s.NewExn(s.HostTag(), []const uint64{5005})
+	x.Pin()
+	_ = s.NewExn(s.HostTag(), []const uint64{5006}) // garbage
+	st := sync.NewMutex(seen{})
+	ref := func(v uint64) { st.With(func(p *seen) { p.refs = append(p.refs, v) }) }
+	object := func(o Object) { st.With(func(p *seen) { p.objs = append(p.objs, uint64(uintptr(o))) }) }
+	s.BeginMark(ref, object)
+	s.Mark(Object(h.inst), ref, object)
+	s.Mark(Object(keep), ref, object)
+	dead := uint64(0)
+	s.Sweep(func(user uint64) { dead = dead*100 + user })
+	st.With(func(p *seen) {
+		for i, want := range [6]bool{true, true, true, false, true, false} {
+			n := false
+			for _, v := range p.refs {
+				n = n || v == uint64(5001+i)
+			}
+			if n != want {
+				t.Errorf("externref %d: marked %v", 5001+i, n)
+			}
+		}
+	})
+	if dead != 42 {
+		t.Error("swept: ", dead)
+	}
+	if r, st := call1(h.fn("fact"), 5); r != 120 || st != OK {
+		t.Error("the instance does not work after a collection")
+	}
+}
+
+// TestThreads shares module and memory between threads that compile, count
+// and wait at the same time.
+func TestThreads(t *testing.T) { modes(t, runThreads) }
+
+func runThreads(t *testing.T) {
+	mr, err := Compile(apiBytes(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := newAPI(&mr, nil)
+	h := apiHostOf(ctx)
+	mem := Memory(ldp(uintptr(h.inst) + uintptr(mr.Get().layout.mems) + imObj))
+	const n, rounds = 4, 20000
+	var shares Vec[SharedMemory]
+	for range n {
+		shares = append(shares, mem.Share())
+	}
+	var woken, wrong atomic.Int64
+	thread.Parallel(n, func(w int) {
+		c := newAPI(&mr, shares[w])
+		if _, st := call1(apiHostOf(c).fn("add"), rounds); st != OK {
+			wrong.Add(1)
+		}
+		if w > 0 {
+			if r, st := call1(apiHostOf(c).fn("wait"), 0); r != 0 || st != OK {
+				wrong.Add(1)
+			}
+			woken.Add(1)
+		} else {
+			for total := uint64(0); total < n-1; {
+				r, _ := call1(apiHostOf(c).fn("notify"), 10)
+				total += r
+				time.Sleep(time.Millisecond)
+			}
+		}
+		apiHostOf(c).s.Close()
+	})
+	base, _ := mem.Buffer()
+	if ld32(base+8) != n*rounds || woken.Load() != n-1 || wrong.Load() != 0 {
+		t.Error("count ", ld32(base+8), " woken ", woken.Load())
+	}
+	h.s.Close()
+}

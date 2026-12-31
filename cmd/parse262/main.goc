@@ -1,0 +1,380 @@
+// Command parse262 runs the parser over the files of test262: those with a
+// negative parse phase must fail, all others must parse, and every function
+// parsed again on its own must come out the same.
+//
+//	parse262 [dir or file …]
+//	parse262 -dump file.js       the tree as text (-dumpm: as a module)
+//	parse262 -bench file.js …    the speed
+//	parse262 -errors list        for messages.mjs, which compares the messages with V8's
+//	parse262 -uses file.js       for scopes.mjs, which compares the resolution with babel's
+//	parse262 -shapes list        for compare.mjs, which checks trees against acorn's
+package main
+
+import (
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"thread"
+	"time"
+
+	"github.com/qizhanchan/goc-jsvm/regex"
+	"github.com/qizhanchan/goc-jsvm/syntax"
+)
+
+// defaultDir has the tests of $TEST262, or those scripts/get-test262.sh fetched.
+func defaultDir() string {
+	if r := os.Getenv("TEST262"); r != "" {
+		return r + "/test"
+	}
+	return "3rd_party/test262/test"
+}
+
+type report struct {
+	files, skipped, runs, funcs, regexps int
+	accepted, rejected, differ           Vec[string]
+}
+
+func main() {
+	args := os.Args()
+	paths := Vec[string]{}
+	speed := false
+	for i := 1; i < len(args); i++ {
+		switch args[i] {
+		case "-bench":
+			speed = true
+		case "-errors":
+			errors(args[i+1])
+			return
+		case "-uses":
+			uses(args[i+1])
+			return
+		case "-shapes":
+			shapes(args[i+1])
+			return
+		case "-dump", "-dumpm":
+			dump(args[i+1], args[i] == "-dumpm")
+			return
+		default:
+			paths = append(paths, args[i])
+		}
+	}
+	if speed {
+		bench(paths)
+		return
+	}
+	if len(paths) == 0 {
+		for _, d := range []const string{"language", "built-ins", "annexB"} {
+			paths = append(paths, defaultDir()+"/"+d)
+		}
+	}
+	start := time.Now()
+	files := Vec[string]{}
+	for _, p := range paths {
+		collect(p, &files)
+	}
+	total := sync.NewMutex(report{})
+	n := len(files)
+	const chunk = 64
+	thread.Parallel((n+chunk-1)/chunk, func(c int) {
+		r := report{}
+		for i := c * chunk; i < min(n, (c+1)*chunk); i++ {
+			check(files[i], &r)
+		}
+		total.With(func(t *report) {
+			t.files += r.files
+			t.skipped += r.skipped
+			t.runs += r.runs
+			t.funcs += r.funcs
+			t.accepted = append(t.accepted, r.accepted...)
+			t.rejected = append(t.rejected, r.rejected...)
+			t.regexps += r.regexps
+			t.differ = append(t.differ, r.differ...)
+		})
+	})
+	bad := 0
+	total.With(func(t *report) {
+		show("wrongly accepted", t.accepted)
+		show("wrongly rejected", t.rejected)
+		show("differs when parsed again", t.differ)
+		fmt.Printf("%d files, %d skipped, %d parses, %d functions parsed again, %v\n", t.files, t.skipped, t.runs, t.funcs, time.Since(start))
+		fmt.Printf("wrongly accepted %d, wrongly rejected %d, differ %d; rejected by package regex %d\n",
+			len(t.accepted), len(t.rejected), len(t.differ), t.regexps)
+		bad = len(t.accepted) + len(t.rejected) + len(t.differ)
+	})
+	if bad > 0 {
+		os.Exit(1)
+	}
+}
+
+func show(title string, list Vec[string]) {
+	if len(list) == 0 {
+		return
+	}
+	fmt.Println(title + ":")
+	for _, s := range list {
+		fmt.Println("  " + s)
+	}
+}
+
+func collect(path string, out *Vec[string]) {
+	if strings.HasSuffix(path, ".js") {
+		*out = append(*out, path)
+		return
+	}
+	list, err := os.ReadDir(path)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	for _, e := range list {
+		name := e.Name()
+		if e.IsDir() {
+			collect(path+"/"+name, out)
+		} else if strings.HasSuffix(name, ".js") && !strings.HasSuffix(name, "_FIXTURE.js") {
+			*out = append(*out, path+"/"+name)
+		}
+	}
+}
+
+// meta is the part of the frontmatter that matters here.
+type meta struct {
+	negative                            bool
+	module, raw, onlyStrict, noStrict   bool
+	decorators                          bool
+}
+
+func frontmatter(src string) meta {
+	m := meta{}
+	i := strings.Index(src, "/*---")
+	j := strings.Index(src, "---*/")
+	if i < 0 || j < i {
+		return m
+	}
+	fm := src[i+5 : j]
+	m.negative = strings.Contains(fm, "negative:") && strings.Contains(fm, "phase: parse")
+	m.decorators = strings.Contains(fm, "decorators")
+	inFlags := false
+	for _, line := range strings.Split(fm, "\n") {
+		if strings.HasPrefix(line, "flags:") {
+			inFlags = true
+		} else if !strings.HasPrefix(line, " ") {
+			inFlags = false
+		}
+		if inFlags {
+			m.module = m.module || strings.Contains(line, "module")
+			m.raw = m.raw || strings.Contains(line, "raw")
+			m.onlyStrict = m.onlyStrict || strings.Contains(line, "onlyStrict")
+			m.noStrict = m.noStrict || strings.Contains(line, "noStrict")
+		}
+	}
+	return m
+}
+
+func check(path string, r *report) {
+	src, err := os.ReadFileString(path)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	m := frontmatter(src)
+	if m.decorators {
+		r.skipped++
+		return
+	}
+	r.files++
+	switch {
+	case m.module:
+		run(path, src, m.negative, true, "module", r)
+	case m.raw:
+		run(path, src, m.negative, false, "raw", r)
+	default:
+		if !m.onlyStrict {
+			run(path, src, m.negative, false, "sloppy", r)
+		}
+		if !m.noStrict {
+			run(path, "\"use strict\";\n"+src, m.negative, false, "strict", r)
+		}
+	}
+}
+
+func run(path, src string, negative, module bool, mode string, r *report) {
+	r.runs++
+	b := []const byte(src)
+	tree, err := parse(b, module)
+	name := path + " (" + mode + ")"
+	if err != nil {
+		if !negative {
+			r.rejected = append(r.rejected, name+": "+err.Msg+" at "+where(src, int(err.Pos)))
+		}
+		return
+	}
+	if msg := regexps(&tree); msg != "" {
+		// Package syntax leaves the patterns to its caller.
+		r.regexps++
+		if !negative {
+			r.rejected = append(r.rejected, name+": "+msg)
+			return
+		}
+		return
+	}
+	if negative {
+		r.accepted = append(r.accepted, name)
+		return
+	}
+	r.funcs += len(tree.Funcs) - 2
+	if msg := reparse(b, &tree, module); msg != "" {
+		r.differ = append(r.differ, name+": "+msg)
+	}
+}
+
+// regexps validates the regular expressions of a tree.
+func regexps(t *const syntax.Tree) string {
+	for _, id := range t.RegExps {
+		n := t.Nodes[id]
+		flags, _ := regex.ParseFlags(utf16(t.Strs[n.A]))
+		if err := regex.Validate(utf16(t.Strs[n.Str]), flags); err != nil {
+			return "Invalid regular expression: /" + t.Strs[n.Str] + "/: " + err.Error()
+		}
+	}
+	return ""
+}
+
+func utf16(s string) Vec[uint16] {
+	out := Vec[uint16]{}
+	for i := 0; i < len(s); {
+		c := uint32(s[i])
+		switch {
+		case c < 0x80:
+			i++
+		case c < 0xE0:
+			c = c&0x1F<<6 | uint32(s[i+1]&0x3F)
+			i += 2
+		case c < 0xF0:
+			// Lone surrogates too: s is WTF-8.
+			c = c&0x0F<<12 | uint32(s[i+1]&0x3F)<<6 | uint32(s[i+2]&0x3F)
+			i += 3
+		default:
+			c = c&0x07<<18 | uint32(s[i+1]&0x3F)<<12 | uint32(s[i+2]&0x3F)<<6 | uint32(s[i+3]&0x3F)
+			i += 4
+			out = append(out, uint16(0xD800+(c-0x10000)>>10))
+			c = 0xDC00 + (c-0x10000)&0x3FF
+		}
+		out = append(out, uint16(c))
+	}
+	return out
+}
+
+func parse(src []const byte, module bool) (syntax.Tree, ?syntax.Error) {
+	if module {
+		return syntax.ParseModule(src)
+	}
+	return syntax.ParseScript(src)
+}
+
+func where(src string, pos int) string {
+	line, col := 1, 1
+	for i := 0; i < pos && i < len(src); i++ {
+		if src[i] == '\n' {
+			line++
+			col = 1
+		} else {
+			col++
+		}
+	}
+	return fmt.Sprintf("%d:%d", line, col)
+}
+
+func dump(path string, module bool) {
+	src, err := os.ReadFileString(path)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	tree, e := parse([]const byte(src), module)
+	if e != nil {
+		fmt.Println("SyntaxError: "+e.Msg, "at", where(src, int(e.Pos)))
+		os.Exit(1)
+	}
+	fmt.Print(tree.Dump())
+}
+
+// errors prints the message for each file of a list, as shapes takes it.
+func errors(list string) {
+	text, err := os.ReadFileString(list)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	for _, line := range strings.Split(text, "\n") {
+		i := strings.IndexByte(line, ' ')
+		if i < 0 {
+			continue
+		}
+		src, err := os.ReadFileString(line[i+1:])
+		if err != nil {
+			fmt.Println(err)
+			return
+		}
+		tree, e := parse([]const byte(src), line[:i] == "module")
+		if e != nil {
+			fmt.Printf("%d %s\n", 1+strings.Count(src[:int(e.Pos)], "\n"), e.Msg)
+		} else {
+			fmt.Println("0 " + regexps(&tree))
+		}
+	}
+}
+
+// uses prints where each name is, and where the variable it means is declared.
+func uses(path string) {
+	src, err := os.ReadFileString(path)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	tree, e := syntax.ParseScript([]const byte(src))
+	if e != nil {
+		fmt.Println(e.Msg)
+		return
+	}
+	for _, n := range tree.Nodes {
+		if n.Kind != syntax.KIdent {
+			continue
+		}
+		at := -1
+		captured := 0
+		if n.A != 0 && tree.Vars[n.A].Kind != syntax.VarArguments {
+			at = int(tree.Vars[n.A].Pos)
+			captured = int(tree.Vars[n.A].Flags & syntax.VCaptured)
+		}
+		fmt.Println(n.Pos, tree.Strs[n.Str], at, captured)
+	}
+}
+
+func bench(paths []const string) {
+	for _, p := range paths {
+		src, err := os.ReadFileString(p)
+		if err != nil {
+			fmt.Println(err)
+			continue
+		}
+		b := []const byte(src)
+		best := time.Duration(1 << 62)
+		nodes, vars, strs := 0, 0, 0
+		reps := max(5, 100<<20/max(len(b), 1)/2)
+		for i := 0; i < min(reps, 400); i++ {
+			t := time.Now()
+			tree, e := syntax.ParseScript(b)
+			if d := time.Since(t); d < best {
+				best = d
+			}
+			if e != nil {
+				fmt.Println("SyntaxError: "+e.Msg, "at", where(src, int(e.Pos)))
+				break
+			}
+			nodes, vars, strs = len(tree.Nodes), len(tree.Vars), len(tree.Strs)
+		}
+		mb := float64(len(b)) / 1e6
+		fmt.Printf("%s: %.2f MB, best %v, %.1f MB/s; %d nodes, %d vars, %d strings\n", p, mb, best, mb/best.Seconds(), nodes, vars, strs)
+	}
+}

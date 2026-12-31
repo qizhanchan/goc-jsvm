@@ -1,0 +1,479 @@
+package vm
+
+import "slices"
+
+// Registers: a linear scan over live intervals without holes. A value has one
+// place for its whole life. X0 to X10 and D0 to D7, D16 to D28 are free
+// between calls, X23 to X28 and D8 to D15 stay over calls; the others are
+// scratch registers of opt_gen.goc or fixed (jit.goc).
+
+const (
+	locNone  int32 = -1
+	locConst int32 = -2 // made where it is needed
+	locSpill int32 = 64 // and up: slots on the native stack; below: X0…, 32: D0…
+)
+
+const (
+	gpFree  uint64 = 1<<11 - 1
+	gpKept  uint64 = 0x3f << 23
+	fpFree  uint64 = 0x1fff00ff << 32
+	fpKept  uint64 = 0xff00 << 32
+	fpBit   uint64 = 0xffffffff << 32
+)
+
+func isConst(op uint8) bool { return op == oInt || op == oDbl || op == oVal }
+
+// simple nodes are done with their operands when they write the result.
+func simple(op uint8) bool {
+	return op >= oIadd && op <= oDsqrt && op != oImod && op != oImul || op == oLd || op == oLdInt || op == oTagI || op == oI2D || op == oCmpI || op == oCmpD || op == oHasShape || op == oNot
+}
+
+// handlers tells whether an exception in the frames of a call's state is
+// caught by one of them, so that their registers are needed.
+func (o og) handled(f int32) bool {
+	g := o.g()
+	for f >= 0 {
+		s := g.fs[int(f)]
+		l := g.inl[int(s.inl)]
+		d := unsafe(unsafe.FromAddr[Code](l.code).Raw()).dataRef()
+		at := uint32(s.pc) - 1
+		for i := 0; i < len(d.handlers); i++ {
+			if at >= d.handlers[i].start && at < d.handlers[i].end {
+				return true
+			}
+		}
+		f = l.parentFs
+	}
+	return false
+}
+
+// framesLate tells whether the code of a call only writes the frames of inlined
+// functions when its quick part, that needs none, did not do.
+func framesLate(n *const onode) bool {
+	switch n.op {
+	case oGetElem, oSetElem, oIn, oToStr:
+		return true
+	case oCall:
+		if n.k == 0 {
+			return false
+		}
+		f := ldp(n.k + inNative)
+		if n.y&0xffff == 0 {
+			return f == rawFn(arrPop)
+		}
+		return n.y&0xffff == 1 && (f == rawFn(arrPush) || f == rawFn(arrayIsArray))
+	default:
+		return false
+	}
+}
+
+func (o og) needed(id int32) bool {
+	n := o.at(id)
+	return n.uses > 0 && n.rep != repNone && n.loc != locConst
+}
+
+type scan struct {
+	o     og
+	calls Vec[int32]
+	w     int
+	free  Vec[int32] // spill slots by the position they are free again
+}
+
+func (o og) allocate() {
+	g := o.g()
+	// Constants used in a deeper loop than they are made in get a register.
+	for i := 0; i < len(g.order); i++ {
+		k := int(g.order[i])
+		for z := 0; z < len(g.b[k].n); z++ {
+			n := o.at(g.b[k].n[z])
+			n.loc = locNone
+			n.wt = 0
+			n.call = false
+			n.end = -1
+			if isConst(n.op) {
+				n.loc = locConst
+			}
+		}
+	}
+	for i := 0; i < len(g.order); i++ {
+		k := int(g.order[i])
+		dep := g.b[k].depth
+		for z := 0; z < len(g.b[k].n); z++ {
+			n := o.at(g.b[k].n[z])
+			for q := 0; q < 3; q++ {
+				if v := o.input(n, q); v >= 0 {
+					if m := o.at(v); (m.op == oDbl || m.op == oVal && m.x > 0xffff) && o.blk(m.blk).depth < dep {
+						m.loc = locNone
+					}
+				}
+			}
+		}
+	}
+	// Positions.
+	p := int32(2)
+	s := scan{o: o, w: len(g.n)/64 + 1}
+	for i := 0; i < len(g.order); i++ {
+		k := g.order[i]
+		b := o.blk(k)
+		b.from = p
+		for z := 0; z < len(b.n); z++ {
+			n := o.at(b.n[z])
+			if n.op != oPhi {
+				p += 2
+			}
+			n.pos = p
+			if clobbers(n.op) {
+				s.calls = append(s.calls, p)
+			}
+		}
+		p += 2
+		b.to = p
+		p += 2
+		for l := b.loop; l >= 0; l = g.b[int(l)].up {
+			g.b[int(l)].last = b.to
+		}
+	}
+	list := s.intervals()
+	slices.SortFunc(list[:], func(x, y int32) int {
+		a, b := o.at(x), o.at(y)
+		if a.pos != b.pos {
+			return int(a.pos - b.pos)
+		}
+		return int(x - y)
+	})
+	s.assign(list[:])
+}
+
+func (s *scan) touch(live []uint64, v, from, end int32, wt float32) {
+	if v < 0 || !s.o.needed(v) {
+		return
+	}
+	n := s.o.at(v)
+	bsSet(live, v)
+	n.end = max(n.end, end)
+	n.hint = min(n.hint, from)
+	n.wt += wt
+}
+
+// intervals leaves each value's life in pos … end; the start of a phi is the
+// start of its block.
+func (s *scan) intervals() Vec[int32] {
+	o := s.o
+	g := o.g()
+	n := len(g.b)
+	in := make(Vec[Vec[uint64]], n)
+	list := Vec[int32]{}
+	for i := 0; i < len(g.n); i++ {
+		g.n[i].hint = 1 << 30 // the lowest position seen, for now
+	}
+	s.twins()
+	for i := len(g.order) - 1; i >= 0; i-- {
+		k := int(g.order[i])
+		b := o.blk(int32(k))
+		live := make(Vec[uint64], s.w)
+		for q := 0; q < 2; q++ {
+			t := b.succ[q]
+			if t < 0 {
+				continue
+			}
+			if len(in[int(t)]) > 0 {
+				for z := 0; z < s.w; z++ {
+					live[z] |= in[int(t)][z]
+				}
+			}
+			at := 0
+			for at < len(g.b[int(t)].preds) && g.b[int(t)].preds[at] != int32(k) {
+				at++
+			}
+			for z := 0; z < len(g.b[int(t)].n); z++ {
+				if v := o.at(g.b[int(t)].n[z]); v.op == oPhi && v.uses > 0 {
+					if x := v.in[at]; o.needed(x) {
+						bsSet(live[:], x)
+						o.at(x).wt += 1
+					}
+				}
+			}
+		}
+		wt := float32(1)
+		for d := int32(0); d < min(b.depth, 5); d++ {
+			wt *= 8
+		}
+		for z := 0; z < s.w; z++ {
+			m := live[z]
+			for m != 0 {
+				v := int32(z*64) + int32(ctz64(m))
+				m &= m - 1
+				s.touch(live[:], v, b.from, b.to, 0)
+			}
+		}
+		for z := len(b.n) - 1; z >= 0; z-- {
+			id := b.n[z]
+			v := o.at(id)
+			if v.rep != repNone && v.loc != locConst {
+				bsDel(live[:], id)
+				if v.op != oPhi && v.twin >= 0 && bsHas(live[:], v.twin) {
+					v.twin = -1
+				}
+				if v.op == oPhi {
+					v.pos = b.from
+				}
+				v.end = max(v.end, v.pos+1)
+				list = append(list, id)
+			}
+			if v.op == oPhi {
+				continue
+			}
+			p := v.pos
+			call := clobbers(v.op)
+			late := p + 1
+			if call || simple(v.op) {
+				late = p
+			}
+			s.touch(live[:], v.a, b.from, late, wt)
+			s.touch(live[:], v.b, b.from, late, wt)
+			s.touch(live[:], v.c, b.from, late, wt)
+			if v.fs >= 0 {
+				regs := !call || o.handled(v.fs)
+				used := b2i(regs || framesLate(v))
+				end := p + 1
+				f := v.fs
+				if regs && g.nvirt > 0 {
+					for _, x := range o.virtVals(f) {
+						s.touch(live[:], x, b.from, end, 0)
+					}
+				}
+				for f >= 0 {
+					q := g.fs[int(f)]
+					l := g.inl[int(q.inl)]
+					if l.parent >= 0 {
+						s.touch(live[:], l.fn, b.from, max(p, min(end, p+int32(used))), 0)
+						s.touch(live[:], l.env, b.from, max(p, min(end, p+int32(used))), 0)
+						if l.nt >= 0 {
+							s.touch(live[:], l.nt, b.from, max(p, min(end, p+int32(used))), 0)
+						}
+						if regs {
+							s.touch(live[:], l.this, b.from, end, 0)
+						}
+					}
+					if regs {
+						for z2 := 0; z2 < int(q.n); z2++ {
+							s.touch(live[:], g.regs[int(q.at)+z2*2+1], b.from, end, 0)
+						}
+					}
+					f = l.parentFs
+				}
+			}
+			// The old value may only be needed where the new one is not written yet.
+			if v.twin >= 0 && bsHas(live[:], v.twin) && v.op != oIadd && v.op != oIsub && (v.fs >= 0 || !simple(v.op)) {
+				v.twin = -1
+			}
+		}
+		if b.head {
+			for z := 0; z < s.w; z++ {
+				m := live[z]
+				for m != 0 {
+					v := int32(z*64) + int32(ctz64(m))
+					m &= m - 1
+					o.at(v).end = max(o.at(v).end, b.last)
+				}
+			}
+		}
+		in[k] = move live
+	}
+	for i := 0; i < len(g.n); i++ {
+		if n := &g.n[i]; n.op != oPhi && n.twin >= 0 {
+			p := o.at(n.twin)
+			p.twin = int32(i)
+			p.end = max(p.end, n.end)
+			p.wt += n.wt
+		}
+	}
+	for i := 0; i < len(g.n); i++ {
+		g.n[i].hint = -1
+	}
+	return move list
+}
+
+// twins pairs the phis of loops with what comes around the loop.
+func (s *scan) twins() {
+	o := s.o
+	g := o.g()
+	for i := 0; i < len(g.n); i++ {
+		g.n[i].twin = -1
+	}
+	taken := make(Vec[bool], len(g.n))
+	for i := 0; i < len(g.order); i++ {
+		b := o.blk(g.order[i])
+		if !b.head {
+			continue
+		}
+		for z := 0; z < len(b.n); z++ {
+			n := o.at(b.n[z])
+			if n.op != oPhi || n.uses == 0 {
+				continue
+			}
+			for q := 0; q < len(n.in); q++ {
+				v := n.in[q]
+				if o.blk(b.preds[q]).order < b.order || taken[int(b.n[z])] || taken[int(v)] {
+					continue
+				}
+				if m := o.at(v); m.op != oPhi && m.rep == n.rep && o.needed(v) && o.inLoop(m.blk, g.order[i]) {
+					m.twin = b.n[z]
+					taken[int(v)] = true
+					taken[int(b.n[z])] = true
+				}
+			}
+		}
+	}
+}
+
+func ctz64(x uint64) int {
+	n := 0
+	if x&0xffffffff == 0 {
+		n, x = 32, x>>32
+	}
+	if x&0xffff == 0 {
+		n, x = n+16, x>>16
+	}
+	if x&0xff == 0 {
+		n, x = n+8, x>>8
+	}
+	for x&1 == 0 {
+		n, x = n+1, x>>1
+	}
+	return n
+}
+
+func (s *const scan) crosses(from, to int32) bool {
+	lo, hi := 0, len(s.calls)
+	for lo < hi {
+		m := (lo + hi) / 2
+		if s.calls[m] <= from {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	return lo < len(s.calls) && s.calls[lo] < to
+}
+
+func (s *scan) spill(n *onode) {
+	s.spillOne(n)
+	if n.op == oPhi && n.twin >= 0 {
+		s.o.at(n.twin).loc = n.loc
+	}
+}
+
+func (s *scan) spillOne(n *onode) {
+	if isConst(n.op) {
+		n.loc = locConst
+		return
+	}
+	// The interval may have begun long ago: only slots free since then.
+	for i := 0; i < len(s.free); i++ {
+		if s.free[i] < n.pos {
+			s.free[i] = n.end
+			n.loc = locSpill + int32(i)
+			return
+		}
+	}
+	s.free = append(s.free, n.end)
+	n.loc = locSpill + int32(len(s.free)-1)
+}
+
+func (s *scan) assign(list []const int32) {
+	o := s.o
+	g := o.g()
+	var owner [64]int32
+	for i := 0; i < 64; i++ {
+		owner[i] = -1
+	}
+	used := uint64(0)
+	kept := uint64(0)
+	for _, id := range list {
+		n := o.at(id)
+		if n.uses == 0 {
+			// Only its effect counts; it still writes something.
+			n.end = n.pos + 1
+		}
+		if n.op != oPhi && n.twin >= 0 {
+			n.loc = o.at(n.twin).loc
+			continue
+		}
+		for r := 0; r < 64; r++ {
+			if v := owner[r]; v >= 0 && o.at(v).end <= n.pos {
+				owner[r] = -1
+				used &^= 1 << uint(r)
+			}
+		}
+		n.call = s.crosses(n.pos, n.end)
+		allowed := gpKept
+		if n.rep == repDbl {
+			allowed = fpKept
+			if !n.call {
+				allowed |= fpFree
+			}
+		} else if !n.call {
+			allowed |= gpFree
+		}
+		pick := -1
+		can := allowed &^ used
+		if can != 0 {
+			// Where a phi or its operand already is saves a move.
+			h := -1
+			if n.op == oPhi {
+				for q := 0; q < len(n.in) && h < 0; q++ {
+					if l := o.at(n.in[q]).loc; l >= 0 && l < locSpill && can>>uint(l)&1 != 0 {
+						h = int(l)
+					}
+				}
+			} else if n.hint >= 0 && can>>uint(n.hint)&1 != 0 {
+				h = int(n.hint)
+			} else if n.a >= 0 && n.rep == o.at(n.a).rep && simple(n.op) {
+				if l := o.at(n.a).loc; l >= 0 && l < locSpill && can>>uint(l)&1 != 0 {
+					h = int(l)
+				}
+			}
+			if h >= 0 {
+				pick = h
+			} else if x := can &^ (gpKept | fpKept); x != 0 {
+				pick = ctz64(x)
+			} else {
+				pick = ctz64(can)
+			}
+		} else {
+			// Whoever is worth least goes to the stack.
+			low := n.wt / float32(n.end-n.pos+4)
+			for r := 0; r < 64; r++ {
+				if allowed>>uint(r)&1 == 0 || owner[r] < 0 {
+					continue
+				}
+				v := o.at(owner[r])
+				if w := v.wt / float32(v.end-v.pos+4); w < low {
+					low = w
+					pick = r
+				}
+			}
+			if pick < 0 {
+				s.spill(n)
+				continue
+			}
+			s.spill(o.at(owner[pick]))
+		}
+		n.loc = int32(pick)
+		owner[pick] = id
+		used |= 1 << uint(pick)
+		if (gpKept|fpKept)>>uint(pick)&1 != 0 {
+			kept |= 1 << uint(pick)
+		}
+		if n.op == oPhi {
+			for q := 0; q < len(n.in); q++ {
+				if m := o.at(n.in[q]); m.loc == locNone {
+					m.hint = int32(pick)
+				}
+			}
+		}
+	}
+	g.kept = kept
+	g.spills = int32(len(s.free))
+}

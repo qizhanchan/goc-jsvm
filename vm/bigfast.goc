@@ -1,0 +1,495 @@
+package vm
+
+import (
+	"math/bits"
+)
+
+// Arithmetic on the limbs of BigInt cells, without the library's integers in
+// between. The library is for the sizes where its algorithms are better.
+
+const bigRoom = 128 // limbs of State.bigTmp
+
+const bigSchool = 40 // limbs of the shorter operand up to which this file multiplies
+
+func limbs(v Value) uintptr { return uintptr(v) + 16 }
+
+func limb(p uintptr, i int) uint64        { return ld64(p + uintptr(i)*8) }
+func setLimb(p uintptr, i int, x uint64) { st64(p+uintptr(i)*8, x) }
+
+// bigTrim makes n limbs of v, or fewer, the value.
+func bigTrim(v Value, n int) Value {
+	p := limbs(v)
+	for n > 0 && limb(p, n-1) == 0 {
+		n--
+	}
+	st32(uintptr(v)+8, uint32(n))
+	if n == 0 {
+		st32(uintptr(v)+12, 0)
+	}
+	return v
+}
+
+// magCmp compares without the signs.
+func magCmp(a, b Value) int {
+	n, m := bigLen(a), bigLen(b)
+	if n != m {
+		return n - m
+	}
+	for i := n - 1; i >= 0; i-- {
+		x, y := bigLimb(a, i), bigLimb(b, i)
+		if x != y {
+			if x < y {
+				return -1
+			}
+			return 1
+		}
+	}
+	return 0
+}
+
+// bigAdd is a + b, or a - b with sub.
+func (vm VM) bigAdd(a, b Value, sub bool) Value {
+	na, nb := bigNeg(a), bigNeg(b) != sub
+	if na != nb {
+		c := magCmp(a, b)
+		if c == 0 {
+			return vm.newBig(0, false)
+		}
+		if c < 0 {
+			a, b = b, a
+			na = nb
+		}
+		n, m := bigLen(a), bigLen(b)
+		v := vm.newBig(n, na)
+		p, q, r := limbs(a), limbs(b), limbs(v)
+		c1 := uint64(0)
+		for i := 0; i < m; i++ {
+			d, o := bits.Sub64(limb(p, i), limb(q, i), c1)
+			c1 = o
+			setLimb(r, i, d)
+		}
+		for i := m; i < n; i++ {
+			d, o := bits.Sub64(limb(p, i), 0, c1)
+			c1 = o
+			setLimb(r, i, d)
+		}
+		return bigTrim(v, n)
+	}
+	if bigLen(a) < bigLen(b) {
+		a, b = b, a
+	}
+	n, m := bigLen(a), bigLen(b)
+	if n == 0 {
+		return vm.newBig(0, false)
+	}
+	if n+1 > bigMaxLimbs {
+		return vm.throwRange("Maximum BigInt size exceeded")
+	}
+	// Mostly there is no limb more.
+	more := b2i(limb(limbs(a), n-1) >= 1<<63-1 || m == n && limb(limbs(b), n-1) >= 1<<63-1)
+	v := vm.newBig(n+more, na)
+	p, q, r := limbs(a), limbs(b), limbs(v)
+	c := uint64(0)
+	for i := 0; i < m; i++ {
+		d, o := bits.Add64(limb(p, i), limb(q, i), c)
+		c = o
+		setLimb(r, i, d)
+	}
+	for i := m; i < n; i++ {
+		d, o := bits.Add64(limb(p, i), 0, c)
+		c = o
+		setLimb(r, i, d)
+	}
+	if more != 0 {
+		setLimb(r, n, c)
+	}
+	return bigTrim(v, n+more)
+}
+
+// bigMul is a * b, of which b is no longer than bigSchool.
+func (vm VM) bigMul(a, b Value) Value {
+	n, m := bigLen(a), bigLen(b)
+	if n == 0 || m == 0 {
+		return vm.newBig(0, false)
+	}
+	v := vm.newBig(n+m, bigNeg(a) != bigNeg(b))
+	p, q, r := limbs(a), limbs(b), limbs(v)
+	y := limb(q, 0)
+	c := uint64(0)
+	for i := 0; i < n; i++ {
+		h, l := bits.Mul64(limb(p, i), y)
+		l += c
+		c = h + b2u(l < c)
+		setLimb(r, i, l)
+	}
+	setLimb(r, n, c)
+	for j := 1; j < m; j++ {
+		y = limb(q, j)
+		c = 0
+		t := r + uintptr(j)*8
+		for i := 0; i < n; i++ {
+			h, l := bits.Mul64(limb(p, i), y)
+			l += c
+			h += b2u(l < c)
+			z := limb(t, i)
+			l += z
+			c = h + b2u(l < z)
+			setLimb(t, i, l)
+		}
+		setLimb(t, n, c)
+	}
+	return bigTrim(v, n+m)
+}
+
+func b2u(b bool) uint64 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// recipOf is recip, which is slow, with a memory for the last one: a modulus is
+// used again and again.
+func (vm VM) recipOf(d uint64) uint64 {
+	s := vm.s()
+	if s.bigTop != d {
+		s.bigInv = recip(d)
+		s.bigTop = d
+	}
+	return s.bigInv
+}
+
+// recip is what divWith needs of a divisor with its highest bit set:
+// (2^128-1)/d - 2^64.
+func recip(d uint64) uint64 {
+	q, _ := bits.Div64(^d, ^uint64(0), d)
+	return q
+}
+
+// divWith is (hi, lo)/d for hi < d with v = recip(d): Möller and Granlund,
+// Improved division by invariant integers.
+func divWith(hi, lo, d, v uint64) (uint64, uint64) {
+	q, l := bits.Mul64(v, hi)
+	l1, c := bits.Add64(l, lo, 0)
+	q += hi + c + 1
+	r := lo - q*d
+	if r > l1 {
+		q--
+		r += d
+	}
+	if r >= d {
+		q++
+		r -= d
+	}
+	return q, r
+}
+
+// foldable tells if the m limbs at w are 2^(64m) less a number of one limb, as
+// the primes are that cryptography likes.
+func foldable(w uintptr, m int) bool {
+	for i := m - 1; i > 0; i-- {
+		if limb(w, i) != ^uint64(0) {
+			return false
+		}
+	}
+	return limb(w, 0) != 0
+}
+
+// foldMod leaves the n limbs at u modulo the m at w, which are 2^(64m)-c, in the
+// first m: what is above them counts c times.
+func foldMod(u uintptr, n int, w uintptr, m int) {
+	c := -limb(w, 0)
+	for {
+		for n > m && limb(u, n-1) == 0 {
+			n--
+		}
+		if n <= m {
+			break
+		}
+		k := n - m
+		o := uint64(0)
+		i := 0
+		for ; i < k; i++ {
+			h, l := bits.Mul64(limb(u, i+m), c)
+			l += o
+			h += b2u(l < o)
+			if i < m {
+				z := limb(u, i)
+				l += z
+				h += b2u(l < z)
+			}
+			setLimb(u, i, l)
+			o = h
+		}
+		for ; i < m; i++ {
+			l := limb(u, i) + o
+			o = b2u(l < o)
+			setLimb(u, i, l)
+		}
+		setLimb(u, i, o)
+		n = i + 1
+	}
+	for i := m - 1; i >= 0; i-- {
+		if x, y := limb(u, i), limb(w, i); x < y {
+			return
+		} else if x > y {
+			break
+		}
+	}
+	o := uint64(0)
+	for i := 0; i < m; i++ {
+		z, o1 := bits.Sub64(limb(u, i), limb(w, i), o)
+		setLimb(u, i, z)
+		o = o1
+	}
+}
+
+// bigShifted stores the m limbs at u, shifted right by s, in v.
+func bigShifted(v Value, u uintptr, m int, s uint) Value {
+	r := limbs(v)
+	for i := 0; i < m; i++ {
+		x := limb(u, i) >> s
+		if s != 0 && i+1 < m {
+			x |= limb(u, i+1) << (64 - s)
+		}
+		setLimb(r, i, x)
+	}
+	return bigTrim(v, m)
+}
+
+// bigDivMod is a / b, or a % b with rem, for a divisor other than 0.
+func (vm VM) bigDivMod(a, b Value, rem bool) Value {
+	if magCmp(a, b) < 0 {
+		if rem {
+			return a
+		}
+		return vm.newBig(0, false)
+	}
+	n, m := bigLen(a), bigLen(b)
+	p := limbs(a)
+	neg := bigNeg(a)
+	if !rem {
+		neg = neg != bigNeg(b)
+	}
+	top := bigLimb(b, m-1)
+	s := uint(bits.LeadingZeros64(top))
+	if m == 1 {
+		d := top << s
+		inv := vm.recipOf(d)
+		v := vm.newBig(n, neg)
+		q := limbs(v)
+		r := uint64(0)
+		if s != 0 {
+			r = limb(p, n-1) >> (64 - s)
+		}
+		for i := n - 1; i >= 0; i-- {
+			x := limb(p, i) << s
+			if s != 0 && i > 0 {
+				x |= limb(p, i-1) >> (64 - s)
+			}
+			z, r1 := divWith(r, x, d, inv)
+			r = r1
+			setLimb(q, i, z)
+		}
+		if rem {
+			setLimb(q, 0, r>>s)
+			return bigTrim(v, 1)
+		}
+		return bigTrim(v, n)
+	}
+	// Knuth's algorithm D, on copies shifted so that the divisor's highest bit
+	// is set. The dividend's becomes the remainder, in place.
+	bp := limbs(b)
+	up := vm.s().bigTmp
+	if n+m+1 > bigRoom {
+		up = limbs(vm.newBig(n+m+1, false))
+	}
+	wp := up + uintptr(n+1)*8
+	k := m
+	if !rem {
+		k = n - m + 1
+	}
+	v := vm.newBig(k, neg)
+	if s == 0 {
+		copyMem(up, p, n*8)
+		setLimb(up, n, 0)
+		copyMem(wp, bp, m*8)
+	} else {
+		t := uint64(0)
+		for i := 0; i < n; i++ {
+			x := limb(p, i)
+			setLimb(up, i, x<<s|t)
+			t = x >> (64 - s)
+		}
+		setLimb(up, n, t)
+		t = 0
+		for i := 0; i < m; i++ {
+			x := limb(bp, i)
+			setLimb(wp, i, x<<s|t)
+			t = x >> (64 - s)
+		}
+	}
+	if rem && foldable(wp, m) {
+		foldMod(up, n+1, wp, m)
+		return bigShifted(v, up, m, s)
+	}
+	d1, d0 := limb(wp, m-1), limb(wp, m-2)
+	inv := vm.recipOf(d1)
+	for j := n - m; j >= 0; j-- {
+		x := limb(up, j+m)
+		q := ^uint64(0)
+		if x < d1 {
+			qh, r := divWith(x, limb(up, j+m-1), d1, inv)
+			q = qh
+			h, l := bits.Mul64(q, d0)
+			u2 := limb(up, j+m-2)
+			for h > r || h == r && l > u2 {
+				q--
+				r1 := r
+				r += d1
+				if r < r1 {
+					break
+				}
+				h -= b2u(l < d0)
+				l -= d0
+			}
+		}
+		// Take q times the divisor away.
+		t := up + uintptr(j)*8
+		c := uint64(0)
+		for i := 0; i < m; i++ {
+			h, l := bits.Mul64(q, limb(wp, i))
+			l += c
+			h += b2u(l < c)
+			y := limb(t, i)
+			setLimb(t, i, y-l)
+			c = h + b2u(y < l)
+		}
+		y := limb(t, m)
+		setLimb(t, m, y-c)
+		if y < c {
+			// Once too often.
+			q--
+			o := uint64(0)
+			for i := 0; i < m; i++ {
+				z, o1 := bits.Add64(limb(t, i), limb(wp, i), o)
+				o = o1
+				setLimb(t, i, z)
+			}
+			setLimb(t, m, limb(t, m)+o)
+		}
+		if !rem {
+			setLimb(limbs(v), j, q)
+		}
+	}
+	if !rem {
+		return bigTrim(v, n-m+1)
+	}
+	r := limbs(v)
+	for i := 0; i < m; i++ {
+		setLimb(r, i, limb(up, i)>>s|limb(up, i+1)<<1<<(63-s))
+	}
+	return bigTrim(v, m)
+}
+
+// bigBits is a & b, a | b or a ^ b, of integers in two's complement without end.
+func (vm VM) bigBits(op int, a, b Value) Value {
+	n, m := bigLen(a), bigLen(b)
+	na, nb := bigNeg(a), bigNeg(b)
+	neg := na != nb
+	if op == opAnd {
+		neg = na && nb
+	} else if op == opOr {
+		neg = na || nb
+	}
+	k := max(n, m)
+	if neg {
+		k++
+	}
+	v := vm.newBig(k, neg)
+	p, q, r := limbs(a), limbs(b), limbs(v)
+	fa, fb, fr := -b2u(na), -b2u(nb), -b2u(neg)
+	ca, cb, cr := b2u(na), b2u(nb), b2u(neg)
+	for i := 0; i < k; i++ {
+		x, y := uint64(0), uint64(0)
+		if i < n {
+			x = limb(p, i)
+		}
+		if i < m {
+			y = limb(q, i)
+		}
+		x, ca = bits.Add64(x^fa, 0, ca)
+		y, cb = bits.Add64(y^fb, 0, cb)
+		switch op {
+		case opAnd:
+			x &= y
+		case opOr:
+			x |= y
+		default:
+			x ^= y
+		}
+		x, cr = bits.Add64(x^fr, 0, cr)
+		setLimb(r, i, x)
+	}
+	return bigTrim(v, k)
+}
+
+func (vm VM) bigShl(a Value, by uint64) Value {
+	n := bigLen(a)
+	if n == 0 {
+		return a
+	}
+	k, s := int(by>>6), uint(by&63)
+	if n+k+1 > bigMaxLimbs {
+		return vm.throwRange("Maximum BigInt size exceeded")
+	}
+	v := vm.newBig(n+k+1, bigNeg(a))
+	p, r := limbs(a), limbs(v)
+	for i := 0; i < k; i++ {
+		setLimb(r, i, 0)
+	}
+	t := uint64(0)
+	for i := 0; i < n; i++ {
+		x := limb(p, i)
+		setLimb(r, i+k, x<<s|t)
+		t = x >> 1 >> (63 - s)
+	}
+	setLimb(r, n+k, t)
+	return bigTrim(v, n+k+1)
+}
+
+// bigSar rounds down.
+func (vm VM) bigSar(a Value, by uint64) Value {
+	n := bigLen(a)
+	neg := bigNeg(a)
+	if by>>6 >= uint64(n) {
+		return vm.bigFromI64(-int64(b2i(neg)))
+	}
+	k, s := int(by>>6), uint(by&63)
+	p := limbs(a)
+	lost := limb(p, k)&(1<<s-1) != 0
+	for i := 0; i < k && !lost; i++ {
+		lost = limb(p, i) != 0
+	}
+	m := n - k
+	v := vm.newBig(m+1, neg)
+	r := limbs(v)
+	for i := 0; i < m; i++ {
+		h := uint64(0)
+		if i+1 < m {
+			h = limb(p, i+k+1)
+		}
+		setLimb(r, i, limb(p, i+k)>>s|h<<1<<(63-s))
+	}
+	setLimb(r, m, 0)
+	if neg && lost {
+		for i := 0; ; i++ {
+			x := limb(r, i) + 1
+			setLimb(r, i, x)
+			if x != 0 {
+				break
+			}
+		}
+	}
+	return bigTrim(v, m+1)
+}

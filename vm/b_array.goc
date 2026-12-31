@@ -1,0 +1,2933 @@
+package vm
+
+import (
+	"slices"
+)
+
+// Array (ECMA-262 §23.1). An array is dense when its elements are a plain KVals
+// (not OFSparse); the fast paths work on that directly. It may be shorter than
+// the length of the array: the rest are holes. Whatever runs script may change
+// the array, so its state is looked at again after each call.
+
+func (vm VM) setupArray() {
+	p := Obj(vm.in(rArrayProto))
+	c := vm.ctorG("Array", 1, arrayCtor, p.v())
+	vm.setIn(rArray, c.v())
+	_ = vm.fn(c, "isArray", 1, arrayIsArray)
+	_ = vm.fn(c, "from", 1, arrayFrom)
+	_ = vm.fn(c, "fromAsync", 1, arrayFromAsync)
+	_ = vm.fn(c, "of", 0, arrayOfFn)
+	_ = vm.getterSym(c, sySpecies, "[Symbol.species]", returnThis)
+	vm.setIn(rArraySpecies, vm.ownRaw(c, vm.sy(sySpecies)))
+
+	_ = vm.fn(p, "at", 1, arrAt)
+	_ = vm.fn(p, "concat", 1, arrConcat)
+	_ = vm.fn(p, "copyWithin", 2, arrCopyWithin)
+	_ = vm.fn(p, "fill", 1, arrFill)
+	_ = vm.fn(p, "find", 1, arrFind)
+	_ = vm.fn(p, "findIndex", 1, arrFindIndex)
+	_ = vm.fn(p, "findLast", 1, arrFindLast)
+	_ = vm.fn(p, "findLastIndex", 1, arrFindLastIndex)
+	_ = vm.fn(p, "lastIndexOf", 1, arrLastIndexOf)
+	_ = vm.fn(p, "pop", 0, arrPop)
+	_ = vm.fn(p, "push", 1, arrPush)
+	_ = vm.fn(p, "reverse", 0, arrReverse)
+	_ = vm.fn(p, "shift", 0, arrShift)
+	_ = vm.fn(p, "unshift", 1, arrUnshift)
+	_ = vm.fn(p, "slice", 2, arrSlice)
+	_ = vm.fn(p, "sort", 1, arrSort)
+	_ = vm.fn(p, "splice", 2, arrSplice)
+	_ = vm.fn(p, "includes", 1, arrIncludes)
+	_ = vm.fn(p, "indexOf", 1, arrIndexOf)
+	_ = vm.fn(p, "join", 1, arrJoin)
+	_ = vm.fn(p, "keys", 0, arrKeys)
+	_ = vm.fn(p, "entries", 0, arrEntries)
+	v := vm.fn(p, "values", 0, arrValues)
+	vm.setIn(rArrayValues, v.v())
+	_ = vm.fn(p, "forEach", 1, arrForEach)
+	_ = vm.fn(p, "filter", 1, arrFilter)
+	_ = vm.fn(p, "flat", 0, arrFlat)
+	_ = vm.fn(p, "flatMap", 1, arrFlatMap)
+	_ = vm.fn(p, "map", 1, arrMap)
+	_ = vm.fn(p, "every", 1, arrEvery)
+	_ = vm.fn(p, "some", 1, arrSome)
+	_ = vm.fn(p, "reduce", 1, arrReduce)
+	_ = vm.fn(p, "reduceRight", 1, arrReduceRight)
+	_ = vm.fn(p, "toReversed", 0, arrToReversed)
+	_ = vm.fn(p, "toSorted", 1, arrToSorted)
+	_ = vm.fn(p, "toSpliced", 2, arrToSpliced)
+	_ = vm.fn(p, "with", 2, arrWith)
+	_ = vm.fn(p, "toLocaleString", 0, arrToLocale)
+	vm.setIn(rArrayToString, vm.fn(p, "toString", 0, arrToString).v())
+	vm.putA(p, vm.sy(syIterator), v.v(), AWC)
+	u := vm.newPlainProto(Null)
+	for _, s := range unscopables {
+		vm.put(u, vm.atomKey(s), True)
+	}
+	vm.putA(p, vm.sy(syUnscopables), u.v(), AC)
+
+	q := vm.protoObj(rArrayIterProto, vm.in(rIteratorProto))
+	vm.setIn(rArrayIterNext, vm.fn(q, "next", 0, arrIterNext).v())
+	vm.tag(q, "Array Iterator")
+}
+
+var unscopables = [16]string{"at", "copyWithin", "entries", "fill", "find", "findIndex", "findLast", "findLastIndex", "flat", "flatMap", "includes", "keys", "toReversed", "toSorted", "toSpliced", "values"}
+
+// ownRaw is what the slot of a named property holds; Empty if there is none.
+func (vm VM) ownRaw(o Obj, k Key) Value {
+	i := vm.slotOf(o, k)
+	if i < 0 {
+		return Empty
+	}
+	return o.slot(o.shape(vm), i)
+}
+
+// --- access ---
+
+const (
+	ofSlowRead  = OFExotic | OFSparse
+	ofSlowWrite = OFExotic | OFSparse | OFFrozen | OFSealed | OFNoExt | OFProto
+
+	maxLen32 = 1<<32 - 1
+	maxDense = 1 << 27 // no array is made this long in one go
+)
+
+// plainHoles: nothing on the prototype chain shows through a hole.
+func (vm VM) plainHoles(o Obj) bool { return vm.s().protoElems == 0 && !vm.oddChain(o) }
+
+// denseRead: an array whose elements are those of elems(), Empty where it has
+// none and beyond the end.
+func (vm VM) denseRead(o Obj) bool {
+	return o.kind() == KArray && o.flags()&ofSlowRead == 0 && vm.plainHoles(o)
+}
+
+// denseWrite: moreover they can be stored, added and removed there.
+func (vm VM) denseWrite(o Obj) bool {
+	return o.kind() == KArray && o.flags()&ofSlowWrite == 0 && vm.plainHoles(o)
+}
+
+// arrThis is the receiver as an object, and its length.
+func (vm VM) arrThis(a Args, name string) (o Obj, n int64, ok bool) {
+	v := a.this()
+	if !v.isObj() {
+		if v.isNullish() {
+			switch name {
+			case "at", "copyWithin", "fill", "lastIndexOf", "pop", "push", "reverse", "shift", "unshift", "slice", "sort", "splice", "includes", "join", "flat", "flatMap", "toReversed", "toSorted", "toSpliced", "with", "toLocaleString":
+				_ = vm.throwType("Cannot convert undefined or null to object")
+				return 0, 0, false
+			}
+			_ = vm.throwType("Array.prototype." + name + " called on null or undefined")
+			return 0, 0, false
+		}
+		v = vm.toObj(v)
+	}
+	o = Obj(v)
+	if o.kind() == KArray {
+		return o, int64(o.arrLen()), true
+	}
+	n, ok = vm.lenOf(o)
+	return o, n, ok
+}
+
+// elemGet is o[i].
+func (vm VM) elemGet(o Obj, i int64) Value {
+	if o.flags()&ofSlowRead == 0 {
+		e := o.elems()
+		if i < int64(valsLen(e)) {
+			if v := valsAt(e, int(i)); v != Empty {
+				return v
+			}
+		}
+	} else if o.kind() == KTyped {
+		return vm.typedAt(o, int(i))
+	}
+	return vm.getAt(o, i)
+}
+
+// elemFind is o[i], NotFound if there is no such property.
+func (vm VM) elemFind(o Obj, i int64) Value {
+	if o.flags()&ofSlowRead == 0 {
+		e := o.elems()
+		if i < int64(valsLen(e)) {
+			if v := valsAt(e, int(i)); v != Empty {
+				return v
+			}
+		}
+		if o.kind() == KArray && i < maxLen32 && vm.plainHoles(o) {
+			return NotFound
+		}
+	}
+	k := vm.keyOfInt(i)
+	f, ok := vm.has(o, k)
+	if !ok {
+		return Exc
+	}
+	if !f {
+		return NotFound
+	}
+	return vm.get(o, k, o.v())
+}
+
+// afterHole is the next index to look at below n when o has no element i.
+func (vm VM) afterHole(o Obj, i, n int64) int64 {
+	if i >= maxLen32 {
+		return i + 1
+	}
+	next := n
+	if n > maxLen32 && o.kind() != KArray {
+		next = maxLen32
+	}
+	for v := o.v(); v.isObj(); v = Obj(v).shape(vm).proto() {
+		p := Obj(v)
+		if p.has(OFExotic) {
+			return i + 1
+		}
+		e := p.elems()
+		if !p.has(OFSparse) {
+			m := min(int64(valsLen(e)), next)
+			for j := i + 1; j < m; j++ {
+				if valsAt(e, int(j)) != Empty || j > i+4096 {
+					next = j
+					break
+				}
+			}
+		} else {
+			if i&63 != 0 {
+				return i + 1
+			}
+			c := ld32(e + 12)
+			for j := uint32(0); j < c; j++ {
+				q := e + spHdr + uintptr(j)*16
+				if x := int64(ld32(q)) - 1; x > i && x < next && ldv(q+8) != Empty {
+					next = x
+				}
+			}
+		}
+		if vm.s().protoElems == 0 && p.kind() == KArray && !vm.oddChain(p) {
+			break
+		}
+	}
+	return next
+}
+
+// beforeHole is the same for walking down.
+func (vm VM) beforeHole(o Obj, i int64) int64 {
+	if i >= maxLen32 {
+		return i - 1
+	}
+	next := int64(-1)
+	for v := o.v(); v.isObj(); v = Obj(v).shape(vm).proto() {
+		p := Obj(v)
+		if p.has(OFExotic) {
+			return i - 1
+		}
+		e := p.elems()
+		if !p.has(OFSparse) {
+			for j := min(i, int64(valsLen(e))) - 1; j > next; j-- {
+				if valsAt(e, int(j)) != Empty || j < i-4096 {
+					next = j
+					break
+				}
+			}
+		} else {
+			if i&63 != 0 {
+				return i - 1
+			}
+			c := ld32(e + 12)
+			for j := uint32(0); j < c; j++ {
+				q := e + spHdr + uintptr(j)*16
+				if x := int64(ld32(q)) - 1; x < i && x > next && ldv(q+8) != Empty {
+					next = x
+				}
+			}
+		}
+		if vm.s().protoElems == 0 && p.kind() == KArray && !vm.oddChain(p) {
+			break
+		}
+	}
+	return next
+}
+
+// elemSet is Set(o, i, v, true).
+func (vm VM) elemSet(o Obj, i int64, v Value) bool {
+	if o.kind() == KArray && i >= int64(o.arrLen()) && i < maxLen32 && !o.has(OFNoExt) && vm.arrLenRO(o) {
+		_ = vm.throwTypeK("Cannot assign to read only property 'length' of object '%v'", 0, o.v())
+		return false
+	}
+	if i < 1<<31 {
+		return vm.setElem(o.v(), intV(int32(i)), v, true)
+	}
+	return vm.setOrThrow(o, vm.keyOfInt(i), v)
+}
+
+// elemPut is CreateDataPropertyOrThrow(o, i, v).
+func (vm VM) elemPut(o Obj, i int64, v Value) bool {
+	if o.kind() == KArray && o.flags()&ofSlowWrite == 0 {
+		e := o.elems()
+		if n := int64(valsLen(e)); i <= n || i < int64(valsCap(e)) || i < 1024 {
+			if i >= maxDense {
+				_ = vm.throwRange("Invalid array length")
+				return false
+			}
+			vm.setElemRaw(o, uint32(i), v)
+			if i >= int64(o.arrLen()) {
+				o.setArrLen(uint32(i) + 1)
+			}
+			return true
+		}
+	}
+	return vm.createDataProp(o, vm.keyOfInt(i), v)
+}
+
+func (vm VM) elemDel(o Obj, i int64) bool { return vm.delOrThrow(o, vm.keyOfInt(i)) }
+
+// lenSet is Set(o, "length", n, true).
+func (vm VM) lenSet(o Obj, n int64) bool {
+	if o.kind() == KArray && o.flags()&ofSlowWrite == 0 && n <= maxLen32 {
+		return vm.truncate(o, uint32(n))
+	}
+	return vm.setOrThrow(o, vm.nm(nLength), numV(float64(n)))
+}
+
+// padElems makes elems() as long as the array if that is not much; it tells
+// whether it is.
+func (vm VM) padElems(o Obj) bool {
+	n := int(o.arrLen())
+	e := o.elems()
+	m := valsLen(e)
+	if m == n {
+		return true
+	}
+	if n-m > 4096 && n > valsCap(e) || n > maxDense {
+		return false
+	}
+	vm.setElemRaw(o, uint32(n-1), Empty)
+	return true
+}
+
+// --- making ---
+
+// arrayOfProto makes an empty array with a prototype.
+func (vm VM) arrayOfProto(proto Value) Obj {
+	if proto == vm.in(rArrayProto) {
+		return vm.newArray(0)
+	}
+	o := vm.newObjShape(KArray, vm.rootShape(proto, 0, clsArray), 1, 0)
+	stv(uintptr(o)+objFields, intV(0))
+	return o
+}
+
+// reserve sets the length of an empty array and makes room for the elements.
+func (vm VM) reserve(o Obj, n int64) {
+	if n > 0 && n <= 1<<22 {
+		stp(uintptr(o)+objElems, vm.newVals(0, int(n), Empty))
+		vm.barrier(uintptr(o))
+	}
+	o.setArrLen(uint32(n))
+}
+
+// arrayFor is ArrayCreate(n) for an array that is filled at once.
+func (vm VM) arrayFor(n int64) Value {
+	if n > maxDense {
+		return vm.throwRange("Invalid array length")
+	}
+	return vm.arrayCreate(n)
+}
+
+// arrayCreate is ArrayCreate(n).
+func (vm VM) arrayCreate(n int64) Value {
+	if n > maxLen32 {
+		return vm.throwRange("Invalid array length")
+	}
+	o := vm.newArray(0)
+	vm.reserve(o, n)
+	return o.v()
+}
+
+// arrayCopy makes an array of the elements from..to of a dense array, of which
+// some may be beyond what elems has.
+func (vm VM) arrayCopy(src Obj, from, to int64) Obj {
+	have := min(to, int64(valsLen(src.elems())))
+	o := vm.newArray(0)
+	if have > from {
+		e := vm.rawVals(int(have - from))
+		if flagsOf(src.elems())&vfHoley != 0 {
+			addFlags(e, vfHoley)
+		}
+		copyMem(e+valsHdr, src.elems()+valsHdr+uintptr(from)*8, int(have-from)*8)
+		stp(uintptr(o)+objElems, e)
+		vm.barrier(uintptr(o))
+	}
+	o.setArrLen(uint32(to - from))
+	return o
+}
+
+// plainSpecies: ArraySpeciesCreate of this array is sure to give an ordinary
+// one. The slots looked at are found once for each layout of the two objects.
+func (vm VM) plainSpecies(o Obj) bool {
+	s := o.shape(vm)
+	ap := vm.in(rArrayProto)
+	if o.kind() != KArray || s.count() != 0 || s.proto() != ap {
+		return false
+	}
+	c := vm.in(rArray)
+	x := &vm.x().extra
+	if x.spProto != Obj(ap).shapeID() || x.spCtor != Obj(c).shapeID() || x.spRealm != vm.s().realm {
+		x.spProtoAt = vm.slotOf(Obj(ap), vm.nm(nConstructor))
+		x.spCtorAt = vm.slotOf(Obj(c), vm.sy(sySpecies))
+		if x.spProtoAt < 0 || x.spCtorAt < 0 {
+			x.spRealm = 0
+			return false
+		}
+		x.spProto = Obj(ap).shapeID()
+		x.spCtor = Obj(c).shapeID()
+		x.spRealm = vm.s().realm
+	}
+	return Obj(ap).slot(Obj(ap).shape(vm), x.spProtoAt) == c && Obj(c).slot(Obj(c).shape(vm), x.spCtorAt) == vm.in(rArraySpecies)
+}
+
+// slotOf is the slot of a named property, -1 if there is none.
+func (vm VM) slotOf(o Obj, k Key) int {
+	s := o.shape(vm)
+	i := s.find(k)
+	if i < 0 {
+		return -1
+	}
+	return prSlot(s.props(), i)
+}
+
+// speciesArray is ArraySpeciesCreate.
+func (vm VM) speciesArray(o Obj, n int64) Value {
+	if vm.plainSpecies(o) {
+		return vm.arrayCreate(n)
+	}
+	r := vm.isArray(o.v())
+	if r < 0 {
+		return Exc
+	}
+	if r == 0 {
+		return vm.arrayCreate(n)
+	}
+	c := vm.getN(o, nConstructor)
+	if c == Exc {
+		return Exc
+	}
+	if isCtor(c) {
+		m := vm.realmOf(Obj(c))
+		if m == 0 {
+			return Exc
+		}
+		if m != vm.s().realm && c == valsAt(m, rArray) {
+			c = Undefined
+		}
+	}
+	if c.isObj() {
+		c = vm.getK(Obj(c), vm.sy(sySpecies))
+		if c == Exc {
+			return Exc
+		}
+		if c == Null {
+			c = Undefined
+		}
+	}
+	if c == Undefined {
+		return vm.arrayCreate(n)
+	}
+	if !isCtor(c) {
+		return vm.throwType("object.constructor[Symbol.species] is not a constructor")
+	}
+	return vm.construct(c, c, numV(float64(n)))
+}
+
+func arrayCtor(vm VM, a Args) Value {
+	p := vm.protoFrom(a.newTarget(), rArrayProto)
+	if p == Exc {
+		return Exc
+	}
+	o := vm.arrayOfProto(p)
+	n := a.len()
+	if n == 1 && a.at(0).isNum() {
+		f := a.at(0).num()
+		if !(f >= 0 && f <= maxLen32) || f != float64(int64(f)) {
+			return vm.throwRange("Invalid array length")
+		}
+		vm.reserve(o, int64(f))
+		return o.v()
+	}
+	if n > 0 {
+		e := vm.rawVals(n)
+		for i := 0; i < n; i++ {
+			vm.valsSet(e, i, a.at(i))
+		}
+		stp(uintptr(o)+objElems, e)
+		vm.barrier(uintptr(o))
+		o.setArrLen(uint32(n))
+	}
+	return o.v()
+}
+
+func arrayIsArray(vm VM, a Args) Value {
+	r := vm.isArray(a.at(0))
+	if r < 0 {
+		return Exc
+	}
+	return boolV(r > 0)
+}
+
+func arrayOfFn(vm VM, a Args) Value {
+	n := a.len()
+	c := a.this()
+	v := Undefined
+	if c == vm.in(rArray) || !isCtor(c) {
+		v = vm.newArray(0).v()
+	} else {
+		v = vm.construct(c, c, intV(int32(n)))
+		if v == Exc {
+			return Exc
+		}
+	}
+	o := Obj(v)
+	for i := 0; i < n; i++ {
+		if !vm.elemPut(o, int64(i), a.at(i)) {
+			return Exc
+		}
+	}
+	if !vm.lenSet(o, int64(n)) {
+		return Exc
+	}
+	return v
+}
+
+func arrayFrom(vm VM, a Args) Value {
+	c, items, f, t := a.this(), a.at(0), a.at(1), a.at(2)
+	if f != Undefined && !isCallable(f) {
+		return vm.throwNotFunction(f)
+	}
+	plain := c == vm.in(rArray) || !isCtor(c)
+	var it [3]Value
+	p := unsafe.Of(&it[0]).Addr()
+	fast := vm.arrayIterPlain(items)
+	m := Undefined
+	if !fast {
+		if items.isNullish() {
+			return vm.throwTypeK("%v is not iterable", 0, items)
+		}
+		m = vm.method(items, vm.sy(syIterator))
+		if m == Exc {
+			return Exc
+		}
+	}
+	if fast || m != Undefined {
+		v := Undefined
+		if plain {
+			v = vm.newArray(0).v()
+			if (fast || m == vm.in(rSetValues) && vm.plainSet(items)) && f == Undefined {
+				if !vm.spreadInto(Obj(v), items) {
+					return Exc
+				}
+				return v
+			}
+		} else {
+			v = vm.construct(c, c)
+			if v == Exc {
+				return Exc
+			}
+		}
+		o := Obj(v)
+		if fast {
+			it[0] = items
+			it[1] = Undefined
+			it[2] = intV(0)
+		} else if !vm.iterFrom(items, m, p) {
+			return Exc
+		}
+		for i := int64(0); ; i++ {
+			x := vm.iterNext(p)
+			if x == Exc {
+				return Exc
+			}
+			if x == NotFound {
+				if !vm.lenSet(o, i) {
+					return Exc
+				}
+				return v
+			}
+			if f != Undefined {
+				x = vm.call(f, t, x, intN(int(i)))
+			}
+			if x == Exc || !vm.elemPut(o, i, x) {
+				_ = vm.stopIter(p)
+				return Exc
+			}
+		}
+	}
+	src := Obj(vm.toObj(items))
+	n, ok := vm.lenOf(src)
+	if !ok {
+		return Exc
+	}
+	v := Undefined
+	if plain {
+		v = vm.arrayCreate(n)
+	} else {
+		v = vm.construct(c, c, numV(float64(n)))
+	}
+	if v == Exc {
+		return Exc
+	}
+	o := Obj(v)
+	for i := int64(0); i < n; i++ {
+		x := vm.elemGet(src, i)
+		if x != Exc && f != Undefined {
+			x = vm.call(f, t, x, intN(int(i)))
+		}
+		if x == Exc || !vm.elemPut(o, i, x) {
+			return Exc
+		}
+	}
+	if !vm.lenSet(o, n) {
+		return Exc
+	}
+	return v
+}
+
+// --- the ends ---
+
+func arrAt(vm VM, a Args) Value {
+	o, n, ok := vm.arrThis(a, "at")
+	if !ok {
+		return Exc
+	}
+	f, ok := vm.toInteger(a.at(0))
+	if !ok {
+		return Exc
+	}
+	if f < 0 {
+		f += float64(n)
+	}
+	if f < 0 || f >= float64(n) {
+		return Undefined
+	}
+	return vm.elemGet(o, int64(f))
+}
+
+func arrPush(vm VM, a Args) Value {
+	v := a.this()
+	argc := a.len()
+	if v.isKind(KArray) && vm.denseWrite(Obj(v)) {
+		o := Obj(v)
+		n := int(o.arrLen())
+		e := o.elems()
+		if (n == valsLen(e) || n < valsCap(e)) && n+argc < maxDense {
+			for i := 0; i < argc; i++ {
+				vm.setElemRaw(o, uint32(n+i), a.at(i))
+			}
+			o.setArrLen(uint32(n + argc))
+			return intV(int32(n + argc))
+		}
+	}
+	o, n, ok := vm.arrThis(a, "push")
+	if !ok {
+		return Exc
+	}
+	if n+int64(argc) > maxSafe {
+		return vm.throwType("Pushing " + fmtNum(float64(argc)) + " elements on an array-like of length " + fmtNum(float64(n)) + " is disallowed by ECMA-262")
+	}
+	for i := 0; i < argc; i++ {
+		if !vm.elemSet(o, n+int64(i), a.at(i)) {
+			return Exc
+		}
+	}
+	n += int64(argc)
+	if !vm.lenSet(o, n) {
+		return Exc
+	}
+	return numV(float64(n))
+}
+
+func arrPop(vm VM, a Args) Value {
+	o, n, ok := vm.arrThis(a, "pop")
+	if !ok {
+		return Exc
+	}
+	if n == 0 {
+		if !vm.lenSet(o, 0) {
+			return Exc
+		}
+		return Undefined
+	}
+	if vm.denseWrite(o) {
+		e := o.elems()
+		v := Empty
+		if m := int64(valsLen(e)); m == n {
+			v = valsAt(e, int(n-1))
+			st32(e+8, uint32(n-1))
+		}
+		o.setArrLen(uint32(n - 1))
+		if v == Empty {
+			return Undefined
+		}
+		return v
+	}
+	v := vm.elemGet(o, n-1)
+	if v == Exc || !vm.elemDel(o, n-1) || !vm.lenSet(o, n-1) {
+		return Exc
+	}
+	return v
+}
+
+func arrShift(vm VM, a Args) Value {
+	o, n, ok := vm.arrThis(a, "shift")
+	if !ok {
+		return Exc
+	}
+	if n == 0 {
+		if !vm.lenSet(o, 0) {
+			return Exc
+		}
+		return Undefined
+	}
+	if vm.denseWrite(o) {
+		e := o.elems()
+		v := Undefined
+		if m := valsLen(e); m > 0 {
+			if x := valsAt(e, 0); x != Empty {
+				v = x
+			}
+			vm.trimFront(o, 1)
+		}
+		o.setArrLen(uint32(n - 1))
+		return v
+	}
+	v := vm.elemGet(o, 0)
+	if v == Exc || !vm.moveElems(o, 1, 0, n-1) || !vm.elemDel(o, n-1) || !vm.lenSet(o, n-1) {
+		return Exc
+	}
+	return v
+}
+
+// moveElems moves n elements one by one, holes too, in the order that suits an
+// overlap.
+func (vm VM) moveElems(o Obj, from, to, n int64) bool {
+	for j := int64(0); j < n; j++ {
+		i := j
+		if from < to {
+			i = n - 1 - j
+		}
+		v := vm.elemFind(o, from+i)
+		if v == Exc {
+			return false
+		}
+		if v == NotFound {
+			if !vm.elemDel(o, to+i) {
+				return false
+			}
+		} else if !vm.elemSet(o, to+i, v) {
+			return false
+		}
+	}
+	return true
+}
+
+func arrUnshift(vm VM, a Args) Value {
+	o, n, ok := vm.arrThis(a, "unshift")
+	if !ok {
+		return Exc
+	}
+	argc := int64(a.len())
+	if argc == 0 {
+		if !vm.lenSet(o, n) {
+			return Exc
+		}
+		return numV(float64(n))
+	}
+	if n+argc < maxDense && vm.denseWrite(o) {
+		m := valsLen(o.elems())
+		vm.setElemRaw(o, uint32(m+int(argc)-1), Undefined)
+		e := o.elems()
+		moveMem(e+valsHdr+uintptr(argc)*8, e+valsHdr, m*8)
+		for i := 0; i < int(argc); i++ {
+			vm.valsSet(e, i, a.at(i))
+		}
+		o.setArrLen(uint32(n + argc))
+		return intV(int32(n + argc))
+	}
+	if n+argc > maxSafe {
+		return vm.throwType("Unshifting " + fmtNum(float64(argc)) + " elements on an array-like of length " + fmtNum(float64(n)) + " is disallowed by ECMA-262, as the total surpasses 2**53-1")
+	}
+	if !vm.moveElems(o, 0, argc, n) {
+		return Exc
+	}
+	for i := int64(0); i < argc; i++ {
+		if !vm.elemSet(o, i, a.at(int(i))) {
+			return Exc
+		}
+	}
+	if !vm.lenSet(o, n+argc) {
+		return Exc
+	}
+	return numV(float64(n + argc))
+}
+
+// --- parts ---
+
+func arrSlice(vm VM, a Args) Value {
+	o, n, ok := vm.arrThis(a, "slice")
+	if !ok {
+		return Exc
+	}
+	k, ok := vm.relIndex(a.at(0), n, 0)
+	if !ok {
+		return Exc
+	}
+	end, ok := vm.relIndex(a.at(1), n, n)
+	if !ok {
+		return Exc
+	}
+	cnt := max(end-k, 0)
+	if vm.plainSpecies(o) && vm.denseRead(o) && end <= int64(o.arrLen()) {
+		return vm.arrayCopy(o, k, k+cnt).v()
+	}
+	r := vm.speciesArray(o, cnt)
+	if r == Exc {
+		return Exc
+	}
+	i := int64(0)
+	for ; k < end; k++ {
+		v := vm.elemFind(o, k)
+		if v == Exc || v != NotFound && !vm.elemPut(Obj(r), i, v) {
+			return Exc
+		}
+		if v == NotFound {
+			q := vm.afterHole(o, k, end)
+			i += q - k
+			k = q - 1
+			continue
+		}
+		i++
+	}
+	if !vm.lenSet(Obj(r), i) {
+		return Exc
+	}
+	return r
+}
+
+func arrSplice(vm VM, a Args) Value {
+	o, n, ok := vm.arrThis(a, "splice")
+	if !ok {
+		return Exc
+	}
+	start, ok := vm.relIndex(a.at(0), n, 0)
+	if !ok {
+		return Exc
+	}
+	del, ok := vm.deleteCount(a, n, start)
+	if !ok {
+		return Exc
+	}
+	ins := int64(max(a.len()-2, 0))
+	if n+ins-del > maxSafe {
+		return vm.throwType("Invalid array length")
+	}
+	if vm.plainSpecies(o) && vm.denseWrite(o) && int64(o.arrLen()) == n && n+ins < maxDense && vm.padElems(o) {
+		r := vm.arrayCopy(o, start, start+del)
+		tail := int(n - start - del)
+		if ins > del {
+			vm.setElemRaw(o, uint32(n+ins-del-1), Undefined)
+		}
+		e := o.elems()
+		at := e + valsHdr + uintptr(start)*8
+		if ins != del {
+			moveMem(at+uintptr(ins)*8, at+uintptr(del)*8, tail*8)
+			st32(e+8, uint32(n+ins-del))
+			o.setArrLen(uint32(n + ins - del))
+		}
+		for i := 0; i < int(ins); i++ {
+			vm.valsSet(e, int(start)+i, a.at(i+2))
+		}
+		return r.v()
+	}
+	r := vm.speciesArray(o, del)
+	if r == Exc {
+		return Exc
+	}
+	for i := int64(0); i < del; i++ {
+		v := vm.elemFind(o, start+i)
+		if v == Exc || v != NotFound && !vm.elemPut(Obj(r), i, v) {
+			return Exc
+		}
+	}
+	if !vm.lenSet(Obj(r), del) {
+		return Exc
+	}
+	if ins != del {
+		if !vm.moveElems(o, start+del, start+ins, n-start-del) {
+			return Exc
+		}
+		for i := n; i > n+ins-del; i-- {
+			if !vm.elemDel(o, i-1) {
+				return Exc
+			}
+		}
+	}
+	for i := int64(0); i < ins; i++ {
+		if !vm.elemSet(o, start+i, a.at(int(i)+2)) {
+			return Exc
+		}
+	}
+	if !vm.lenSet(o, n+ins-del) {
+		return Exc
+	}
+	return r
+}
+
+// deleteCount is the second argument of splice and toSpliced.
+func (vm VM) deleteCount(a Args, n, start int64) (int64, bool) {
+	switch a.len() {
+	case 0:
+		return 0, true
+	case 1:
+		return n - start, true
+	default:
+	}
+	f, ok := vm.toInteger(a.at(1))
+	return int64(min(max(f, 0), float64(n-start))), ok
+}
+
+func arrToSpliced(vm VM, a Args) Value {
+	o, n, ok := vm.arrThis(a, "toSpliced")
+	if !ok {
+		return Exc
+	}
+	start, ok := vm.relIndex(a.at(0), n, 0)
+	if !ok {
+		return Exc
+	}
+	del, ok := vm.deleteCount(a, n, start)
+	if !ok {
+		return Exc
+	}
+	ins := int64(max(a.len()-2, 0))
+	m := n + ins - del
+	if m > maxSafe {
+		return vm.throwType("Invalid array length")
+	}
+	r := vm.arrayFor(m)
+	if r == Exc {
+		return Exc
+	}
+	for i := int64(0); i < m; i++ {
+		v := Undefined
+		if i >= start && i < start+ins {
+			v = a.at(int(i-start) + 2)
+		} else if i < start {
+			v = vm.elemGet(o, i)
+		} else {
+			v = vm.elemGet(o, i-ins+del)
+		}
+		if v == Exc || !vm.elemPut(Obj(r), i, v) {
+			return Exc
+		}
+	}
+	return r
+}
+
+func arrWith(vm VM, a Args) Value {
+	o, n, ok := vm.arrThis(a, "with")
+	if !ok {
+		return Exc
+	}
+	f, ok := vm.toInteger(a.at(0))
+	if !ok {
+		return Exc
+	}
+	if f < 0 {
+		f += float64(n)
+	}
+	if f < 0 || f >= float64(n) {
+		return vm.throwRange("Invalid index : " + vm.describe(a.at(0)))
+	}
+	r := vm.arrayFor(n)
+	if r == Exc {
+		return Exc
+	}
+	for i := int64(0); i < n; i++ {
+		v := a.at(1)
+		if i != int64(f) {
+			v = vm.elemGet(o, i)
+		}
+		if v == Exc || !vm.elemPut(Obj(r), i, v) {
+			return Exc
+		}
+	}
+	return r
+}
+
+// spreadable is IsConcatSpreadable; -1 if it threw.
+func (vm VM) spreadable(v Value) int {
+	if !v.isObj() {
+		return 0
+	}
+	s := vm.getK(Obj(v), vm.sy(syIsConcatSpreadable))
+	if s == Exc {
+		return -1
+	}
+	if s != Undefined {
+		return b2i(vm.truthy(s))
+	}
+	return vm.isArray(v)
+}
+
+// plainSpread: o is an array that concat spreads for sure: neither it nor its
+// prototypes have @@isConcatSpreadable. What the prototypes say is kept until
+// the next collection.
+func (vm VM) plainSpread(o Obj) bool {
+	s := o.shape(vm)
+	ap := vm.in(rArrayProto)
+	if o.kind() != KArray || s.count() != 0 || s.proto() != ap || o.has(OFExotic) {
+		return false
+	}
+	x := vm.x()
+	ash := Obj(ap).shape(vm)
+	op := ash.proto()
+	if !op.isObj() {
+		return false
+	}
+	osh := Obj(op).shape(vm)
+	if x.spreadArr == ash.id() && x.spreadObj == osh.id() {
+		return true
+	}
+	k := vm.sy(syIsConcatSpreadable)
+	if osh.proto() != Null || Obj(ap).has(OFExotic) || Obj(op).has(OFExotic) ||
+		(ash.flags()|osh.flags())&(SLazy|SExotic) != 0 || ash.find(k) >= 0 || osh.find(k) >= 0 {
+		return false
+	}
+	// A dictionary takes a new number when a key is added, if it is told to.
+	if ash.isDict() {
+		addFlags(uintptr(ash), SMissed)
+	}
+	if osh.isDict() {
+		addFlags(uintptr(osh), SMissed)
+	}
+	x.spreadArr = ash.id()
+	x.spreadObj = osh.id()
+	return true
+}
+
+func arrConcat(vm VM, a Args) Value {
+	v := a.this()
+	if v.isNullish() {
+		return vm.throwType("Array.prototype.concat called on null or undefined")
+	}
+	v = vm.toObj(v)
+	r := vm.speciesArray(Obj(v), 0)
+	if r == Exc {
+		return Exc
+	}
+	out := Obj(r)
+	n := int64(0)
+	if vm.plainSpecies(Obj(v)) {
+		// Room for what will likely come.
+		m := int(Obj(v).arrLen())
+		for i := 0; i < a.len(); i++ {
+			m++
+			if x := a.at(i); x.isKind(KArray) {
+				m += int(Obj(x).arrLen()) - 1
+			}
+		}
+		if m < 1<<20 {
+			e := vm.rawVals(m)
+			st32(e+8, 0)
+			stp(uintptr(out)+objElems, e)
+			vm.barrier(uintptr(out))
+		}
+	}
+	for i := -1; i < a.len(); i++ {
+		if i >= 0 {
+			v = a.at(i)
+		}
+		sp := 1
+		if !v.isObj() {
+			sp = 0
+		} else if !vm.plainSpread(Obj(v)) {
+			sp = vm.spreadable(v)
+			if sp < 0 {
+				return Exc
+			}
+		}
+		if sp == 0 {
+			if n >= maxSafe {
+				return vm.throwType("Invalid array length")
+			}
+			if !vm.elemPut(out, n, v) {
+				return Exc
+			}
+			n++
+			continue
+		}
+		o := Obj(v)
+		m, ok := vm.lenOf(o)
+		if !ok {
+			return Exc
+		}
+		if n+m > maxSafe {
+			return vm.throwType("Invalid array length")
+		}
+		if vm.denseRead(o) && out.kind() == KArray && out.flags()&ofSlowWrite == 0 && n+m <= maxLen32 && int64(valsLen(out.elems())) <= n && n < maxDense {
+			h := valsLen(o.elems())
+			if h > 0 {
+				if n+int64(h) > maxDense {
+					return vm.throwRange("Invalid array length")
+				}
+				vm.setElemRaw(out, uint32(int(n)+h-1), Undefined)
+				d := out.elems()
+				copyMem(d+valsHdr+uintptr(n)*8, o.elems()+valsHdr, h*8)
+				vm.barrier(d)
+			}
+			n += m
+			if n > int64(out.arrLen()) {
+				out.setArrLen(uint32(n))
+			}
+			continue
+		}
+		for j := int64(0); j < m; j++ {
+			x := vm.elemFind(o, j)
+			if x == Exc || x != NotFound && !vm.elemPut(out, n+j, x) {
+				return Exc
+			}
+			if x == NotFound {
+				j = vm.afterHole(o, j, m) - 1
+			}
+		}
+		n += m
+	}
+	if !vm.lenSet(out, n) {
+		return Exc
+	}
+	return r
+}
+
+func arrCopyWithin(vm VM, a Args) Value {
+	o, n, ok := vm.arrThis(a, "copyWithin")
+	if !ok {
+		return Exc
+	}
+	to, ok := vm.relIndex(a.at(0), n, 0)
+	if !ok {
+		return Exc
+	}
+	from, ok := vm.relIndex(a.at(1), n, 0)
+	if !ok {
+		return Exc
+	}
+	end, ok := vm.relIndex(a.at(2), n, n)
+	if !ok {
+		return Exc
+	}
+	cnt := min(end-from, n-to)
+	if cnt <= 0 {
+		return o.v()
+	}
+	if vm.denseWrite(o) && int64(o.arrLen()) == n && vm.padElems(o) {
+		e := o.elems() + valsHdr
+		moveMem(e+uintptr(to)*8, e+uintptr(from)*8, int(cnt)*8)
+		return o.v()
+	}
+	if from < to && to < from+cnt {
+		for i := cnt - 1; i >= 0; i-- {
+			if !vm.moveElems(o, from+i, to+i, 1) {
+				return Exc
+			}
+		}
+		return o.v()
+	}
+	for i := int64(0); i < cnt; i++ {
+		if !vm.moveElems(o, from+i, to+i, 1) {
+			return Exc
+		}
+	}
+	return o.v()
+}
+
+func arrFill(vm VM, a Args) Value {
+	o, n, ok := vm.arrThis(a, "fill")
+	if !ok {
+		return Exc
+	}
+	k, ok := vm.relIndex(a.at(1), n, 0)
+	if !ok {
+		return Exc
+	}
+	end, ok := vm.relIndex(a.at(2), n, n)
+	if !ok {
+		return Exc
+	}
+	v := a.at(0)
+	if k < end && end < maxDense && vm.denseWrite(o) && int64(o.arrLen()) >= end {
+		if end > int64(valsLen(o.elems())) {
+			vm.setElemRaw(o, uint32(end-1), v)
+		}
+		e := o.elems()
+		p := e + valsHdr
+		for i := uintptr(k); i < uintptr(end); i++ {
+			stv(p+i*8, v)
+		}
+		vm.barrier(e)
+		return o.v()
+	}
+	for ; k < end; k++ {
+		if !vm.elemSet(o, k, v) {
+			return Exc
+		}
+	}
+	return o.v()
+}
+
+func arrReverse(vm VM, a Args) Value {
+	o, n, ok := vm.arrThis(a, "reverse")
+	if !ok {
+		return Exc
+	}
+	if n > 1 && vm.denseWrite(o) && vm.padElems(o) {
+		p := o.elems() + valsHdr
+		q := p + uintptr(n-1)*8
+		for p < q {
+			x := ldv(p)
+			stv(p, ldv(q))
+			stv(q, x)
+			p += 8
+			q -= 8
+		}
+		return o.v()
+	}
+	for i := int64(0); i < n/2; i++ {
+		j := n - 1 - i
+		x := vm.elemFind(o, i)
+		if x == Exc {
+			return Exc
+		}
+		y := vm.elemFind(o, j)
+		if y == Exc {
+			return Exc
+		}
+		if y != NotFound {
+			if !vm.elemSet(o, i, y) {
+				return Exc
+			}
+		} else if x != NotFound && !vm.elemDel(o, i) {
+			return Exc
+		}
+		if x != NotFound {
+			if !vm.elemSet(o, j, x) {
+				return Exc
+			}
+		} else if y != NotFound && !vm.elemDel(o, j) {
+			return Exc
+		}
+	}
+	return o.v()
+}
+
+func arrToReversed(vm VM, a Args) Value {
+	o, n, ok := vm.arrThis(a, "toReversed")
+	if !ok {
+		return Exc
+	}
+	r := vm.arrayFor(n)
+	if r == Exc {
+		return Exc
+	}
+	for i := int64(0); i < n; i++ {
+		v := vm.elemGet(o, n-1-i)
+		if v == Exc || !vm.elemPut(Obj(r), i, v) {
+			return Exc
+		}
+	}
+	return r
+}
+
+// --- searching ---
+
+// words views n words at p. The compiler makes vector code of loops over it,
+// which it does not of loads from computed addresses.
+func words(p uintptr, n int) []const uint64 {
+	if n <= 0 {
+		return []const uint64{}
+	}
+	return unsafe(unsafe.FromAddr[[1 << 37]uint64](p).Raw())[:n]
+}
+
+// scan64 finds the first of n words at p that is a, b or c.
+func scan64(p uintptr, n int, a, b, c uint64) int {
+	const block = 32
+	w := words(p, n)
+	i := 0
+	for ; i+block <= n; i += block {
+		x := w[i : i+block]
+		hit := uint64(0)
+		if a == b && b == c {
+			for j := 0; j < block; j++ {
+				hit |= eqMask(x[j], a)
+			}
+		} else if b == c {
+			for j := 0; j < block; j++ {
+				hit |= eqMask(x[j], a) | eqMask(x[j], b)
+			}
+		} else {
+			for j := 0; j < block; j++ {
+				hit |= eqMask(x[j], a) | eqMask(x[j], b) | eqMask(x[j], c)
+			}
+		}
+		if hit != 0 {
+			break
+		}
+	}
+	for ; i < n; i++ {
+		if v := w[i]; v == a || v == b || v == c {
+			return i
+		}
+	}
+	return -1
+}
+
+func eqMask(x, y uint64) uint64 {
+	if x == y {
+		return 1
+	}
+	return 0
+}
+
+// copyFilled copies n elements, holes as undefined.
+func copyFilled(dst, src uintptr, n int) {
+	if n <= 0 {
+		return
+	}
+	d := unsafe(unsafe.FromAddr[[1 << 37]uint64](dst).Raw())[:n]
+	s := words(src, n)
+	for i := 0; i < n; i++ {
+		x := s[i]
+		if x == uint64(Empty) {
+			x = uint64(Undefined)
+		}
+		d[i] = x
+	}
+}
+
+// scan finds x among the n values at p by strict equality.
+func (vm VM) scan(p uintptr, n int, x Value) int {
+	if x.isNum() {
+		f := x.num()
+		if f != f {
+			return -1
+		}
+		// A number may be there as an int32 or as a float64.
+		a, b, c := uint64(numV(f)), uint64(dblV(f)), uint64(dblV(f))
+		if f == 0 {
+			a, b, c = uint64(intV(0)), uint64(dblV(0)), uint64(negZero)
+		}
+		return scan64(p, n, a, b, c)
+	}
+	if x.isStr() {
+		s := vm.flat(Str(x))
+		m := s.len()
+		for i := 0; i < n; i++ {
+			v := ldv(p + uintptr(i)*8)
+			if v == x {
+				return i
+			}
+			if v.isCell() && kindOf(uintptr(v)) == KStr && Str(v).len() == m && Str(v).flags()&s.flags()&SFAtom == 0 && vm.strEq(Str(v), s) {
+				return i
+			}
+		}
+		return -1
+	}
+	if x.isBig() {
+		for i := 0; i < n; i++ {
+			if vm.strictEq(ldv(p+uintptr(i)*8), x) {
+				return i
+			}
+		}
+		return -1
+	}
+	return scan64(p, n, uint64(x), uint64(x), uint64(x))
+}
+
+func arrIndexOf(vm VM, a Args) Value {
+	o, n, ok := vm.arrThis(a, "indexOf")
+	if !ok {
+		return Exc
+	}
+	if n == 0 {
+		return intV(-1)
+	}
+	k, ok := vm.relIndex(a.at(1), n, 0)
+	if !ok {
+		return Exc
+	}
+	x := a.at(0)
+	if vm.denseRead(o) {
+		m := min(int64(valsLen(o.elems())), n)
+		if k < m {
+			if i := vm.scan(o.elems()+valsHdr+uintptr(k)*8, int(m-k), x); i >= 0 {
+				return intN(int(k) + i)
+			}
+		}
+		return intV(-1)
+	}
+	for ; k < n; k++ {
+		v := vm.elemFind(o, k)
+		if v == Exc {
+			return Exc
+		}
+		if v == NotFound {
+			k = vm.afterHole(o, k, n) - 1
+		} else if vm.strictEq(v, x) {
+			return numV(float64(k))
+		}
+	}
+	return intV(-1)
+}
+
+func arrIncludes(vm VM, a Args) Value {
+	o, n, ok := vm.arrThis(a, "includes")
+	if !ok {
+		return Exc
+	}
+	if n == 0 {
+		return False
+	}
+	k, ok := vm.relIndex(a.at(1), n, 0)
+	if !ok {
+		return Exc
+	}
+	x := a.at(0)
+	if vm.denseRead(o) && x != nanValue {
+		m := min(int64(valsLen(o.elems())), n)
+		if k < m && vm.scan(o.elems()+valsHdr+uintptr(k)*8, int(m-k), x) >= 0 {
+			return True
+		}
+		if x != Undefined {
+			return False
+		}
+		return boolV(k < n && (m < n || k < m && vm.scan(o.elems()+valsHdr+uintptr(k)*8, int(m-k), Empty) >= 0))
+	}
+	for ; k < n; k++ {
+		v := vm.elemGet(o, k)
+		if v == Exc {
+			return Exc
+		}
+		if sameValueZero(v, x) {
+			return True
+		}
+	}
+	return False
+}
+
+func arrLastIndexOf(vm VM, a Args) Value {
+	o, n, ok := vm.arrThis(a, "lastIndexOf")
+	if !ok {
+		return Exc
+	}
+	if n == 0 {
+		return intV(-1)
+	}
+	k := n - 1
+	if a.len() > 1 {
+		f, ok := vm.toInteger(a.at(1))
+		if !ok {
+			return Exc
+		}
+		if f < 0 {
+			f += float64(n)
+			if f < 0 {
+				return intV(-1)
+			}
+		}
+		k = int64(min(f, float64(n-1)))
+	}
+	x := a.at(0)
+	for k >= 0 {
+		v := vm.elemFind(o, k)
+		if v == Exc {
+			return Exc
+		}
+		if v == NotFound {
+			k = vm.beforeHole(o, k)
+			continue
+		}
+		if v == x && x != nanValue || vm.strictEq(v, x) {
+			return numV(float64(k))
+		}
+		k--
+	}
+	return intV(-1)
+}
+
+// --- callbacks ---
+
+// walk calls the callback for the elements that exist (for holes too, with
+// undefined, if holes is set) and each with what it returned, until that returns
+// false. The result is false if something threw.
+func (vm VM) walk(a Args, o Obj, n int64, holes bool, each func(i int64, v, r Value) bool) bool {
+	f, t := a.at(0), a.at(1)
+	if !isCallable(f) {
+		_ = vm.throwNotFunction(f)
+		return false
+	}
+	for i := int64(0); i < n; i++ {
+		v := Undefined
+		if holes {
+			v = vm.elemGet(o, i)
+		} else {
+			v = vm.elemFind(o, i)
+			if v == NotFound {
+				i = vm.afterHole(o, i, n) - 1
+				continue
+			}
+		}
+		if v == Exc {
+			return false
+		}
+		r := vm.call(f, t, v, intN(int(i)), o.v())
+		if r == Exc {
+			return false
+		}
+		if !each(i, v, r) {
+			return vm.s().exc == Empty
+		}
+	}
+	return true
+}
+
+func arrForEach(vm VM, a Args) Value {
+	o, n, ok := vm.arrThis(a, "forEach")
+	if !ok || !vm.walk(a, o, n, false, func(i int64, v, r Value) bool { return true }) {
+		return Exc
+	}
+	return Undefined
+}
+
+func arrMap(vm VM, a Args) Value {
+	o, n, ok := vm.arrThis(a, "map")
+	if !ok {
+		return Exc
+	}
+	if !isCallable(a.at(0)) {
+		return vm.throwNotFunction(a.at(0))
+	}
+	out := vm.speciesArray(o, n)
+	if out == Exc || !vm.walk(a, o, n, false, func(i int64, v, r Value) bool { return vm.elemPut(Obj(out), i, r) }) {
+		return Exc
+	}
+	return out
+}
+
+func arrFilter(vm VM, a Args) Value {
+	o, n, ok := vm.arrThis(a, "filter")
+	if !ok {
+		return Exc
+	}
+	if !isCallable(a.at(0)) {
+		return vm.throwNotFunction(a.at(0))
+	}
+	out := vm.speciesArray(o, 0)
+	to := int64(0)
+	if out == Exc || !vm.walk(a, o, n, false, func(i int64, v, r Value) bool {
+		if !vm.truthy(r) {
+			return true
+		}
+		to++
+		return vm.elemPut(Obj(out), to-1, v)
+	}) {
+		return Exc
+	}
+	return out
+}
+
+func arrSome(vm VM, a Args) Value {
+	o, n, ok := vm.arrThis(a, "some")
+	res := False
+	if !ok || !vm.walk(a, o, n, false, func(i int64, v, r Value) bool {
+		if vm.truthy(r) {
+			res = True
+		}
+		return res == False
+	}) {
+		return Exc
+	}
+	return res
+}
+
+func arrEvery(vm VM, a Args) Value {
+	o, n, ok := vm.arrThis(a, "every")
+	res := True
+	if !ok || !vm.walk(a, o, n, false, func(i int64, v, r Value) bool {
+		if !vm.truthy(r) {
+			res = False
+		}
+		return res == True
+	}) {
+		return Exc
+	}
+	return res
+}
+
+func (vm VM) findUp(a Args, name string, index bool) Value {
+	o, n, ok := vm.arrThis(a, name)
+	res := Undefined
+	if index {
+		res = intV(-1)
+	}
+	if !ok || !vm.walk(a, o, n, true, func(i int64, v, r Value) bool {
+		if !vm.truthy(r) {
+			return true
+		}
+		res = v
+		if index {
+			res = numV(float64(i))
+		}
+		return false
+	}) {
+		return Exc
+	}
+	return res
+}
+
+func arrFind(vm VM, a Args) Value      { return vm.findUp(a, "find", false) }
+func arrFindIndex(vm VM, a Args) Value { return vm.findUp(a, "findIndex", true) }
+
+func (vm VM) findDown(a Args, name string, index bool) Value {
+	o, n, ok := vm.arrThis(a, name)
+	if !ok {
+		return Exc
+	}
+	f := a.at(0)
+	if !isCallable(f) {
+		return vm.throwNotFunction(f)
+	}
+	for i := n - 1; i >= 0; i-- {
+		v := vm.elemGet(o, i)
+		if v == Exc {
+			return Exc
+		}
+		r := vm.call(f, a.at(1), v, numV(float64(i)), o.v())
+		if r == Exc {
+			return Exc
+		}
+		if vm.truthy(r) {
+			if index {
+				return numV(float64(i))
+			}
+			return v
+		}
+	}
+	if index {
+		return intV(-1)
+	}
+	return Undefined
+}
+
+func arrFindLast(vm VM, a Args) Value      { return vm.findDown(a, "findLast", false) }
+func arrFindLastIndex(vm VM, a Args) Value { return vm.findDown(a, "findLastIndex", true) }
+
+func arrReduce(vm VM, a Args) Value {
+	o, n, ok := vm.arrThis(a, "reduce")
+	if !ok {
+		return Exc
+	}
+	f := a.at(0)
+	if !isCallable(f) {
+		return vm.throwNotFunction(f)
+	}
+	acc := Empty
+	if a.len() > 1 {
+		acc = a.at(1)
+	}
+	for i := int64(0); i < n; i++ {
+		v := vm.elemFind(o, i)
+		if v == Exc {
+			return Exc
+		}
+		if v == NotFound {
+			i = vm.afterHole(o, i, n) - 1
+			continue
+		}
+		if acc == Empty {
+			acc = v
+			continue
+		}
+		acc = vm.call(f, Undefined, acc, v, intN(int(i)), o.v())
+		if acc == Exc {
+			return Exc
+		}
+	}
+	if acc == Empty {
+		return vm.throwType("Reduce of empty array with no initial value")
+	}
+	return acc
+}
+
+func arrReduceRight(vm VM, a Args) Value {
+	o, n, ok := vm.arrThis(a, "reduceRight")
+	if !ok {
+		return Exc
+	}
+	f := a.at(0)
+	if !isCallable(f) {
+		return vm.throwNotFunction(f)
+	}
+	acc := Empty
+	if a.len() > 1 {
+		acc = a.at(1)
+	}
+	for i := n - 1; i >= 0; {
+		v := vm.elemFind(o, i)
+		if v == Exc {
+			return Exc
+		}
+		if v == NotFound {
+			i = vm.beforeHole(o, i)
+			continue
+		}
+		if acc == Empty {
+			acc = v
+		} else {
+			acc = vm.call(f, Undefined, acc, v, numV(float64(i)), o.v())
+			if acc == Exc {
+				return Exc
+			}
+		}
+		i--
+	}
+	if acc == Empty {
+		return vm.throwType("Reduce of empty array with no initial value")
+	}
+	return acc
+}
+
+// --- flat ---
+
+// flatten appends the elements of o to out, those that are arrays taken apart
+// to a depth; f maps them first if it is callable.
+func (vm VM) flatten(out, o Obj, n int64, at *int64, depth float64, f, t Value) bool {
+	if vm.stackLowNow() {
+		_ = vm.throwOverflow()
+		return false
+	}
+	for i := int64(0); i < n; i++ {
+		v := vm.elemFind(o, i)
+		if v == Exc {
+			return false
+		}
+		if v == NotFound {
+			i = vm.afterHole(o, i, n) - 1
+			continue
+		}
+		if f != Empty {
+			v = vm.call(f, t, v, intN(int(i)), o.v())
+			if v == Exc {
+				return false
+			}
+		}
+		if depth > 0 && v.isObj() {
+			r := vm.isArray(v)
+			if r < 0 {
+				return false
+			}
+			if r > 0 {
+				if depth == 1 && vm.appendDense(out, at, Obj(v)) {
+					continue
+				}
+				m, ok := vm.lenOf(Obj(v))
+				if !ok || !vm.flatten(out, Obj(v), m, at, depth-1, Empty, Undefined) {
+					return false
+				}
+				continue
+			}
+		}
+		if *at >= maxSafe {
+			_ = vm.throwType("Invalid array length")
+			return false
+		}
+		if !vm.elemPut(out, *at, v) {
+			return false
+		}
+		*at++
+	}
+	return true
+}
+
+// appendDense appends the elements of a dense array without holes to another.
+func (vm VM) appendDense(out Obj, at *int64, o Obj) bool {
+	if o.kind() != KArray || o.flags()&ofSlowRead != 0 || out.kind() != KArray || out.flags()&ofSlowWrite != 0 {
+		return false
+	}
+	e := o.elems()
+	n := valsLen(e)
+	if n != int(o.arrLen()) || int(*at) != valsLen(out.elems()) || *at+int64(n) > maxDense {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		if valsAt(e, i) == Empty {
+			return false
+		}
+	}
+	if n > 0 {
+		vm.setElemRaw(out, uint32(int(*at)+n-1), Undefined)
+		copyMem(out.elems()+valsHdr+uintptr(*at)*8, e+valsHdr, n*8)
+		vm.barrier(out.elems())
+	}
+	*at += int64(n)
+	if uint32(*at) > out.arrLen() {
+		out.setArrLen(uint32(*at))
+	}
+	return true
+}
+
+func arrFlat(vm VM, a Args) Value {
+	o, n, ok := vm.arrThis(a, "flat")
+	if !ok {
+		return Exc
+	}
+	depth := 1.0
+	if a.at(0) != Undefined {
+		depth, ok = vm.toInteger(a.at(0))
+		if !ok {
+			return Exc
+		}
+	}
+	out := vm.speciesArray(o, 0)
+	at := int64(0)
+	if out == Exc || !vm.flatten(Obj(out), o, n, &at, depth, Empty, Undefined) {
+		return Exc
+	}
+	return out
+}
+
+func arrFlatMap(vm VM, a Args) Value {
+	o, n, ok := vm.arrThis(a, "flatMap")
+	if !ok {
+		return Exc
+	}
+	if !isCallable(a.at(0)) {
+		return vm.throwNotFunction(a.at(0))
+	}
+	out := vm.speciesArray(o, 0)
+	at := int64(0)
+	if out == Exc || !vm.flatten(Obj(out), o, n, &at, 1, a.at(0), a.at(1)) {
+		return Exc
+	}
+	return out
+}
+
+// --- text ---
+
+// joinEnter notes that o is being joined; false if it already is.
+func (vm VM) joinEnter(o Obj) bool {
+	x := &vm.x().extra
+	for _, v := range x.joins {
+		if v == o.v() {
+			return false
+		}
+	}
+	x.joins = append(x.joins, o.v())
+	return true
+}
+
+func (vm VM) joinLeave() {
+	x := &vm.x().extra
+	x.joins.Truncate(len(x.joins) - 1)
+}
+
+func (b *strBuilder) int(i int32) {
+	u := uint32(i)
+	if i < 0 {
+		b.char('-')
+		u = -u
+	}
+	if b.two {
+		var d [12]byte
+		n := putInt(unsafe.Of(&d).Addr(), u)
+		b.bytes(d[:n])
+		return
+	}
+	b.n += putInt(b.room(12), u)
+}
+
+// putInt writes the digits of u at p and tells how many they are; there must be
+// room for ten.
+func putInt(p uintptr, u uint32) int {
+	if u < 10 {
+		st8(p, byte('0'+u))
+		return 1
+	}
+	n := 2
+	for x := u / 100; x > 0; x /= 10 {
+		n++
+	}
+	q := p + uintptr(n)
+	for u >= 10 {
+		q--
+		st8(q, byte('0'+u%10))
+		u /= 10
+	}
+	st8(q-1, byte('0'+u))
+	return n
+}
+
+// joinTo appends the elements with sep between them; locale has the arguments
+// for their toLocaleString.
+func (vm VM) joinTo(b *strBuilder, o Obj, n int64, sep Str, locale ?[2]Value) bool {
+	st := vm.textOf(sep)
+	if st.n > 0 && float64(n-1)*float64(st.n) > maxStrLen {
+		// The end is known: there is no need to go there. What runs before it
+		// would have to be seen, so only for a plain array.
+		if o.kind() == KArray && vm.plainHoles(o) {
+			_ = vm.throwRange("Invalid string length")
+			return false
+		}
+	}
+	for i := int64(0); i < n; i++ {
+		if i > 0 && st.n > 0 {
+			if st.n == 1 && !st.two {
+				b.char(uint16(ld8(st.p)))
+			} else {
+				b.text(&st)
+			}
+			if b.len() > maxStrLen {
+				_ = vm.throwRange("Invalid string length")
+				return false
+			}
+		}
+		v := vm.elemGet(o, i)
+		if v == Exc {
+			return false
+		}
+		if v.isNullish() {
+			if st.n == 0 && v == Undefined && i&15 == 15 {
+				i = vm.afterHole(o, i, n) - 1
+			}
+			continue
+		}
+		if locale != nil {
+			v = vm.invokeN(v, nToLocaleString, locale[0], locale[1])
+			if v == Exc {
+				return false
+			}
+		}
+		if v.isInt() {
+			b.int(v.int())
+			continue
+		}
+		s := vm.toStr(v)
+		if s == Exc {
+			return false
+		}
+		b.str(vm, Str(s))
+	}
+	return true
+}
+
+func digits(i int32) int {
+	u := uint32(i)
+	n := 1
+	if i < 0 {
+		u = -u
+		n = 2
+	}
+	for u >= 10 {
+		u /= 10
+		n++
+	}
+	return n
+}
+
+// joinQuick joins a dense array of strings and integers, measured first; Empty
+// if it has something else.
+func (vm VM) joinQuick(o Obj, n int64, sep Str) Value {
+	if !vm.denseRead(o) || n > maxDense || n < 2 {
+		return Empty
+	}
+	e := o.elems()
+	m := min(valsLen(e), int(n))
+	total := int(n-1) * sep.len()
+	wide := sep.two()
+	for i := 0; i < m; i++ {
+		v := valsAt(e, i)
+		if v.isInt() {
+			total += digits(v.int())
+		} else if v.isStr() {
+			total += Str(v).len()
+			wide = wide || Str(v).two()
+		} else if v != Empty && !v.isNullish() {
+			return Empty
+		}
+	}
+	if total > maxStrLen {
+		return vm.throwRange("Invalid string length")
+	}
+	if total == 0 {
+		return vm.s().empty.v()
+	}
+	out := vm.newStr(total, wide)
+	p := uintptr(out) + strData
+	w := uintptr(1)
+	if wide {
+		w = 2
+	}
+	sl := uintptr(sep.len())
+	sc := uint8(0)
+	if sl == 1 && !sep.two() {
+		sc = ld8(sep.chars())
+	}
+	for i := 0; i < int(n); i++ {
+		if i > 0 && sl > 0 {
+			if sc != 0 && !wide {
+				st8(p, sc)
+			} else {
+				vm.copyChars(p, wide, sep)
+			}
+			p += sl * w
+		}
+		v := Empty
+		if i < m {
+			v = valsAt(e, i)
+		}
+		if v.isInt() {
+			k := digits(v.int())
+			u := uint32(v.int())
+			neg := v.int() < 0
+			if neg {
+				u = -u
+			}
+			for j := k - 1; j >= 0; j-- {
+				c := uint8('0' + u%10)
+				u /= 10
+				if neg && j == 0 {
+					c = '-'
+				}
+				if wide {
+					st16(p+uintptr(j)*2, uint16(c))
+				} else {
+					st8(p+uintptr(j), c)
+				}
+			}
+			p += uintptr(k) * w
+		} else if v.isStr() {
+			s := Str(v)
+			k := s.len()
+			if !wide && k <= 8 && s.flags()&SFRope == 0 {
+				q := s.chars()
+				for j := uintptr(0); j < uintptr(k); j++ {
+					st8(p+j, ld8(q+j))
+				}
+			} else {
+				vm.copyChars(p, wide, s)
+			}
+			p += uintptr(k) * w
+		}
+	}
+	return out.v()
+}
+
+func (vm VM) joinArr(o Obj, n int64, sep Value, locale ?[2]Value) Value {
+	if !vm.joinEnter(o) {
+		return vm.s().empty.v()
+	}
+	r := Exc
+	s := sep
+	if sep == Undefined {
+		s = vm.charStr(',').v()
+	} else {
+		s = vm.toStr(sep)
+	}
+	if s != Exc {
+		if n == 1 && locale == nil {
+			// Nothing to put together.
+			r = vm.elemGet(o, 0)
+			if r.isNullish() {
+				r = vm.s().empty.v()
+			} else if r != Exc {
+				r = vm.toStr(r)
+			}
+		} else {
+			f := vm.flat(Str(s))
+			if locale == nil {
+				if r = vm.joinQuick(o, n, f); r != Empty {
+					vm.joinLeave()
+					return r
+				}
+				r = Exc
+			}
+			var b strBuilder
+			if vm.joinTo(&b, o, n, f, locale) {
+				r = b.done(vm)
+			}
+		}
+	}
+	vm.joinLeave()
+	return r
+}
+
+func arrJoin(vm VM, a Args) Value {
+	o, n, ok := vm.arrThis(a, "join")
+	if !ok {
+		return Exc
+	}
+	return vm.joinArr(o, n, a.at(0), nil)
+}
+
+func arrToString(vm VM, a Args) Value {
+	v := a.this()
+	if v.isNullish() {
+		return vm.throwType("Cannot convert undefined or null to object")
+	}
+	v = vm.toObj(v)
+	f := vm.getN(Obj(v), nJoin)
+	if f == Exc {
+		return Exc
+	}
+	if !isCallable(f) {
+		f = vm.in(rObjectToString)
+	}
+	return vm.call(f, v)
+}
+
+func arrToLocale(vm VM, a Args) Value {
+	o, n, ok := vm.arrThis(a, "toLocaleString")
+	if !ok {
+		return Exc
+	}
+	return vm.joinArr(o, n, Undefined, [2]Value{a.at(0), a.at(1)})
+}
+
+// --- sorting ---
+
+func (vm VM) threw() bool { return vm.s().exc != Empty }
+
+// mergeSort sorts a stably: natural runs, short ones extended by insertion,
+// merged pairwise. less(x, y) is asked with x behind y; once it throws the order
+// no longer matters.
+func mergeSort[T Copy & Owned](vm VM, a *Vec[T], less func(x, y T) bool) {
+	const minRun = 12
+	n := len(*a)
+	if n < 2 {
+		return
+	}
+	var runs Vec[int] // where they start
+	s := (*a)[:]
+	for i := 0; i < n && !vm.threw(); {
+		runs = append(runs, i)
+		j := i + 1
+		if j < n {
+			if less(s[j], s[i]) {
+				j++
+				for j < n && !vm.threw() && less(s[j], s[j-1]) {
+					j++
+				}
+				for p, q := i, j-1; p < q; {
+					x := s[p]
+					s[p] = s[q]
+					s[q] = x
+					p++
+					q--
+				}
+			} else {
+				j++
+				for j < n && !vm.threw() && !less(s[j], s[j-1]) {
+					j++
+				}
+			}
+		}
+		for end := min(i+minRun, n); j < end && !vm.threw(); j++ {
+			x := s[j]
+			lo, hi := i, j
+			for lo < hi {
+				m := (lo + hi) / 2
+				if less(x, s[m]) {
+					hi = m
+				} else {
+					lo = m + 1
+				}
+			}
+			for k := j; k > lo; k-- {
+				s[k] = s[k-1]
+			}
+			s[lo] = x
+		}
+		i = j
+	}
+	if len(runs) == 1 || vm.threw() {
+		return
+	}
+	tmp := make(Vec[T], 0, n/2+1)
+	for len(runs) > 1 {
+		out := 0
+		for r := 0; r < len(runs); r += 2 {
+			lo := runs[r]
+			if r+1 < len(runs) {
+				mid := runs[r+1]
+				hi := n
+				if r+2 < len(runs) {
+					hi = runs[r+2]
+				}
+				mergeRuns(vm, s, &tmp, lo, mid, hi, less)
+				if vm.threw() {
+					return
+				}
+			}
+			runs[out] = lo
+			out++
+		}
+		runs.Truncate(out)
+	}
+}
+
+func mergeRuns[T Copy & Owned](vm VM, s []T, tmp *Vec[T], lo, mid, hi int, less func(x, y T) bool) {
+	if !less(s[mid], s[mid-1]) || vm.threw() {
+		return
+	}
+	// What is in place already at the start stays.
+	l, h := lo, mid-1
+	for l < h {
+		m := (l + h) / 2
+		if less(s[mid], s[m]) {
+			h = m
+		} else {
+			l = m + 1
+		}
+	}
+	lo = l
+	tmp.Clear()
+	for i := lo; i < mid; i++ {
+		*tmp = append(*tmp, s[i])
+	}
+	t := (*tmp)[:]
+	i, j, k := 0, mid, lo
+	for i < len(t) && j < hi && !vm.threw() {
+		if less(s[j], t[i]) {
+			s[k] = s[j]
+			j++
+		} else {
+			s[k] = t[i]
+			i++
+		}
+		k++
+	}
+	for i < len(t) {
+		s[k] = t[i]
+		i++
+		k++
+	}
+}
+
+type sortEnt struct {
+	key uint64 // the start of the text
+	s   Str
+	v   Value
+}
+
+// intKey packs the decimal digits of i so that keys order as the texts do.
+func intKey(i int32) uint64 {
+	var d [11]uint8
+	n := 0
+	u := uint32(i)
+	k := uint64(0)
+	left := uint(16)
+	if i < 0 {
+		u = -u
+		k = 1
+		left--
+	}
+	for u > 0 || n == 0 {
+		d[n] = uint8(u % 10)
+		u /= 10
+		n++
+	}
+	for n > 0 {
+		n--
+		k = k<<4 | uint64(d[n]+2)
+		left--
+	}
+	return k << (left * 4)
+}
+
+func intOfKey(k uint64) int32 {
+	neg := k>>60 == 1
+	if neg {
+		k <<= 4
+	}
+	u := uint32(0)
+	for k != 0 {
+		u = u*10 + uint32(k>>60) - 2
+		k <<= 4
+	}
+	if neg {
+		u = -u
+	}
+	return int32(u)
+}
+
+// sortList sorts the values of a list, undefined ones last, by a comparison
+// function or as strings. False if something threw.
+func (vm VM) sortList(l *List, cmp Value) bool {
+	// The list keeps what is being sorted alive.
+	n := len(l.v)
+	undef := 0
+	ints := true
+	var a Vec[Value]
+	for i := 0; i < n; i++ {
+		v := l.v[i]
+		if v == Undefined {
+			undef++
+			continue
+		}
+		if !v.isInt() {
+			ints = false
+		}
+		a = append(a, v)
+	}
+	if cmp != Undefined {
+		mergeSort(vm, &a, func(x, y Value) bool {
+			r := vm.call(cmp, Undefined, x, y)
+			if r.isInt() {
+				return r.int() < 0
+			}
+			f, ok := vm.toNum(r)
+			return ok && f < 0
+		})
+		if vm.threw() {
+			return false
+		}
+	} else if ints {
+		ks := make(Vec[uint64], len(a))
+		for i := 0; i < len(a); i++ {
+			ks[i] = intKey(a[i].int())
+		}
+		slices.Sort(ks[:])
+		for i := 0; i < len(a); i++ {
+			a[i] = intV(intOfKey(ks[i]))
+		}
+	} else if len(a) > 1 {
+		ents := make(Vec[sortEnt], 0, len(a))
+		wide := false
+		for i := 0; i < len(a); i++ {
+			s := vm.toStr(a[i])
+			if s == Exc {
+				return false
+			}
+			f := vm.flat(Str(s))
+			l.add(f.v())
+			wide = wide || f.two()
+			ents = append(ents, sortEnt{0, f, a[i]})
+		}
+		for i := 0; i < len(ents); i++ {
+			ents[i].key = textKey(ents[i].s, wide)
+		}
+		mergeSort(vm, &ents, func(x, y sortEnt) bool {
+			if x.key != y.key {
+				return x.key < y.key
+			}
+			return x.s != y.s && vm.strCmp(x.s, y.s) < 0
+		})
+		for i := 0; i < len(a); i++ {
+			a[i] = ents[i].v
+		}
+	}
+	l.v.Truncate(n)
+	for i := 0; i < len(a); i++ {
+		l.v[i] = a[i]
+	}
+	for i := len(a); i < n; i++ {
+		l.v[i] = Undefined
+	}
+	return true
+}
+
+// textKey is the first 8 characters, or 4 if some text is two-byte.
+func textKey(s Str, wide bool) uint64 {
+	p := s.chars()
+	n := s.len()
+	k := uint64(0)
+	if !wide {
+		for i := 0; i < 8; i++ {
+			k <<= 8
+			if i < n {
+				k |= uint64(ld8(p + uintptr(i)))
+			}
+		}
+		return k
+	}
+	two := s.two()
+	for i := 0; i < 4; i++ {
+		k <<= 16
+		if i < n {
+			if two {
+				k |= uint64(ld16(p + uintptr(i)*2))
+			} else {
+				k |= uint64(ld8(p + uintptr(i)))
+			}
+		}
+	}
+	return k
+}
+
+func arrSort(vm VM, a Args) Value {
+	cmp := a.at(0)
+	if cmp != Undefined && !isCallable(cmp) {
+		return vm.throwTypeK("The comparison function must be either a function or undefined: %v", 0, cmp)
+	}
+	o, n, ok := vm.arrThis(a, "sort")
+	if !ok {
+		return Exc
+	}
+	if n > maxDense {
+		return vm.throwRange("Invalid array length")
+	}
+	if n <= sortFewMax && vm.denseRead(o) && valsLen(o.elems()) <= sortFewMax {
+		// A few elements are sorted where they are, on the stack.
+		var buf [sortFewMax]Value
+		e := o.elems()
+		m := valsLen(e)
+		k, undef := 0, 0
+		for i := 0; i < m; i++ {
+			switch v := valsAt(e, i); v {
+			case Empty:
+			case Undefined:
+				undef++
+			default:
+				buf[k] = v
+				k++
+			}
+		}
+		switch vm.sortFew(buf[:k], cmp) {
+		case 0:
+			return Exc
+		case 1:
+			for i := 0; i < undef; i++ {
+				buf[k+i] = Undefined
+			}
+			return vm.sortStore(o, n, buf[:k+undef])
+		default:
+		}
+	}
+	l := vm.newList()
+	defer l.drop()
+	if vm.denseRead(o) {
+		e := o.elems()
+		m := valsLen(e)
+		for i := 0; i < m; i++ {
+			if v := valsAt(e, i); v != Empty {
+				l.add(v)
+			}
+		}
+	} else {
+		for i := int64(0); i < n; i++ {
+			v := vm.elemFind(o, i)
+			if v == Exc {
+				return Exc
+			}
+			if v == NotFound {
+				i = vm.afterHole(o, i, n) - 1
+				continue
+			}
+			l.add(v)
+		}
+	}
+	if !vm.sortList(&l, cmp) {
+		return Exc
+	}
+	return vm.sortStore(o, n, l.v[:])
+}
+
+const sortFewMax = 12 // one run of mergeSort
+
+// sortFew sorts a few values, none of them undefined, as sortList does. 0: it
+// threw, 1: done, 2: not done, and nothing has happened.
+func (vm VM) sortFew(s []Value, cmp Value) int {
+	n := len(s)
+	if cmp != Undefined {
+		// As mergeSort does it for one run: what is in order at the start, then
+		// the rest put in one by one.
+		if n < 2 {
+			return 1
+		}
+		j := 2
+		switch vm.sortLess(cmp, s[1], s[0]) {
+		case 1:
+			for j < n {
+				r := vm.sortLess(cmp, s[j], s[j-1])
+				if r < 0 {
+					return 0
+				}
+				if r == 0 {
+					break
+				}
+				j++
+			}
+			for p, q := 0, j-1; p < q; {
+				x := s[p]
+				s[p] = s[q]
+				s[q] = x
+				p++
+				q--
+			}
+		case 0:
+			for j < n {
+				r := vm.sortLess(cmp, s[j], s[j-1])
+				if r < 0 {
+					return 0
+				}
+				if r == 1 {
+					break
+				}
+				j++
+			}
+		default:
+			return 0
+		}
+		for ; j < n; j++ {
+			x := s[j]
+			lo, hi := 0, j
+			for lo < hi {
+				m := (lo + hi) / 2
+				r := vm.sortLess(cmp, x, s[m])
+				if r < 0 {
+					return 0
+				}
+				if r == 1 {
+					hi = m
+				} else {
+					lo = m + 1
+				}
+			}
+			for k := j; k > lo; k-- {
+				s[k] = s[k-1]
+			}
+			s[lo] = x
+		}
+		return 1
+	}
+	ints, strs := true, true
+	for i := 0; i < n; i++ {
+		ints = ints && s[i].isInt()
+		strs = strs && s[i].isStr()
+	}
+	if ints {
+		var ks [sortFewMax]uint64
+		for j := 0; j < n; j++ {
+			k := intKey(s[j].int())
+			i := j
+			for ; i > 0 && ks[i-1] > k; i-- {
+				ks[i] = ks[i-1]
+			}
+			ks[i] = k
+		}
+		for i := 0; i < n; i++ {
+			s[i] = intV(intOfKey(ks[i]))
+		}
+		return 1
+	}
+	if !strs {
+		return 2
+	}
+	for j := 1; j < n; j++ {
+		x := s[j]
+		i := j
+		for ; i > 0 && s[i-1] != x && vm.strCmp(Str(x), Str(s[i-1])) < 0; i-- {
+			s[i] = s[i-1]
+		}
+		s[i] = x
+	}
+	return 1
+}
+
+// sortLess asks the comparison function whether x comes before y: 1, 0, or -1
+// if it threw.
+func (vm VM) sortLess(cmp, x, y Value) int {
+	r := vm.call(cmp, Undefined, x, y)
+	if r.isInt() {
+		return b2i(r.int() < 0)
+	}
+	if r == Exc {
+		return -1
+	}
+	f, ok := vm.toNum(r)
+	if !ok {
+		return -1
+	}
+	return b2i(f < 0)
+}
+
+// sortStore puts the sorted values back and removes what else there was.
+func (vm VM) sortStore(o Obj, n int64, vals []const Value) Value {
+	m := len(vals)
+	if vm.denseWrite(o) && int64(o.arrLen()) == n && valsLen(o.elems()) >= m {
+		e := o.elems()
+		for i := 0; i < m; i++ {
+			stv(e+valsHdr+uintptr(i)*8, vals[i])
+		}
+		vm.barrier(e)
+		if valsLen(e) > m {
+			st32(e+8, uint32(m))
+		}
+		return o.v()
+	}
+	for i := 0; i < m; i++ {
+		if !vm.elemSet(o, int64(i), vals[i]) {
+			return Exc
+		}
+	}
+	for i := int64(m); i < n; i++ {
+		v := vm.elemFind(o, i)
+		if v == Exc {
+			return Exc
+		}
+		if v == NotFound {
+			i = vm.afterHole(o, i, n) - 1
+			continue
+		}
+		if !vm.elemDel(o, i) {
+			return Exc
+		}
+	}
+	return o.v()
+}
+
+func arrToSorted(vm VM, a Args) Value {
+	cmp := a.at(0)
+	if cmp != Undefined && !isCallable(cmp) {
+		return vm.throwTypeK("The comparison function must be either a function or undefined: %v", 0, cmp)
+	}
+	o, n, ok := vm.arrThis(a, "toSorted")
+	if !ok {
+		return Exc
+	}
+	r := vm.arrayFor(n)
+	if r == Exc {
+		return Exc
+	}
+	l := vm.newList()
+	defer l.drop()
+	for i := int64(0); i < n; i++ {
+		v := vm.elemGet(o, i)
+		if v == Exc {
+			return Exc
+		}
+		l.add(v)
+	}
+	if !vm.sortList(&l, cmp) {
+		return Exc
+	}
+	for i := 0; i < l.len(); i++ {
+		if !vm.elemPut(Obj(r), int64(i), l.v[i]) {
+			return Exc
+		}
+	}
+	return r
+}
+
+// --- iterators ---
+
+// Fields of KArrayIter: the object (undefined at the end), the next index, what
+// it gives: 0 keys, 1 values, 2 entries.
+func (vm VM) arrayIter(v Value, what int32) Value {
+	ov := vm.toObj(v)
+	if ov == Exc {
+		return Exc
+	}
+	o := vm.newObj(KArrayIter, vm.in(rArrayIterProto), 3)
+	o.setF(vm, 0, ov)
+	o.setF(vm, 1, intV(0))
+	o.setF(vm, 2, intV(what))
+	return o.v()
+}
+
+func arrKeys(vm VM, a Args) Value    { return vm.arrayIter(a.this(), 0) }
+func arrValues(vm VM, a Args) Value  { return vm.arrayIter(a.this(), 1) }
+func arrEntries(vm VM, a Args) Value { return vm.arrayIter(a.this(), 2) }
+
+func arrIterNext(vm VM, a Args) Value {
+	it := vm.recv(a, KArrayIter, "Array Iterator.prototype.next")
+	if it == 0 {
+		return Exc
+	}
+	return vm.iterAnswer(vm.arrIterStep(it))
+}
+
+// iterAnswer wraps what a step function gave into a result object.
+func (vm VM) iterAnswer(v Value) Value {
+	if v == Exc {
+		return Exc
+	}
+	if v == NotFound {
+		return vm.iterResult(Undefined, true)
+	}
+	return vm.iterResult(v, false)
+}
+
+// arrIterStep is the next value, NotFound at the end.
+func (vm VM) arrIterStep(it Obj) Value {
+	ov := it.f(0)
+	if ov == Undefined {
+		return NotFound
+	}
+	o := Obj(ov)
+	i := int64(it.f(1).num())
+	n := int64(0)
+	if o.kind() == KArray {
+		n = int64(o.arrLen())
+	} else if o.kind() == KTyped {
+		m := vm.typedReal(o)
+		if m < 0 {
+			return vm.throwType("Cannot perform %ArrayIteratorPrototype%.next on a detached ArrayBuffer")
+		}
+		n = int64(m)
+	} else {
+		ok := true
+		n, ok = vm.lenOf(o)
+		if !ok {
+			return Exc
+		}
+	}
+	if i >= n {
+		it.setF(vm, 0, Undefined)
+		return NotFound
+	}
+	it.setF(vm, 1, numV(float64(i+1)))
+	what := it.f(2).int()
+	if what == 0 {
+		return numV(float64(i))
+	}
+	v := vm.elemGet(o, i)
+	if v == Exc {
+		return Exc
+	}
+	if what == 2 {
+		v = vm.arrayOf(numV(float64(i)), v).v()
+	}
+	return v
+}
+
+// --- fromAsync ---
+
+// The state of an Array.fromAsync call: a record of the kind of continuation,
+// where it is, the promise, the array made, the index, the mapping function,
+// its this, and then the iterator's two values or the array-like and its length;
+// last the exception to report after closing.
+const (
+	faKind = iota
+	faState
+	faPromise
+	faOut
+	faIndex
+	faMap
+	faThis
+	faIter
+	faNext
+	faExc
+)
+
+const (
+	fsNext   int32 = iota // the result of next()
+	fsMapped              // what the mapping function gave, iterating
+	fsValue               // an element of an array-like
+	fsValueMapped
+	fsClosed // the iterator's return()
+)
+
+func arrayFromAsync(vm VM, a Args) Value {
+	p := vm.newPromise(vm.in(rPromiseProto))
+	r := vm.newRec(intV(ncArrayAsync), intV(0), p.v(), Undefined, intV(0), a.at(1), a.at(2), Undefined, Undefined, Undefined)
+	if !vm.fromAsyncStart(r, a.this(), a.at(0)) {
+		if vm.s().interrupt&intTerminate != 0 {
+			return Exc
+		}
+		vm.settle(p, vm.takeExc(), false)
+	}
+	return p.v()
+}
+
+func (vm VM) fromAsyncStart(r uintptr, c, items Value) bool {
+	f := recAt(r, faMap)
+	if f != Undefined && !isCallable(f) {
+		_ = vm.throwNotFunction(f)
+		return false
+	}
+	if items.isNullish() {
+		_ = vm.throwTypeK("%v is not iterable", 0, items)
+		return false
+	}
+	m := vm.method(items, vm.sy(syAsyncIterator))
+	isSync := m == Undefined
+	if isSync {
+		m = vm.method(items, vm.sy(syIterator))
+	}
+	if m == Exc {
+		return false
+	}
+	if m != Undefined {
+		out := Undefined
+		if isCtor(c) {
+			out = vm.construct(c, c)
+			if out == Exc {
+				return false
+			}
+		} else {
+			out = vm.newArray(0).v()
+		}
+		vm.recSet(r, faOut, out)
+		var it [3]Value
+		if !vm.iterFrom(items, m, unsafe.Of(&it[0]).Addr()) {
+			return false
+		}
+		if isSync {
+			o := vm.newObj(KAsyncFromSync, vm.in(rAsyncFromSyncProto), 2)
+			o.setF(vm, 0, it[0])
+			o.setF(vm, 1, it[1])
+			it[0] = o.v()
+			it[1] = vm.in(rAsyncFromSyncNext)
+		}
+		vm.recSet(r, faIter, it[0])
+		vm.recSet(r, faNext, it[1])
+		return vm.fromAsyncNext(r)
+	}
+	src := Obj(vm.toObj(items))
+	n, ok := vm.lenOf(src)
+	if !ok {
+		return false
+	}
+	out := Undefined
+	if isCtor(c) {
+		out = vm.construct(c, c, numV(float64(n)))
+	} else {
+		out = vm.arrayCreate(n)
+	}
+	if out == Exc {
+		return false
+	}
+	vm.recSet(r, faOut, out)
+	vm.recSet(r, faIter, src.v())
+	vm.recSet(r, faNext, numV(float64(n)))
+	return vm.fromAsyncElem(r)
+}
+
+func (vm VM) fromAsyncWait(r uintptr, state int32, v Value) bool {
+	p := vm.promiseResolve(v)
+	if p == Exc {
+		return false
+	}
+	vm.recSet(r, faState, intV(state))
+	vm.addReaction(Obj(p), rcNative, Value(r), Undefined, Undefined)
+	return true
+}
+
+func (vm VM) fromAsyncNext(r uintptr) bool {
+	v := vm.call(recAt(r, faNext), recAt(r, faIter))
+	return v != Exc && vm.fromAsyncWait(r, fsNext, v)
+}
+
+func (vm VM) fromAsyncElem(r uintptr) bool {
+	i := recAt(r, faIndex).num()
+	if i >= recAt(r, faNext).num() {
+		return vm.fromAsyncDone(r)
+	}
+	v := vm.elemGet(Obj(recAt(r, faIter)), int64(i))
+	return v != Exc && vm.fromAsyncWait(r, fsValue, v)
+}
+
+func (vm VM) fromAsyncDone(r uintptr) bool {
+	out := Obj(recAt(r, faOut))
+	if !vm.lenSet(out, int64(recAt(r, faIndex).num())) {
+		return false
+	}
+	vm.resolvePromise(Obj(recAt(r, faPromise)), out.v())
+	return true
+}
+
+// fromAsyncPut stores a finished element.
+func (vm VM) fromAsyncPut(r uintptr, v Value) bool {
+	i := recAt(r, faIndex).num()
+	vm.recSet(r, faIndex, numV(i+1))
+	return vm.elemPut(Obj(recAt(r, faOut)), int64(i), v)
+}
+
+// fromAsyncGo continues after an await.
+func (vm VM) fromAsyncGo(r uintptr, v Value, ok bool) {
+	state := recAt(r, faState).int()
+	if state == fsClosed {
+		vm.settle(Obj(recAt(r, faPromise)), recAt(r, faExc), false)
+		return
+	}
+	good := false
+	closing := false // an error now closes the iterator
+	f := recAt(r, faMap)
+	i := recAt(r, faIndex)
+	if !ok {
+		_ = vm.throw(v)
+		closing = state == fsMapped
+	} else {
+		switch state {
+		case fsNext:
+			if !v.isObj() {
+				_ = vm.throwTypeK("Iterator result %v is not an object", 0, v)
+				break
+			}
+			d := vm.getN(Obj(v), nDone)
+			if d == Exc {
+				break
+			}
+			if vm.truthy(d) {
+				good = vm.fromAsyncDone(r)
+				break
+			}
+			x := vm.getN(Obj(v), nValue)
+			if x == Exc {
+				break
+			}
+			closing = true
+			if f != Undefined {
+				x = vm.call(f, recAt(r, faThis), x, i)
+				good = x != Exc && vm.fromAsyncWait(r, fsMapped, x)
+			} else if vm.fromAsyncPut(r, x) {
+				closing = false
+				good = vm.fromAsyncNext(r)
+			}
+		case fsMapped:
+			closing = true
+			if vm.fromAsyncPut(r, v) {
+				closing = false
+				good = vm.fromAsyncNext(r)
+			}
+		case fsValue:
+			if f != Undefined {
+				x := vm.call(f, recAt(r, faThis), v, i)
+				good = x != Exc && vm.fromAsyncWait(r, fsValueMapped, x)
+			} else {
+				good = vm.fromAsyncPut(r, v) && vm.fromAsyncElem(r)
+			}
+		default:
+			good = vm.fromAsyncPut(r, v) && vm.fromAsyncElem(r)
+		}
+	}
+	if good || vm.s().interrupt&intTerminate != 0 {
+		return
+	}
+	e := vm.takeExc()
+	if closing {
+		vm.recSet(r, faExc, e)
+		it := recAt(r, faIter)
+		m := vm.method(it, vm.nm(nReturn))
+		if m != Exc && m != Undefined {
+			x := vm.call(m, it)
+			if x != Exc && vm.fromAsyncWait(r, fsClosed, x) {
+				return
+			}
+			m = Exc
+		}
+		if m == Exc {
+			_ = vm.takeExc()
+		}
+	}
+	vm.settle(Obj(recAt(r, faPromise)), e, false)
+}

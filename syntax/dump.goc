@@ -1,0 +1,265 @@
+package syntax
+
+import (
+	"strconv"
+	"strings"
+)
+
+// Names for Dump, in the order of the constants.
+
+var kindNames = []const string{
+	"None",
+	"Ident", "Number", "String", "BigInt", "RegExp", "Template", "TemplateStr", "Tagged", "Null",
+	"True", "False", "This", "Super", "NewTarget", "ImportMeta", "Array", "Object", "Property",
+	"Function", "Class", "ClassMember", "PrivateName", "Unary", "Update", "Binary", "Logical", "Assign",
+	"Cond", "Call", "New", "Member", "Index", "PrivateMember", "PrivateIn", "OptChain", "Seq", "Spread",
+	"Yield", "Await", "ImportCall", "Paren", "ArrayPattern", "ObjectPattern", "PropPattern", "Default",
+	"Rest", "Var", "Declarator", "ExprStmt", "Block", "Empty", "If", "For", "ForIn", "ForOf", "While",
+	"DoWhile", "Return", "Break", "Continue", "Throw", "Try", "Catch", "Switch", "Case", "Labeled",
+	"With", "Debugger", "FuncDecl", "ExportDefault",
+}
+
+var opNames = []const string{
+	"EOF", "ArrowEnd", "Ident", "Private", "Number", "BigInt", "String", "Template", "EscKeyword",
+	"LBrace", "RBrace", "LParen", "RParen", "LBracket", "RBracket", "Semi", "Comma", "Colon", "Dot",
+	"Ellipsis", "Quest", "QuestDot", "Arrow", "Not", "Tilde", "Inc", "Dec", "QuestQuest", "OrOr",
+	"AndAnd", "Or", "Xor", "And", "Eq", "Ne", "EqStrict", "NeStrict", "Lt", "Gt", "Le", "Ge",
+	"Instanceof", "In", "Shl", "Sar", "Shr", "Plus", "Minus", "Star", "Slash", "Percent", "StarStar",
+	"Assign", "QuestQuestAssign", "OrOrAssign", "AndAndAssign", "OrAssign", "XorAssign", "AndAssign",
+	"ShlAssign", "SarAssign", "ShrAssign", "PlusAssign", "MinusAssign", "StarAssign", "SlashAssign",
+	"PercentAssign", "StarStarAssign", "Break", "Case", "Catch", "Class", "Const", "Continue",
+	"Debugger", "Default", "Delete", "Do", "Else", "Enum", "Export", "Extends", "False", "Finally",
+	"For", "Function", "If", "Import", "New", "Null", "Return", "Super", "Switch", "This", "Throw",
+	"True", "Try", "Typeof", "Var", "Void", "While", "With", "Let", "Using",
+}
+
+var propNames = []const string{
+	"init", "get", "set", "method", "shorthand", "proto", "field", "block", "accessor", "source",
+	"defer",
+}
+
+var nodeFlagNames = []const string{
+	"computed", "static", "prefix", "optional", "delegate", "await", "directive", "dynamic", "eval",
+	"paren", "trailing", "anonfunc", "escaped", "binding", "store", "tdz",
+}
+
+var varKindNames = []const string{
+	"var", "param", "let", "const", "class", "func", "catch", "funcname", "classname", "import",
+	"private", "using", "arguments", "default",
+}
+
+var varFlagNames = []const string{
+	"captured", "assigned", "needstdz", "isfunc", "lexicalparam", "privstatic", "privmethod", "privget",
+	"privset", "exported", "referenced",
+}
+
+var scopeKindNames = []const string{
+	"none", "script", "module", "eval", "func", "body", "lexical", "block", "for", "catch", "switch",
+	"with", "class", "funcname",
+}
+
+var funcFlagNames = []const string{
+	"arrow", "async", "generator", "strict", "method", "getter", "setter", "ctor", "derived",
+	"fieldinit", "staticblock", "exprbody", "simpleparams", "usesthis", "usesarguments",
+	"usesnewtarget", "usessuper", "supercall", "haseval", "hasdirectives", "decl", "expr", "program",
+	"module", "hasawait", "innerfunc", "capturesthis", "hastry", "paramexprs", "classfieldarrow",
+}
+
+// KindName is the name of a node kind without its K.
+func KindName(k Kind) string {
+	if int(k) < len(kindNames) {
+		return kindNames[k]
+	}
+	return "?"
+}
+
+func OpName(op Op) string {
+	if op >= PropInit && int(op-PropInit) < len(propNames) {
+		return propNames[op-PropInit]
+	}
+	if int(op) < len(opNames) {
+		return opNames[op]
+	}
+	return "?"
+}
+
+func flagText(sb *strings.Builder, names []const string, flags uint32) {
+	for i, s := range names {
+		if flags&(1<<uint(i)) != 0 {
+			sb.WriteString(" ")
+			sb.WriteString(s)
+		}
+	}
+}
+
+// Dump writes a tree as text, for debugging: every function with its scopes
+// and statements.
+func (t *const Tree) Dump() string {
+	d := dumper{t: t}
+	for f := 1; f < len(t.Funcs); f++ {
+		d.function(FuncID(f))
+	}
+	return d.sb.String()
+}
+
+type dumper struct {
+	t  *const Tree
+	sb strings.Builder
+}
+
+func (d *dumper) num(label string, v int32) {
+	d.sb.WriteString(label)
+	d.sb.WriteString(strconv.Itoa(int(v)))
+}
+
+func (d *dumper) str(s StrID) {
+	d.sb.WriteString(" ")
+	if s < 0 {
+		d.sb.WriteString("invalid")
+	} else {
+		d.sb.WriteString(strconv.Quote(d.t.Strs[s]))
+	}
+}
+
+func (d *dumper) indent(n int) {
+	for i := 0; i < n; i++ {
+		d.sb.WriteString("  ")
+	}
+}
+
+func (d *dumper) function(id FuncID) {
+	f := d.t.Funcs[id]
+	d.num("func ", id)
+	d.str(f.Name)
+	d.num(" parent=", f.Parent)
+	d.num(" pos=", int32(f.Pos))
+	d.num("..", int32(f.End))
+	d.num(" params@", int32(f.ParamsPos))
+	d.num(" length=", f.Length)
+	if f.Arguments != 0 {
+		d.num(" arguments=v", f.Arguments)
+	}
+	flagText(&d.sb, funcFlagNames, f.Flags)
+	d.sb.WriteString("\n")
+	for s := 1; s < len(d.t.Scopes); s++ {
+		sc := d.t.Scopes[s]
+		if sc.Func != id || sc.Kind == ScopeNone {
+			continue
+		}
+		d.num("  scope ", int32(s))
+		d.sb.WriteString(" ")
+		d.sb.WriteString(scopeKindNames[sc.Kind])
+		d.num(" in ", sc.Parent)
+		for i, n := range []const string{"eval", "sloppyeval", "captured", "inwith"} {
+			if sc.Flags&(1<<uint(i)) != 0 {
+				d.sb.WriteString(" ")
+				d.sb.WriteString(n)
+			}
+		}
+		d.sb.WriteString("\n")
+		for i := sc.L; i < sc.L+sc.N; i++ {
+			v := d.t.ScopeVars[i]
+			x := d.t.Vars[v]
+			d.num("    v", v)
+			d.str(x.Name)
+			d.sb.WriteString(" ")
+			d.sb.WriteString(varKindNames[x.Kind])
+			flagText(&d.sb, varFlagNames, uint32(x.Flags))
+			d.sb.WriteString("\n")
+		}
+	}
+	for i := f.Params; i < f.Params+f.NParams; i++ {
+		d.node(d.t.Lists[i], 1, "param ")
+	}
+	for i := f.Body; i < f.Body+f.NBody; i++ {
+		d.node(d.t.Lists[i], 1, "")
+	}
+}
+
+func (d *dumper) node(id NodeID, depth int, label string) {
+	d.indent(depth)
+	d.sb.WriteString(label)
+	if id == 0 {
+		d.sb.WriteString("-\n")
+		return
+	}
+	n := d.t.Nodes[id]
+	d.sb.WriteString(KindName(n.Kind))
+	if n.Op != 0 {
+		d.sb.WriteString(" ")
+		d.sb.WriteString(OpName(n.Op))
+	}
+	a := true // A and B are nodes
+	b := true
+	switch n.Kind {
+	case KNumber:
+		d.sb.WriteString(" ")
+		d.sb.WriteString(strconv.FormatFloat(n.Num, 'g', -1, 64))
+	case KIdent:
+		d.str(n.Str)
+		if n.A != 0 {
+			d.num(" v", n.A)
+		}
+		a = false
+	case KPrivateName:
+		d.str(n.Str)
+		if n.A != 0 {
+			d.num(" v", n.A)
+		}
+		a, b = false, false
+	case KRegExp, KTemplateStr:
+		d.str(n.Str)
+		d.str(n.A)
+		a = false
+	case KString, KBigInt, KMember, KBreak, KContinue, KLabeled:
+		d.str(n.Str)
+	case KFunction:
+		d.num(" f", n.A)
+		a = false
+	case KFuncDecl:
+		d.num(" f", n.A)
+		d.num(" v", n.B)
+		if n.C != 0 {
+			d.num(" annexb=v", n.C)
+		}
+		a, b = false, false
+	case KClass:
+		d.str(n.Str)
+		d.num(" outer=v", n.A)
+		d.num(" inner=v", n.D)
+		d.num(" ctor=f", n.C)
+		a = false
+	case KSuper:
+		a = false
+	case KExportDefault:
+		d.num(" v", n.B)
+		b = false
+	}
+	if n.Kind == KCall {
+		b = false
+	}
+	if n.Scope != 0 {
+		d.num(" s", n.Scope)
+	}
+	flagText(&d.sb, nodeFlagNames, uint32(n.Flags))
+	d.num(" @", int32(n.Pos))
+	d.num("..", int32(n.End))
+	d.sb.WriteString("\n")
+	if a && n.A != 0 {
+		d.node(n.A, depth+1, "")
+	}
+	if b && n.B != 0 {
+		d.node(n.B, depth+1, "")
+	}
+	if n.Kind != KClass && n.Kind != KFuncDecl {
+		if n.C != 0 && n.Kind != KMember && n.Kind != KIndex && n.Kind != KPrivateMember && n.Kind != KCall {
+			d.node(n.C, depth+1, "")
+		}
+		if n.D != 0 {
+			d.node(n.D, depth+1, "")
+		}
+	}
+	for i := n.L; i < n.L+n.N; i++ {
+		d.node(d.t.Lists[i], depth+1, "- ")
+	}
+}

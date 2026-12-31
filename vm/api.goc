@@ -1,0 +1,186 @@
+package vm
+
+// The public face of the engine.
+
+// NativeFunc is what embedders write: a built-in function.
+type NativeFunc = NativeFn
+
+func (a Args) Len() int         { return a.len() }
+func (a Args) At(i int) Value   { return a.at(i) }
+func (a Args) This() Value      { return a.this() }
+func (a Args) NewTarget() Value { return a.newTarget() }
+
+// SetGlobalFunc defines a global function.
+func (vm VM) SetGlobalFunc(name string, length int32, f NativeFn) {
+	_ = vm.fn(Obj(vm.in(rGlobal)), name, length, f)
+}
+
+// TakeException returns what was thrown when something returned Exc.
+func (vm VM) TakeException() Value { return vm.takeExc() }
+
+// Describe is a text for people: errors with their stack, strings as they are.
+func (vm VM) Describe(v Value) string {
+	if v.isKind(KError) {
+		s := vm.stackOf(Obj(v))
+		if s.isStr() {
+			return vm.goStr(Str(s))
+		}
+		if s == Exc {
+			_ = vm.takeExc()
+		}
+	}
+	// Objects of a script's own error classes.
+	if v.isObj() && !v.isKind(KProxy) {
+		if m := vm.plainGet(Obj(v), vm.nm(nMessage)); m.isStr() {
+			return vm.className(Obj(v)) + ": " + vm.goStr(Str(m))
+		}
+	}
+	return vm.describe(v)
+}
+
+// ToString is ToString(v) as UTF-8; false if it threw.
+func (vm VM) ToString(v Value) (string, bool) {
+	s := vm.toStr(v)
+	if s == Exc {
+		return "", false
+	}
+	return vm.goStr(Str(s)), true
+}
+
+// Number makes a number.
+func Number(f float64) Value { return numV(f) }
+
+// Collect does a full garbage collection.
+func (vm VM) Collect() { vm.collect(true) }
+
+// NewObject makes an empty object.
+func (vm VM) NewObject() Value { return vm.newPlain().v() }
+
+// NewString makes a string from UTF-8.
+func (vm VM) NewString(s string) Value { return vm.str(s).v() }
+
+// NewFunction makes a built-in function.
+func (vm VM) NewFunction(name string, length int32, f NativeFn) Value { return vm.native(name, length, f).v() }
+
+// NewHTMLDDA makes an object like document.all.
+func (vm VM) NewHTMLDDA(f NativeFn) Value {
+	o := vm.native("", 0, f)
+	info := o.info()
+	st32(info+inFlags, infoFlags(info)|ifUndetectable)
+	return o.v()
+}
+
+// Set is o[name] = v for an object the embedder made.
+func (vm VM) Set(o Value, name string, v Value) bool { return vm.setOrThrow(Obj(o), vm.keyOfText(name), v) }
+
+// Get is o[name], Exc if it threw.
+func (vm VM) Get(o Value, name string) Value { return vm.getV(o, vm.keyOfText(name)) }
+
+// Call calls a function; Exc if it threw.
+func (vm VM) Call(f, this Value, args ...Value) Value { return vm.call(f, this, args...) }
+
+func (v Value) IsObject() bool    { return v.isObj() }
+func (v Value) IsUndefined() bool { return v == Undefined }
+func (v Value) IsString() bool    { return v.isStr() }
+func (v Value) IsNumber() bool    { return v.isNum() }
+func (v Value) Float() float64    { return v.num() }
+
+// Throw makes v the pending exception and returns Exc.
+func (vm VM) Throw(v Value) Value { return vm.throw(v) }
+
+// ThrowTypeError throws a TypeError.
+func (vm VM) ThrowTypeError(msg string) Value { return vm.throwType(msg) }
+
+// SetHost sets what the engine asks its embedder.
+func (vm VM) SetHost(move h Box[Host]) { vm.x().host = move h }
+
+// Keep protects a value from collection until Drop; Kept returns it.
+func (vm VM) Keep(v Value) int32  { return vm.keep(v) }
+func (vm VM) Kept(i int32) Value  { return vm.kept(i) }
+func (vm VM) Drop(i int32)        { vm.drop(i) }
+
+// --- modules ---
+
+// CompileModule returns a module, Exc if it threw. Each request of it must get
+// its module before Link.
+func (vm VM) CompileModule(move src Source) Value {
+	m := vm.compileModule(&src)
+	if m == 0 {
+		return Exc
+	}
+	return Value(m)
+}
+
+func (vm VM) ModuleRequests(m Value) int { return int(Obj(recAt(uintptr(m), mdRequests)).arrLen()) / 5 }
+
+// ModuleRequest returns the specifier, the attributes (an array of names and
+// values) and the phase of a request.
+func (vm VM) ModuleRequest(m Value, i int) (spec string, attrs Value, phase int) {
+	e := Obj(recAt(uintptr(m), mdRequests)).elems()
+	return vm.goStr(Str(valsAt(e, i*5))), valsAt(e, i*5+1), int(valsAt(e, i*5+2).int())
+}
+
+func (vm VM) SetModuleRequest(m Value, i int, q Value) {
+	vm.valsSet(Obj(recAt(uintptr(m), mdRequests)).elems(), i*5+3, q)
+}
+
+// NewSyntheticModule makes a module with the exports of an array of strings.
+func (vm VM) NewSyntheticModule(names Value) Value { return Value(vm.syntheticModule(Obj(names))) }
+
+func (vm VM) SetModuleExport(m Value, name string, v Value) bool {
+	return vm.setExport(uintptr(m), vm.str(name).v(), v)
+}
+
+// Link links a module graph, false if it threw.
+func (vm VM) Link(m Value) bool { return vm.link(uintptr(m)) }
+
+// Evaluate evaluates a linked module; the result is a promise.
+func (vm VM) Evaluate(m Value) Value { return vm.evaluate(uintptr(m)) }
+
+func (vm VM) Namespace(m Value) Value { return vm.namespace(uintptr(m)) }
+
+// FinishImport ends an import(): m is the module, its graph loaded, or Exc if
+// loading failed with the pending exception.
+func (vm VM) FinishImport(promise, m Value, phase int) {
+	if m == Exc {
+		vm.finishImport(Obj(promise), 0, phase)
+		return
+	}
+	vm.finishImport(Obj(promise), uintptr(m), phase)
+}
+
+// PromiseState is 0 pending, 1 fulfilled, 2 rejected, and the result.
+func (vm VM) PromiseState(p Value) (int, Value) {
+	if st := Obj(p).f(prState).int(); st != 0 {
+		return int(st), Obj(p).f(prResult)
+	}
+	return 0, Undefined
+}
+
+// ArrayLen and ArrayAt read arrays the engine passed to the host.
+func (vm VM) ArrayLen(a Value) int          { return int(Obj(a).arrLen()) }
+func (vm VM) ArrayAt(a Value, i int) Value  { return valsAt(Obj(a).elems(), i) }
+func (vm VM) NewArray(vals ...Value) Value  { return vm.arrayOf(vals...).v() }
+
+// Detach detaches an ArrayBuffer.
+func (vm VM) Detach(b Value) bool {
+	if !b.isKind(KBuffer) || Obj(b).f(bfKey) != Undefined {
+		return false
+	}
+	if p := vm.detach(Obj(b)); p != 0 {
+		dropStore(p)
+	}
+	return true
+}
+
+// Terminate stops the running script; any thread may call it.
+func (vm VM) Terminate() {
+	vm.requestInterrupt(intTerminate)
+	vm.stopWaiting()
+}
+
+// LastWasEarly: the pending exception is an early error of the text.
+func (vm VM) LastWasEarly() bool {
+	e := vm.s().exc
+	return e.isKind(KError) && Obj(e).f(errPlace) != Undefined
+}

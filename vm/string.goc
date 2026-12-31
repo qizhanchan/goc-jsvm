@@ -1,0 +1,996 @@
+package vm
+
+import (
+	"math/bits"
+	"mem"
+)
+
+// Str is a string cell:
+//
+//	0  header (flags SF…)
+//	8  u32 length, u32 hash (0: not computed)
+//	16 the characters, one or two bytes each; or the parent of a slice, or
+//	   the left half of a rope
+//	24 the offset of a slice; or the right half of a rope
+type Str uintptr
+
+const (
+	SF2     uint8 = 1 << iota // two bytes a character
+	SFRope                    // left and right; becomes a slice when its characters are needed
+	SFSlice                   // a part of a flat string
+	SFAtom                    // interned: a property key, equal strings are the same cell
+	SFNotIndex                // known not to be an array index
+)
+
+const (
+	strData   = 16
+	maxStrLen = 1<<29 - 24
+	minRope   = 24
+	minSlice  = 14
+)
+
+func (s Str) v() Value     { return Value(s) }
+func (s Str) len() int     { return int(ld32(uintptr(s) + 8)) }
+func (s Str) flags() uint8 { return flagsOf(uintptr(s)) }
+func (s Str) two() bool    { return flagsOf(uintptr(s))&SF2 != 0 }
+func (s Str) isAtom() bool { return flagsOf(uintptr(s))&SFAtom != 0 }
+
+// chars is where the characters are; the string must not be a rope (vm.flat).
+func (s Str) chars() uintptr {
+	p := uintptr(s)
+	if flagsOf(p)&SFSlice != 0 {
+		off := ldp(p + 24)
+		return ldp(p+16) + strData + off<<(flagsOf(p)&SF2)
+	}
+	return p + strData
+}
+
+// text is the characters of a flat string.
+type text struct {
+	p   uintptr
+	n   int
+	two bool
+}
+
+func (t *const text) at(i int) uint16 {
+	if t.two {
+		return ld16(t.p + uintptr(i)*2)
+	}
+	return uint16(ld8(t.p + uintptr(i)))
+}
+
+func (t *const text) b8() []const byte    { return bytesAt(t.p, t.n) }
+func (t *const text) u16() []const uint16 { return u16At(t.p, t.n) }
+
+func (t *const text) sub(i, j int) text {
+	if t.two {
+		return text{t.p + uintptr(i)*2, j - i, true}
+	}
+	return text{t.p + uintptr(i), j - i, false}
+}
+
+func (t *const text) equal(o *const text) bool {
+	if t.n != o.n {
+		return false
+	}
+	if t.n == 0 {
+		return true
+	}
+	if t.two == o.two {
+		n := uint64(t.n)
+		if t.two {
+			n *= 2
+		} else if n <= 8 {
+			for i := uintptr(0); i < uintptr(n); i++ {
+				if ld8(t.p+i) != ld8(o.p+i) {
+					return false
+				}
+			}
+			return true
+		}
+		return unsafe(cMemcmp(t.p, o.p, n)) == 0
+	}
+	for i := 0; i < t.n; i++ {
+		if t.at(i) != o.at(i) {
+			return false
+		}
+	}
+	return true
+}
+
+func (t *const text) compare(o *const text) int {
+	n := min(t.n, o.n)
+	i := 0
+	if !t.two && !o.two {
+		for i+8 <= n && ld64(t.p+uintptr(i)) == ld64(o.p+uintptr(i)) {
+			i += 8
+		}
+	}
+	for ; i < n; i++ {
+		a, b := t.at(i), o.at(i)
+		if a != b {
+			return int(a) - int(b)
+		}
+	}
+	return t.n - o.n
+}
+
+func (t *const text) hash() uint32 {
+	h := uint32(t.n)*0x9E3779B1 ^ 0x5bd1e995
+	n := t.n
+	skip := n
+	if n > 256 {
+		skip = 128
+	}
+	if t.two {
+		for i := 0; i < n; i++ {
+			if i == skip {
+				i = n - 128
+				skip = n
+			}
+			h = (bits.RotateLeft32(h, 5) ^ uint32(ld16(t.p+uintptr(i)*2))) * 0x9E3779B1
+		}
+	} else {
+		for i := 0; i < n; i++ {
+			if i == skip {
+				i = n - 128
+				skip = n
+			}
+			h = (bits.RotateLeft32(h, 5) ^ uint32(ld8(t.p+uintptr(i)))) * 0x9E3779B1
+		}
+	}
+	h ^= h >> 15
+	if h == 0 {
+		h = 1
+	}
+	return h
+}
+
+// index parses a canonical array index (0 … 2^32-2).
+func (t *const text) index() (uint32, bool) {
+	if t.n == 0 || t.n > 10 {
+		return 0, false
+	}
+	c := t.at(0)
+	if c == '0' {
+		return 0, t.n == 1
+	}
+	n := uint64(0)
+	for i := 0; i < t.n; i++ {
+		c = t.at(i)
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		n = n*10 + uint64(c-'0')
+	}
+	if n >= 1<<32-1 {
+		return 0, false
+	}
+	return uint32(n), true
+}
+
+// find returns the first place of o at or after from, -1 if none.
+func (t *const text) find(o *const text, from int) int {
+	if o.n == 0 {
+		if from <= t.n {
+			return from
+		}
+		return -1
+	}
+	last := t.n - o.n
+	if from > last {
+		return -1
+	}
+	if !t.two && !o.two {
+		c0 := ld8(o.p)
+		i := from
+		if t.n <= 16 && o.n == 1 {
+			for ; i < t.n; i++ {
+				if ld8(t.p+uintptr(i)) == c0 {
+					return i
+				}
+			}
+			return -1
+		}
+		for i <= last {
+			p := unsafe(cMemchr(t.p+uintptr(i), int32(c0), uint64(last-i+1)))
+			if p == 0 {
+				return -1
+			}
+			i = int(p - t.p)
+			if o.n == 1 || unsafe(cMemcmp(p, o.p, uint64(o.n))) == 0 {
+				return i
+			}
+			i++
+		}
+		return -1
+	}
+	if !t.two {
+		for i := 0; i < o.n; i++ {
+			if o.at(i) > 255 {
+				return -1
+			}
+		}
+	}
+	c0 := o.at(0)
+	for i := from; i <= last; i++ {
+		if t.at(i) != c0 {
+			continue
+		}
+		j := 1
+		for j < o.n && t.at(i+j) == o.at(j) {
+			j++
+		}
+		if j == o.n {
+			return i
+		}
+	}
+	return -1
+}
+
+func (t *const text) findLast(o *const text, from int) int {
+	for i := min(from, t.n-o.n); i >= 0; i-- {
+		j := 0
+		for j < o.n && t.at(i+j) == o.at(j) {
+			j++
+		}
+		if j == o.n {
+			return i
+		}
+	}
+	return -1
+}
+
+unsafe @extern("memchr")
+unsafe func cMemchr(p uintptr, c int32, n uint64) uintptr
+
+// --- making strings ---
+
+// newStr returns a flat string whose characters the caller writes at once.
+func (vm VM) newStr(n int, two bool) Str {
+	size := n
+	f := uint8(0)
+	if two {
+		size *= 2
+		f = SF2
+	}
+	c := vm.alloc(max(strData+size, 32), header(shpStr, KStr, f, 0))
+	st64(c+8, uint64(uint32(n)))
+	return Str(c)
+}
+
+func (vm VM) textOf(s Str) text {
+	s = vm.flat(s)
+	return text{s.chars(), s.len(), s.two()}
+}
+
+func (vm VM) strFrom8(b []const byte) Str {
+	n := len(b)
+	if n <= 1 {
+		if n == 0 {
+			return vm.s().empty
+		}
+		return vm.charStr(uint16(b[0]))
+	}
+	s := vm.newStr(n, false)
+	copyMem(uintptr(s)+strData, unsafe.Of(&b[0]).Addr(), n)
+	return s
+}
+
+// strFrom16 makes a one-byte string if it can.
+func (vm VM) strFrom16(u []const uint16) Str {
+	n := len(u)
+	if n <= 1 {
+		if n == 0 {
+			return vm.s().empty
+		}
+		return vm.charStr(u[0])
+	}
+	or := uint16(0)
+	for i := 0; i < n; i++ {
+		or |= u[i]
+	}
+	if or > 255 {
+		s := vm.newStr(n, true)
+		copyMem(uintptr(s)+strData, unsafe.Of(&u[0]).Addr(), n*2)
+		return s
+	}
+	s := vm.newStr(n, false)
+	p := uintptr(s) + strData
+	for i := 0; i < n; i++ {
+		st8(p+uintptr(i), uint8(u[i]))
+	}
+	return s
+}
+
+func (vm VM) strFromText(t *const text) Str {
+	if t.two {
+		return vm.strFrom16(t.u16())
+	}
+	return vm.strFrom8(t.b8())
+}
+
+// charStr is the string of one code unit.
+func (vm VM) charStr(c uint16) Str {
+	if c < 256 {
+		return Str(ldp(vm.s().chars + uintptr(c)*8))
+	}
+	s := vm.newStr(1, true)
+	st16(uintptr(s)+strData, c)
+	return s
+}
+
+// str makes a string from WTF-8.
+func (vm VM) str(t string) Str { return vm.strUTF8([]const byte(t)) }
+
+// asciiLen is how many of the n bytes at p come before the first that is not ASCII.
+func asciiLen(p uintptr, n int) int {
+	const hi = uint64(0x8080808080808080)
+	i := 0
+	for ; i+32 <= n; i += 32 {
+		q := p + uintptr(i)
+		if (ld64(q)|ld64(q+8)|ld64(q+16)|ld64(q+24))&hi != 0 {
+			break
+		}
+	}
+	for i+8 <= n && ld64(p+uintptr(i))&hi == 0 {
+		i += 8
+	}
+	for i < n && ld8(p+uintptr(i)) < 0x80 {
+		i++
+	}
+	return i
+}
+
+func (vm VM) strUTF8(b []const byte) Str {
+	n := len(b)
+	i := 0
+	if n > 0 {
+		i = asciiLen(unsafe.Of(&b[0]).Addr(), n)
+	}
+	if i == n {
+		return vm.strFrom8(b)
+	}
+	// Length in code units, and whether Latin-1 will do.
+	units := i
+	two := false
+	for j := i; j < n; {
+		c := b[j]
+		if c < 0x80 {
+			j++
+			units++
+			continue
+		}
+		r, w := decodeWTF8(b, j)
+		j += w
+		units++
+		if r > 255 {
+			two = true
+			if r > 0xffff {
+				units++
+			}
+		}
+	}
+	s := vm.newStr(units, two)
+	p := uintptr(s) + strData
+	for j := 0; j < n; {
+		c := b[j]
+		r := rune(c)
+		w := 1
+		if c >= 0x80 {
+			r, w = decodeWTF8(b, j)
+		}
+		j += w
+		if !two {
+			st8(p, uint8(r))
+			p++
+		} else if r > 0xffff {
+			st16(p, uint16(0xd800+(r-0x10000)>>10))
+			st16(p+2, uint16(0xdc00+(r-0x10000)&0x3ff))
+			p += 4
+		} else {
+			st16(p, uint16(r))
+			p += 2
+		}
+	}
+	if units == 1 && !two {
+		return vm.charStr(uint16(ld8(uintptr(s) + strData)))
+	}
+	return s
+}
+
+// decodeWTF8 reads one code point; encoded surrogates come out as they are, a
+// broken sequence as U+FFFD.
+func decodeWTF8(b []const byte, i int) (rune, int) {
+	c := b[i]
+	n := len(b)
+	if c < 0x80 {
+		return rune(c), 1
+	}
+	if c >= 0xc2 && c < 0xe0 && i+1 < n && b[i+1]&0xc0 == 0x80 {
+		return rune(c&0x1f)<<6 | rune(b[i+1]&0x3f), 2
+	}
+	if c >= 0xe0 && c < 0xf0 && i+1 < n && b[i+1]&0xc0 == 0x80 && (c != 0xe0 || b[i+1] >= 0xa0) {
+		if i+2 < n && b[i+2]&0xc0 == 0x80 {
+			return rune(c&0xf)<<12 | rune(b[i+1]&0x3f)<<6 | rune(b[i+2]&0x3f), 3
+		}
+		return 0xfffd, 2
+	}
+	if c >= 0xf0 && c < 0xf5 && i+1 < n && b[i+1]&0xc0 == 0x80 && (c != 0xf0 || b[i+1] >= 0x90) && (c != 0xf4 || b[i+1] < 0x90) {
+		if i+2 >= n || b[i+2]&0xc0 != 0x80 {
+			return 0xfffd, 2
+		}
+		if i+3 >= n || b[i+3]&0xc0 != 0x80 {
+			return 0xfffd, 3
+		}
+		return rune(c&7)<<18 | rune(b[i+1]&0x3f)<<12 | rune(b[i+2]&0x3f)<<6 | rune(b[i+3]&0x3f), 4
+	}
+	return 0xfffd, 1
+}
+
+func appendWTF8(dst *Vec[byte], r rune) {
+	switch {
+	case r < 0x80:
+		*dst = append(*dst, byte(r))
+	case r < 0x800:
+		*dst = append(*dst, byte(0xc0|r>>6), byte(0x80|r&0x3f))
+	case r < 0x10000:
+		*dst = append(*dst, byte(0xe0|r>>12), byte(0x80|r>>6&0x3f), byte(0x80|r&0x3f))
+	default:
+		*dst = append(*dst, byte(0xf0|r>>18), byte(0x80|r>>12&0x3f), byte(0x80|r>>6&0x3f), byte(0x80|r&0x3f))
+	}
+}
+
+// wtf8 is the string's text; lone surrogates stay (as three bytes), or become
+// U+FFFD with clean.
+func (vm VM) wtf8(s Str, clean bool) Vec[byte] {
+	t := vm.textOf(s)
+	var out Vec[byte]
+	out = make(Vec[byte], 0, t.n+8)
+	i := 0
+	if !t.two {
+		b := t.b8()
+		if asciiLen(t.p, t.n) == t.n {
+			out = append(out, b...)
+			return out
+		}
+		for i := 0; i < t.n; i++ {
+			appendWTF8(&out, rune(b[i]))
+		}
+		return out
+	}
+	u := t.u16()
+	for i < t.n {
+		r := rune(u[i])
+		i++
+		if r >= 0xd800 && r < 0xe000 {
+			if r < 0xdc00 && i < t.n && u[i]&0xfc00 == 0xdc00 {
+				r = 0x10000 + (r-0xd800)<<10 + rune(u[i]-0xdc00)
+				i++
+			} else if clean {
+				r = 0xfffd
+			}
+		}
+		appendWTF8(&out, r)
+	}
+	return out
+}
+
+// goStr is the string for the host and for messages.
+func (vm VM) goStr(s Str) string { return string(vm.wtf8(s, true)) }
+
+// --- ropes and slices ---
+
+// copyFew copies n bytes, for a small n.
+func copyFew(d, s uintptr, n int) {
+	for n >= 8 {
+		st64(d, ld64(s))
+		d += 8
+		s += 8
+		n -= 8
+	}
+	if n >= 4 {
+		st32(d, ld32(s))
+		d += 4
+		s += 4
+		n -= 4
+	}
+	for ; n > 0; n-- {
+		st8(d, ld8(s))
+		d++
+		s++
+	}
+}
+
+func (vm VM) concat(a, b Str) Value {
+	la, lb := a.len(), b.len()
+	if la == 0 {
+		return b.v()
+	}
+	if lb == 0 {
+		return a.v()
+	}
+	n := la + lb
+	two := (a.flags()|b.flags())&SF2 != 0
+	if n >= minRope {
+		if n > maxStrLen {
+			return vm.throwRange("Invalid string length")
+		}
+		f := SFRope
+		if two {
+			f |= SF2
+		}
+		c := vm.alloc(32, header(shpStr, KStr, f, 0))
+		st64(c+8, uint64(uint32(n)))
+		stp(c+16, uintptr(a))
+		stp(c+24, uintptr(b))
+		return Value(c)
+	}
+	s := vm.newStr(n, two)
+	if !two && (a.flags()|b.flags())&SFRope == 0 {
+		copyFew(uintptr(s)+strData, a.chars(), la)
+		copyFew(uintptr(s)+strData+uintptr(la), b.chars(), lb)
+		return s.v()
+	}
+	vm.copyChars(uintptr(s)+strData, two, a)
+	d := uintptr(la)
+	if two {
+		d *= 2
+	}
+	vm.copyChars(uintptr(s)+strData+d, two, b)
+	return s.v()
+}
+
+// copyChars writes the characters of s at dst. It does not allocate cells.
+func (vm VM) copyChars(dst uintptr, two bool, s Str) {
+	if s.flags()&SFRope != 0 {
+		vm.copyRope(dst, two, s)
+		return
+	}
+	n := s.len()
+	p := s.chars()
+	if s.two() == two {
+		if two {
+			n *= 2
+		}
+		if n <= 32 {
+			copyFew(dst, p, n)
+			return
+		}
+		copyMem(dst, p, n)
+		return
+	}
+	for i := uintptr(0); i < uintptr(n); i++ {
+		st16(dst+i*2, uint16(ld8(p+i)))
+	}
+}
+
+func (vm VM) copyRope(dst uintptr, two bool, s Str) {
+	w := uintptr(1)
+	if two {
+		w = 2
+	}
+	var todo Vec[uintptr]
+	end := dst + uintptr(s.len())*w
+	cur := s
+	// Right to left: ropes grow at the right end, so the left spine is long.
+	for {
+		if cur.flags()&SFRope != 0 {
+			todo = append(todo, ldp(uintptr(cur)+16))
+			cur = Str(ldp(uintptr(cur) + 24))
+			continue
+		}
+		end -= uintptr(cur.len()) * w
+		vm.copyChars(end, two, cur)
+		next := todo.Pop()
+		if next == nil {
+			return
+		}
+		cur = Str(next)
+	}
+}
+
+// flat returns s with its characters in one place. A rope turns into a slice
+// of its flat copy, so this is done once.
+func (vm VM) flat(s Str) Str {
+	if s.flags()&SFRope == 0 {
+		return s
+	}
+	return vm.flatRope(s)
+}
+
+func (vm VM) flatRope(s Str) Str {
+	two := s.two()
+	f := vm.newStr(s.len(), two)
+	vm.copyRope(uintptr(f)+strData, two, s)
+	p := uintptr(s)
+	stp(p+16, uintptr(f))
+	stp(p+24, 0)
+	setFlags(p, s.flags()&^SFRope|SFSlice)
+	vm.barrier(p)
+	return s
+}
+
+func (vm VM) substr(s Str, i, j int) Str {
+	n := j - i
+	if n <= 0 {
+		return vm.s().empty
+	}
+	if n == s.len() {
+		return s
+	}
+	s = vm.flat(s)
+	if n == 1 {
+		t := text{s.chars(), s.len(), s.two()}
+		return vm.charStr(t.at(i))
+	}
+	if n < minSlice {
+		if !s.two() {
+			p := s.chars() + uintptr(i)
+			r := vm.newStr(n, false)
+			copyFew(uintptr(r)+strData, p, n)
+			return r
+		}
+		t := text{s.chars(), s.len(), true}
+		return vm.strFromText(&t.sub(i, j))
+	}
+	parent := uintptr(s)
+	off := uintptr(i)
+	if s.flags()&SFSlice != 0 {
+		off += ldp(parent + 24)
+		parent = ldp(parent + 16)
+	}
+	c := vm.alloc(32, header(shpStr, KStr, SFSlice|s.flags()&SF2, 0))
+	st64(c+8, uint64(uint32(n)))
+	stp(c+16, parent)
+	stp(c+24, off)
+	return Str(c)
+}
+
+func (vm VM) strHash(s Str) uint32 {
+	p := uintptr(s)
+	h := ld32(p + 12)
+	if h == 0 {
+		t := vm.textOf(s)
+		h = t.hash()
+		st32(p+12, h)
+	}
+	return h
+}
+
+func (vm VM) strEq(a, b Str) bool {
+	if a == b {
+		return true
+	}
+	if a.len() != b.len() || a.flags()&b.flags()&SFAtom != 0 {
+		return false
+	}
+	ha, hb := ld32(uintptr(a)+12), ld32(uintptr(b)+12)
+	if ha != 0 && hb != 0 && ha != hb {
+		return false
+	}
+	ta := vm.textOf(a)
+	tb := vm.textOf(b)
+	return ta.equal(&tb)
+}
+
+func (vm VM) strCmp(a, b Str) int {
+	ta := vm.textOf(a)
+	tb := vm.textOf(b)
+	return ta.compare(&tb)
+}
+
+// --- atoms ---
+
+// Key is a property key: an atom, a symbol, or an array index as an int value
+// whose low 32 bits are the index (unsigned).
+type Key uint64
+
+func (k Key) isIdx() bool  { return Value(k) >= numTag }
+func (k Key) idx() uint32  { return uint32(k) }
+func (k Key) isSym() bool  { return !k.isIdx() && kindOf(uintptr(k)) == KSym }
+func (k Key) isStr() bool  { return !k.isIdx() && kindOf(uintptr(k)) == KStr }
+func (k Key) hash() uint32 { return uint32((uint64(k) >> 4) * 0x9E3779B97F4A7C15 >> 32) }
+func idxKey(i uint32) Key  { return Key(numTag | Value(i)) }
+
+type atomTable struct {
+	slots Vec[uintptr]
+	n     int
+	young Vec[uintptr]
+}
+
+func (vm VM) atomInit() {
+	x := vm.x()
+	x.atoms.slots = make(Vec[uintptr], 4096)
+}
+
+func (vm VM) atomFind(t *const text, h uint32) (uintptr, uint32) {
+	a := &vm.x().atoms
+	m := uint32(len(a.slots) - 1)
+	i := h & m
+	for {
+		p := a.slots[int(i)]
+		if p == 0 {
+			return 0, i
+		}
+		if ld32(p+12) == h {
+			o := text{p + strData, int(ld32(p + 8)), flagsOf(p)&SF2 != 0}
+			if t.equal(&o) {
+				return p, i
+			}
+		}
+		i = (i + 1) & m
+	}
+}
+
+func (vm VM) atomInsert(p uintptr) {
+	a := &vm.x().atoms
+	if a.n*2 >= len(a.slots) {
+		old := mem.Take(&a.slots)
+		a.slots = make(Vec[uintptr], len(old)*2)
+		m := uint32(len(a.slots) - 1)
+		for _, q := range old {
+			if q == 0 {
+				continue
+			}
+			i := ld32(q+12) & m
+			for a.slots[int(i)] != 0 {
+				i = (i + 1) & m
+			}
+			a.slots[int(i)] = q
+		}
+	}
+	m := uint32(len(a.slots) - 1)
+	i := ld32(p+12) & m
+	for a.slots[int(i)] != 0 {
+		i = (i + 1) & m
+	}
+	a.slots[int(i)] = p
+	a.n++
+	a.young = append(a.young, p)
+}
+
+// intern returns the atom equal to s.
+func (vm VM) intern(s Str) Str {
+	if s.isAtom() {
+		return s
+	}
+	h := vm.strHash(s)
+	t := vm.textOf(s)
+	if p, _ := vm.atomFind(&t, h); p != 0 {
+		return Str(p)
+	}
+	a := s
+	if s.flags()&SFSlice != 0 {
+		a = vm.newStr(t.n, t.two)
+		n := t.n
+		if t.two {
+			n *= 2
+		}
+		copyMem(uintptr(a)+strData, vm.textOf(s).p, n)
+		st32(uintptr(a)+12, h)
+	}
+	addFlags(uintptr(a), SFAtom)
+	vm.atomInsert(uintptr(a))
+	return a
+}
+
+// atom interns WTF-8 text.
+func (vm VM) atom(t string) Key { return Key(vm.intern(vm.str(t))) }
+
+// keyOfStr is the property key of a string.
+func (vm VM) keyOfStr(s Str) Key {
+	if s.isAtom() && s.flags()&SFNotIndex != 0 {
+		return Key(s)
+	}
+	n := s.len()
+	if n <= 10 && n > 0 {
+		t := vm.textOf(s)
+		if c := t.at(0); c >= '0' && c <= '9' {
+			if i, ok := t.index(); ok {
+				return idxKey(i)
+			}
+		}
+	}
+	a := vm.intern(s)
+	addFlags(uintptr(a), SFNotIndex)
+	return Key(a)
+}
+
+func (vm VM) keyOfText(t string) Key { return vm.keyOfStr(vm.str(t)) }
+
+// keyStr is a key as a string value (or the symbol itself).
+func (vm VM) keyValue(k Key) Value {
+	if k.isIdx() {
+		return vm.u32Str(k.idx()).v()
+	}
+	return Value(k)
+}
+
+func (vm VM) u32Str(u uint32) Str {
+	if u < 10 {
+		return vm.charStr(uint16('0' + u))
+	}
+	var b [10]byte
+	i := 10
+	for u > 0 {
+		i--
+		b[i] = byte('0' + u%10)
+		u /= 10
+	}
+	return vm.strFrom8(b[i:])
+}
+
+func (vm VM) sweepAtoms() {
+	a := &vm.x().atoms
+	color := vm.s().color
+	old := mem.Take(&a.slots)
+	n := 0
+	for _, q := range old {
+		if q != 0 && gcOf(q) == color {
+			n++
+		}
+	}
+	size := 4096
+	for size < n*3 {
+		size *= 2
+	}
+	a.slots = make(Vec[uintptr], size)
+	m := uint32(size - 1)
+	for _, q := range old {
+		if q == 0 || gcOf(q) != color {
+			continue
+		}
+		i := ld32(q+12) & m
+		for a.slots[int(i)] != 0 {
+			i = (i + 1) & m
+		}
+		a.slots[int(i)] = q
+	}
+	a.n = n
+}
+
+// --- symbols ---
+
+// Sym: 8 description (a string or undefined), 16 flags as an int value.
+type Sym uintptr
+
+const (
+	symPlain      = 0
+	symRegistered = 1 << (iota - 1)
+	symPrivate // a private name or a host's hidden key: invisible to reflection
+	symWellKnown
+)
+
+func (vm VM) newSymbol(desc Value, flags int32) Sym {
+	c := vm.alloc(32, header(shpSym, KSym, 0, 0))
+	stv(c+8, desc)
+	stv(c+16, intV(flags))
+	stv(c+24, Empty)
+	return Sym(c)
+}
+
+func (s Sym) desc() Value    { return ldv(uintptr(s) + 8) }
+func (s Sym) flags() int32   { return ldv(uintptr(s) + 16).int() }
+func isPrivateKey(k Key) bool { return k.isSym() && Sym(k).flags()&symPrivate != 0 }
+
+// strBuilder collects text; it holds no cells.
+// strBuilder collects a string: n bytes at p, in buf, until some character needs
+// two.
+type strBuilder struct {
+	buf Vec[byte]
+	p   uintptr
+	n   int
+	b16 Vec[uint16]
+	two bool
+}
+
+// room makes sure that n more bytes fit, and returns where they go.
+func (b *strBuilder) room(n int) uintptr {
+	if b.n+n > len(b.buf) {
+		to := make(Vec[byte], max(48, b.n+n, len(b.buf)*2))
+		p := unsafe.Of(&to[0]).Addr()
+		copyMem(p, b.p, b.n)
+		b.buf = move to
+		b.p = p
+	}
+	return b.p + uintptr(b.n)
+}
+
+func (b *strBuilder) char(c uint16) {
+	if !b.two {
+		if c < 256 {
+			if b.n == len(b.buf) {
+				_ = b.room(1)
+			}
+			st8(b.p+uintptr(b.n), byte(c))
+			b.n++
+			return
+		}
+		b.widen()
+	}
+	b.b16 = append(b.b16, c)
+}
+
+func (b *strBuilder) widen() {
+	b.two = true
+	b.b16 = make(Vec[uint16], 0, b.n*2+8)
+	for i := 0; i < b.n; i++ {
+		b.b16 = append(b.b16, uint16(ld8(b.p+uintptr(i))))
+	}
+	b.n = 0
+}
+
+func (b *strBuilder) rune(r rune) {
+	if r > 0xffff {
+		b.char(uint16(0xd800 + (r-0x10000)>>10))
+		b.char(uint16(0xdc00 + (r-0x10000)&0x3ff))
+		return
+	}
+	b.char(uint16(r))
+}
+
+func (b *strBuilder) ascii(s string) {
+	if b.two {
+		for i := 0; i < len(s); i++ {
+			b.b16 = append(b.b16, uint16(s[i]))
+		}
+		return
+	}
+	p := b.room(len(s))
+	for i := 0; i < len(s); i++ {
+		st8(p+uintptr(i), s[i])
+	}
+	b.n += len(s)
+}
+
+func (b *strBuilder) bytes(d []const byte) {
+	for _, c := range d {
+		b.char(uint16(c))
+	}
+}
+
+func (b *strBuilder) text(t *const text) {
+	if b.len() > maxStrLen {
+		return // done will throw; it must not take more memory until then
+	}
+	if t.two {
+		if !b.two {
+			b.widen()
+		}
+		b.b16 = append(b.b16, t.u16()...)
+		return
+	}
+	if !b.two {
+		p := b.room(t.n)
+		if t.n < 16 {
+			for i := 0; i < t.n; i++ {
+				st8(p+uintptr(i), ld8(t.p+uintptr(i)))
+			}
+		} else {
+			copyMem(p, t.p, t.n)
+		}
+		b.n += t.n
+		return
+	}
+	for _, c := range t.b8() {
+		b.b16 = append(b.b16, uint16(c))
+	}
+}
+
+func (b *strBuilder) str(vm VM, s Str) {
+	t := vm.textOf(s)
+	b.text(&t)
+}
+
+func (b *const strBuilder) len() int { return b.n + len(b.b16) }
+
+func (b *const strBuilder) done(vm VM) Value {
+	if b.len() > maxStrLen {
+		return vm.throwRange("Invalid string length")
+	}
+	if b.two {
+		return vm.strFrom16(b.b16[:]).v()
+	}
+	return vm.strFrom8(bytesAt(b.p, b.n)).v()
+}

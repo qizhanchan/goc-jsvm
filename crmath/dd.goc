@@ -1,0 +1,124 @@
+// Package crmath has the elementary functions with correctly rounded results,
+// as V8 has them: the double nearest to the exact value.
+//
+// A function first works out its value as a sum of two doubles, good to about
+// 2^-64. If all numbers that near round alike, that is the result. Otherwise,
+// once in some hundred times, it does the same finely, which is good to about
+// 2^-100. If that is not enough either, integers of 384 bits are used.
+//
+// Atan is the exception: V8's is not always correctly rounded.
+package crmath
+
+import "math"
+
+// dd is the number h+l; h is the double nearest to it.
+type dd struct{ h, l float64 }
+
+// These are the relative errors allowed for the first two ways.
+const (
+	slack     = 0x1p-62
+	fineSlack = 0x1p-96
+)
+
+// fused is a*b+c, rounded once: one instruction. (math.FMA is a call.)
+unsafe @extern("llvm.fma.f64")
+unsafe func fused(a, b, c float64) float64
+
+func fma(a, b, c float64) float64 { return unsafe(fused(a, b, c)) }
+
+// two is a+b exactly.
+func two(a, b float64) dd {
+	s := a + b
+	t := s - a
+	return dd{s, (a - (s - t)) + (b - t)}
+}
+
+// fast is a+b exactly, for |a| >= |b| or a == 0.
+func fast(a, b float64) dd {
+	s := a + b
+	return dd{s, b - (s - a)}
+}
+
+func (a dd) add(b dd) dd {
+	s := two(a.h, b.h)
+	t := two(a.l, b.l)
+	s = fast(s.h, s.l+t.h)
+	return fast(s.h, s.l+t.l)
+}
+
+func (a dd) neg() dd { return dd{-a.h, -a.l} }
+
+func (a dd) sub(b dd) dd { return a.add(b.neg()) }
+
+func (a dd) mul(b dd) dd {
+	p := a.h * b.h
+	e := fma(a.h, b.h, -p)
+	e = fma(a.h, b.l, e)
+	e = fma(a.l, b.h, e)
+	return fast(p, e)
+}
+
+func (a dd) div(b dd) dd {
+	i := 1 / b.h
+	q := a.h * i
+	r := fma(-q, b.h, a.h)
+	r = fma(-q, b.l, r+a.l)
+	return fast(q, r*i)
+}
+
+// by multiplies by a power of two.
+func (a dd) by(f float64) dd { return dd{a.h * f, a.l * f} }
+
+// poly is a polynomial in x; the first coefficient is that of the constant.
+func poly(x dd, c []const dd) dd {
+	p := c[len(c)-1]
+	for i := len(c) - 2; i >= 0; i-- {
+		p = p.mul(x).add(c[i])
+	}
+	return p
+}
+
+// round gives the double nearest to a, if the error allowed cannot change it.
+func (a dd) round(fine bool) (float64, bool) {
+	e := a.h * slack
+	if fine {
+		e = a.h * fineSlack
+		a = fast(a.h, a.l)
+	}
+	x := a.h + (a.l + e)
+	return x, x == a.h+(a.l-e)
+}
+
+// within is round for a relative error of slack at most.
+func (a dd) within(slack float64) (float64, bool) {
+	e := a.h * slack
+	x := a.h + (a.l + e)
+	return x, x == a.h+(a.l-e)
+}
+
+// scale is v*2^k for v near 1 or 2 and k > -1022.
+func scale(v float64, k int) float64 {
+	if k > 1000 {
+		return v * pow2(k-1) * 2
+	}
+	return v * pow2(k)
+}
+
+// ways are the values of fine to try.
+var ways = [2]bool{false, true}
+
+// pow2 is 2^k for a normal result.
+func pow2(k int) float64 { return math.Float64frombits(uint64(k+1023) << 52) }
+
+unsafe @extern("llvm.rint.f64")
+unsafe func rint(x float64) float64
+
+unsafe @extern("llvm.sqrt.f64")
+unsafe func root(x float64) float64
+
+// nearest is the nearest integer, the even one of two.
+func nearest(x float64) float64 { return unsafe(rint(x)) }
+
+func sqrt(x float64) float64 { return unsafe(root(x)) }
+
+func isNaN(x float64) bool { return x != x }

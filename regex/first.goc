@@ -1,0 +1,166 @@
+package regex
+
+// first is a set of possible observations at a position: the next code unit or
+// the end of the subject. Units above 255 are all alike. It is always a
+// superset of what can lead to a match.
+type first struct {
+	w   [4]uint64
+	hi  bool
+	end bool
+}
+
+func allFirst() first {
+	x := ^uint64(0)
+	return first{[4]uint64{x, x, x, x}, true, true}
+}
+
+func (f *const first) isAll() bool {
+	return f.hi && f.end && f.w[0]&f.w[1]&f.w[2]&f.w[3] == ^uint64(0)
+}
+
+func (f *first) add(c rune) {
+	if c > 255 {
+		f.hi = true
+		return
+	}
+	f.w[c>>6] |= 1 << (c & 63)
+}
+
+func (f *first) union(g first) {
+	for i := 0; i < 4; i++ {
+		f.w[i] |= g.w[i]
+	}
+	f.hi = f.hi || g.hi
+	f.end = f.end || g.end
+}
+
+func (f *first) intersect(g first) {
+	for i := 0; i < 4; i++ {
+		f.w[i] &= g.w[i]
+	}
+	f.hi = f.hi && g.hi
+	f.end = f.end && g.end
+}
+
+func (f *const first) meets(g first) bool {
+	for i := 0; i < 4; i++ {
+		if f.w[i]&g.w[i] != 0 {
+			return true
+		}
+	}
+	return f.hi && g.hi || f.end && g.end
+}
+
+// single returns the only unit of f, or -1.
+func (f *const first) single() rune {
+	if f.hi || f.end {
+		return -1
+	}
+	at := rune(-1)
+	for i := 0; i < 4; i++ {
+		w := f.w[i]
+		if w == 0 {
+			continue
+		}
+		if at >= 0 || w&(w-1) != 0 {
+			return -1
+		}
+		k := 0
+		for w>>k&1 == 0 {
+			k++
+		}
+		at = rune(i*64 + k)
+	}
+	return at
+}
+
+func bitsOf(rs []const Range) first {
+	f := first{}
+	for _, r := range rs {
+		if r.Lo > 255 {
+			f.hi = true
+			break
+		}
+		if r.Hi > 255 {
+			f.hi = true
+		}
+		for c := r.Lo; c <= min(r.Hi, 255); c++ {
+			if c&63 == 0 && c+63 <= r.Hi {
+				f.w[c>>6] = ^uint64(0)
+				c += 63
+				continue
+			}
+			f.add(c)
+		}
+	}
+	return f
+}
+
+// first returns what can be next when node id has to match and follow is what
+// can be next after it.
+func (c *const compiler) first(id int32, follow first) first {
+	n := c.p.nodes[id]
+	switch n.kind {
+	case nEmpty:
+		return follow
+	case nChar:
+		f := first{}
+		f.add(n.x)
+		return f
+	case nSet:
+		return bitsOf(c.p.setRanges(n.x))
+	case nSeq:
+		return c.firstOfList(n.child, follow)
+	case nAlt:
+		f := first{}
+		for a := n.child; a != 0; a = c.p.nodes[a].next {
+			f.union(c.first(a, follow))
+		}
+		return f
+	case nCapture:
+		return c.first(n.child, follow)
+	case nLoop:
+		f := c.first(n.child, first{})
+		if n.x == 0 || n.minLen == 0 {
+			f.union(follow)
+		}
+		return f
+	case nLook:
+		if n.flags&(fNeg|fBehind) == 0 {
+			f := c.first(n.child, allFirst())
+			f.intersect(follow)
+			return f
+		}
+	case nBackRef:
+		return allFirst()
+	case nAssert:
+		f := first{end: true}
+		if n.x == aLineEnd {
+			f.add(10)
+			f.add(13)
+			f.hi = true
+		}
+		if n.x == aEnd || n.x == aLineEnd {
+			f.intersect(follow)
+			return f
+		}
+	}
+	return follow
+}
+
+// firstOfList is first for the sequence that starts at node id.
+func (c *const compiler) firstOfList(id int32, follow first) first {
+	// Elements up to the first one that always takes a unit matter.
+	items := Vec[int32]{}
+	for ; id != 0; id = c.p.nodes[id].next {
+		items = append(items, id)
+		if c.p.nodes[id].minLen > 0 && c.p.nodes[id].kind != nBackRef {
+			break
+		}
+	}
+	f := follow
+	for i := len(items) - 1; i >= 0; i-- {
+		f = c.first(items[i], f)
+	}
+	return f
+}

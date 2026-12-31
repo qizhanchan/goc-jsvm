@@ -1,0 +1,302 @@
+package regex
+
+import (
+	"os"
+	"sync"
+	"sync/atomic"
+
+	"github.com/qizhanchan/goc-jsvm/asm"
+	"github.com/qizhanchan/goc-jsvm/unicodex"
+)
+
+// JITMode says when programs run as machine code instead of in the
+// interpreter. Results are the same, except that machine code needs fewer
+// frames and so reaches the limit of a Stack later.
+type JITMode uint32
+
+const (
+	JITAuto   JITMode = iota // programs that have proved to be used
+	JITOff                   // never
+	JITAlways                // from the first execution on
+)
+
+var jitMode atomic.Uint64
+
+func init() {
+	e := os.Getenv("GOCJS_REGEX_JIT")
+	if e == "always" {
+		SetJIT(JITAlways)
+	} else if e == "off" || e == "" && os.Getenv("GOCJS_JIT") == "off" {
+		SetJIT(JITOff)
+	}
+}
+
+// SetJIT sets the mode for all threads. At the start it comes from the
+// environment: GOCJS_REGEX_JIT=off or always; GOCJS_JIT=off also means off.
+func SetJIT(m JITMode) { jitMode.Store(uint64(m)) }
+
+const (
+	codeSize = 64 << 20
+
+	// Code is made when so many executions or units have passed, or before a
+	// search in so many units.
+	warmRuns  = 6
+	warmUnits = 3000
+	longText  = 16000
+)
+
+var codeSpace sync.Lazy[?asm.CodeSpace]
+
+// jitSpace is where all programs keep their code; nil if there is no JIT here.
+func jitSpace() ?*const asm.CodeSpace {
+	s := codeSpace.Get(func() ?asm.CodeSpace {
+		if !asm.Available() {
+			return nil
+		}
+		return asm.NewCodeSpace(codeSize)
+	})
+	if *s == nil {
+		return nil
+	}
+	return s
+}
+
+// jitCode is the machine code of a program. Threads that share the program may
+// use it at once.
+type jitCode struct {
+	entry [2]atomic.Uintptr // for 8-bit and 16-bit subjects: 0 not made yet, 1 impossible
+	heat  [2]atomic.Uint64
+}
+
+drop (c *jitCode) {
+	for i := range 2 {
+		if p := c.entry[i].Load(); p > 1 {
+			if s := jitSpace(); s != nil {
+				s.Free(p)
+			}
+		}
+	}
+}
+
+func newJITCode() Box[jitCode] { return Box(jitCode{}) }
+
+// jitCtx is what the generated code works on. The offsets below are its
+// layout.
+@assert(CLayout)
+type jitCtx struct {
+	s         uintptr
+	n         uint64
+	start     uint64
+	regs      uintptr
+	base      uintptr // the backtrack stack
+	lim       uintptr
+	interrupt uintptr
+	sticky    uint64
+	sp        uintptr // for jitGrow
+	ret       int64   // from jitGrow and jitRef
+	pos       int64   // for jitRef
+	arg       uint64
+	caps      uintptr // where the captures go, if there is room for just them
+	ncaps     uint64
+	stack     unsafe.Ptr[Stack]
+	subject   unsafe.Ptr[byte] // a slice of units
+	prog      unsafe.Ptr[Prog]
+}
+
+const (
+	ctxS         = 0
+	ctxStart     = 16
+	ctxBase      = 32
+	ctxLim       = 40
+	ctxInterrupt = 48
+	ctxSticky    = 56
+	ctxSP        = 64
+	ctxRet       = 72
+	ctxPos       = 80
+	ctxArg       = 88
+	ctxCaps      = 96
+	ctxNCaps     = 104
+
+	// A result of the code besides those of Result: Match, but the captures are
+	// still in the registers.
+	matchInRegs = 4
+)
+
+func setFrames(c *jitCtx, st *Stack) {
+	c.base = unsafe.Of(&st.frames[0]).Addr()
+	c.lim = c.base + uintptr(len(st.frames)-stackSlack)*8
+}
+
+// jitGrow makes the backtrack stack larger; ret is 0 if it must not be.
+func jitGrow(p unsafe.Ptr[jitCtx]) {
+	c := unsafe(p.Raw())
+	st := unsafe(c.stack.Raw())
+	used := c.sp - c.base
+	c.ret = 0
+	if grow(&st.frames, st.limit) {
+		setFrames(c, st)
+		c.sp = c.base + used
+		c.ret = 1
+	}
+}
+
+// jitRef matches a back reference that ignores case or that may not end within
+// a surrogate pair; ret is the new position
+// or -1.
+func jitRef[C unicodex.Code](c *jitCtx, s []const C) {
+	p := unsafe(c.prog.Raw())
+	r := unsafe.FromAddr[int32](c.regs)
+	x := int(c.arg >> 8)
+	a, b := int(unsafe(r.At(2*x))), int(unsafe(r.At(2*x+1)))
+	pos, k := int(c.pos), b-a
+	c.ret = -1
+	switch {
+	case a < 0 || b < 0 || k == 0:
+		c.ret = int64(pos)
+	case c.arg&2 != 0:
+		if pos >= k && sameText(p, s, a, pos-k, k, c.arg&1 != 0) {
+			c.ret = int64(pos - k)
+		}
+	case len(s)-pos >= k && sameText(p, s, a, pos, k, c.arg&1 != 0):
+		c.ret = int64(pos + k)
+	}
+	if k != 0 && c.ret >= 0 && p.Unicode() && splits(s, int(c.ret)) {
+		c.ret = -1
+	}
+}
+
+func jitRef8(p unsafe.Ptr[jitCtx]) {
+	c := unsafe(p.Raw())
+	jitRef(c, unsafe(unsafe.Cast[[]const uint8](c.subject).Load()))
+}
+
+func jitRef16(p unsafe.Ptr[jitCtx]) {
+	c := unsafe(p.Raw())
+	jitRef(c, unsafe(unsafe.Cast[[]const uint16](c.subject).Load()))
+}
+
+// ready is the code for a width if there is some, 0 otherwise. The plain load is
+// enough: what it points to was complete before the entry was set.
+func (p *const Prog) ready(width int) uintptr {
+	if p.jit == nil {
+		return 0
+	}
+	c := &p.jit
+	e := unsafe(unsafe.Cast[uintptr](unsafe.Of(&c.entry[width])).Load())
+	if e <= 1 || unsafe(unsafe.Cast[uint64](unsafe.Of(&jitMode)).Load()) == uint64(JITOff) {
+		return 0
+	}
+	return e
+}
+
+// jitEntry returns the code for a width, 0 or 1, if it is time to use it; left
+// is how many units there are to search.
+func (p *const Prog) jitEntry(width int, left int) uintptr {
+	if p.jit == nil {
+		return 0
+	}
+	c := &p.jit
+	e := c.entry[width].Load()
+	m := JITMode(jitMode.Load())
+	if e > 1 && m != JITOff {
+		return e
+	}
+	if m == JITOff || e == 1 {
+		return 0
+	}
+	if m == JITAuto {
+		if c.heat[width].Load() < warmUnits && (left < longText || p.Scan.Kind == ScanStart) {
+			return 0
+		}
+	}
+	return p.jitCompile(c, width)
+}
+
+// warm counts an execution of the interpreter that looked at about so many
+// units. Losing a count to another thread does not matter.
+func (p *const Prog) warm(width int, units int) {
+	if p.jit != nil {
+		h := &p.jit.heat[width]
+		h.Store(h.Load() + warmUnits/warmRuns + uint64(max(units, 0)))
+	}
+}
+
+func (p *const Prog) jitCompile(c *const jitCode, width int) uintptr {
+	at := uintptr(1)
+	if s := jitSpace(); s != nil {
+		g := newGen(p, width == 1)
+		if g.compile() {
+			at = max(s.Install(&g.a), 1)
+		}
+	}
+	if c.entry[width].CompareAndSwap(0, at) {
+		if at == 1 {
+			return 0
+		}
+		return at
+	}
+	// Another thread was faster.
+	if at != 1 {
+		if s := jitSpace(); s != nil {
+			s.Free(at)
+		}
+	}
+	at = c.entry[width].Load()
+	if at == 1 {
+		return 0
+	}
+	return at
+}
+
+func execJIT[C unicodex.Code](p *const Prog, entry uintptr, s []const C, start int, sticky bool, caps []int32, st *Stack) Result {
+	if len(st.regs) < p.NumReg {
+		st.regs = make(Vec[int32], p.NumReg)
+	}
+	if len(st.frames) == 0 {
+		grow(&st.frames, st.limit)
+	}
+	c := jitCtx{s: unsafe.SliceData(s).Addr(), n: uint64(len(s)), start: uint64(start), regs: unsafe.Of(&st.regs[0]).Addr(),
+		interrupt: st.interrupt.Addr(), caps: unsafe.SliceData(caps).Addr(), ncaps: uint64(len(caps)), stack: unsafe.Of(st), subject: unsafe(unsafe.Cast[byte](unsafe.Of(&s))), prog: unsafe.Of(p)}
+	if sticky {
+		c.sticky = 1
+	}
+	setFrames(&c, st)
+	r := unsafe(asm.Call1(entry, uint64(unsafe.Of(&c).Addr())))
+	if r == matchInRegs {
+		giveCaptures(p, st, caps)
+		return Match
+	}
+	return Result(uint8(r))
+}
+
+// Quick8 is Exec8, with start inside s, for the common case that there is
+// nothing to prepare: the machine code is there and st has been used.
+// It is NotReady otherwise, and whenever Exec8 would not say Match or NoMatch.
+func (p *const Prog) Quick8(s []const uint8, start int, sticky bool, caps []int32, st *Stack) Result {
+	q := p
+	if p.narrow != nil {
+		q = &p.narrow
+	}
+	e := q.ready(0)
+	if e == 0 || len(st.regs) < q.NumReg || len(st.frames) == 0 || st.limit != 0 && st.limit < leastLimit {
+		return NotReady
+	}
+	c := jitCtx{s: unsafe.SliceData(s).Addr(), n: uint64(len(s)), start: uint64(start), regs: unsafe.Of(&st.regs[0]).Addr(), interrupt: st.interrupt.Addr(),
+		caps: unsafe.SliceData(caps).Addr(), ncaps: uint64(len(caps)), stack: unsafe.Of(st), subject: unsafe(unsafe.Cast[byte](unsafe.Of(&s))), prog: unsafe.Of(q)}
+	if sticky {
+		c.sticky = 1
+	}
+	setFrames(&c, st)
+	switch r := unsafe(asm.Call1(e, uint64(unsafe.Of(&c).Addr()))); r {
+	case matchInRegs:
+		giveCaptures(q, st, caps)
+		return Match
+	case uint64(Match), uint64(NoMatch):
+		return Result(uint8(r))
+	default:
+		return NotReady
+	}
+}
+
+// The interpreter has to run when the limit leaves no room for stackSlack.
+const leastLimit = 64

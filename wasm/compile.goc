@@ -1,0 +1,92 @@
+package wasm
+
+import (
+	"sync"
+	"sync/atomic"
+	"thread"
+)
+
+// Compile checks the bytes of a module and makes it ready for use. Machine
+// code is made when a function first runs. The error is a *CompileError.
+func Compile(move bytes Vec[byte]) (ModuleRef, error) {
+	m, err := decode(move bytes)
+	if err != nil {
+		return _, err
+	}
+	return finishCompile(move m)
+}
+
+func finishCompile(move m Module) (ModuleRef, error) {
+	if e := m.validate(); e != nil {
+		return _, e
+	}
+	return sync.NewRef(move m), nil
+}
+
+// Validate reports whether the bytes are a valid module.
+func Validate(bytes []const byte) bool {
+	var b Vec[byte]
+	b = append(b, bytes...)
+	_, err := Compile(move b)
+	return err == nil
+}
+
+// Function bodies are checked in chunks of about this many bytes.
+const chunkBytes = 64 << 10
+
+type bodyError struct {
+	f, off int
+	msg    string
+}
+
+func (m *const Module) validate() error {
+	n := len(m.funcs)
+	if n == m.impFuncs {
+		return nil
+	}
+	size := int(m.funcs[n-1].end - m.funcs[m.impFuncs].start)
+	workers := min(thread.NumCPU(), 8, size/chunkBytes+1)
+	var next atomic.Int64
+	next.Store(int64(m.impFuncs))
+	first := sync.NewMutex(bodyError{f: n})
+	thread.Parallel(workers, func(w int) {
+		v := newValidator(addrOf(m.bytes[:]))
+		for {
+			// Take functions until there is enough to do.
+			i := int(next.Load())
+			j := i
+			for j < n && int(m.funcs[j].end-m.funcs[i].start) < chunkBytes {
+				j++
+			}
+			j = min(max(j, i+1), n)
+			if i >= n {
+				return
+			}
+			if !next.CompareAndSwap(int64(i), int64(j)) {
+				continue
+			}
+			for ; i < j; i++ {
+				v.function(m, i)
+				if v.r.failed {
+					next.Store(int64(n))
+					first.With(func(e *bodyError) {
+						if i < e.f {
+							*e = bodyError{f: i, off: v.r.errOff, msg: v.r.errMsg}
+						}
+					})
+					return
+				}
+			}
+		}
+	})
+	var r bodyError
+	first.With(func(e *bodyError) { r = *e })
+	if r.f == n {
+		return nil
+	}
+	name := "Compiling function #" + itoa(r.f)
+	if s := m.FuncName(r.f); s != "" {
+		name += ":\"" + shortName(s) + "\""
+	}
+	return Box(CompileError{Msg: name + " failed: " + r.msg, Offset: r.off, Func: r.f})
+}

@@ -1,0 +1,1196 @@
+package vm
+
+import (
+	"github.com/qizhanchan/goc-jsvm/intl"
+	tmp "github.com/qizhanchan/goc-jsvm/temporal"
+)
+
+// Temporal.PlainDate, PlainDateTime, PlainTime, PlainYearMonth and
+// PlainMonthDay.
+
+// --- the getters ---
+
+const tmpCalGetters = "calendarId|era|eraYear|year|month|monthCode|day|dayOfWeek|dayOfYear|weekOfYear|yearOfWeek|daysInWeek|daysInMonth|daysInYear|monthsInYear|inLeapYear"
+
+const (
+	gCalendarID = iota
+	gEra
+	gEraYear
+	gYear
+	gMonth
+	gMonthCode
+	gDay
+	gDayOfWeek
+	gDayOfYear
+	gWeekOfYear
+	gYearOfWeek
+	gDaysInWeek
+	gDaysInMonth
+	gDaysInYear
+	gMonthsInYear
+	gInLeapYear
+)
+
+const tmpTimeGetters = "hour|minute|second|millisecond|microsecond|nanosecond"
+
+func tmpGetCal(vm VM, a Args) Value {
+	what := int(closed(a, 0).int())
+	st := vm.tmpThis(a, int(closed(a, 1).int()), wordAt(tmpCalGetters, what))
+	if st == nil {
+		return Exc
+	}
+	c := st.cal
+	if what == gCalendarID {
+		return vm.atomValue(c.String())
+	}
+	d := st.dt.Date
+	if st.zone != "" {
+		d = st.local().Date
+	}
+	n := 0
+	switch what {
+	case gDayOfWeek:
+		n = d.DayOfWeek()
+	case gDaysInWeek:
+		n = 7
+	case gWeekOfYear, gYearOfWeek:
+		if c != tmp.ISO {
+			return Undefined
+		}
+		w, y := d.Week()
+		n = w
+		if what == gYearOfWeek {
+			n = y
+		}
+	default:
+		f := c.Of(d)
+		switch what {
+		case gEra:
+			if f.Era == "" {
+				return Undefined
+			}
+			return vm.atomValue(f.Era)
+		case gEraYear:
+			if f.Era == "" {
+				return Undefined
+			}
+			n = f.EraYear
+		case gYear:
+			n = f.Year
+		case gMonth:
+			n = f.Month
+		case gMonthCode:
+			return vm.atomValue(f.Code.String())
+		case gDay:
+			n = f.Day
+		case gDayOfYear:
+			n = f.DayOfYear()
+		case gDaysInMonth:
+			n = f.DaysInMonth()
+		case gDaysInYear:
+			n = f.DaysInYear()
+		case gMonthsInYear:
+			n = f.MonthsInYear()
+		default:
+			return boolV(c.InLeapYear(&f))
+		}
+	}
+	return intV(int32(n))
+}
+
+func tmpGetTime(vm VM, a Args) Value {
+	what := int(closed(a, 0).int())
+	st := vm.tmpThis(a, int(closed(a, 1).int()), wordAt(tmpTimeGetters, what))
+	if st == nil {
+		return Exc
+	}
+	t := st.dt.T
+	if st.zone != "" {
+		t = st.local().T
+	}
+	return intV(int32([6]int{t.H, t.Mi, t.S, t.Ms, t.Us, t.Ns}[what]))
+}
+
+// tmpPartOf is the result of until and since.
+func (vm VM) tmpPartOf(p tmp.Part, ok, since bool, largest int) Value {
+	if !ok {
+		return vm.tmpRange()
+	}
+	d, good := p.ToDur(largest)
+	if since {
+		d = d.Neg()
+	}
+	return vm.newDuration(d, good)
+}
+
+// addArgs reads duration and options of add and subtract.
+func (vm VM) addArgs(a Args, minus bool, d *tmp.Dur) (reject, ok bool) {
+	if !vm.toDuration(a.at(0), d) {
+		return false, false
+	}
+	if minus {
+		*d = d.Neg()
+	}
+	return vm.overflowOf(a.at(1))
+}
+
+// --- PlainDate ---
+
+func (vm VM) setupTmpDate(o Obj) {
+	c, p := vm.tmpClassDef(o, tcDate, 3, pdCtor)
+	_ = vm.fn(c, "from", 1, pdFrom)
+	_ = vm.fn(c, "compare", 2, pdCompare)
+	vm.tmpGetters(p, tcDate, tmpGetCal, tmpCalGetters, 0)
+	_ = vm.fn(p, "toPlainYearMonth", 0, pdToYearMonth)
+	_ = vm.fn(p, "toPlainMonthDay", 0, pdToMonthDay)
+	_ = vm.fn(p, "add", 1, pdAdd)
+	_ = vm.fn(p, "subtract", 1, pdSubtract)
+	_ = vm.fn(p, "with", 1, pdWith)
+	_ = vm.fn(p, "withCalendar", 1, pdWithCalendar)
+	_ = vm.fn(p, "until", 1, pdUntil)
+	_ = vm.fn(p, "since", 1, pdSince)
+	_ = vm.fn(p, "equals", 1, pdEquals)
+	_ = vm.fn(p, "toPlainDateTime", 0, pdToDateTime)
+	_ = vm.fn(p, "toZonedDateTime", 1, pdToZoned)
+	_ = vm.fn(p, "toString", 0, pdToString)
+	_ = vm.fn(p, "toLocaleString", 0, pdToLocale)
+	_ = vm.fn(p, "toJSON", 0, pdToJSON)
+}
+
+// dateCtorArgs reads year, month and day of a constructor and checks them.
+func (vm VM) dateCtorArgs(y, m, d float64) (tmp.Date, bool) {
+	r, ok := tmp.RegulateDate(y, m, d, true)
+	if !ok {
+		_ = vm.tmpRange()
+	}
+	return r, ok
+}
+
+func pdCtor(vm VM, a Args) Value {
+	if !a.isNew() {
+		return vm.tmpNoNew(tcDate)
+	}
+	var v [3]float64
+	for i := 0; i < 3; i++ {
+		f, ok := vm.tmpInt(a.at(i))
+		if !ok {
+			return Exc
+		}
+		v[i] = f
+	}
+	c, ok := vm.calCtor(a.at(3))
+	if !ok {
+		return Exc
+	}
+	d, ok2 := vm.dateCtorArgs(v[0], v[1], v[2])
+	if !ok2 {
+		return Exc
+	}
+	if !d.InLimits() {
+		return vm.tmpRange()
+	}
+	return vm.tmpCtor(a, tcDate, tmpState{dt: tmp.DateTime{Date: d}, cal: c})
+}
+
+func pdFrom(vm VM, a Args) Value {
+	var d tmp.Date
+	var c tmp.Cal
+	if !vm.toDate(a.at(0), a.at(1), &d, &c) {
+		return Exc
+	}
+	return vm.newDate(d, c)
+}
+
+func pdCompare(vm VM, a Args) Value {
+	var d, e tmp.Date
+	var c tmp.Cal
+	if !vm.toDate(a.at(0), Undefined, &d, &c) || !vm.toDate(a.at(1), Undefined, &e, &c) {
+		return Exc
+	}
+	return intV(int32(d.Cmp(e)))
+}
+
+func (vm VM) tmpToYearMonth(d tmp.Date, c tmp.Cal) Value {
+	var b tmp.Bag
+	tmpMerge(d, c, tmp.WantYearMonth, &b)
+	r, e := c.ToYearMonth(&b, false)
+	if !vm.tmpResult(e) {
+		return Exc
+	}
+	return vm.newYearMonth(r, c)
+}
+
+func (vm VM) tmpToMonthDay(d tmp.Date, c tmp.Cal) Value {
+	var b tmp.Bag
+	tmpMerge(d, c, tmp.WantMonthDay, &b)
+	r, e := c.ToMonthDay(&b, false)
+	if !vm.tmpResult(e) {
+		return Exc
+	}
+	return vm.newMonthDay(r, c)
+}
+
+func pdToYearMonth(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcDate, "toPlainYearMonth")
+	if st == nil {
+		return Exc
+	}
+	return vm.tmpToYearMonth(st.dt.Date, st.cal)
+}
+
+func pdToMonthDay(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcDate, "toPlainMonthDay")
+	if st == nil {
+		return Exc
+	}
+	return vm.tmpToMonthDay(st.dt.Date, st.cal)
+}
+
+func (vm VM) dateAdd(a Args, minus bool, name string) Value {
+	st := vm.tmpThis(a, tcDate, name)
+	if st == nil {
+		return Exc
+	}
+	var d tmp.Dur
+	reject, ok := vm.addArgs(a, minus, &d)
+	if !ok {
+		return Exc
+	}
+	r, good := st.cal.Add(st.dt.Date, d.DateOnly(), reject)
+	if !good {
+		return vm.tmpRange()
+	}
+	return vm.newDate(r, st.cal)
+}
+
+func pdAdd(vm VM, a Args) Value      { return vm.dateAdd(a, false, "add") }
+func pdSubtract(vm VM, a Args) Value { return vm.dateAdd(a, true, "subtract") }
+
+func pdWith(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcDate, "with")
+	if st == nil || !vm.tmpWithArg(a.at(0)) {
+		return Exc
+	}
+	var b tmp.Bag
+	if !vm.tmpFields(Obj(a.at(0)), st.cal, tmpDateFields, tmpPartial, &b) {
+		return Exc
+	}
+	tmpMerge(st.dt.Date, st.cal, tmp.WantDate, &b)
+	reject, ok := vm.overflowOf(a.at(1))
+	if !ok {
+		return Exc
+	}
+	d, e := st.cal.ToDate(&b, reject)
+	if !vm.tmpResult(e) {
+		return Exc
+	}
+	return vm.newDate(d, st.cal)
+}
+
+func pdWithCalendar(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcDate, "withCalendar")
+	if st == nil {
+		return Exc
+	}
+	c, ok := vm.calArg(a.at(0))
+	if !ok {
+		return Exc
+	}
+	return vm.newDate(st.dt.Date, c)
+}
+
+func (vm VM) dateDiff(a Args, since bool, name string) Value {
+	st := vm.tmpThis(a, tcDate, name)
+	if st == nil {
+		return Exc
+	}
+	var d tmp.Date
+	var c tmp.Cal
+	if !vm.toDate(a.at(0), Undefined, &d, &c) {
+		return Exc
+	}
+	if c != st.cal {
+		return vm.throwRange("The calendars differ")
+	}
+	o, ok := vm.difference(a.at(1), since, tmp.Year, tmp.Day, tmp.Hour, tmp.Day, tmp.Day)
+	if !ok {
+		return Exc
+	}
+	p, good := tmp.DiffDate(st.dt.Date, d, c, o)
+	return vm.tmpPartOf(p, good, since, tmp.Day)
+}
+
+func pdUntil(vm VM, a Args) Value { return vm.dateDiff(a, false, "until") }
+func pdSince(vm VM, a Args) Value { return vm.dateDiff(a, true, "since") }
+
+func pdEquals(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcDate, "equals")
+	if st == nil {
+		return Exc
+	}
+	var d tmp.Date
+	var c tmp.Cal
+	if !vm.toDate(a.at(0), Undefined, &d, &c) {
+		return Exc
+	}
+	return boolV(d.Cmp(st.dt.Date) == 0 && c == st.cal)
+}
+
+func pdToDateTime(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcDate, "toPlainDateTime")
+	if st == nil {
+		return Exc
+	}
+	var t tmp.Time
+	if a.at(0) != Undefined && !vm.toTime(a.at(0), Undefined, &t) {
+		return Exc
+	}
+	return vm.newDateTime(tmp.DateTime{st.dt.Date, t}, st.cal)
+}
+
+func pdToZoned(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcDate, "toZonedDateTime")
+	if st == nil {
+		return Exc
+	}
+	v := a.at(0)
+	pt := Undefined
+	zone := ""
+	ok := false
+	if v.isObj() && tmpClass(v) != tcZoned {
+		z := vm.getN(Obj(v), nTimeZone)
+		if z == Exc {
+			return Exc
+		}
+		if z == Undefined {
+			zone, ok = vm.zoneArg(v)
+		} else {
+			zone, ok = vm.zoneArg(z)
+			if ok {
+				pt = vm.getN(Obj(v), nPlainTime)
+				ok = pt != Exc
+			}
+		}
+	} else {
+		zone, ok = vm.zoneArg(v)
+	}
+	if !ok {
+		return Exc
+	}
+	z := intl.SharedZone(zone)
+	if pt == Undefined {
+		ns, good := tmp.StartOfDay(z, st.dt.Date)
+		return vm.newZoned(ns, good, zone, st.cal)
+	}
+	var t tmp.Time
+	if !vm.toTime(pt, Undefined, &t) {
+		return Exc
+	}
+	d := tmp.DateTime{st.dt.Date, t}
+	if !d.InLimits() {
+		return vm.tmpRange()
+	}
+	ns, good := tmp.EpochFor(z, d, tmp.Compatible)
+	return vm.newZoned(ns, good, zone, st.cal)
+}
+
+func (vm VM) showCalArg(v Value) (int, bool) {
+	r := vm.options(v, false)
+	n := r.showCal()
+	return n, !r.bad
+}
+
+func pdToString(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcDate, "toString")
+	if st == nil {
+		return Exc
+	}
+	show, ok := vm.showCalArg(a.at(0))
+	if !ok {
+		return Exc
+	}
+	return vm.str(st.dt.Date.Text(st.cal, show)).v()
+}
+
+func pdToJSON(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcDate, "toJSON")
+	if st == nil {
+		return Exc
+	}
+	return vm.str(st.dt.Date.Text(st.cal, tmp.ShowAuto)).v()
+}
+
+func pdToLocale(vm VM, a Args) Value { return vm.tmpToLocale(a, tcDate) }
+
+// --- PlainDateTime ---
+
+func (vm VM) setupTmpDateTime(o Obj) {
+	c, p := vm.tmpClassDef(o, tcDateTime, 3, ptCtor)
+	_ = vm.fn(c, "from", 1, ptFrom)
+	_ = vm.fn(c, "compare", 2, ptCompare)
+	vm.tmpGetters(p, tcDateTime, tmpGetCal, tmpCalGetters, 0)
+	vm.tmpGetters(p, tcDateTime, tmpGetTime, tmpTimeGetters, 0)
+	_ = vm.fn(p, "with", 1, ptWith)
+	_ = vm.fn(p, "withPlainTime", 0, ptWithTime)
+	_ = vm.fn(p, "withCalendar", 1, ptWithCalendar)
+	_ = vm.fn(p, "add", 1, ptAdd)
+	_ = vm.fn(p, "subtract", 1, ptSubtract)
+	_ = vm.fn(p, "until", 1, ptUntil)
+	_ = vm.fn(p, "since", 1, ptSince)
+	_ = vm.fn(p, "round", 1, ptRound)
+	_ = vm.fn(p, "equals", 1, ptEquals)
+	_ = vm.fn(p, "toString", 0, ptToString)
+	_ = vm.fn(p, "toLocaleString", 0, ptToLocale)
+	_ = vm.fn(p, "toJSON", 0, ptToJSON)
+	_ = vm.fn(p, "toZonedDateTime", 1, ptToZoned)
+	_ = vm.fn(p, "toPlainDate", 0, ptToDate)
+	_ = vm.fn(p, "toPlainTime", 0, ptToTime)
+}
+
+func ptCtor(vm VM, a Args) Value {
+	if !a.isNew() {
+		return vm.tmpNoNew(tcDateTime)
+	}
+	var v [3]float64
+	for i := 0; i < 3; i++ {
+		f, ok := vm.tmpInt(a.at(i))
+		if !ok {
+			return Exc
+		}
+		v[i] = f
+	}
+	var t [6]float64
+	if !vm.tmpInts(a, 3, 6, 0, t[:]) {
+		return Exc
+	}
+	c, ok := vm.calCtor(a.at(9))
+	if !ok {
+		return Exc
+	}
+	d, ok2 := vm.dateCtorArgs(v[0], v[1], v[2])
+	if !ok2 {
+		return Exc
+	}
+	x, ok3 := tmp.RegulateTime(&t, true)
+	dt := tmp.DateTime{d, x}
+	if !ok3 || !dt.InLimits() {
+		return vm.tmpRange()
+	}
+	return vm.tmpCtor(a, tcDateTime, tmpState{dt: dt, cal: c})
+}
+
+func ptFrom(vm VM, a Args) Value {
+	var d tmp.DateTime
+	var c tmp.Cal
+	if !vm.toDateTime(a.at(0), a.at(1), &d, &c) {
+		return Exc
+	}
+	return vm.newDateTime(d, c)
+}
+
+func ptCompare(vm VM, a Args) Value {
+	var d, e tmp.DateTime
+	var c tmp.Cal
+	if !vm.toDateTime(a.at(0), Undefined, &d, &c) || !vm.toDateTime(a.at(1), Undefined, &e, &c) {
+		return Exc
+	}
+	return intV(int32(d.Cmp(e)))
+}
+
+func ptWith(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcDateTime, "with")
+	if st == nil || !vm.tmpWithArg(a.at(0)) {
+		return Exc
+	}
+	var b tmp.Bag
+	if !vm.tmpFields(Obj(a.at(0)), st.cal, tmpDateFields|tmp.FTime, tmpPartial, &b) {
+		return Exc
+	}
+	tmpMergeTime(st.dt.T, &b)
+	tmpMerge(st.dt.Date, st.cal, tmp.WantDate, &b)
+	reject, ok := vm.overflowOf(a.at(1))
+	if !ok {
+		return Exc
+	}
+	var d tmp.DateTime
+	if !vm.tmpDateTimeOf(st.cal, &b, reject, &d) {
+		return Exc
+	}
+	return vm.newDateTime(d, st.cal)
+}
+
+func ptWithTime(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcDateTime, "withPlainTime")
+	if st == nil {
+		return Exc
+	}
+	var t tmp.Time
+	if a.at(0) != Undefined && !vm.toTime(a.at(0), Undefined, &t) {
+		return Exc
+	}
+	return vm.newDateTime(tmp.DateTime{st.dt.Date, t}, st.cal)
+}
+
+func ptWithCalendar(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcDateTime, "withCalendar")
+	if st == nil {
+		return Exc
+	}
+	c, ok := vm.calArg(a.at(0))
+	if !ok {
+		return Exc
+	}
+	return vm.newDateTime(st.dt, c)
+}
+
+func (vm VM) dateTimeAdd(a Args, minus bool, name string) Value {
+	st := vm.tmpThis(a, tcDateTime, name)
+	if st == nil {
+		return Exc
+	}
+	var d tmp.Dur
+	reject, ok := vm.addArgs(a, minus, &d)
+	if !ok {
+		return Exc
+	}
+	r, good := st.dt.Add(&d, st.cal, reject)
+	if !good {
+		return vm.tmpRange()
+	}
+	return vm.newDateTime(r, st.cal)
+}
+
+func ptAdd(vm VM, a Args) Value      { return vm.dateTimeAdd(a, false, "add") }
+func ptSubtract(vm VM, a Args) Value { return vm.dateTimeAdd(a, true, "subtract") }
+
+func (vm VM) dateTimeDiff(a Args, since bool, name string) Value {
+	st := vm.tmpThis(a, tcDateTime, name)
+	if st == nil {
+		return Exc
+	}
+	var d tmp.DateTime
+	var c tmp.Cal
+	if !vm.toDateTime(a.at(0), Undefined, &d, &c) {
+		return Exc
+	}
+	if c != st.cal {
+		return vm.throwRange("The calendars differ")
+	}
+	o, ok := vm.difference(a.at(1), since, tmp.Year, tmp.Nano, tmp.Hour, tmp.Nano, tmp.Day)
+	if !ok {
+		return Exc
+	}
+	p, good := tmp.DiffPlain(st.dt, d, c, o)
+	return vm.tmpPartOf(p, good, since, o.Largest)
+}
+
+func ptUntil(vm VM, a Args) Value { return vm.dateTimeDiff(a, false, "until") }
+func ptSince(vm VM, a Args) Value { return vm.dateTimeDiff(a, true, "since") }
+
+// roundArgs reads the options of round for a time of day; day tells whether days
+// go too.
+func (vm VM) roundArgs(v Value, day bool) (tmp.Rounding, bool) {
+	r := vm.roundTo(v)
+	var o tmp.Rounding
+	o.Inc = r.increment()
+	o.Mode = r.mode("halfExpand")
+	o.Smallest = r.unit("smallestUnit")
+	if !r.bad && (o.Smallest >= tmp.Auto || o.Smallest < tmp.Day || o.Smallest == tmp.Day && !day) {
+		r.fault("smallestUnit value is out of range.")
+	}
+	if !r.bad {
+		if o.Smallest == tmp.Day {
+			r.divides(o.Inc, 1, true)
+		} else {
+			r.divides(o.Inc, most(o.Smallest), false)
+		}
+	}
+	return o, !r.bad
+}
+
+func ptRound(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcDateTime, "round")
+	if st == nil {
+		return Exc
+	}
+	o, ok := vm.roundArgs(a.at(0), true)
+	if !ok {
+		return Exc
+	}
+	return vm.newDateTime(st.dt.Round(o.Inc, o.Smallest, o.Mode), st.cal)
+}
+
+func ptEquals(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcDateTime, "equals")
+	if st == nil {
+		return Exc
+	}
+	var d tmp.DateTime
+	var c tmp.Cal
+	if !vm.toDateTime(a.at(0), Undefined, &d, &c) {
+		return Exc
+	}
+	return boolV(d.Cmp(st.dt) == 0 && c == st.cal)
+}
+
+func ptToString(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcDateTime, "toString")
+	if st == nil {
+		return Exc
+	}
+	r := vm.options(a.at(0), false)
+	show := r.showCal()
+	digits := r.digits()
+	mode := r.mode("trunc")
+	u := r.unit("smallestUnit")
+	r.secondsUnit(u)
+	if r.bad {
+		return Exc
+	}
+	d, unit, inc := precision(u, digits)
+	x := st.dt.Round(inc, unit, mode)
+	if !x.InLimits() {
+		return vm.tmpRange()
+	}
+	return vm.str(x.Text(d, st.cal, show)).v()
+}
+
+func ptToJSON(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcDateTime, "toJSON")
+	if st == nil {
+		return Exc
+	}
+	return vm.str(st.dt.Text(tmp.DigitsAuto, st.cal, tmp.ShowAuto)).v()
+}
+
+func ptToLocale(vm VM, a Args) Value { return vm.tmpToLocale(a, tcDateTime) }
+
+func ptToZoned(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcDateTime, "toZonedDateTime")
+	if st == nil {
+		return Exc
+	}
+	zone, ok := vm.zoneArg(a.at(0))
+	if !ok {
+		return Exc
+	}
+	r := vm.options(a.at(1), false)
+	how := r.disambiguation()
+	if r.bad {
+		return Exc
+	}
+	ns, good := tmp.EpochFor(intl.SharedZone(zone), st.dt, how)
+	return vm.newZoned(ns, good, zone, st.cal)
+}
+
+func ptToDate(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcDateTime, "toPlainDate")
+	if st == nil {
+		return Exc
+	}
+	return vm.newDate(st.dt.Date, st.cal)
+}
+
+func ptToTime(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcDateTime, "toPlainTime")
+	if st == nil {
+		return Exc
+	}
+	return vm.newTime(st.dt.T)
+}
+
+// --- PlainTime ---
+
+func (vm VM) setupTmpTime(o Obj) {
+	c, p := vm.tmpClassDef(o, tcTime, 0, tiCtor)
+	_ = vm.fn(c, "from", 1, tiFrom)
+	_ = vm.fn(c, "compare", 2, tiCompare)
+	vm.tmpGetters(p, tcTime, tmpGetTime, tmpTimeGetters, 0)
+	_ = vm.fn(p, "add", 1, tiAdd)
+	_ = vm.fn(p, "subtract", 1, tiSubtract)
+	_ = vm.fn(p, "with", 1, tiWith)
+	_ = vm.fn(p, "until", 1, tiUntil)
+	_ = vm.fn(p, "since", 1, tiSince)
+	_ = vm.fn(p, "round", 1, tiRound)
+	_ = vm.fn(p, "equals", 1, tiEquals)
+	_ = vm.fn(p, "toString", 0, tiToString)
+	_ = vm.fn(p, "toLocaleString", 0, tiToLocale)
+	_ = vm.fn(p, "toJSON", 0, tiToJSON)
+}
+
+func tiCtor(vm VM, a Args) Value {
+	if !a.isNew() {
+		return vm.tmpNoNew(tcTime)
+	}
+	var v [6]float64
+	if !vm.tmpInts(a, 0, 6, 0, v[:]) {
+		return Exc
+	}
+	t, ok := tmp.RegulateTime(&v, true)
+	if !ok {
+		return vm.tmpRange()
+	}
+	return vm.tmpCtor(a, tcTime, tmpState{dt: tmp.DateTime{T: t}})
+}
+
+func tiFrom(vm VM, a Args) Value {
+	var t tmp.Time
+	if !vm.toTime(a.at(0), a.at(1), &t) {
+		return Exc
+	}
+	return vm.newTime(t)
+}
+
+func tiCompare(vm VM, a Args) Value {
+	var t, u tmp.Time
+	if !vm.toTime(a.at(0), Undefined, &t) || !vm.toTime(a.at(1), Undefined, &u) {
+		return Exc
+	}
+	return intV(int32(t.Cmp(u)))
+}
+
+func (vm VM) timeAdd(a Args, minus bool, name string) Value {
+	st := vm.tmpThis(a, tcTime, name)
+	if st == nil {
+		return Exc
+	}
+	var d tmp.Dur
+	if !vm.toDuration(a.at(0), &d) {
+		return Exc
+	}
+	if minus {
+		d = d.Neg()
+	}
+	return vm.newTime(st.dt.T.Add(&d))
+}
+
+func tiAdd(vm VM, a Args) Value      { return vm.timeAdd(a, false, "add") }
+func tiSubtract(vm VM, a Args) Value { return vm.timeAdd(a, true, "subtract") }
+
+func tiWith(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcTime, "with")
+	if st == nil || !vm.tmpWithArg(a.at(0)) {
+		return Exc
+	}
+	var b tmp.Bag
+	if !vm.tmpFields(Obj(a.at(0)), tmp.ISO, tmp.FTime, tmpPartial, &b) {
+		return Exc
+	}
+	tmpMergeTime(st.dt.T, &b)
+	reject, ok := vm.overflowOf(a.at(1))
+	if !ok {
+		return Exc
+	}
+	t, good := tmp.RegulateTime(&b.Time, reject)
+	if !good {
+		return vm.tmpRange()
+	}
+	return vm.newTime(t)
+}
+
+func (vm VM) timeDiff(a Args, since bool, name string) Value {
+	st := vm.tmpThis(a, tcTime, name)
+	if st == nil {
+		return Exc
+	}
+	var t tmp.Time
+	if !vm.toTime(a.at(0), Undefined, &t) {
+		return Exc
+	}
+	o, ok := vm.difference(a.at(1), since, tmp.Hour, tmp.Nano, tmp.Hour, tmp.Nano, tmp.Hour)
+	if !ok {
+		return Exc
+	}
+	p, good := tmp.DiffInstant(tmp.I(st.dt.T.Ns1()), tmp.I(t.Ns1()), o)
+	return vm.tmpPartOf(p, good, since, o.Largest)
+}
+
+func tiUntil(vm VM, a Args) Value { return vm.timeDiff(a, false, "until") }
+func tiSince(vm VM, a Args) Value { return vm.timeDiff(a, true, "since") }
+
+func tiRound(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcTime, "round")
+	if st == nil {
+		return Exc
+	}
+	o, ok := vm.roundArgs(a.at(0), false)
+	if !ok {
+		return Exc
+	}
+	_, t := tmp.RoundTime(st.dt.T, o.Inc, o.Smallest, o.Mode)
+	return vm.newTime(t)
+}
+
+func tiEquals(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcTime, "equals")
+	if st == nil {
+		return Exc
+	}
+	var t tmp.Time
+	if !vm.toTime(a.at(0), Undefined, &t) {
+		return Exc
+	}
+	return boolV(t.Cmp(st.dt.T) == 0)
+}
+
+func tiToString(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcTime, "toString")
+	if st == nil {
+		return Exc
+	}
+	r := vm.options(a.at(0), false)
+	digits := r.digits()
+	mode := r.mode("trunc")
+	u := r.unit("smallestUnit")
+	r.secondsUnit(u)
+	if r.bad {
+		return Exc
+	}
+	d, unit, inc := precision(u, digits)
+	_, t := tmp.RoundTime(st.dt.T, inc, unit, mode)
+	return vm.str(t.Text(d)).v()
+}
+
+func tiToJSON(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcTime, "toJSON")
+	if st == nil {
+		return Exc
+	}
+	return vm.str(st.dt.T.Text(tmp.DigitsAuto)).v()
+}
+
+func tiToLocale(vm VM, a Args) Value { return vm.tmpToLocale(a, tcTime) }
+
+// --- PlainYearMonth ---
+
+func (vm VM) setupTmpYearMonth(o Obj) {
+	c, p := vm.tmpClassDef(o, tcYearMonth, 2, ymCtor)
+	_ = vm.fn(c, "from", 1, ymFrom)
+	_ = vm.fn(c, "compare", 2, ymCompare)
+	vm.tmpGetters(p, tcYearMonth, tmpGetCal, "calendarId|era|eraYear|year|month|monthCode", 0)
+	vm.tmpGetters(p, tcYearMonth, tmpGetCal, "daysInMonth|daysInYear|monthsInYear|inLeapYear", gDaysInMonth)
+	_ = vm.fn(p, "with", 1, ymWith)
+	_ = vm.fn(p, "add", 1, ymAdd)
+	_ = vm.fn(p, "subtract", 1, ymSubtract)
+	_ = vm.fn(p, "until", 1, ymUntil)
+	_ = vm.fn(p, "since", 1, ymSince)
+	_ = vm.fn(p, "equals", 1, ymEquals)
+	_ = vm.fn(p, "toString", 0, ymToString)
+	_ = vm.fn(p, "toLocaleString", 0, ymToLocale)
+	_ = vm.fn(p, "toJSON", 0, ymToJSON)
+	_ = vm.fn(p, "toPlainDate", 1, ymToDate)
+}
+
+func ymCtor(vm VM, a Args) Value {
+	if !a.isNew() {
+		return vm.tmpNoNew(tcYearMonth)
+	}
+	y, ok := vm.tmpInt(a.at(0))
+	if !ok {
+		return Exc
+	}
+	m, ok2 := vm.tmpInt(a.at(1))
+	if !ok2 {
+		return Exc
+	}
+	c, ok3 := vm.calCtor(a.at(2))
+	if !ok3 {
+		return Exc
+	}
+	v := [1]float64{1}
+	if !vm.tmpInts(a, 3, 1, 1, v[:]) {
+		return Exc
+	}
+	d, ok4 := vm.dateCtorArgs(y, m, v[0])
+	if !ok4 {
+		return Exc
+	}
+	if !d.YearMonthInLimits() {
+		return vm.tmpRange()
+	}
+	return vm.tmpCtor(a, tcYearMonth, tmpState{dt: tmp.DateTime{Date: d}, cal: c})
+}
+
+func ymFrom(vm VM, a Args) Value {
+	var d tmp.Date
+	var c tmp.Cal
+	if !vm.toYearMonth(a.at(0), a.at(1), &d, &c) {
+		return Exc
+	}
+	return vm.newYearMonth(d, c)
+}
+
+func ymCompare(vm VM, a Args) Value {
+	var d, e tmp.Date
+	var c tmp.Cal
+	if !vm.toYearMonth(a.at(0), Undefined, &d, &c) || !vm.toYearMonth(a.at(1), Undefined, &e, &c) {
+		return Exc
+	}
+	return intV(int32(d.Cmp(e)))
+}
+
+func ymWith(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcYearMonth, "with")
+	if st == nil || !vm.tmpWithArg(a.at(0)) {
+		return Exc
+	}
+	var b tmp.Bag
+	if !vm.tmpFields(Obj(a.at(0)), st.cal, tmp.FYear|tmp.FMonth|tmp.FCode, tmpPartial, &b) {
+		return Exc
+	}
+	tmpMerge(st.dt.Date, st.cal, tmp.WantYearMonth, &b)
+	reject, ok := vm.overflowOf(a.at(1))
+	if !ok {
+		return Exc
+	}
+	d, e := st.cal.ToYearMonth(&b, reject)
+	if !vm.tmpResult(e) {
+		return Exc
+	}
+	return vm.newYearMonth(d, st.cal)
+}
+
+func (vm VM) yearMonthAdd(a Args, minus bool, name string) Value {
+	st := vm.tmpThis(a, tcYearMonth, name)
+	if st == nil {
+		return Exc
+	}
+	var d tmp.Dur
+	reject, ok := vm.addArgs(a, minus, &d)
+	if !ok {
+		return Exc
+	}
+	for u := tmp.Week; u <= tmp.Nano; u++ {
+		if d[u] != 0 {
+			return vm.throwRange("Only years and months can be added to a Temporal.PlainYearMonth")
+		}
+	}
+	first := st.cal.FirstOfMonth(st.dt.Date)
+	if !first.InLimits() {
+		return vm.tmpRange()
+	}
+	r, good := st.cal.Add(first, d.DateOnly(), reject)
+	if !good {
+		return vm.tmpRange()
+	}
+	return vm.newYearMonth(r, st.cal)
+}
+
+func ymAdd(vm VM, a Args) Value      { return vm.yearMonthAdd(a, false, "add") }
+func ymSubtract(vm VM, a Args) Value { return vm.yearMonthAdd(a, true, "subtract") }
+
+func (vm VM) yearMonthDiff(a Args, since bool, name string) Value {
+	st := vm.tmpThis(a, tcYearMonth, name)
+	if st == nil {
+		return Exc
+	}
+	var d tmp.Date
+	var c tmp.Cal
+	if !vm.toYearMonth(a.at(0), Undefined, &d, &c) {
+		return Exc
+	}
+	if c != st.cal {
+		return vm.throwRange("The calendars differ")
+	}
+	o, ok := vm.difference(a.at(1), since, tmp.Year, tmp.Day, tmp.Week, tmp.Month, tmp.Year)
+	if !ok {
+		return Exc
+	}
+	if d.Cmp(st.dt.Date) == 0 {
+		return vm.newDuration(tmp.Dur{}, true)
+	}
+	x, y := c.FirstOfMonth(st.dt.Date), c.FirstOfMonth(d)
+	if !x.InLimits() || !y.InLimits() {
+		return vm.tmpRange()
+	}
+	p, good := tmp.DiffMonth(x, y, c, o)
+	return vm.tmpPartOf(p, good, since, tmp.Day)
+}
+
+func ymUntil(vm VM, a Args) Value { return vm.yearMonthDiff(a, false, "until") }
+func ymSince(vm VM, a Args) Value { return vm.yearMonthDiff(a, true, "since") }
+
+func ymEquals(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcYearMonth, "equals")
+	if st == nil {
+		return Exc
+	}
+	var d tmp.Date
+	var c tmp.Cal
+	if !vm.toYearMonth(a.at(0), Undefined, &d, &c) {
+		return Exc
+	}
+	return boolV(d.Cmp(st.dt.Date) == 0 && c == st.cal)
+}
+
+func ymToString(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcYearMonth, "toString")
+	if st == nil {
+		return Exc
+	}
+	show, ok := vm.showCalArg(a.at(0))
+	if !ok {
+		return Exc
+	}
+	return vm.str(st.dt.Date.YearMonthText(st.cal, show)).v()
+}
+
+func ymToJSON(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcYearMonth, "toJSON")
+	if st == nil {
+		return Exc
+	}
+	return vm.str(st.dt.Date.YearMonthText(st.cal, tmp.ShowAuto)).v()
+}
+
+func ymToLocale(vm VM, a Args) Value { return vm.tmpToLocale(a, tcYearMonth) }
+
+func ymToDate(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcYearMonth, "toPlainDate")
+	if st == nil {
+		return Exc
+	}
+	if !a.at(0).isObj() {
+		return vm.throwTypeK("%v is not an object", 0, a.at(0))
+	}
+	var b tmp.Bag
+	if !vm.tmpFields(Obj(a.at(0)), st.cal, tmp.FDay, tmp.FDay, &b) {
+		return Exc
+	}
+	tmpMerge(st.dt.Date, st.cal, tmp.WantDate, &b)
+	d, e := st.cal.ToDate(&b, false)
+	if !vm.tmpResult(e) {
+		return Exc
+	}
+	return vm.newDate(d, st.cal)
+}
+
+// --- PlainMonthDay ---
+
+func (vm VM) setupTmpMonthDay(o Obj) {
+	c, p := vm.tmpClassDef(o, tcMonthDay, 2, mdCtor)
+	_ = vm.fn(c, "from", 1, mdFrom)
+	vm.tmpGetters(p, tcMonthDay, tmpGetCal, "calendarId", gCalendarID)
+	vm.tmpGetters(p, tcMonthDay, tmpGetCal, "monthCode|day", gMonthCode)
+	_ = vm.fn(p, "with", 1, mdWith)
+	_ = vm.fn(p, "equals", 1, mdEquals)
+	_ = vm.fn(p, "toString", 0, mdToString)
+	_ = vm.fn(p, "toLocaleString", 0, mdToLocale)
+	_ = vm.fn(p, "toJSON", 0, mdToJSON)
+	_ = vm.fn(p, "toPlainDate", 1, mdToDate)
+}
+
+func mdCtor(vm VM, a Args) Value {
+	if !a.isNew() {
+		return vm.tmpNoNew(tcMonthDay)
+	}
+	m, ok := vm.tmpInt(a.at(0))
+	if !ok {
+		return Exc
+	}
+	d, ok2 := vm.tmpInt(a.at(1))
+	if !ok2 {
+		return Exc
+	}
+	c, ok3 := vm.calCtor(a.at(2))
+	if !ok3 {
+		return Exc
+	}
+	v := [1]float64{1972}
+	if !vm.tmpInts(a, 3, 1, 1972, v[:]) {
+		return Exc
+	}
+	r, ok4 := vm.dateCtorArgs(v[0], m, d)
+	if !ok4 {
+		return Exc
+	}
+	if !r.InLimits() {
+		return vm.tmpRange()
+	}
+	return vm.tmpCtor(a, tcMonthDay, tmpState{dt: tmp.DateTime{Date: r}, cal: c})
+}
+
+func mdFrom(vm VM, a Args) Value {
+	var d tmp.Date
+	var c tmp.Cal
+	if !vm.toMonthDay(a.at(0), a.at(1), &d, &c) {
+		return Exc
+	}
+	return vm.newMonthDay(d, c)
+}
+
+func mdWith(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcMonthDay, "with")
+	if st == nil || !vm.tmpWithArg(a.at(0)) {
+		return Exc
+	}
+	var b tmp.Bag
+	if !vm.tmpFields(Obj(a.at(0)), st.cal, tmpDateFields, tmpPartial, &b) {
+		return Exc
+	}
+	tmpMerge(st.dt.Date, st.cal, tmp.WantMonthDay, &b)
+	reject, ok := vm.overflowOf(a.at(1))
+	if !ok {
+		return Exc
+	}
+	d, e := st.cal.ToMonthDay(&b, reject)
+	if !vm.tmpResult(e) {
+		return Exc
+	}
+	return vm.newMonthDay(d, st.cal)
+}
+
+func mdEquals(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcMonthDay, "equals")
+	if st == nil {
+		return Exc
+	}
+	var d tmp.Date
+	var c tmp.Cal
+	if !vm.toMonthDay(a.at(0), Undefined, &d, &c) {
+		return Exc
+	}
+	return boolV(d.Cmp(st.dt.Date) == 0 && c == st.cal)
+}
+
+func mdToString(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcMonthDay, "toString")
+	if st == nil {
+		return Exc
+	}
+	show, ok := vm.showCalArg(a.at(0))
+	if !ok {
+		return Exc
+	}
+	return vm.str(st.dt.Date.MonthDayText(st.cal, show)).v()
+}
+
+func mdToJSON(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcMonthDay, "toJSON")
+	if st == nil {
+		return Exc
+	}
+	return vm.str(st.dt.Date.MonthDayText(st.cal, tmp.ShowAuto)).v()
+}
+
+func mdToLocale(vm VM, a Args) Value { return vm.tmpToLocale(a, tcMonthDay) }
+
+func mdToDate(vm VM, a Args) Value {
+	st := vm.tmpThis(a, tcMonthDay, "toPlainDate")
+	if st == nil {
+		return Exc
+	}
+	if !a.at(0).isObj() {
+		return vm.throwTypeK("%v is not an object", 0, a.at(0))
+	}
+	var b tmp.Bag
+	if !vm.tmpFields(Obj(a.at(0)), st.cal, tmp.FYear, 0, &b) {
+		return Exc
+	}
+	tmpMerge(st.dt.Date, st.cal, tmp.WantMonthDay, &b)
+	d, e := st.cal.ToDate(&b, false)
+	if !vm.tmpResult(e) {
+		return Exc
+	}
+	return vm.newDate(d, st.cal)
+}

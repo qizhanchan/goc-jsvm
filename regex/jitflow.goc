@@ -1,0 +1,1151 @@
+package regex
+
+import "github.com/qizhanchan/goc-jsvm/asm"
+
+// The analysis behind the code generator: what is known about the subject and
+// the backtrack stack whenever an instruction is reached. gen (jitgen.goc)
+// emits code that relies on it, so prepare and flow and the code of an
+// instruction have to agree.
+
+// know holds whenever control reaches an instruction.
+type know struct {
+	next  first // the next unit
+	prev  first // the unit before pos; end stands for the start of the subject
+	avail int32 // at least so many units follow
+	top   int32 // where the topmost frame of the stack resumes, -1 if unknown
+	pend  int32 // a choice that is not on the stack yet: where it resumes, or -1
+	delta int32 // the position of that choice is pos-delta, or in rHold if held
+	seen  bool
+	// If a unit follows, it is in rC.
+	loaded bool
+	// No choice is on the stack, so that failing ends the attempt.
+	clean bool
+}
+
+const held = int32(-0x80000000)
+
+type edge struct {
+	to int32
+	st know
+}
+
+// cls is a set of units or code points. hi tells how much of the BMP above 255
+// it has: hiNone, hiSome (then id is the set with the ranges) or hiAll.
+type cls struct {
+	w  [4]uint64
+	hi uint8
+	id int32
+}
+
+const (
+	hiNone = iota
+	hiSome
+	hiAll
+)
+
+func classOf(f first) cls {
+	c := cls{w: f.w, id: -1}
+	if f.hi {
+		c.hi = hiAll
+	}
+	return c
+}
+
+var wordBits = [4]uint64{0x3ff000000000000, 0x7fffffe87fffffe, 0, 0}
+
+func (f *const first) none() bool { return f.w[0]|f.w[1]|f.w[2]|f.w[3] == 0 && !f.hi && !f.end }
+
+// in is what of f is in the class, out is the rest; the end is in neither.
+func (f *const first) in(c cls) first {
+	return first{and4(f.w, c.w), f.hi && c.hi != hiNone, false}
+}
+
+func (f *const first) out(c cls) first {
+	return first{andNot4(f.w, c.w), f.hi && c.hi != hiAll, false}
+}
+
+func and4(a, b [4]uint64) [4]uint64 {
+	return [4]uint64{a[0] & b[0], a[1] & b[1], a[2] & b[2], a[3] & b[3]}
+}
+
+func andNot4(a, b [4]uint64) [4]uint64 {
+	return [4]uint64{a[0] &^ b[0], a[1] &^ b[1], a[2] &^ b[2], a[3] &^ b[3]}
+}
+
+func isZero4(a [4]uint64) bool { return a[0]|a[1]|a[2]|a[3] == 0 }
+
+func oneUnit(u int32) first {
+	f := first{}
+	f.add(rune(u))
+	return f
+}
+
+// regset is a set of the first 256 registers.
+type regset struct{ w [4]uint64 }
+
+func (s *const regset) has(r int32) bool { return r < 256 && s.w[r>>6]>>(r&63)&1 != 0 }
+
+func (s *regset) add(r int32) {
+	if r < 256 {
+		s.w[r>>6] |= 1 << (r & 63)
+	}
+}
+
+func (s *regset) remove(r int32) {
+	if r < 256 {
+		s.w[r>>6] &^= 1 << (r & 63)
+	}
+}
+
+func (s *regset) join(o regset) {
+	for i := 0; i < 4; i++ {
+		s.w[i] |= o.w[i]
+	}
+}
+
+// New flags of loops, besides loopAtomic: no frames, but the filter counts.
+const loopNoPush = 64
+
+type gen struct {
+	a     asm.Asm
+	p     *const Prog
+	u16   bool
+	code  Vec[Inst] // a copy, simplified by rewrite
+	sets  Vec[cls]
+	in    Vec[know]
+	dirty Vec[bool]
+	edges Vec[edge]
+	// An incoming pending choice can be forgotten: the instruction leaves a
+	// choice that cannot fail.
+	absorb   Vec[bool]
+	canFail  Vec[bool]
+	selfLoop map[int32]first // units that lead back to the instruction and nothing else
+	lookOf   map[int32]int32 // by OpLookEnd and OpLookNot: their OpLook
+	endOf    map[int32]int32 // by OpLook: its OpLookEnd
+	lateFork bool            // choices are kept pending
+	undo     regset          // registers to restore when a choice resumes
+	live     Vec[regset]
+	lead     int32 // the unbounded loop every match starts with, for Scan.Run, or -1
+	tooHard  bool
+
+	// jitgen.goc
+	labels  Vec[asm.Label]
+	stubs   Vec[stub]
+	done    int // stubs emitted
+	offs    Vec[offRef]
+	classes Vec[[4]uint64]
+	classAt Vec[asm.Label]
+	pages   Vec[pageRef]
+	jumps   Vec[jumpTab]
+	stack   bool // frames are used
+	lFail, lPop, lNo, lPoll, lGrow, lCall, lExit, lStart, lAttempt, lSticky, lScan asm.Label
+}
+
+func (g *const gen) all() first {
+	f := allFirst()
+	f.hi = g.u16
+	return f
+}
+
+// clip removes what a subject of this width cannot have.
+func (g *const gen) clip(f first) first {
+	f.hi = f.hi && g.u16
+	return f
+}
+
+func newGen(p *const Prog, u16 bool) gen from p {
+	g := gen{p: p, u16: u16, lead: -1}
+	g.code = append(g.code, p.Code...)
+	for i, s := range p.Sets {
+		c := cls{w: s.Bits, id: int32(i)}
+		if u16 && s.N16 > 0 {
+			c.hi = hiSome
+			if s.N16 == 1 && p.Ranges[int(s.R16)] <= 256 && p.Ranges[int(s.R16)+1] >= 0xffff {
+				c.hi = hiAll
+			}
+		}
+		g.sets = append(g.sets, c)
+	}
+	if !u16 {
+		// Every unit is a code point.
+		for i := range len(g.code) {
+			in := g.code[i]
+			switch in.Op {
+			case OpPoint:
+				in.Op = OpSet
+			case OpBackPoint:
+				in.Op = OpBack
+				in.X = 1
+			case OpLoop, OpLoopRetry, OpLazy, OpLazyRetry:
+				in.B &^= loopWide
+			}
+			g.code[i] = in
+		}
+	}
+	open := map[int32]int32{}
+	for i, in := range g.code {
+		switch in.Op {
+		case OpLook:
+			open[in.X] = int32(i)
+		case OpLookEnd, OpLookNot:
+			at := open[in.X]
+			g.lookOf[int32(i)] = at
+			if in.Op == OpLookEnd {
+				g.endOf[at] = int32(i)
+			}
+		}
+	}
+	if p.Scan.Run >= 0 {
+		at := 1
+		for g.code[at].Op == OpSave {
+			at++
+		}
+		if in := g.code[at]; in.Op == OpLoop && in.X == p.Scan.Run && in.Z < 0 && in.B&loopWide == 0 {
+			g.lead = int32(at)
+		}
+	}
+	return g
+}
+
+// analyze runs everything before code generation; start is what the scan
+// guarantees for an attempt.
+func (g *gen) analyze(start know) bool {
+	n := len(g.code)
+	g.in = make(Vec[know], n)
+	g.dirty = make(Vec[bool], n)
+	g.absorb = make(Vec[bool], n)
+	g.canFail = make(Vec[bool], n)
+	for i := range 3 {
+		if i == 2 {
+			g.findSelfLoops()
+			g.lateFork = true
+			for pc, in := range g.code {
+				switch in.Op {
+				case OpFork, OpForkIf:
+					g.absorb[pc] = !g.canFail[int(g.resumeOf(pc, in))]
+				case OpForkTo:
+					g.absorb[pc] = !g.canFail[pc+1]
+				}
+			}
+			g.liveness()
+		}
+		if !g.sweep(start) {
+			return false
+		}
+		if i < 2 {
+			g.findFailing()
+			g.rewrite()
+		}
+	}
+	return true
+}
+
+func (g *const gen) resumeOf(pc int, in Inst) int32 {
+	switch in.Op {
+	case OpFork:
+		return in.X
+	case OpForkIf:
+		return in.Y
+	}
+	return int32(pc + 1)
+}
+
+func (g *gen) sweep(start know) bool {
+	n := len(g.code)
+	for i := range n {
+		g.in[i] = know{}
+		g.dirty[i] = false
+	}
+	g.meet(1, start)
+	steps := 0
+	for again := true; again; {
+		again = false
+		for pc := range n {
+			if !g.dirty[pc] {
+				continue
+			}
+			again = true
+			g.dirty[pc] = false
+			steps++
+			if steps > 200*n+10000 {
+				return false
+			}
+			g.edges.Clear()
+			g.flow(pc)
+			for i := range len(g.edges) {
+				e := g.edges[i]
+				g.meet(e.to, e.st)
+			}
+		}
+	}
+	return true
+}
+
+func (st *know) settle() {
+	if st.pend >= 0 {
+		st.clean = false
+		st.top = st.pend
+		st.pend = -1
+		st.delta = 0
+	}
+}
+
+// free reports whether a pending choice is forgotten on the way to an
+// instruction.
+func (g *const gen) free(to int32) bool { return g.lateFork && (g.absorb[to] || !g.canFail[to]) }
+
+func (g *gen) meet(to int32, st know) {
+	if g.free(to) {
+		st.pend = -1
+		st.delta = 0
+		if !g.canFail[to] {
+			st.clean = true
+			st.top = -1
+		}
+	}
+	st.seen = true
+	old := g.in[to]
+	n := old
+	if !old.seen {
+		n = st
+	} else {
+		if old.pend != st.pend || old.delta != st.delta {
+			n.settle()
+			st.settle()
+		}
+		n.next.union(st.next)
+		n.prev.union(st.prev)
+		n.avail = min(n.avail, st.avail)
+		if n.top != st.top {
+			n.top = -1
+		}
+		n.loaded = n.loaded && st.loaded
+		n.clean = n.clean && st.clean
+	}
+	if n == old {
+		return
+	}
+	g.in[to] = n
+	g.dirty[to] = true
+	if at := g.behindLook(to); at > 0 && g.in[at-1].seen {
+		g.dirty[at-1] = true
+	}
+}
+
+// out adds an edge, unless no unit fits it.
+func (g *gen) out(to int, st know) {
+	st.next = g.clip(st.next)
+	st.prev = g.clip(st.prev)
+	if st.avail > 0 {
+		st.next.end = false
+	}
+	if st.next.none() || st.prev.none() {
+		return
+	}
+	if !st.next.end {
+		st.avail = max(st.avail, 1)
+	}
+	g.edges = append(g.edges, edge{int32(to), st})
+}
+
+// What prepare decides about a pending choice.
+const (
+	pendKeep = iota
+	pendPush // it goes to the stack
+	pendHold // its position goes to rHold
+	pendDrop // forget it
+)
+
+func (g *const gen) undoes(in Inst) bool {
+	switch in.Op {
+	case OpSave, OpZero, OpInc:
+		return g.undo.has(in.X)
+	case OpLook:
+		return true
+	case OpClear:
+		for r := in.X; r < in.Y; r++ {
+			if g.undo.has(r) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func fixedLoop(in Inst) bool {
+	return (in.Op == OpLoop || in.Op == OpLazy) && in.Y == in.Z && in.B&loopWide == 0
+}
+
+// policy is what happens to a pending choice at an instruction.
+func (g *const gen) policy(pc int) int {
+	in := g.code[pc]
+	switch in.Op {
+	case OpFork, OpForkIf, OpForkTo:
+		if g.absorb[pc] {
+			return pendDrop
+		}
+		return pendPush
+	case OpSave, OpZero, OpInc, OpClear, OpLook:
+		if g.undoes(in) {
+			return pendPush
+		}
+	case OpLookEnd, OpLookNot:
+		return pendDrop
+	case OpPoint, OpBackPoint, OpBackRef:
+		return pendHold
+	case OpLoop, OpLazy:
+		if fixedLoop(in) {
+			return pendKeep
+		}
+		if in.B&(loopAtomic|loopNoPush) != 0 {
+			return pendHold
+		}
+		return pendPush
+	}
+	return pendKeep
+}
+
+func (st *know) apply(policy int) {
+	if st.pend < 0 {
+		return
+	}
+	switch policy {
+	case pendPush:
+		st.settle()
+	case pendHold:
+		st.delta = held
+	case pendDrop:
+		st.pend = -1
+		st.delta = 0
+	}
+}
+
+// skipping returns the units that the code at pc skips before the instruction
+// itself, and whether there are any.
+func (g *const gen) skipping(pc int, st know) (first, bool) {
+	d, ok := g.selfLoop[int32(pc)]
+	return d, ok && !(st.next.w[0]&d.w[0]|st.next.w[1]&d.w[1]|st.next.w[2]&d.w[2]|st.next.w[3]&d.w[3] == 0 && !(st.next.hi && d.hi))
+}
+
+func (g *const gen) afterSkip(d first, st know) know {
+	st.apply(pendHold)
+	c := classOf(d)
+	all := g.all()
+	st.next = all.out(c)
+	st.next.end = true
+	st.prev.union(d)
+	st.avail = 0
+	st.loaded = false
+	return st
+}
+
+// prepare returns the state after what comes before the instruction itself.
+func (g *const gen) prepare(pc int) know {
+	st := g.in[pc]
+	if d, ok := g.skipping(pc, st); ok {
+		st = g.afterSkip(d, st)
+	}
+	st.apply(g.policy(pc))
+	return st
+}
+
+// need is how many units every match from pc on takes at least, as far as one
+// can see easily.
+func (g *const gen) need(pc int) int32 {
+	k := int32(0)
+	for range 24 {
+		in := g.code[pc]
+		switch in.Op {
+		case OpChar, OpMask, OpSet, OpAny, OpPoint:
+			k++
+		case OpStr, OpStrMask:
+			k += in.Y
+		case OpLoop, OpLazy:
+			k += min(in.Y, 1<<30)
+			pc++
+		case OpJmp:
+			pc = int(in.X)
+			continue
+		case OpSave, OpAtStart, OpLineStart, OpWord, OpNotWord, OpNotNext, OpNotPrev, OpZero, OpInc, OpClear, OpEmpty:
+		default:
+			return k
+		}
+		if k > 1<<20 {
+			return k
+		}
+		pc++
+	}
+	return k
+}
+
+func (g *const gen) wordClass(b uint8) cls {
+	c := cls{w: wordBits, id: -1}
+	if b != 0 && g.u16 {
+		c.hi = hiSome
+		c.id = foldWord
+	}
+	return c
+}
+
+// foldWord is the id of the ranges of U+017F and U+212A.
+const foldWord = -2
+
+var lineEnds = first{w: [4]uint64{1<<10 | 1<<13, 0, 0, 0}, hi: true}
+
+// lineClass is the set of line terminators.
+func (g *const gen) lineClass() cls {
+	c := cls{w: lineEnds.w, id: lineEndID}
+	if g.u16 {
+		c.hi = hiSome
+	}
+	return c
+}
+
+const lineEndID = -3
+
+// split divides f by a class; the end goes where end says.
+func split(f first, c cls, end bool) (first, first) {
+	a, b := f.in(c), f.out(c)
+	if f.end {
+		if end {
+			a.end = true
+		} else {
+			b.end = true
+		}
+	}
+	return a, b
+}
+
+// undecided reports whether a unit of f, the end aside, may be in the class or
+// not, so that the code has to look at it.
+func undecided(f first, c cls) bool {
+	a, b := f.in(c), f.out(c)
+	return !a.none() && !b.none()
+}
+
+// consumed is the state after taking units; k of them are known to be there,
+// n are taken, last is the last of them.
+func (g *const gen) consumed(st know, k, n int32, last first) know {
+	st.next = g.all()
+	st.prev = last
+	st.prev.end = false
+	st.avail = max(max(st.avail, k)-n, 0)
+	st.loaded = false
+	if st.pend >= 0 && st.delta != held {
+		st.delta += n
+	}
+	return st
+}
+
+// unitClass is the class a single-unit instruction accepts.
+func (g *const gen) unitClass(in Inst) cls {
+	switch in.Op {
+	case OpChar:
+		return g.maskClass(uint32(in.X), 0)
+	case OpMask:
+		return g.maskClass(uint32(in.X), uint32(in.Y))
+	case OpAny:
+		return classOf(g.all())
+	}
+	return g.sets[in.X]
+}
+
+// maskClass is the class of units u with u|m == v. Above 255 it is only said
+// to be hiSome, with no ranges: the code compares.
+func (g *const gen) maskClass(v, m uint32) cls {
+	c := cls{id: -1}
+	for i := range 2 {
+		u := v
+		if i == 1 {
+			u = v ^ m
+		}
+		if u < 256 {
+			c.w[u>>6] |= 1 << (u & 63)
+		} else if g.u16 {
+			c.hi = hiSome
+		}
+	}
+	return c
+}
+
+func (g *const gen) strUnit(in Inst, i int32) cls {
+	m := uint32(0)
+	if in.Op == OpStrMask {
+		m = uint32(g.p.Units[int(in.X+in.Y+i)])
+	}
+	return g.maskClass(uint32(g.p.Units[int(in.X+i)]), m)
+}
+
+// flow appends the edges out of an instruction to g.edges.
+func (g *gen) flow(pc int) {
+	in := g.code[pc]
+	st := g.prepare(pc)
+	back := st
+	back.loaded = false
+	switch in.Op {
+	case OpNoMatch, OpMatch, OpFail, OpLookNot:
+	case OpJmp:
+		g.out(int(in.X), st)
+	case OpFork, OpForkTo:
+		to, other := pc+1, int(in.X)
+		if in.Op == OpForkTo {
+			to, other = other, to
+		}
+		g.out(other, back)
+		st.pend = int32(other)
+		st.delta = 0
+		if !g.lateFork {
+			st.settle()
+		}
+		g.out(to, st)
+	case OpJmpNot, OpForkIf:
+		c := g.sets[in.X]
+		st.loaded = st.loaded || undecided(st.next, c)
+		yes, no := st, st
+		yes.next, no.next = split(st.next, c, in.B != 0)
+		g.out(int(in.Y), no)
+		if in.Op == OpForkIf && !yes.next.none() {
+			back = yes
+			back.loaded = false
+			g.out(int(in.Y), back)
+			yes.pend = in.Y
+			yes.delta = 0
+			if !g.lateFork {
+				yes.settle()
+			}
+		}
+		g.out(pc+1, yes)
+	case OpSwitch:
+		g.flowSwitch(in, st)
+	case OpSearch:
+		st.loaded = true
+		st.avail = max(st.avail, 1)
+		for i := range in.Y {
+			u := g.p.Tables[int(in.X+2*i)]
+			if u > 255 && !g.u16 {
+				continue
+			}
+			f := oneUnit(u)
+			f.intersect(st.next)
+			st2 := st
+			st2.next = f
+			g.out(int(g.p.Tables[int(in.X+2*i+1)]), st2)
+		}
+	case OpChar, OpMask, OpSet, OpAny:
+		c := g.unitClass(in)
+		if last := st.next.in(c); !last.none() {
+			g.out(pc+1, g.consumed(st, g.need(pc), 1, last))
+		}
+	case OpPoint:
+		if last := st.next.in(g.sets[in.X]); !last.none() || st.next.hi {
+			st = g.consumed(st, g.need(pc), 1, g.all())
+			st.avail = max(st.avail-1, 0)
+			g.out(pc+1, st)
+		}
+	case OpStr, OpStrMask:
+		last := first{}
+		for i := range in.Y {
+			c := g.strUnit(in, i)
+			f := g.all()
+			if i == 0 {
+				f = st.next
+			}
+			last = f.in(c)
+			if last.none() {
+				return
+			}
+		}
+		g.out(pc+1, g.consumed(st, g.need(pc), in.Y, last))
+	case OpBack:
+		if st.pend >= 0 && st.delta != held {
+			st.delta -= in.X
+		}
+		st.next = g.all()
+		st.prev = g.all()
+		st.avail += in.X
+		st.loaded = false
+		g.out(pc+1, st)
+	case OpBackPoint:
+		st.next = g.all()
+		st.prev = g.all()
+		st.avail++
+		st.loaded = false
+		g.out(pc+1, st)
+	case OpAtStart:
+		st.prev = first{end: st.prev.end}
+		g.out(pc+1, st)
+	case OpAtEnd:
+		st.next = first{end: st.next.end}
+		g.out(pc+1, st)
+	case OpLineStart:
+		st.prev, _ = split(st.prev, g.lineClass(), true)
+		g.out(pc+1, st)
+	case OpLineEnd:
+		c := g.lineClass()
+		st.loaded = st.loaded || undecided(st.next, c)
+		st.next, _ = split(st.next, c, true)
+		g.out(pc+1, st)
+	case OpWord, OpNotWord:
+		c := g.wordClass(in.B)
+		a, an := split(st.prev, c, false)
+		b, bn := split(st.next, c, false)
+		st.loaded = st.loaded || undecided(st.next, c)
+		same := in.Op == OpNotWord
+		// Only what is known on one side tells something about the other.
+		if a.none() || an.none() {
+			st.next = b
+			if a.none() == same {
+				st.next = bn
+			}
+		}
+		if b.none() || bn.none() {
+			st.prev = a
+			if b.none() == same {
+				st.prev = an
+			}
+		}
+		g.out(pc+1, st)
+	case OpNotNext:
+		c := g.sets[in.X]
+		st.loaded = st.loaded || undecided(st.next, c)
+		_, st.next = split(st.next, c, false)
+		g.out(pc+1, st)
+	case OpNotPrev:
+		_, st.prev = split(st.prev, g.sets[in.X], false)
+		g.out(pc+1, st)
+	case OpSave, OpClear, OpZero, OpInc:
+		if g.undoes(in) && !st.clean {
+			st.top = -1
+		}
+		g.out(pc+1, st)
+	case OpJmpLess:
+		g.out(pc+1, st)
+		g.out(int(in.Z), st)
+	case OpEmpty:
+		g.out(pc+1, st)
+	case OpBackRef:
+		st.next = g.all()
+		st.prev = g.all()
+		st.avail = 0
+		st.loaded = false
+		g.out(pc+1, st)
+	case OpLook:
+		if !st.clean {
+			st.top = -1
+		}
+		g.out(pc+1, st)
+	case OpLookEnd:
+		look := g.prepare(int(g.lookOf[int32(pc)]))
+		look.loaded = false
+		look.top = -1
+		g.out(pc+1, look)
+	case OpLoop, OpLazy:
+		g.flowLoop(pc, in, st)
+	case OpLoopRetry:
+		st.prev = g.all()
+		g.out(pc+1, g.afterLoop(pc, g.code[pc-1], in, st))
+	case OpLazyRetry:
+		st.prev = g.all()
+		g.out(pc+1, g.afterLoop(pc, g.code[pc-1], in, st))
+	}
+}
+
+// flowLoop is flow for the first instruction of a loop.
+func (g *gen) flowLoop(pc int, in Inst, st know) {
+	if fixedLoop(in) {
+		if in.Y == 0 {
+			g.out(pc+2, st)
+			return
+		}
+		last := g.all()
+		last = last.in(g.loopClass(in))
+		if !last.none() {
+			g.out(pc+2, g.consumed(st, g.need(pc), in.Y, last))
+		}
+		return
+	}
+	g.out(pc+2, g.afterLoop(pc+1, in, g.code[pc+1], st))
+	if in.B&(loopAtomic|loopNoPush) == 0 {
+		st.loaded = false
+		st.next = g.all()
+		st.prev = g.all()
+		st.avail = 0
+		g.out(pc+1, st)
+	}
+}
+
+func (g *const gen) loopClass(in Inst) cls {
+	if in.B&loopAll != 0 {
+		return classOf(g.all())
+	}
+	return g.sets[in.X]
+}
+
+// afterLoop is the state behind a loop of variable length; st is the one
+// before the frames are pushed.
+func (g *const gen) afterLoop(pc int, loop, retry Inst, st know) know {
+	c := g.loopClass(loop)
+	all := g.all()
+	st.avail = 0
+	st.loaded = false
+	st.next = all
+	if loop.B&loopWide != 0 {
+		st.prev = all
+	} else {
+		taken := all.in(c)
+		if loop.Y > 0 {
+			st.prev = taken
+		} else {
+			st.prev.union(taken)
+		}
+	}
+	switch {
+	case loop.B&loopAtomic != 0:
+		if loop.Z < 0 && loop.Op == OpLoop && loop.B&loopWide == 0 {
+			st.next = all.out(c)
+			st.next.end = true
+		}
+	case loop.B&loopChar != 0:
+		st.next = oneUnit(retry.Y)
+	case loop.B&loopFollow != 0:
+		st.next = all.in(g.sets[retry.Y])
+		st.next.end = loop.B&loopEnd != 0
+	}
+	if loop.B&(loopAtomic|loopNoPush) == 0 {
+		st.clean = false
+		st.top = int32(pc)
+		if loop.Op == OpLazy && loop.Z >= 0 {
+			st.top = -1 // not pushed when no more characters are allowed
+		}
+	}
+	return st
+}
+
+func (g *gen) flowSwitch(in Inst, st know) {
+	st.loaded = true
+	st.avail = max(st.avail, 1)
+	targets := Vec[int32]{}
+	sets := Vec[first]{}
+	g.switchSets(in, st.next, &targets, &sets)
+	for i, t := range targets {
+		s := st
+		s.next = sets[i]
+		g.out(int(t), s)
+	}
+}
+
+// switchSets collects the targets of an OpSwitch and the units that lead there.
+func (g *const gen) switchSets(in Inst, next first, targets *Vec[int32], sets *Vec[first]) {
+	last := -1
+	for u := range 257 {
+		if u == 256 && !next.hi || u < 256 && next.w[u>>6]>>(u&63)&1 == 0 {
+			continue
+		}
+		t := g.p.Tables[int(in.X)+u]
+		if t < 0 {
+			continue
+		}
+		if last < 0 || (*targets)[last] != t {
+			last = 0
+			for last < len(*targets) && (*targets)[last] != t {
+				last++
+			}
+			if last == len(*targets) {
+				*targets = append(*targets, t)
+				*sets = append(*sets, first{})
+			}
+		}
+		(*sets)[last].add(rune(u))
+	}
+}
+
+// behindLook is where a positive lookaround continues, or -1 for a negative one.
+func (g *const gen) behindLook(pc int32) int32 {
+	at, ok := g.endOf[pc]
+	if !ok {
+		return -1
+	}
+	return at + 1
+}
+
+// ---- failing ---------------------------------------------------------------
+
+// failsHere reports whether the instruction itself can fail.
+func (g *const gen) failsHere(pc int, in Inst) bool {
+	st := g.in[pc]
+	misses := func(f first, c cls) bool {
+		o := f.out(c)
+		return !o.none() || c.hi == hiSome && f.hi
+	}
+	switch in.Op {
+	case OpMatch, OpJmp, OpFork, OpForkTo, OpJmpNot, OpForkIf, OpSave, OpClear, OpZero, OpInc, OpJmpLess, OpLookEnd:
+		return false
+	case OpChar, OpMask, OpSet, OpAny:
+		// The code tests for all the units needed next at once.
+		return st.avail < g.need(pc) || misses(st.next, g.unitClass(in))
+	case OpSwitch:
+		if st.next.end || st.next.hi && g.p.Tables[int(in.X)+256] < 0 {
+			return true
+		}
+		for u := range 256 {
+			if st.next.w[u>>6]>>(u&63)&1 != 0 && g.p.Tables[int(in.X)+u] < 0 {
+				return true
+			}
+		}
+		return false
+	case OpAtStart:
+		return st.prev.w[0]|st.prev.w[1]|st.prev.w[2]|st.prev.w[3] != 0 || st.prev.hi
+	case OpAtEnd:
+		return st.next.w[0]|st.next.w[1]|st.next.w[2]|st.next.w[3] != 0 || st.next.hi
+	case OpNotNext:
+		f := st.next.in(g.sets[in.X])
+		return !f.none()
+	case OpNotPrev:
+		f := st.prev.in(g.sets[in.X])
+		return !f.none()
+	case OpLoop, OpLazy:
+		if in.Y > 1 || in.Y == 1 && in.Z == 1 && st.avail < g.need(pc) || in.Op == OpLazy && in.Y > 0 || in.Y == 1 && (st.next.end || misses(st.next, g.loopClass(in))) {
+			return true
+		}
+		return in.B&(loopChar|loopFollow) != 0 && in.B&loopAtomic == 0
+	}
+	return true
+}
+
+func (g *const gen) succ(pc int, f func(int)) {
+	in := g.code[pc]
+	switch in.Op {
+	case OpNoMatch, OpMatch, OpFail, OpLookNot:
+	case OpJmp:
+		f(int(in.X))
+	case OpFork, OpForkTo:
+		f(int(in.X))
+		f(pc + 1)
+	case OpJmpNot, OpForkIf:
+		f(int(in.Y))
+		f(pc + 1)
+	case OpJmpLess:
+		f(int(in.Z))
+		f(pc + 1)
+	case OpSwitch:
+		for u := range 257 {
+			if t := g.p.Tables[int(in.X)+u]; t >= 0 && (u == 0 || t != g.p.Tables[int(in.X)+u-1]) {
+				f(int(t))
+			}
+		}
+	case OpSearch:
+		for i := range in.Y {
+			f(int(g.p.Tables[int(in.X+2*i+1)]))
+		}
+	case OpLoop, OpLazy:
+		f(pc + 2)
+		if in.B&(loopAtomic|loopNoPush) == 0 && in.Y != in.Z {
+			f(pc + 1)
+		}
+	default:
+		f(pc + 1)
+	}
+}
+
+// findFailing finds from where the match can still fail.
+func (g *gen) findFailing() {
+	n := len(g.code)
+	for pc := range n {
+		g.canFail[pc] = g.in[pc].seen && g.failsHere(pc, g.code[pc])
+	}
+	for again := true; again; {
+		again = false
+		for pc := n - 1; pc >= 0; pc-- {
+			if g.canFail[pc] || !g.in[pc].seen {
+				continue
+			}
+			bad := false
+			g.succ(pc, func(to int) { bad = bad || g.canFail[to] })
+			if bad {
+				g.canFail[pc] = true
+				again = true
+			}
+		}
+	}
+}
+
+// rewrite removes choices that are never taken because what is tried first
+// cannot fail, or would fail again.
+func (g *gen) rewrite() {
+	for pc := range len(g.code) {
+		in := g.code[pc]
+		if !g.in[pc].seen {
+			continue
+		}
+		switch in.Op {
+		case OpFork:
+			if !g.canFail[pc+1] {
+				in = Inst{Op: OpJmp, X: int32(pc + 1)}
+			}
+		case OpForkTo:
+			if !g.canFail[int(in.X)] {
+				in.Op = OpJmp
+			}
+		case OpForkIf:
+			if !g.canFail[pc+1] {
+				in.Op = OpJmpNot
+			}
+		case OpLoop, OpLazy:
+			if in.B&(loopAtomic|loopNoPush) != 0 {
+				continue
+			}
+			if !g.canFail[pc+2] {
+				in.B |= loopNoPush
+				if in.B&(loopChar|loopFollow) == 0 {
+					in.B |= loopAtomic
+				}
+			} else if in.Op == OpLoop && in.Z < 0 && in.B&loopWide == 0 && g.greedyOnly(in, g.code[pc+2]) {
+				in.B = in.B&^(loopChar|loopFollow|loopEnd) | loopAtomic
+			}
+			if in.B&loopAtomic != 0 && in.Op == OpLazy {
+				// It takes the least it can.
+				in.Z = in.Y
+			}
+			g.code[pc+1].B = in.B
+		}
+		g.code[pc] = in
+	}
+}
+
+// greedyOnly reports whether after giving up characters of the loop the
+// instruction behind it would always fail.
+func (g *const gen) greedyOnly(in, next Inst) bool {
+	c := g.loopClass(in)
+	f := g.all()
+	f = f.in(c)
+	o := first{}
+	switch next.Op {
+	case OpWord:
+		o = f.out(cls{w: wordBits})
+		return in.Y > 0 && o.none()
+	case OpNotNext:
+		s := g.sets[next.X]
+		o = f.out(s)
+		return o.none() && (c.hi == hiNone || s.hi == hiAll)
+	}
+	return false
+}
+
+// ---- registers -------------------------------------------------------------
+
+func (g *gen) liveness() {
+	n := len(g.code)
+	g.live = make(Vec[regset], n)
+	caps := int32(2 * (g.p.groups + 1))
+	for again := true; again; {
+		again = false
+		for pc := n - 1; pc > 0; pc-- {
+			if !g.in[pc].seen {
+				continue
+			}
+			in := g.code[pc]
+			l := regset{}
+			g.succ(pc, func(to int) { l.join(g.live[to]) })
+			switch in.Op {
+			case OpMatch:
+				for r := int32(2); r < caps; r++ {
+					l.add(r)
+				}
+			case OpSave, OpZero:
+				l.remove(in.X)
+			case OpClear:
+				for r := in.X; r < in.Y; r++ {
+					l.remove(r)
+				}
+			case OpLook:
+				l.remove(in.X)
+				l.remove(in.X + 1)
+			case OpInc, OpJmpLess, OpLookNot:
+				l.add(in.X)
+			case OpLookEnd:
+				l.add(in.X)
+				l.add(in.X + 1)
+			case OpEmpty:
+				l.add(in.X)
+				if in.Y >= 0 {
+					l.add(in.Y)
+				}
+			case OpBackRef:
+				l.add(2 * in.X)
+				l.add(2*in.X + 1)
+			}
+			if l != g.live[pc] {
+				g.live[pc] = l
+				again = true
+			}
+		}
+	}
+	g.undo = regset{}
+	for pc, in := range g.code {
+		if !g.in[pc].seen {
+			continue
+		}
+		switch in.Op {
+		case OpFork, OpForkIf, OpForkTo:
+			g.undo.join(g.live[int(g.resumeOf(pc, in))])
+		case OpLoopRetry, OpLazyRetry:
+			g.undo.join(g.live[pc])
+		}
+	}
+}
+
+// ---- loops over one unit made of several instructions ------------------------
+
+// findSelfLoops finds, for the targets of jumps back, the units that are taken
+// one by one without any effect, like those of [^"\\] in (?:[^"\\]|\\.)*.
+func (g *gen) findSelfLoops() {
+	for pc, in := range g.code {
+		if in.Op == OpJmp && int(in.X) <= pc && g.in[pc].seen {
+			d := first{}
+			steps := 0
+			f := g.all()
+			f.end = false
+			g.trace(in.X, in.X, f, false, &d, &steps)
+			if !d.none() {
+				g.selfLoop[in.X] = d
+			}
+		}
+	}
+}
+
+func (g *const gen) trace(home, pc int32, f first, taken bool, d *first, steps *int) {
+	for f.hi || !isZero4(f.w) {
+		if taken && pc == home {
+			d.union(f)
+			return
+		}
+		*steps++
+		if *steps > 64 {
+			return
+		}
+		in := g.code[pc]
+		switch in.Op {
+		case OpJmp:
+			pc = in.X
+		case OpJmpNot:
+			c := g.sets[in.X]
+			if taken || c.hi == hiSome {
+				return
+			}
+			g.trace(home, in.Y, f.out(c), taken, d, steps)
+			f = f.in(c)
+			pc++
+		case OpChar, OpMask, OpSet, OpAny:
+			c := g.unitClass(in)
+			if taken {
+				return
+			}
+			f = f.in(c)
+			f.hi = f.hi && c.hi == hiAll
+			taken = true
+			pc++
+		default:
+			return
+		}
+	}
+}

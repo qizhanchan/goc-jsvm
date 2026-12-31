@@ -1,0 +1,228 @@
+package vm
+
+import "github.com/qizhanchan/goc-jsvm/intl"
+
+// Intl.Collator, and what depends on the language in strings.
+
+type collState struct {
+	c         intl.Collator
+	locale    string
+	search    bool
+	sens      string
+	collation string
+	numeric   bool
+}
+
+func (vm VM) setupIntlCollator(o Obj) {
+	c, p := vm.intlClass(o, "Collator", 0, collCtor, rIntlCollatorProto)
+	vm.setIn(rIntlCollator, c.v())
+	_ = vm.fn(c, "supportedLocalesOf", 1, supportedLocales)
+	_ = vm.getter(p, "compare", coGetCompare)
+	_ = vm.fn(p, "resolvedOptions", 0, coResolved)
+}
+
+func collValid(l intl.Loc, key, val string) bool {
+	switch key {
+	case "co":
+		return intl.HasCollation(l, val)
+	case "kn":
+		return val == "true" || val == "false"
+	}
+	return inList(val, "upper|lower|false")
+}
+
+// makeCollator reads the options; 0 if it threw.
+func (vm VM) makeCollator(locales, options Value) uintptr {
+	l, ok := vm.localeList(locales)
+	if !ok {
+		return 0
+	}
+	r := vm.options(options, true)
+	usage := r.str("usage", "sort|search", "sort")
+	_ = r.str("localeMatcher", "lookup|best fit", "best fit")
+	co := r.typed("collation")
+	kn := r.boolean("numeric")
+	kf := r.str("caseFirst", "upper|lower|false", "")
+	sens := r.str("sensitivity", "base|accent|case|variant", "variant")
+	ip := r.boolean("ignorePunctuation")
+	if r.bad {
+		return 0
+	}
+	var knv, kfv ?string
+	if kn != Undefined {
+		knv = "false"
+		if kn == True {
+			knv = "true"
+		}
+	}
+	if kf != "" {
+		kfv = kf
+	}
+	res := intl.Resolve(l[:], vm.DefaultLocale(), []const string{"co", "kf", "kn"}, []const ?string{co, kfv, knv}, collValid)
+	o := intl.CollOptions{Type: res.Vals[0], Sensitivity: sens, Numeric: res.Vals[2] == "true", CaseFirst: res.Vals[1], Ignore: -1}
+	name := o.Type
+	if usage == "search" {
+		o.Type = "search"
+		name = "default"
+	} else if name == "" {
+		name = intl.DefaultCollation(res.Loc)
+	}
+	if ip != Undefined {
+		o.Ignore = 0
+		if ip == True {
+			o.Ignore = 1
+		}
+	}
+	st := collState{c: intl.NewCollator(res.Loc, o), locale: res.Locale, search: usage == "search", sens: sens,
+		collation: name, numeric: o.Numeric}
+	return unsafe.Leak(Box(move st)).Addr()
+}
+
+func collCtor(vm VM, a Args) Value {
+	p := vm.in(rIntlCollatorProto)
+	if a.isNew() {
+		p = vm.intlProto(a, rIntlCollatorProto)
+		if p == Exc {
+			return Exc
+		}
+	}
+	st := vm.makeCollator(a.at(0), a.at(1))
+	if st == 0 {
+		return Exc
+	}
+	return vm.newIntl(p, icCollator, st).v()
+}
+
+func (vm VM) collate(p uintptr, a, b Str) int32 {
+	st := unsafe(unsafe.FromAddr[collState](p).Raw())
+	x := vm.textOf(a)
+	y := vm.textOf(b)
+	r := 0
+	if x.two {
+		if y.two {
+			r = st.c.Compare(x.u16(), y.u16())
+		} else {
+			r = st.c.Compare(x.u16(), y.b8())
+		}
+	} else if y.two {
+		r = st.c.Compare(x.b8(), y.u16())
+	} else {
+		r = st.c.Compare(x.b8(), y.b8())
+	}
+	return int32(r)
+}
+
+func coCompare(vm VM, a Args) Value {
+	x := vm.toStr(a.at(0))
+	if x == Exc {
+		return Exc
+	}
+	y := vm.toStr(a.at(1))
+	if y == Exc {
+		return Exc
+	}
+	return intV(vm.collate(rawP(Obj(closed(a, 0)).f(ixPtr)), Str(x), Str(y)))
+}
+
+func coGetCompare(vm VM, a Args) Value {
+	o := vm.intlThis(a, icCollator, "Collator.prototype.compare")
+	if o == 0 {
+		return Exc
+	}
+	if o.f(ixFn) == Undefined {
+		o.setF(vm, ixFn, vm.closure(coCompare, 2, o.v()).v())
+	}
+	return o.f(ixFn)
+}
+
+func coResolved(vm VM, a Args) Value {
+	o := vm.intlThis(a, icCollator, "Collator.prototype.resolvedOptions")
+	if o == 0 {
+		return Exc
+	}
+	st := intlAt[collState](o)
+	r := vm.newPlain()
+	vm.setText(r, "locale", st.locale)
+	vm.setText(r, "usage", [2]string{"sort", "search"}[int(b2i(st.search))])
+	vm.setText(r, "sensitivity", st.sens)
+	vm.setProp(r, "ignorePunctuation", boolV(st.c.Shifted))
+	vm.setText(r, "collation", st.collation)
+	vm.setProp(r, "numeric", boolV(st.numeric))
+	vm.setText(r, "caseFirst", st.c.CaseFirst)
+	return r.v()
+}
+
+// localeCompare is String.prototype.localeCompare behind the conversions.
+func (vm VM) localeCompare(a, b Str, locales, options Value) Value {
+	x := &vm.x().extra.intl
+	p := uintptr(0)
+	if options == Undefined {
+		if locales == Undefined {
+			if a == b {
+				return intV(0)
+			}
+			p = x.lastCo
+			if p == 0 {
+				p = vm.intlFind(icCollator, "")
+				if p == 0 {
+					p = vm.makeCollator(Undefined, Undefined)
+					vm.intlKeep(icCollator, "", p)
+				}
+				x.lastCo = p
+				x.ranks = unsafe(unsafe.FromAddr[collState](p).Raw()).c.Ranks()
+			}
+			return intV(vm.collate(p, a, b))
+		}
+		if locales.isStr() {
+			p = vm.intlFindFor(icCollator, locales)
+			if p == 0 {
+				p = vm.makeCollator(locales, options)
+				if p == 0 {
+					return Exc
+				}
+				vm.intlKeep(icCollator, vm.goStr(Str(locales)), p)
+			}
+			return intV(vm.collate(p, a, b))
+		}
+	}
+	p = vm.makeCollator(locales, options)
+	if p == 0 {
+		return Exc
+	}
+	r := vm.collate(p, a, b)
+	freeIntl(icCollator, p)
+	return intV(r)
+}
+
+// localeCase is toLocaleLowerCase and toLocaleUpperCase.
+func (vm VM) localeCase(s0 Str, locales Value, upper bool) Value {
+	s := s0
+	name := ""
+	if locales == Undefined {
+		name = vm.DefaultLocale()
+	} else {
+		l, ok := vm.localeList(locales)
+		if !ok {
+			return Exc
+		}
+		name = vm.DefaultLocale()
+		if len(l) > 0 {
+			name = l[0]
+		}
+	}
+	if t, ok := intl.ParseTag(name); ok && intl.HasCase(t.Lang, upper) {
+		x := vm.textOf(s)
+		in := Vec[uint16]{}
+		if x.two {
+			in = append(in, x.u16()...)
+		} else {
+			for _, c := range x.b8() {
+				in = append(in, uint16(c))
+			}
+		}
+		out := Vec[uint16]{}
+		intl.PrepareCase(&out, in[:], t.Lang, upper)
+		s = vm.strFrom16(out[:])
+	}
+	return vm.changeCase(s, upper)
+}

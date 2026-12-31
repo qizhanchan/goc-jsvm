@@ -1,0 +1,909 @@
+package regex
+
+import "slices"
+
+const maxCode = 1 << 22
+
+type compiler struct {
+	p       *const parser
+	out     Prog
+	setIDs  map[uint64]int32
+	tooLong bool
+	steps   int // work done by reach
+}
+
+func newCompiler(p *const parser) compiler from p {
+	c := compiler{p: p}
+	c.out.groups = int(p.groups)
+	c.out.flags = p.flags
+	c.out.NumReg = 2 * (int(p.groups) + 1)
+	return c
+}
+
+// program compiles the whole pattern; false means it is too large.
+func (c *compiler) program(root int32) bool {
+	c.emit(OpNoMatch, 0, 0, 0, 0)
+	c.gen(root, false, allFirst())
+	c.emit(OpMatch, 0, 0, 0, 0)
+	c.out.Scan = c.scan(root)
+	return !c.tooLong
+}
+
+// nothing compiles what never matches.
+func (c *compiler) nothing() {
+	c.emit(OpNoMatch, 0, 0, 0, 0)
+	c.emit(OpFail, 0, 0, 0, 0)
+	c.out.Scan = Scan{Kind: ScanStart, Run: -1}
+}
+
+func (c *compiler) finish() Prog {
+	for _, g := range c.p.named {
+		c.out.names = append(c.out.names, GroupName{slices.Clone(g.name), int(g.index)})
+	}
+	slices.SortFunc(c.out.names[:], func(a, b GroupName) int { return a.Index - b.Index })
+	c.out.jit = newJITCode()
+	out := Prog{}
+	out, c.out = move c.out, move out
+	return out
+}
+
+func (c *compiler) emit(op Op, b uint8, x, y, z int32) int {
+	at := len(c.out.Code)
+	if at >= maxCode {
+		c.tooLong = true
+		return at - 1
+	}
+	c.out.Code = append(c.out.Code, Inst{op, b, x, y, z})
+	return at
+}
+
+func (c *const compiler) here() int32 { return int32(len(c.out.Code)) }
+
+func (c *compiler) newReg() int32 {
+	c.out.NumReg++
+	return int32(c.out.NumReg - 1)
+}
+
+// ---- sets ------------------------------------------------------------------
+
+func (c *compiler) addSet(rs []const Range) int32 {
+	f := bitsOf(rs)
+	info := SetInfo{Bits: f.w, R16: int32(len(c.out.Ranges))}
+	for _, r := range rs {
+		if r.Hi > 255 && r.Lo <= 0xffff {
+			c.out.Ranges = append(c.out.Ranges, uint32(max(r.Lo, 256)), uint32(min(r.Hi, 0xffff)))
+			info.N16++
+		}
+	}
+	info.R32 = int32(len(c.out.Ranges))
+	for _, r := range rs {
+		if c.p.uni && r.Hi > 0xffff {
+			c.out.Ranges = append(c.out.Ranges, uint32(max(r.Lo, 0x10000)), uint32(r.Hi))
+			info.N32++
+		}
+	}
+	at := int(info.R16)
+	size := len(c.out.Ranges) - at
+	h := uint64(14695981039346656037)
+	for _, w := range info.Bits {
+		h = (h ^ w) * 1099511628211
+		h ^= h >> 31
+	}
+	for i := 0; i < size; i++ {
+		h = (h ^ uint64(c.out.Ranges[at+i])) * 1099511628211
+	}
+	h ^= h >> 29
+	if id, ok := c.setIDs[h]; ok {
+		o := c.out.Sets[id]
+		same := o.N16 == info.N16 && o.N32 == info.N32
+		for i := 0; same && i < 4; i++ {
+			same = o.Bits[i] == info.Bits[i]
+		}
+		for i := 0; same && i < size; i++ {
+			same = c.out.Ranges[int(o.R16)+i] == c.out.Ranges[at+i]
+		}
+		if same {
+			c.out.Ranges.Truncate(at)
+			return id
+		}
+	}
+	id := int32(len(c.out.Sets))
+	c.out.Sets = append(c.out.Sets, info)
+	c.setIDs[h] = id
+	return id
+}
+
+func (c *compiler) firstSet(f first) int32 {
+	rs := Vec[Range]{}
+	for u := rune(0); u < 256; u++ {
+		if f.w[u>>6]>>(u&63)&1 != 0 {
+			rs = append(rs, Range{u, u})
+		}
+	}
+	if f.hi {
+		rs = append(rs, Range{256, 0xffff})
+	}
+	return c.addSet(rs)
+}
+
+func endFlag(f first) uint8 {
+	if f.end {
+		return 1
+	}
+	return 0
+}
+
+// nodeSet returns the characters of a node that matches one character.
+func (c *const compiler) nodeSet(n node) Vec[Range] {
+	rs := Vec[Range]{}
+	if n.kind == nChar {
+		rs = append(rs, Range{n.x, n.x})
+	} else {
+		rs = append(rs, c.p.setRanges(n.x)...)
+	}
+	return rs
+}
+
+// wide reports whether a set has to be matched against code points.
+func (c *const compiler) wide(n node) bool {
+	if n.kind == nChar {
+		return n.x >= 0x10000
+	}
+	if !c.p.uni || n.flags&fRaw != 0 {
+		return false
+	}
+	for _, r := range c.p.setRanges(n.x) {
+		if r.Hi >= 0xd800 && r.Lo <= 0xdfff || r.Hi >= 0x10000 {
+			return true
+		}
+	}
+	return false
+}
+
+// unitMask returns value and mask of a node that matches one unit u with
+// u|mask == value, or the two units of an astral character.
+func (c *const compiler) unitMask(n node, dst *Vec[uint16]) bool {
+	if n.kind == nChar {
+		if n.x >= 0x10000 {
+			*dst = append(*dst, uint16(0xd800+(n.x-0x10000)>>10), 0, uint16(0xdc00+(n.x-0x10000)&0x3ff), 0)
+		} else {
+			*dst = append(*dst, uint16(n.x), 0)
+		}
+		return true
+	}
+	if n.kind != nSet || c.wide(n) {
+		return false
+	}
+	rs := c.p.setRanges(n.x)
+	a, b := rune(0), rune(0)
+	switch {
+	case len(rs) == 1 && rs[0].Hi == rs[0].Lo+1:
+		a = rs[0].Lo
+		b = rs[0].Hi
+	case len(rs) == 2 && rs[0].Lo == rs[0].Hi && rs[1].Lo == rs[1].Hi:
+		a = rs[0].Lo
+		b = rs[1].Lo
+	default:
+		return false
+	}
+	d := a ^ b
+	if b > 0xffff || d&(d-1) != 0 {
+		return false
+	}
+	*dst = append(*dst, uint16(a|b), uint16(d))
+	return true
+}
+
+// ---- code ------------------------------------------------------------------
+
+// units emits the comparison with (value, mask) pairs.
+func (c *compiler) units(u []const uint16, back bool) {
+	n := int32(len(u) / 2)
+	if n == 0 {
+		return
+	}
+	if back {
+		c.emit(OpBack, 0, n, 0, 0)
+	}
+	masked := false
+	for i := 1; i < len(u); i += 2 {
+		masked = masked || u[i] != 0
+	}
+	if n == 1 {
+		if masked {
+			c.emit(OpMask, 0, int32(u[0]), int32(u[1]), 0)
+		} else {
+			c.emit(OpChar, 0, int32(u[0]), 0, 0)
+		}
+	} else {
+		at := int32(len(c.out.Units))
+		for i := 0; i < len(u); i += 2 {
+			c.out.Units = append(c.out.Units, u[i])
+		}
+		op := OpStr
+		if masked {
+			op = OpStrMask
+			for i := 1; i < len(u); i += 2 {
+				c.out.Units = append(c.out.Units, u[i])
+			}
+		}
+		c.emit(op, 0, at, n, 0)
+	}
+	if back {
+		c.emit(OpBack, 0, n, 0, 0)
+	}
+}
+
+func (c *compiler) set(n node, back bool) {
+	if c.wide(n) {
+		if back {
+			c.emit(OpBackPoint, 0, 0, 0, 0)
+		}
+		id := c.addSet(c.nodeSet(n))
+		c.emit(OpPoint, 0, id, 0, 0)
+		if back {
+			c.emit(OpBackPoint, 0, 0, 0, 0)
+		}
+		return
+	}
+	rs := c.nodeSet(n)
+	if len(rs) == 0 {
+		c.emit(OpFail, 0, 0, 0, 0)
+		return
+	}
+	if back {
+		c.emit(OpBack, 0, 1, 0, 0)
+	}
+	if rs[0].Lo == 0 && rs[0].Hi >= 0xffff {
+		c.emit(OpAny, 0, 0, 0, 0)
+	} else {
+		id := c.addSet(rs)
+		c.emit(OpSet, 0, id, 0, 0)
+	}
+	if back {
+		c.emit(OpBack, 0, 1, 0, 0)
+	}
+}
+
+// gen emits code for node id. back selects matching towards the start, as in
+// lookbehind. follow is what can be next when the node has matched; it is not
+// used when matching backwards.
+func (c *compiler) gen(id int32, back bool, follow first) {
+	n := c.p.nodes[id]
+	switch n.kind {
+	case nChar, nSet:
+		u := Vec[uint16]{}
+		if c.unitMask(n, &u) {
+			c.units(u, back)
+		} else {
+			c.set(n, back)
+		}
+	case nSeq:
+		c.sequence(n, back, follow)
+	case nAlt:
+		if back {
+			c.plainAlternatives(n)
+		} else {
+			c.alternatives(n, follow)
+		}
+	case nCapture:
+		a, b := 2*n.x, 2*n.x+1
+		if back {
+			a, b = b, a
+		}
+		c.emit(OpSave, 0, a, 0, 0)
+		c.gen(n.child, back, follow)
+		c.emit(OpSave, 0, b, 0, 0)
+	case nLoop:
+		c.loop(n, back, follow)
+	case nLook:
+		c.look(n)
+	case nBackRef:
+		b := uint8(0)
+		if n.flags&fFold != 0 {
+			b = 1
+		}
+		if back {
+			b |= 2
+		}
+		c.emit(OpBackRef, b, n.x, 0, 0)
+	case nAssert:
+		b := uint8(0)
+		if n.flags&fFold != 0 {
+			b = 1
+		}
+		switch n.x {
+		case aStart:
+			c.emit(OpAtStart, 0, 0, 0, 0)
+		case aEnd:
+			c.emit(OpAtEnd, 0, 0, 0, 0)
+		case aLineStart:
+			c.emit(OpLineStart, 0, 0, 0, 0)
+		case aLineEnd:
+			c.emit(OpLineEnd, 0, 0, 0, 0)
+		case aWord:
+			c.emit(OpWord, b, 0, 0, 0)
+		case aNotWord:
+			c.emit(OpNotWord, b, 0, 0, 0)
+		}
+	}
+}
+
+func (c *compiler) sequence(n node, back bool, follow first) {
+	items := Vec[int32]{}
+	for id := n.child; id != 0; id = c.p.nodes[id].next {
+		items = append(items, id)
+	}
+	follows := Vec[first]{}
+	if !back {
+		f := follow
+		for i := len(items) - 1; i >= 0; i-- {
+			follows = append(follows, f)
+			f = c.first(items[i], f)
+		}
+	}
+	u := Vec[uint16]{}
+	for i := 0; i < len(items); {
+		// A run of literal characters is compared at once.
+		u.Clear()
+		j := i
+		if back {
+			k := len(items) - i // items[k:] are done
+			for k > 0 && c.unitMask(c.p.nodes[items[k-1]], &u) {
+				k--
+				j++
+			}
+			if j > i+1 {
+				u.Clear()
+				for m := k; m < len(items)-i; m++ {
+					c.unitMask(c.p.nodes[items[m]], &u)
+				}
+			}
+		} else {
+			for j < len(items) && c.unitMask(c.p.nodes[items[j]], &u) {
+				j++
+			}
+		}
+		if j > i {
+			c.units(u, back)
+			i = j
+			continue
+		}
+		if back {
+			c.gen(items[len(items)-1-i], true, follow)
+		} else {
+			c.gen(items[i], false, follows[len(items)-1-i])
+		}
+		i++
+	}
+}
+
+func (c *compiler) plainAlternatives(n node) {
+	ends := Vec[int]{}
+	for id := n.child; id != 0; id = c.p.nodes[id].next {
+		if c.p.nodes[id].next == 0 {
+			c.gen(id, true, allFirst())
+			break
+		}
+		fork := c.emit(OpFork, 0, 0, 0, 0)
+		c.gen(id, true, allFirst())
+		ends = append(ends, c.emit(OpJmp, 0, 0, 0, 0))
+		c.out.Code[fork].X = c.here()
+	}
+	for _, e := range ends {
+		c.out.Code[e].X = c.here()
+	}
+}
+
+func (c *compiler) alternatives(n node, follow first) {
+	items := Vec[int32]{}
+	firsts := Vec[first]{}
+	known := true // no alternative can start at the end of the subject
+	for id := n.child; id != 0; id = c.p.nodes[id].next {
+		items = append(items, id)
+		f := c.first(id, follow)
+		known = known && !f.end
+		firsts = append(firsts, f)
+	}
+	ends := Vec[int]{}
+	if known && len(items) >= 4 && c.dispatch(items, firsts, follow, &ends) {
+		for _, e := range ends {
+			c.out.Code[e].X = c.here()
+		}
+		return
+	}
+	// rest[i] is the union of firsts[i+1:].
+	rest := make(Vec[first], len(items))
+	for i := len(items) - 2; i >= 0; i-- {
+		rest[i] = rest[i+1]
+		rest[i].union(firsts[i+1])
+	}
+	for i, id := range items {
+		if i == len(items)-1 {
+			c.gen(id, false, follow)
+			break
+		}
+		fork := -1
+		f := firsts[i]
+		if !f.meets(rest[i]) {
+			id := c.firstSet(f)
+			fork = c.emit(OpJmpNot, endFlag(f), id, 0, 0)
+		} else if f.isAll() {
+			fork = c.emit(OpFork, 0, 0, 0, 0)
+		} else {
+			id := c.firstSet(f)
+			fork = c.emit(OpForkIf, endFlag(f), id, 0, 0)
+		}
+		c.gen(id, false, follow)
+		ends = append(ends, c.emit(OpJmp, 0, 0, 0, 0))
+		if c.out.Code[fork].Op == OpFork {
+			c.out.Code[fork].X = c.here()
+		} else {
+			c.out.Code[fork].Y = c.here()
+		}
+	}
+	for _, e := range ends {
+		c.out.Code[e].X = c.here()
+	}
+}
+
+// headUnit returns the unit every match of id starts with, or -1.
+func (c *const compiler) headUnit(id int32) rune {
+	n := c.p.nodes[id]
+	if n.kind == nSeq {
+		n = c.p.nodes[n.child]
+	}
+	if n.kind != nChar {
+		return -1
+	}
+	if n.x >= 0x10000 {
+		return 0xd800 + (n.x-0x10000)>>10
+	}
+	return n.x
+}
+
+// dispatch jumps to the alternatives that the next unit allows. It fails when
+// a table would not pay.
+func (c *compiler) dispatch(items []const int32, firsts []const first, follow first, ends *Vec[int]) bool {
+	n := len(items)
+	keys := Vec[Range]{} // unit, alternative
+	high := false
+	for i, id := range items {
+		u := c.headUnit(id)
+		if u < 0 {
+			break
+		}
+		high = high || u > 255
+		keys = append(keys, Range{u, rune(i)})
+	}
+	if len(keys) == n && high {
+		slices.SortFunc(keys[:], func(a, b Range) int { return int(a.Lo - b.Lo) })
+		for i := 1; i < n; i++ {
+			if keys[i].Lo == keys[i-1].Lo {
+				return false
+			}
+		}
+		at := len(c.out.Tables)
+		c.emit(OpSearch, 0, int32(at), int32(n), 0)
+		for _, k := range keys {
+			c.out.Tables = append(c.out.Tables, int32(k.Lo), 0)
+		}
+		labels := c.bodies(items, follow, ends)
+		for i, k := range keys {
+			c.out.Tables[at+2*i+1] = labels[k.Hi]
+		}
+		return true
+	}
+	// lists[k] are the alternatives of class k of units, in order.
+	class := make(Vec[int32], 257)
+	lists := Vec[Vec[int32]]{}
+	size := 0
+	for u := 0; u <= 256; u++ {
+		l := Vec[int32]{}
+		for i, f := range firsts {
+			if u < 256 && f.w[u>>6]>>(u&63)&1 != 0 || u == 256 && f.hi {
+				l = append(l, int32(i))
+			}
+		}
+		if len(l) == 0 {
+			class[u] = -1
+			continue
+		}
+		at := 0
+		for at < len(lists) && !slices.Equal(lists[at], l) {
+			at++
+		}
+		if at == len(lists) {
+			size += len(l)
+			lists = append(lists, move l)
+			if size > 4*n+16 || at > 64 {
+				return false
+			}
+		}
+		class[u] = int32(at)
+	}
+	if len(lists) < 3 {
+		return false
+	}
+	table := len(c.out.Tables)
+	c.out.Tables = append(c.out.Tables, class...)
+	c.emit(OpSwitch, 0, int32(table), 0, 0)
+	// Chains that try several alternatives in turn; jumps are patched below.
+	starts := Vec[int32]{}
+	from := len(c.out.Code)
+	for _, l := range lists {
+		starts = append(starts, c.here())
+		if len(l) == 1 {
+			continue
+		}
+		for i, a := range l {
+			if i+1 < len(l) {
+				c.emit(OpForkTo, 0, a, 0, 0)
+			} else {
+				c.emit(OpJmp, 0, a, 0, 0)
+			}
+		}
+	}
+	to := len(c.out.Code)
+	labels := c.bodies(items, follow, ends)
+	if c.tooLong {
+		return true
+	}
+	for i := from; i < to; i++ {
+		c.out.Code[i].X = labels[c.out.Code[i].X]
+	}
+	for u := 0; u <= 256; u++ {
+		k := class[u]
+		if k < 0 {
+			continue
+		}
+		if len(lists[k]) == 1 {
+			c.out.Tables[table+u] = labels[lists[k][0]]
+		} else {
+			c.out.Tables[table+u] = starts[k]
+		}
+	}
+	return true
+}
+
+func (c *compiler) bodies(items []const int32, follow first, ends *Vec[int]) Vec[int32] {
+	labels := Vec[int32]{}
+	for i, id := range items {
+		labels = append(labels, c.here())
+		c.gen(id, false, follow)
+		if i+1 < len(items) {
+			*ends = append(*ends, c.emit(OpJmp, 0, 0, 0, 0))
+		}
+	}
+	return labels
+}
+
+// cost estimates the instructions of a node, up to a limit.
+func (c *const compiler) cost(id int32) int {
+	n := c.p.nodes[id]
+	k := 1
+	for a := n.child; a != 0 && k < 100; a = c.p.nodes[a].next {
+		k += c.cost(a)
+		if n.kind == nAlt {
+			k++
+		}
+	}
+	if n.kind == nLoop {
+		k += 3
+		if n.x > 1 && n.x <= 4 {
+			k *= int(n.x)
+		}
+	}
+	return min(k, 100)
+}
+
+// size is like cost, but counts what loops may repeat in the code.
+func (c *const compiler) size(id int32) int {
+	n := c.p.nodes[id]
+	k := 1
+	for a := n.child; a != 0 && k < 100; a = c.p.nodes[a].next {
+		k += c.size(a) + 1
+	}
+	if n.kind == nLoop && c.p.nodes[n.child].kind > nSet {
+		k *= int(min(n.x, 4) + min(n.y-n.x, 4))
+	}
+	return min(k, 100)
+}
+
+// settled reports whether every match of id sets all groups inside, so that
+// they need no reset between iterations.
+func (c *const compiler) settled(id int32) bool {
+	n := c.p.nodes[id]
+	if n.cap1 == n.cap0 {
+		return true
+	}
+	switch n.kind {
+	case nCapture:
+		return c.settled(n.child)
+	case nSeq:
+		for a := n.child; a != 0; a = c.p.nodes[a].next {
+			if !c.settled(a) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func (c *compiler) loop(n node, back bool, follow first) {
+	body := c.p.nodes[n.child]
+	if (body.kind == nChar || body.kind == nSet) && !back {
+		c.charLoop(n, body, follow)
+		return
+	}
+	enter := allFirst()
+	if back {
+		follow = allFirst()
+	} else {
+		enter = c.first(n.child, first{})
+		if body.minLen == 0 {
+			enter.union(follow)
+		}
+	}
+	inner := enter
+	inner.union(follow)
+	l := loopGen{id: n.child, back: back, follow: follow, enter: enter, inner: inner,
+		lazy: n.flags&fLazy != 0 && enter.meets(follow), clear: -1, start: -1, count: -1}
+	if n.cap1 > n.cap0 && (c.p.backref || !c.settled(n.child)) {
+		l.clear = 2 * (n.cap0 + 1)
+		l.clearEnd = 2 * (n.cap1 + 1)
+	}
+	if body.minLen == 0 {
+		l.start = c.newReg()
+	}
+	lo, hi := n.x, n.y
+	cost := c.cost(n.child)
+	if lo > 0 && lo <= 4 && (cost*int(lo) <= 24 || lo > 1 && c.size(n.child)*int(lo) <= 150) {
+		for i := int32(0); i < lo; i++ {
+			c.iteration(&l, false)
+		}
+		if hi != infinity {
+			hi -= lo
+		}
+		lo = 0
+	}
+	if hi == 0 {
+		return
+	}
+	exits := Vec[int]{}
+	if lo == 0 && hi <= 4 && cost*int(hi) <= 24 || hi == 1 {
+		for i := int32(0); i < hi; i++ {
+			c.choose(&l, &exits)
+			c.iteration(&l, true)
+		}
+	} else if lo == 0 && hi == infinity {
+		top := c.here()
+		c.choose(&l, &exits)
+		c.iteration(&l, true)
+		c.emit(OpJmp, 0, top, 0, 0)
+	} else {
+		l.count = c.newReg()
+		l.min = lo
+		c.emit(OpZero, 0, l.count, 0, 0)
+		top := c.here()
+		must := -1
+		if lo > 0 {
+			must = c.emit(OpJmpLess, 0, l.count, lo, 0)
+		}
+		if hi != infinity {
+			next := c.here() + 2
+			c.emit(OpJmpLess, 0, l.count, hi, next)
+			exits = append(exits, c.emit(OpJmp, 0, 0, 0, 0))
+		}
+		if lo != hi {
+			c.choose(&l, &exits)
+		}
+		if must >= 0 {
+			c.out.Code[must].Z = c.here()
+		}
+		c.emit(OpInc, 0, l.count, 0, 0)
+		c.iteration(&l, true)
+		c.emit(OpJmp, 0, top, 0, 0)
+	}
+	for _, e := range exits {
+		if op := c.out.Code[e].Op; op == OpJmpNot || op == OpForkIf {
+			c.out.Code[e].Y = c.here()
+		} else {
+			c.out.Code[e].X = c.here()
+		}
+	}
+}
+
+type loopGen struct {
+	id              int32
+	back            bool
+	follow          first // after the loop
+	enter           first // at the start of an iteration
+	inner           first // after an iteration
+	lazy            bool
+	clear, clearEnd int32
+	start           int32 // register for the empty check, or -1
+	count           int32 // counter register, or -1
+	min             int32
+}
+
+// choose emits the decision between another iteration, which follows, and
+// leaving the loop. Instructions that jump out are added to exits.
+func (c *compiler) choose(l *const loopGen, exits *Vec[int]) {
+	if l.lazy {
+		skip := -1
+		if !l.follow.isAll() {
+			id := c.firstSet(l.follow)
+			skip = c.emit(OpJmpNot, endFlag(l.follow), id, 0, 0)
+		}
+		*exits = append(*exits, c.emit(OpForkTo, 0, 0, 0, 0))
+		if skip >= 0 {
+			c.out.Code[skip].Y = c.here()
+		}
+		return
+	}
+	op := OpForkIf
+	if !l.enter.meets(l.follow) {
+		op = OpJmpNot
+	} else if l.enter.isAll() {
+		*exits = append(*exits, c.emit(OpFork, 0, 0, 0, 0))
+		return
+	}
+	id := c.firstSet(l.enter)
+	*exits = append(*exits, c.emit(op, endFlag(l.enter), id, 0, 0))
+}
+
+// iteration emits the body once. An optional iteration must not match empty.
+func (c *compiler) iteration(l *const loopGen, optional bool) {
+	if l.clear >= 0 {
+		c.emit(OpClear, 0, l.clear, l.clearEnd, 0)
+	}
+	check := optional && l.start >= 0
+	if check {
+		c.emit(OpSave, 0, l.start, 0, 0)
+	}
+	c.gen(l.id, l.back, l.inner)
+	if check {
+		if l.min > 0 {
+			c.emit(OpEmpty, 0, l.start, l.count, l.min)
+		} else {
+			c.emit(OpEmpty, 0, l.start, -1, 0)
+		}
+	}
+}
+
+func (c *compiler) charLoop(n, body node, follow first) {
+	rs := c.nodeSet(body)
+	set := c.addSet(rs)
+	flags := uint8(0)
+	if c.wide(body) {
+		flags = loopWide
+	} else if len(rs) > 0 && rs[0].Lo == 0 && rs[0].Hi >= 0xffff {
+		flags = loopAll
+	}
+	op := OpLoop
+	if n.flags&fLazy != 0 {
+		op = OpLazy
+	}
+	filter := int32(0)
+	f := bitsOf(rs)
+	if n.x == n.y || !f.meets(follow) {
+		flags |= loopAtomic
+		op = OpLoop
+	} else if u := follow.single(); u >= 0 {
+		flags |= loopChar
+		filter = u
+	} else if !follow.isAll() {
+		flags |= loopFollow
+		if follow.end {
+			flags |= loopEnd
+		}
+		filter = c.firstSet(follow)
+	}
+	hi := n.y
+	if hi == infinity {
+		hi = -1
+	}
+	c.emit(op, flags, set, n.x, hi)
+	c.emit(op+1, flags, set, filter, hi)
+}
+
+// simple reports whether id matches without ever leaving a choice.
+func (c *const compiler) simple(id int32) bool {
+	n := c.p.nodes[id]
+	switch n.kind {
+	case nEmpty, nChar, nSet, nAssert:
+		return true
+	case nCapture:
+		return c.simple(n.child)
+	case nSeq:
+		for a := n.child; a != 0; a = c.p.nodes[a].next {
+			if !c.simple(a) {
+				return false
+			}
+		}
+		return true
+	case nLoop:
+		k := c.p.nodes[n.child].kind
+		return n.x == n.y && (k == nChar || k == nSet)
+	}
+	return false
+}
+
+// halves reports whether id can match a low surrogate alone. That must not be
+// the second half of a pair, which only matching backwards notices.
+func (c *const compiler) halves(id int32) bool {
+	if !c.p.uni {
+		return false
+	}
+	n := c.p.nodes[id]
+	switch n.kind {
+	case nChar:
+		return n.x&^0x3ff == 0xdc00
+	case nSet:
+		if n.flags&fRaw == 0 {
+			for _, r := range c.p.setRanges(n.x) {
+				if r.Hi >= 0xdc00 && r.Lo <= 0xdfff {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for a := n.child; a != 0; a = c.p.nodes[a].next {
+		if c.halves(a) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *compiler) look(n node) {
+	body := c.p.nodes[n.child]
+	behind := n.flags&fBehind != 0
+	if n.flags&fNeg != 0 && (body.kind == nChar || body.kind == nSet) && !c.wide(body) {
+		op := OpNotNext
+		if behind {
+			op = OpNotPrev
+		}
+		id := c.addSet(c.nodeSet(body))
+		c.emit(op, 0, id, 0, 0)
+		return
+	}
+	// A body of fixed length that leaves no choices needs no bookkeeping, and
+	// a lookbehind can match it forwards.
+	fixed := body.minLen == body.maxLen && c.simple(n.child) && !(behind && c.halves(n.child))
+	size := body.minLen
+	if fixed && n.flags&fNeg == 0 {
+		if behind && size > 0 {
+			c.emit(OpBack, 0, size, 0, 0)
+		}
+		c.gen(n.child, false, allFirst())
+		if !behind && size > 0 {
+			c.emit(OpBack, 0, size, 0, 0)
+		}
+		return
+	}
+	r := c.newReg()
+	c.newReg()
+	c.emit(OpLook, 0, r, 0, 0)
+	fork := -1
+	if n.flags&fNeg != 0 {
+		fork = c.emit(OpFork, 0, 0, 0, 0)
+	}
+	if behind && fixed {
+		if size > 0 {
+			c.emit(OpBack, 0, size, 0, 0)
+		}
+		c.gen(n.child, false, allFirst())
+	} else {
+		c.gen(n.child, behind, allFirst())
+	}
+	if fork >= 0 {
+		c.emit(OpLookNot, 0, r, 0, 0)
+		c.out.Code[fork].X = c.here()
+	} else {
+		c.emit(OpLookEnd, 0, r, 0, 0)
+	}
+}

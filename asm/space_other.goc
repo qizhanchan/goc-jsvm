@@ -1,0 +1,26 @@
+//goc:build !arm64 || (!darwin && !linux)
+
+package asm
+
+// No generated code here: NewCodeSpace returns nil.
+
+func pageSize() int { return 0 }
+
+func mapCode(size int) mapping { return mapping{} }
+
+func unmapCode(s *const CodeSpace) {}
+
+func jitWrite(on bool) {}
+
+func protect(s *const CodeSpace, p uintptr, n int, write bool) {}
+
+func release(s *const CodeSpace, off, n int) {}
+
+func reuse(s *const CodeSpace, off, n int) {}
+
+func flushCode(p uintptr, n int) {}
+
+// HasLSE, HasJSCVT and HasDotProd report optional instructions.
+func HasLSE() bool     { return false }
+func HasJSCVT() bool   { return false }
+func HasDotProd() bool { return false }

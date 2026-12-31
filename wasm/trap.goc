@@ -1,0 +1,69 @@
+package wasm
+
+// Status is how a call ended.
+type Status uint32
+
+const (
+	OK Status = 0 + iota
+	// Trapped: a trap of the core language; Store.Trap says which. Not
+	// catchable by wasm code.
+	Trapped
+	// Thrown: an exception nobody caught; Store.Exn has it.
+	Thrown
+	// Aborted: the embedder stopped the execution, from an import or the
+	// interrupt hook; Store.HostValue is what it gave. Not catchable.
+	Aborted
+)
+
+// Trap says which trap it was.
+type Trap uint32
+
+const (
+	TrapNone Trap = 0 + iota
+	TrapUnreachable
+	TrapMemory
+	TrapUnaligned
+	TrapDivByZero
+	TrapDivOverflow
+	TrapRemByZero
+	TrapFloatToInt
+	TrapTable
+	TrapNullFunc
+	TrapSignature
+	TrapNullRef
+	TrapNullExn
+	TrapCast
+	TrapDataSegment
+	TrapElemSegment
+	TrapStackOverflow // V8 throws a RangeError for it
+	TrapArray
+	TrapArrayLarge
+	TrapWait // memory.atomic.wait where the embedder forbids blocking
+	trapCount
+)
+
+var trapText = [int(trapCount)]string{
+	"",
+	"unreachable",
+	"memory access out of bounds",
+	"operation does not support unaligned accesses",
+	"divide by zero",
+	"divide result unrepresentable",
+	"remainder by zero",
+	"float unrepresentable in integer range",
+	"table index is out of bounds",
+	"null function",
+	"function signature mismatch",
+	"dereferencing a null pointer",
+	"rethrowing null value",
+	"illegal cast",
+	"data segment out of bounds",
+	"element segment out of bounds",
+	"Maximum call stack size exceeded",
+	"array element access out of bounds",
+	"requested new array is too large",
+	"Atomics.wait cannot be called in this context",
+}
+
+// String is V8's message.
+func (t Trap) String() string { return trapText[int(t)] }

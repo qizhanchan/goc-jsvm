@@ -1,0 +1,240 @@
+// Package shell is what the command line programs share: a host that loads
+// modules from files, print, and the $262 object of test262.
+package shell
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/qizhanchan/goc-jsvm/vm"
+)
+
+// Files is a vm.Host whose modules are files.
+type Files struct {
+	Rejected Vec[int32]  // kept promises rejected without a handler
+	Errors   Vec[string] // uncaught exceptions of jobs
+}
+
+// mods has the loaded modules of the process's one VM: path → kept module.
+var mods = sync.NewMutex(map[string]int32{})
+
+// Reset forgets the modules; call it before making another VM.
+func Reset() {
+	StopAgents()
+	mods.With(func(l *map[string]int32) { l.Clear() })
+}
+
+func loaded(key string) int32 {
+	r := int32(-1)
+	mods.With(func(l *map[string]int32) {
+		if i, ok := (*l)[key]; ok {
+			r = i
+		}
+	})
+	return r
+}
+
+func resolve(base, spec string) string {
+	if filepath.IsAbs(spec) {
+		return filepath.Clean(spec)
+	}
+	return filepath.Join(filepath.Dir(base), spec)
+}
+
+func attr(m vm.VM, attrs vm.Value, name string) string {
+	for i := 0; i+1 < m.ArrayLen(attrs); i += 2 {
+		k, _ := m.ToString(m.ArrayAt(attrs, i))
+		if k == name {
+			v, _ := m.ToString(m.ArrayAt(attrs, i+1))
+			return v
+		}
+	}
+	return ""
+}
+
+// Load returns the module of a file with everything it imports, Exc if it threw.
+func Load(m vm.VM, path string, kind string) vm.Value {
+	key := kind + ":" + path
+	if i := loaded(key); i >= 0 {
+		return m.Kept(i)
+	}
+	text, err := os.ReadFile(path)
+	if err != nil {
+		return m.ThrowTypeError("Cannot find module '" + path + "'")
+	}
+	mod := vm.Undefined
+	if kind == "json" || kind == "text" || kind == "bytes" {
+		mod = m.NewSyntheticModule(m.NewArray(m.NewString("default")))
+		v := vm.Undefined
+		if kind == "bytes" {
+			b := m.NewBytes(text[:])
+			b = m.Call(m.Get(b, "transferToImmutable"), b)
+			v = m.Construct(m.Get(m.Global(), "Uint8Array"), []const vm.Value{b})
+			if v == vm.Exc {
+				return vm.Exc
+			}
+		} else {
+			v = m.NewString(string(text))
+		}
+		if kind == "json" {
+			v = m.Call(m.Get(m.Get(m.Global(), "JSON"), "parse"), vm.Undefined, v)
+			if v == vm.Exc {
+				return vm.Exc
+			}
+		}
+		_ = m.SetModuleExport(mod, "default", v)
+	} else {
+		mod = m.CompileModule(vm.Source{Text: move text, URL: path})
+		if mod == vm.Exc {
+			return vm.Exc
+		}
+	}
+	kept := m.Keep(mod)
+	mods.With(func(l *map[string]int32) { (*l)[key] = kept })
+	n := m.ModuleRequests(mod)
+	for i := 0; i < n; i++ {
+		spec, attrs, _ := m.ModuleRequest(mod, i)
+		q := Load(m, resolve(path, spec), attr(m, attrs, "type"))
+		if q == vm.Exc {
+			return vm.Exc
+		}
+		m.SetModuleRequest(mod, i, q)
+	}
+	return mod
+}
+
+func (h *Files) Import(m vm.VM, referrer uint64, url string, spec string, attrs vm.Value, phase int, promise vm.Value) {
+	m.FinishImport(promise, Load(m, resolve(url, spec), attr(m, attrs, "type")), phase)
+}
+
+func (h *Files) Meta(m vm.VM, module vm.Value, meta vm.Value) {}
+
+func (h *Files) EvaluateSynthetic(m vm.VM, module vm.Value) bool { return true }
+
+func (h *Files) Rejection(m vm.VM, promise vm.Value, reason vm.Value, handled bool) {
+	if handled {
+		for i := 0; i < len(h.Rejected); i++ {
+			if m.Kept(h.Rejected[i]) == promise {
+				m.Drop(h.Rejected[i])
+				_ = h.Rejected.Remove(i)
+				return
+			}
+		}
+		return
+	}
+	h.Rejected = append(h.Rejected, m.Keep(promise))
+}
+
+func (h *Files) Uncaught(m vm.VM, v vm.Value) { h.Errors = append(h.Errors, m.Describe(v)) }
+
+func (h *Files) AllowEval(m vm.VM, source vm.Value) bool { return true }
+
+func (h *Files) Interrupt(m vm.VM) {}
+
+func print(m vm.VM, a vm.Args) vm.Value {
+	var line Vec[byte]
+	for i := 0; i < a.Len(); i++ {
+		s, ok := m.ToString(a.At(i))
+		if !ok {
+			return vm.Exc
+		}
+		if i > 0 {
+			line = append(line, ' ')
+		}
+		line = append(line, s...)
+	}
+	line = append(line, '\n')
+	text := string(line)
+	on := false
+	caught.With(func(c *capture) {
+		on = c.on
+		if on {
+			c.text += text
+		}
+	})
+	if !on {
+		fmt.Print(text)
+	}
+	return vm.Undefined
+}
+
+type capture struct {
+	on   bool
+	text string
+}
+
+var caught = sync.NewMutex(capture{})
+
+// Capture keeps what print writes until Captured is called.
+func Capture() { caught.With(func(c *capture) { *c = capture{on: true} }) }
+
+// Captured returns what print wrote.
+func Captured() string {
+	s := ""
+	caught.With(func(c *capture) {
+		s = c.text
+		*c = capture{}
+	})
+	return s
+}
+
+func now(m vm.VM, a vm.Args) vm.Value {
+	return vm.Number(float64(time.Now().UnixNano()/1000) / 1000)
+}
+
+func gc(m vm.VM, a vm.Args) vm.Value {
+	m.Collect()
+	return vm.Undefined
+}
+
+func evalScript(m vm.VM, a vm.Args) vm.Value {
+	s, ok := m.ToString(a.At(0))
+	if !ok {
+		return vm.Exc
+	}
+	// In the realm of the function: each realm has a $262 of its own.
+	return m.Run(vm.Source{Text: Vec[byte](s)})
+}
+
+func createRealm(m vm.VM, a vm.Args) vm.Value {
+	old := m.SetRealm(m.NewRealm())
+	_ = old
+	o := Install262(m)
+	_ = m.SetRealm(old)
+	return o
+}
+
+func detach(m vm.VM, a vm.Args) vm.Value {
+	if !m.Detach(a.At(0)) {
+		return m.ThrowTypeError("not an ArrayBuffer")
+	}
+	return vm.Null
+}
+
+func dda(m vm.VM, a vm.Args) vm.Value { return vm.Null }
+
+// Install defines print, now and gc in the current realm.
+func Install(m vm.VM) {
+	m.SetGlobalFunc("print", 0, print)
+	m.SetGlobalFunc("now", 0, now)
+	m.SetGlobalFunc("gc", 0, gc)
+}
+
+// Install262 defines print and $262 in the current realm and returns $262.
+func Install262(m vm.VM) vm.Value {
+	m.SetGlobalFunc("print", 0, print)
+	o := m.NewObject()
+	_ = m.Set(o, "createRealm", m.NewFunction("createRealm", 0, createRealm))
+	_ = m.Set(o, "detachArrayBuffer", m.NewFunction("detachArrayBuffer", 1, detach))
+	_ = m.Set(o, "evalScript", m.NewFunction("evalScript", 1, evalScript))
+	_ = m.Set(o, "gc", m.NewFunction("gc", 0, gc))
+	_ = m.Set(o, "global", m.Global())
+	_ = m.Set(o, "agent", mainAgent(m))
+	_ = m.Set(o, "IsHTMLDDA", m.NewHTMLDDA(dda))
+	_ = m.Set(o, "AbstractModuleSource", m.ModuleSourceClass())
+	_ = m.Set(m.Global(), "$262", o)
+	return o
+}

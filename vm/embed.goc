@@ -1,0 +1,1577 @@
+package vm
+
+import (
+	"mem"
+
+	"github.com/qizhanchan/goc-jsvm/syntax"
+)
+
+// What an embedder builds on (docs/design.md §8): host classes and their
+// objects, contexts, handles, and the collection of wrappers. The functions of
+// the objects are in embed_object.goc, scripts and modules in embed_script.goc,
+// structured clone in embed_clone.goc, the profiler in embed_profile.goc.
+
+// HostRef names an object of the embedder; the zero HostRef is none.
+type HostRef struct {
+	Kind uint32
+	ID   uint64
+}
+
+func (r HostRef) isZero() bool { return r.Kind == 0 && r.ID == 0 }
+
+// Embedder is what host classes ask their owner, besides Host. Every method runs
+// on the VM's thread.
+type Embedder interface {
+	// Invoke runs the host function fn (a number of the embedder's).
+	Invoke(vm VM, fn uint64, c *HostCall) HostResult
+	// Roots stores for each wrapped object the one whose life it shares (zero:
+	// its own). It runs during a collection and must not use the VM. false:
+	// the page cannot be asked now, so every wrapper stays.
+	Roots(vm VM, in []const HostRef, out []HostRef) bool
+	// DropFn: no function object uses fn any more. It may run any code that
+	// does not enter the VM's script.
+	DropFn(fn uint64)
+	// Woken: FinalizationRegistry callbacks wait for RunFinalizers.
+	Woken()
+
+	// Structured clone. Clones: the embedder knows host objects.
+	Clones() bool
+	IsHostObject(vm VM, o Value) bool
+	// WriteHostObject writes o, or returns false: with a pending exception
+	// (Fail), or because it cannot be cloned.
+	WriteHostObject(vm VM, o Value, w *CloneWriter) bool
+	// ReadHostObject returns the object, Empty if it failed.
+	ReadHostObject(vm VM, r *CloneReader) Value
+	// CloneError makes the error of a DataCloneError; Empty: a plain Error.
+	CloneError(vm VM, message string) Value
+}
+
+// HostResult is what a host function did.
+type HostResult int32
+
+const (
+	HostDone HostResult = iota
+	HostThrew
+	HostNotHandled // an interceptor: go on as if there were none
+)
+
+// HostCall is one call of a host function.
+type HostCall struct {
+	args      Args // 0 for an interceptor
+	This      HostRef
+	Argc      int32
+	Index     uint32
+	Construct bool
+	Self      Value
+	Key       Value // of a named interceptor; Empty: Index counts
+	arg       Value // the value an interceptor stores
+	Ret       Value
+}
+
+func (c *const HostCall) Arg(i int) Value {
+	if c.args != 0 {
+		return c.args.at(i)
+	}
+	return c.arg
+}
+
+func (c *const HostCall) NewTarget() Value {
+	if c.args == 0 {
+		return Undefined
+	}
+	return c.args.newTarget()
+}
+
+// HostClass describes a class. Function numbers of 0 mean none.
+type HostClass struct {
+	Name, Tag   string
+	Parent      uint32
+	Length      int32
+	Construct   uint64
+	WithoutNew  bool // Construct also runs for X(…)
+	Iterable    bool // the prototype gets Array.prototype's iteration methods
+	Undetectable bool
+	Members     Vec[HostMember]
+	Named       ?HostHandler
+	Indexed     ?HostHandler
+}
+
+type HostMember struct {
+	Kind   MemberKind
+	Place  MemberPlace
+	Name   string
+	Symbol int32 // a HostSymbol, or -1 for Name
+	Length int32
+	Attrs  uint32 // AttrWritable | …
+	Get, Set uint64 // the method is Get
+	Value  Value    // of a constant, if it is no string
+	Text   ?string
+}
+
+type MemberKind uint32
+
+const (
+	MemberMethod MemberKind = iota
+	MemberAccessor
+	MemberConst
+)
+
+type MemberPlace uint32
+
+const (
+	PlaceProto MemberPlace = iota
+	PlaceCtor
+	PlaceInstance
+	PlaceBoth
+)
+
+const (
+	AttrWritable     uint32 = AW
+	AttrEnumerable   uint32 = AE
+	AttrConfigurable uint32 = AC
+)
+
+// HostHandler intercepts property access; see hostGet for the order.
+type HostHandler struct {
+	Get, Set, Query, Delete, Keys, Len uint64
+	Override bool // before the object's own and inherited properties
+	Symbols  bool
+}
+
+// Fields of KHost and KGlobal.
+const (
+	hfKind   = iota // raw: HostRef.Kind<<16 | HostRef.ID>>48
+	hfID            // raw: the low 48 bits of HostRef.ID
+	hfClass         // raw: class | context<<16 (the context of globals only)
+	hfRec           // int: its hostRec; undefined: none
+	hfAttach        // KVals of the attached values
+	hfCount
+)
+
+// hostFn is in malloc'ed memory: 0 fn, 8 class, 12 flags. The KInfo of a host
+// function has its address at inData.
+const (
+	hnFn    = 0
+	hnClass = 8
+	hnFlags = 12
+	hnSize  = 16
+
+	hnChecked uint32 = 1 // the receiver must be an instance
+	hnOwned   uint32 = 2 // it belongs to the one KInfo
+	hnNoNew   uint32 = 4
+)
+
+type hostMember struct {
+	m        HostMember
+	get, set uintptr // hostFn
+}
+
+const maxHostDepth = 16
+
+type hostClass struct {
+	name, tag string
+	parent  uint32
+	length  int32
+	depth   int32
+	up      [maxHostDepth]uint32 // the ancestor of each depth, itself included
+	ctor    uintptr // hostFn
+	iterable     bool
+	undetectable bool
+	members Vec[hostMember]
+	named, indexed       HostHandler
+	hasNamed, hasIndexed bool
+}
+
+// hostCtx is a context, a realm with a number.
+type hostCtx struct {
+	realm  uintptr // 0 when it was collected
+	open   bool
+	guard  bool // ask about eval
+	world  uint32
+	token  uint32
+	proxy  Value // of a closed one: its global object, for the next
+	ctors  Vec[Value] // by class
+	shapes Vec[Value] // of instances
+	slots  Vec[Value] // KVals of what instances have themselves, or Undefined
+	shared Vec[bool]  // the instances may share it
+}
+
+// hostRec is the wrapper of one HostRef in one world.
+type hostRec struct {
+	ref   HostRef
+	world uint32
+	next  int32 // during a full collection: the next of its tree, -1
+	obj   uintptr // 0: free
+}
+
+type hostRoot struct {
+	root        HostRef
+	first, last int32 // rec + 1
+}
+
+type hostScope struct {
+	top   uintptr
+	realm uintptr
+}
+
+type hostEscape struct {
+	v     Value
+	depth int
+}
+
+type keyEntry struct {
+	text string
+	key  Key
+}
+
+const keyCache = 1024
+
+type hostState struct {
+	on      bool
+	mixed   bool // contexts of one world have different origins
+	refused bool // a Delete interceptor said no
+	precise bool // no value is on the native stack
+	env     ?Box[Embedder]
+	hp      uintptr // handles: the next free word
+	hs      uintptr
+	hend    uintptr
+	scopes  Vec[hostScope]
+	escaped Vec[hostEscape]
+	pend    Value // the pending exception of an operation, Empty if none
+	pendAt  Value // where it was thrown, see excPlace
+	stopped bool  // it is the end of the script
+	classes Vec[hostClass]
+	ctxs    Vec[hostCtx]
+	tokens  map[string]uint32
+	worlds  Vec[uint32]
+	reuse   uintptr // the global object the next realm takes
+	recs    Vec[hostRec]
+	free    Vec[int32]
+	nrecs   int
+	young   Vec[int32]
+	table   Vec[int32] // rec + 1, 0 empty, -1 deleted
+	used    int
+	refsIn  Vec[HostRef]
+	refsOut Vec[HostRef]
+	recsIn  Vec[int32]
+	roots   Vec[hostRoot]
+	dead    Vec[HostRef]
+	deadFns Vec[uint64]
+	globals Vec[Value]
+	freeGlobals Vec[int32]
+	nglobals int
+	keys    Vec[keyEntry]
+	privs   map[string]Value
+	scripts map[int]hostScript
+	mods    Vec[hostMod]
+	thrownAt Value // KVals of a frame, see noteThrow
+	external int
+	parsed  Vec[scriptRef]
+	parsedMax int
+	prof    ?Box[profile]
+}
+
+func (vm VM) hst() *hostState { return &vm.x().hostState }
+
+const handleRoom = 1 << 30
+
+// SetEmbedder makes the VM ready for host classes, contexts and handles.
+func (vm VM) SetEmbedder(move e Box[Embedder]) {
+	h := vm.hst()
+	h.env = move e
+	h.on = true
+	h.hs = unsafe(cMmap(0, handleRoom, 3, mapReserve, -1, 0))
+	h.hp = h.hs
+	h.hend = h.hs + handleRoom
+	h.table = make(Vec[int32], 64)
+	h.keys = make(Vec[keyEntry], keyCache)
+	h.globals = append(h.globals, Empty) // 0 is no global
+}
+
+// --- handles ---
+
+// Hold keeps v alive until the innermost open scope ends.
+func (vm VM) Hold(v Value) Value {
+	h := vm.hst()
+	if h.hp == h.hend {
+		panic("goc-jsvm: too many values in one scope")
+	}
+	stv(h.hp, v)
+	h.hp += 8
+	return v
+}
+
+// OpenScope opens a scope; ctx 0 stays in the current context. false: the
+// context is closed.
+func (vm VM) OpenScope(ctx uint32) bool {
+	h := vm.hst()
+	s := vm.s()
+	r := s.realm
+	if ctx != 0 {
+		if int(ctx) > len(h.ctxs) || !h.ctxs[int(ctx)-1].open {
+			return false
+		}
+		r = h.ctxs[int(ctx)-1].realm
+	}
+	h.scopes = append(h.scopes, hostScope{h.hp, s.realm})
+	s.realm = r
+	return true
+}
+
+// CloseScope closes the innermost scope, which has this depth.
+func (vm VM) CloseScope(depth int) {
+	h := vm.hst()
+	o := h.scopes.Pop() ?? panic("goc-jsvm: CloseScope without a scope")
+	vm.dropHandles(o.top, depth)
+	vm.s().realm = o.realm
+}
+
+func (vm VM) dropHandles(top uintptr, depth int) {
+	h := vm.hst()
+	if h.hp-top > 4<<20 {
+		a := (top + 1<<16) &^ (1<<16 - 1)
+		releaseMem(a, int(h.hp-a)&^(1<<14-1))
+	}
+	h.hp = top
+	for len(h.escaped) > 0 && h.escaped[len(h.escaped)-1].depth >= depth {
+		h.escaped.Truncate(len(h.escaped) - 1)
+	}
+}
+
+// Escape keeps v until the scope of this depth ends. Host functions count as
+// scopes, too.
+func (vm VM) Escape(v Value, depth int) {
+	h := vm.hst()
+	i := len(h.escaped)
+	for i > 0 && h.escaped[i-1].depth > depth {
+		i--
+	}
+	h.escaped.Insert(i, hostEscape{v, depth})
+}
+
+// Mark and Release bracket a callback of the embedder other than Invoke: what it
+// holds goes with Release.
+type HandleMark struct {
+	top     uintptr
+	escaped int
+}
+
+func (vm VM) Mark() HandleMark { return HandleMark{vm.hst().hp, len(vm.hst().escaped)} }
+
+func (vm VM) Release(m HandleMark) {
+	h := vm.hst()
+	h.hp = m.top
+	h.escaped.Truncate(min(m.escaped, len(h.escaped)))
+}
+
+// NewGlobal keeps a value until FreeGlobal; its number is not 0.
+func (vm VM) NewGlobal(v Value) uint64 {
+	h := vm.hst()
+	h.nglobals++
+	if i := h.freeGlobals.Pop(); i != nil {
+		h.globals[int(i)] = v
+		return uint64(i)
+	}
+	h.globals = append(h.globals, v)
+	return uint64(len(h.globals) - 1)
+}
+
+func (vm VM) GlobalValue(id uint64) Value { return vm.hst().globals[int(id)] }
+
+func (vm VM) FreeGlobal(id uint64) {
+	h := vm.hst()
+	if h.globals[int(id)] == Empty {
+		return
+	}
+	h.globals[int(id)] = Empty
+	h.freeGlobals = append(h.freeGlobals, int32(id))
+	h.nglobals--
+	if len(h.scripts) > 0 {
+		delete(h.scripts, int(id))
+	}
+}
+
+// KeyOf is the key of a text, through a cache for the literals of bindings.
+func (vm VM) KeyOf(text string) Key {
+	n := len(text)
+	if n == 0 || n > 40 {
+		return vm.keyOfText(text)
+	}
+	x := uint32(n)
+	for i := 0; i < n; i++ {
+		x = (x ^ uint32(text[i])) * 0x01000193
+	}
+	e := &vm.hst().keys[int((x^x>>15)&(keyCache-1))]
+	if e.key != 0 && e.text == text {
+		return e.key
+	}
+	k := vm.keyOfText(text)
+	e.text = text
+	e.key = k
+	return k
+}
+
+// ShortString is a string from UTF-8 that probably occurs often.
+func (vm VM) ShortString(text string) Value {
+	if len(text) > 24 {
+		return vm.str(text).v()
+	}
+	return vm.keyValue(vm.KeyOf(text))
+}
+
+// --- contexts ---
+
+// HostContext configures a context.
+type HostContext struct {
+	Global    uint32 // the class of the global object, 0 a plain one
+	Ref       HostRef
+	Origin    string // contexts with the same one reach each other's globals; "" is like no other
+	Replaces  uint32 // a closed context whose global object it takes over
+	GuardEval bool
+	World     uint32
+}
+
+// NewContext makes a context and returns its number.
+func (vm VM) NewContext(o HostContext) uint32 {
+	h := vm.hst()
+	s := vm.s()
+	if o.Replaces != 0 && int(o.Replaces) <= len(h.ctxs) {
+		c := &h.ctxs[int(o.Replaces)-1]
+		h.reuse = uintptr(c.proxy)
+		c.proxy = Empty
+	}
+	old := s.realm
+	s.gcOff++
+	r := uintptr(vm.NewRealm())
+	id := uint32(len(h.ctxs) + 1)
+	vm.setIn(rHostContext, intV(int32(id)))
+	c := hostCtx{realm: r, open: true, guard: o.GuardEval, world: o.World, proxy: Empty}
+	if o.Origin == "" {
+		c.token = 1<<31 | id
+	} else if t, ok := h.tokens[o.Origin]; ok {
+		c.token = t
+	} else {
+		c.token = uint32(len(h.tokens) + 1)
+		h.tokens[o.Origin] = c.token
+	}
+	for i := range h.ctxs {
+		if x := &h.ctxs[i]; x.realm != 0 && x.world == c.world && x.token != c.token && !h.mixed {
+			h.mixed = true
+			vm.renewGlobals()
+		}
+	}
+	h.ctxs = append(h.ctxs, move c)
+	known := false
+	for _, w := range h.worlds {
+		known = known || w == o.World
+	}
+	if !known {
+		h.worlds = append(h.worlds, o.World)
+	}
+	g := Obj(vm.in(rGlobal))
+	stv(uintptr(g)+objFields+hfClass*8, rawV(uintptr(o.Global)|uintptr(id)<<16))
+	addFlags(uintptr(g), OFExotic)
+	if o.Global != 0 {
+		vm.bindObj(g, o.Ref, o.World)
+		p := vm.in(rObjectProto)
+		if q := vm.HostProto(id, o.Global); q.isObj() {
+			p = q
+		}
+		vm.changeProto(g, p)
+		// What instances have themselves.
+		vm.instanceShape(id, o.Global)
+		if v := h.ctxs[int(id)-1].slots[int(o.Global)-1]; v != Undefined {
+			t := Shape(h.ctxs[int(id)-1].shapes[int(o.Global)-1]).props()
+			for i := 0; i < valsLen(uintptr(v)); i++ {
+				k := prKey(t, i)
+				if n := g.shape(vm).find(k); n >= 0 {
+					vm.removeProp(g, n)
+				}
+				vm.addProp(g, k, valsAt(uintptr(v), i), prAttrs(t, i))
+			}
+		}
+	}
+	s.gcOff--
+	s.realm = old
+	return id
+}
+
+// GlobalData is an ordinary property of the current context's global object,
+// Empty if there is none; no interceptor is asked. SetGlobalData makes one.
+func (vm VM) GlobalData(name string) Value {
+	var d Desc
+	if !vm.ownOrdinary(Obj(vm.in(rGlobal)), vm.keyOfText(name), &d) || d.isAccessor() {
+		return Empty
+	}
+	return d.value
+}
+
+func (vm VM) SetGlobalData(name string, v Value) { vm.global(name, v) }
+
+// newGlobal makes the global object of a realm, or takes that of a closed one.
+func (vm VM) newGlobal(proto Value) Obj {
+	h := vm.hst()
+	if h.reuse != 0 {
+		g := Obj(h.reuse)
+		h.reuse = 0
+		clearFlags(uintptr(g), OFExotic)
+		stv(uintptr(g)+objFields+hfClass*8, rawV(0))
+		vm.changeProto(g, proto)
+		return g
+	}
+	g := vm.newObj(KGlobal, proto, hfCount)
+	stv(uintptr(g)+objFields+hfKind*8, rawV(0))
+	stv(uintptr(g)+objFields+hfID*8, rawV(0))
+	stv(uintptr(g)+objFields+hfClass*8, rawV(0))
+	return g
+}
+
+// CloseContext lets go of a context. Its global object is empty from now on:
+// what was in it goes on as another object, which only the context's own code
+// sees, by the bare names of its variables.
+func (vm VM) CloseContext(ctx uint32) {
+	h := vm.hst()
+	if ctx == 0 || int(ctx) > len(h.ctxs) || !h.ctxs[int(ctx)-1].open {
+		return
+	}
+	c := &h.ctxs[int(ctx)-1]
+	c.open = false
+	c.ctors.Clear()
+	c.shapes.Clear()
+	c.slots.Clear()
+	c.shared.Clear()
+	r := c.realm
+	g := Obj(valsAt(r, rGlobal))
+	n := vm.newObjShape(KGlobal, g.shape(vm), hfCount, g.flags()&^OFProto)
+	stp(uintptr(n)+objSlots, g.slots())
+	stp(uintptr(n)+objElems, g.elems())
+	for i := 0; i < hfCount; i++ {
+		stv(uintptr(n)+objFields+uintptr(i)*8, g.f(i))
+	}
+	if i := g.f(hfRec); i.isInt() {
+		h.recs[int(i.int())].obj = uintptr(n)
+	}
+	e := vm.rootShape(Null, 0, clsOther)
+	c = &h.ctxs[int(ctx)-1]
+	st8(uintptr(g)+5, g.flags()&OFProto|OFExotic)
+	stp(uintptr(g)+objSlots, 0)
+	stp(uintptr(g)+objElems, vm.s().noElems)
+	stv(uintptr(g)+objFields+hfRec*8, Undefined)
+	stv(uintptr(g)+objFields+hfAttach*8, Undefined)
+	g.setShape(vm, e)
+	vm.s().epoch++
+	vm.valsSet(r, rGlobal, n.v())
+	c.proxy = g.v()
+	x := vm.x()
+	for i := 0; i < len(x.realms); i++ {
+		if x.realms[i] == Value(r) {
+			_ = x.realms.Remove(i)
+			break
+		}
+	}
+	vm.dropModules(ctx)
+	var ids Vec[int]
+	for id := range &h.scripts {
+		ids = append(ids, id)
+	}
+	for _, id := range ids {
+		if sc := &h.scripts[id]; sc != nil {
+			for i := 0; i < len(sc.infos); i++ {
+				if ldp(uintptr(sc.infos[i])+inRealm) == r {
+					_ = sc.infos.Remove(i)
+					break
+				}
+			}
+		}
+	}
+}
+
+// Context is the number of the current context, 0 if none.
+func (vm VM) Context() uint32 {
+	if vm.s().realm == 0 {
+		return 0
+	}
+	return ctxOfRealm(vm.s().realm)
+}
+
+func ctxOfRealm(r uintptr) uint32 {
+	if v := valsAt(r, rHostContext); v.isInt() {
+		return uint32(v.int())
+	}
+	return 0
+}
+
+// GuardsEval: the current context was made with GuardEval.
+func (vm VM) GuardsEval() bool {
+	c := vm.Context()
+	return c != 0 && vm.hst().ctxs[int(c)-1].guard
+}
+
+// EnterContext makes a context the current one for a single operation; it
+// returns what LeaveContext needs.
+func (vm VM) EnterContext(ctx uint32) Value {
+	s := vm.s()
+	old := Value(s.realm)
+	if ctx != 0 {
+		if r := vm.hst().ctxs[int(ctx)-1].realm; r != 0 {
+			s.realm = r
+		}
+	}
+	return old
+}
+
+func (vm VM) LeaveContext(old Value) { vm.s().realm = uintptr(old) }
+
+// renewGlobals makes what inline caches know of global objects void.
+func (vm VM) renewGlobals() {
+	h := vm.hst()
+	for i := range h.ctxs {
+		if r := h.ctxs[i].realm; r != 0 {
+			for k := 0; k < 2; k++ {
+				g := Obj(valsAt(r, rGlobal))
+				if k == 1 {
+					g = Obj(valsAt(r, rGlobalThis))
+				}
+				vm.renew(g, vm.ownShape(g))
+			}
+		}
+	}
+	vm.s().epoch++
+}
+
+// --- classes ---
+
+func newHostFn(fn uint64, class, flags uint32) uintptr {
+	p := unsafe(cMalloc(hnSize))
+	st64(p+hnFn, fn)
+	st32(p+hnClass, class)
+	st32(p+hnFlags, flags)
+	return p
+}
+
+// DefineClass registers a class, which works in all contexts, and returns its
+// number.
+func (vm VM) DefineClass(move d HostClass) uint32 {
+	h := vm.hst()
+	id := uint32(len(h.classes) + 1)
+	c := hostClass{name: d.Name, tag: d.Tag, parent: d.Parent, length: d.Length, iterable: d.Iterable, undetectable: d.Undetectable}
+	if d.Parent != 0 {
+		p := &h.classes[int(d.Parent)-1]
+		if p.depth+1 == maxHostDepth {
+			panic("goc-jsvm: too many ancestors of a host class")
+		}
+		c.up = p.up
+		c.depth = p.depth + 1
+	}
+	c.up[int(c.depth)] = id
+	fl := uint32(0)
+	if d.WithoutNew {
+		fl = hnNoNew
+	}
+	c.ctor = newHostFn(d.Construct, id, fl)
+	for len(d.Members) > 0 {
+		m := d.Members.Remove(0)
+		k := uint32(0)
+		if m.Place == PlaceProto || m.Place == PlaceInstance {
+			k = hnChecked
+		}
+		x := hostMember{m: m}
+		if x.m.Get != 0 {
+			x.get = newHostFn(x.m.Get, id, k)
+		}
+		if x.m.Set != 0 {
+			x.set = newHostFn(x.m.Set, id, k)
+		}
+		c.members = append(c.members, x)
+	}
+	if n := d.Named; n != nil {
+		c.named = n
+		c.hasNamed = true
+	}
+	if n := d.Indexed; n != nil {
+		c.indexed = n
+		c.hasIndexed = true
+	}
+	h.classes = append(h.classes, move c)
+	return id
+}
+
+func (vm VM) hostFunc(name Value, length int32, fn uintptr, f NativeFn, flags uint32) Obj {
+	info := vm.allocInfo(name, ifNative|ifHost|flags, length)
+	stp(info+inNative, rawFn(f))
+	stp(info+inData, fn)
+	return vm.makeFunc(info, Undefined)
+}
+
+// NewHostFunction makes a function object of the current context. DropFn is
+// called when it is gone.
+func (vm VM) NewHostFunction(name string, length int32, fn uint64) Value {
+	return vm.hostFunc(vm.keyValue(vm.KeyOf(name)), length, newHostFn(fn, 0, hnOwned), hostCallFn, 0).v()
+}
+
+func (vm VM) memberKey(m *const HostMember) Key {
+	if m.Symbol >= 0 {
+		return vm.HostSymbol(m.Symbol)
+	}
+	return vm.keyOfText(m.Name)
+}
+
+// HostSymbol is a well-known symbol by its number: iterator, asyncIterator,
+// toStringTag, hasInstance, toPrimitive, unscopables, isConcatSpreadable.
+func (vm VM) HostSymbol(i int32) Key {
+	switch i {
+	case 1:
+		return vm.sy(syAsyncIterator)
+	case 2:
+		return vm.sy(syToStringTag)
+	case 3:
+		return vm.sy(syHasInstance)
+	case 4:
+		return vm.sy(syToPrimitive)
+	case 5:
+		return vm.sy(syUnscopables)
+	case 6:
+		return vm.sy(syIsConcatSpreadable)
+	default:
+		return vm.sy(syIterator)
+	}
+}
+
+// memberValue is a member's value (a function, a KAccessor, a constant) and the
+// attributes it is kept with.
+func (vm VM) memberValue(m *const hostMember) (Value, Attr) {
+	at := m.m.Attrs
+	if m.m.Kind == MemberConst {
+		if t := m.m.Text; t != nil {
+			return vm.str(t).v(), at
+		}
+		return m.m.Value, at
+	}
+	name := m.m.Name
+	if m.m.Symbol >= 0 {
+		name = "[" + vm.goStr(Str(Sym(vm.HostSymbol(m.m.Symbol)).desc())) + "]"
+	}
+	if m.m.Kind == MemberMethod {
+		return vm.hostFunc(vm.atomValue(name), m.m.Length, m.get, hostCallFn, 0).v(), at
+	}
+	get, set := Undefined, Undefined
+	if m.get != 0 {
+		get = vm.hostFunc(vm.atomValue("get "+name), 0, m.get, hostCallFn, 0).v()
+	}
+	if m.set != 0 {
+		set = vm.hostFunc(vm.atomValue("set "+name), 1, m.set, hostCallFn, 0).v()
+	}
+	return vm.newAccessor(get, set), at&^AW | AA
+}
+
+// HostCtor is a class's constructor in a context.
+func (vm VM) HostCtor(ctx, class uint32) Value {
+	h := vm.hst()
+	if ctx == 0 {
+		ctx = vm.Context()
+	}
+	if ctx == 0 || class == 0 || int(class) > len(h.classes) || !h.ctxs[int(ctx)-1].open {
+		return Undefined
+	}
+	{
+		x := &h.ctxs[int(ctx)-1]
+		for len(x.ctors) < len(h.classes) {
+			x.ctors = append(x.ctors, Empty)
+			x.shapes = append(x.shapes, Empty)
+			x.slots = append(x.slots, Undefined)
+			x.shared = append(x.shared, true)
+		}
+		if v := x.ctors[int(class)-1]; v != Empty {
+			return v
+		}
+	}
+	c := &h.classes[int(class)-1]
+	old := vm.EnterContext(ctx)
+	parent := Undefined
+	pp := vm.in(rObjectProto)
+	if c.parent != 0 {
+		parent = vm.HostCtor(ctx, c.parent)
+		pp = vm.plainGet(Obj(parent), vm.nm(nPrototype))
+	}
+	f := vm.hostFunc(vm.atomValue(c.name), c.length, c.ctor, hostConstructFn, ifCtor)
+	vm.fillFunc(f)
+	p := vm.newObj(KObject, pp, 0)
+	vm.addProp(f, vm.nm(nPrototype), p.v(), 0)
+	vm.addProp(p, vm.nm(nConstructor), f.v(), AWC)
+	if parent != Undefined {
+		vm.changeProto(f, parent)
+	}
+	vm.addProp(p, vm.sy(syToStringTag), vm.atomValue(c.tag), AC)
+	if c.iterable {
+		ap := Obj(vm.in(rArrayProto))
+		vm.putA(p, vm.sy(syIterator), vm.in(rArrayValues), AWC)
+		names := [4]string{"values", "keys", "entries", "forEach"}
+		for i := 0; i < 4; i++ {
+			k := vm.keyOfText(names[i])
+			vm.putA(p, k, vm.plainGet(ap, k), AttrAll)
+		}
+	}
+	for i := 0; i < len(c.members); i++ {
+		m := &c.members[i]
+		if m.m.Place == PlaceInstance {
+			continue
+		}
+		v, at := vm.memberValue(m)
+		k := vm.memberKey(&m.m)
+		if m.m.Place != PlaceCtor {
+			vm.setMember(p, k, v, at)
+		}
+		if m.m.Place != PlaceProto {
+			vm.setMember(f, k, v, at)
+		}
+	}
+	vm.LeaveContext(old)
+	h.ctxs[int(ctx)-1].ctors[int(class)-1] = f.v()
+	return f.v()
+}
+
+func (vm VM) setMember(o Obj, k Key, v Value, at Attr) {
+	if k.isIdx() {
+		vm.addElem(o, k.idx(), v, at)
+		return
+	}
+	if i := o.shape(vm).find(k); i >= 0 {
+		vm.setAttrs(o, i, v, at)
+		return
+	}
+	vm.addProp(o, k, v, at)
+}
+
+// HostProto is the prototype of a class's instances in a context.
+func (vm VM) HostProto(ctx, class uint32) Value {
+	f := vm.HostCtor(ctx, class)
+	if !f.isObj() {
+		return Undefined
+	}
+	return vm.plainGet(Obj(f), vm.nm(nPrototype))
+}
+
+func (c *const hostClass) exotic() bool { return c.hasNamed || c.hasIndexed }
+
+// instanceShape makes sure that a context knows what instances of a class look
+// like.
+func (vm VM) instanceShape(ctx, class uint32) {
+	h := vm.hst()
+	_ = vm.HostCtor(ctx, class)
+	if h.ctxs[int(ctx)-1].shapes[int(class)-1] != Empty {
+		return
+	}
+	old := vm.EnterContext(ctx)
+	vals := vm.newArray(0)
+	keys := vm.newArray(0)
+	share := true
+	depth := h.classes[int(class)-1].depth
+	up := h.classes[int(class)-1].up
+	var ats Vec[Attr]
+	for d := int32(0); d <= depth; d++ {
+		a := &h.classes[int(up[int(d)])-1]
+		for i := 0; i < len(a.members); i++ {
+			m := &a.members[i]
+			if m.m.Place != PlaceInstance {
+				continue
+			}
+			v, at := vm.memberValue(m)
+			if at&AC != 0 || at&(AW|AA) == AW {
+				share = false
+			}
+			vm.push(vals, v)
+			vm.push(keys, vm.keyValue(vm.memberKey(&m.m)))
+			ats = append(ats, at)
+		}
+	}
+	s := vm.shapeFor(class, vm.HostProto(ctx, class))
+	n := len(ats)
+	sl := Undefined
+	if n > 0 {
+		q := vm.newVals(n, n, Undefined)
+		for i := 0; i < n; i++ {
+			vm.valsSet(q, i, valsAt(vals.elems(), i))
+			k, _ := vm.toKey(valsAt(keys.elems(), i))
+			s = vm.addKey(s, k, ats[i])
+		}
+		sl = Value(q)
+	}
+	x := &h.ctxs[int(ctx)-1]
+	x.shapes[int(class)-1] = Value(s)
+	x.slots[int(class)-1] = sl
+	x.shared[int(class)-1] = share
+	vm.LeaveContext(old)
+}
+
+func (vm VM) shapeFor(class uint32, proto Value) Shape {
+	cl := clsOther
+	if vm.hst().classes[int(class)-1].exotic() {
+		cl |= clsExotic
+	}
+	return vm.rootShape(proto, 0, cl)
+}
+
+// newHostObj makes an instance that is not bound yet; proto Empty is the class's
+// own in that context.
+func (vm VM) newHostObj(ctx, class uint32, proto Value) Obj {
+	h := vm.hst()
+	x := &h.ctxs[int(ctx)-1]
+	if int(class) > len(x.shapes) || x.shapes[int(class)-1] == Empty {
+		vm.instanceShape(ctx, class)
+		x = &h.ctxs[int(ctx)-1]
+	}
+	s := Shape(x.shapes[int(class)-1])
+	sl := x.slots[int(class)-1]
+	share := x.shared[int(class)-1]
+	if proto != Empty && proto != s.proto() {
+		t := s.props()
+		n := s.count()
+		s = vm.shapeFor(class, proto)
+		for i := 0; i < n; i++ {
+			s = vm.addKey(s, prKey(t, i), prAttrs(t, i))
+		}
+	}
+	fl := uint8(0)
+	if h.classes[int(class)-1].undetectable {
+		fl = OFCallable
+	}
+	if sl != Undefined && !share {
+		n := valsLen(uintptr(sl))
+		q := vm.newVals(n, n, Undefined)
+		copyMem(q+valsHdr, uintptr(sl)+valsHdr, n*8)
+		sl = Value(q)
+	}
+	o := vm.newObjShape(KHost, s, hfCount, fl)
+	if sl != Undefined {
+		stp(uintptr(o)+objSlots, uintptr(sl))
+	}
+	stv(uintptr(o)+objFields+hfKind*8, rawV(0))
+	stv(uintptr(o)+objFields+hfID*8, rawV(0))
+	stv(uintptr(o)+objFields+hfClass*8, rawV(uintptr(class)))
+	return o
+}
+
+// --- wrappers ---
+
+func hostClassOf(o Obj) uint32 { return uint32(o.f(hfClass)) & 0xffff }
+
+// refOf is the HostRef of a KHost or KGlobal.
+func refOf(o Obj) HostRef {
+	a := uint64(rawP(o.f(hfKind)))
+	return HostRef{uint32(a >> 16), a<<48 | uint64(rawP(o.f(hfID)))}
+}
+
+func (r HostRef) hash(world uint32) uint32 {
+	x := (r.ID ^ uint64(r.Kind)<<48 ^ uint64(world)<<32) * 0x9E3779B97F4A7C15
+	return uint32(x >> 32)
+}
+
+func (vm VM) findRec(r HostRef, world uint32) int32 {
+	h := vm.hst()
+	m := uint32(len(h.table) - 1)
+	i := r.hash(world) & m
+	for {
+		e := h.table[int(i)]
+		if e == 0 {
+			return -1
+		}
+		if e > 0 {
+			x := &h.recs[int(e)-1]
+			if x.ref == r && x.world == world {
+				return e - 1
+			}
+		}
+		i = (i + 1) & m
+	}
+}
+
+func (vm VM) putRec(e int32) {
+	h := vm.hst()
+	x := &h.recs[int(e)]
+	m := uint32(len(h.table) - 1)
+	i := x.ref.hash(x.world) & m
+	for h.table[int(i)] > 0 {
+		i = (i + 1) & m
+	}
+	if h.table[int(i)] == 0 {
+		h.used++
+	}
+	h.table[int(i)] = e + 1
+}
+
+func (vm VM) takeRec(e int32) {
+	h := vm.hst()
+	x := &h.recs[int(e)]
+	m := uint32(len(h.table) - 1)
+	i := x.ref.hash(x.world) & m
+	for h.table[int(i)] != e+1 {
+		i = (i + 1) & m
+	}
+	h.table[int(i)] = -1
+	h.nrecs--
+}
+
+func (vm VM) rebuildTable() {
+	h := vm.hst()
+	n := 64
+	for n < h.nrecs*3 {
+		n *= 2
+	}
+	h.table = make(Vec[int32], n)
+	h.used = 0
+	for i := 0; i < len(h.recs); i++ {
+		if h.recs[i].obj != 0 {
+			vm.putRec(int32(i))
+		}
+	}
+}
+
+// bindObj makes o the wrapper of ref, which has none.
+func (vm VM) bindObj(o Obj, ref HostRef, world uint32) {
+	h := vm.hst()
+	if e := vm.findRec(ref, world); e >= 0 {
+		// Of the context this one replaces.
+		vm.takeRec(e)
+		if p := Obj(h.recs[int(e)].obj); p.f(hfRec) == intV(e) {
+			stv(uintptr(p)+objFields+hfRec*8, Undefined)
+		}
+		h.recs[int(e)].obj = 0
+		h.free = append(h.free, e)
+	}
+	r := hostRec{ref, world, -1, uintptr(o)}
+	e := int32(0)
+	if f := h.free.Pop(); f != nil {
+		e = f
+		h.recs[int(e)] = r
+	} else {
+		e = int32(len(h.recs))
+		h.recs = append(h.recs, r)
+	}
+	h.nrecs++
+	if (h.used+1)*4 > len(h.table)*3 {
+		vm.rebuildTable()
+	} else {
+		vm.putRec(e)
+	}
+	h.young = append(h.young, e)
+	c := uintptr(o) + objFields
+	stv(c+hfKind*8, rawV(uintptr(uint64(ref.Kind)<<16|ref.ID>>48)))
+	stv(c+hfID*8, rawV(uintptr(ref.ID&(1<<48-1))))
+	stv(c+hfRec*8, intV(e))
+}
+
+func (vm VM) worldOf(ctx uint32) uint32 {
+	if ctx == 0 {
+		return 0
+	}
+	return vm.hst().ctxs[int(ctx)-1].world
+}
+
+// Wrap returns the object of ref in the world of the context, making an instance
+// of class if there is none.
+func (vm VM) Wrap(ctx, class uint32, ref HostRef) Value {
+	if ctx == 0 {
+		ctx = vm.Context()
+	}
+	w := vm.worldOf(ctx)
+	if e := vm.findRec(ref, w); e >= 0 {
+		return Value(vm.hst().recs[int(e)].obj)
+	}
+	o := vm.newHostObj(ctx, class, Empty)
+	vm.bindObj(o, ref, w)
+	return o.v()
+}
+
+// Wrapper is the object of ref in the current context's world, Empty if it has
+// none.
+func (vm VM) Wrapper(ref HostRef) Value {
+	e := vm.findRec(ref, vm.worldOf(vm.Context()))
+	if e < 0 {
+		return Empty
+	}
+	return Value(vm.hst().recs[int(e)].obj)
+}
+
+// BindThis makes the object under construction the wrapper of ref, unless
+// either is taken.
+func (vm VM) BindThis(c *const HostCall, ref HostRef) {
+	if !c.Construct || !c.Self.isKind(KHost) || !refOf(Obj(c.Self)).isZero() {
+		return
+	}
+	w := vm.worldOf(vm.Context())
+	if vm.findRec(ref, w) < 0 {
+		vm.bindObj(Obj(c.Self), ref, w)
+	}
+}
+
+// RefOf is the HostRef of a wrapper, zero for anything else.
+func (vm VM) RefOf(v Value) HostRef {
+	if v.isKind(KHost) || v.isKind(KGlobal) {
+		return refOf(Obj(v))
+	}
+	return HostRef{}
+}
+
+// --- values kept with an object ---
+
+// privKey is the hidden key of a name.
+func (vm VM) privKey(name string) Key {
+	h := vm.hst()
+	if v, ok := h.privs[name]; ok {
+		return Key(v)
+	}
+	k := vm.newSymbol(Undefined, symPrivate)
+	h.privs[name] = Value(k)
+	return Key(k)
+}
+
+// SetPrivate keeps v on an object under a name no script can see; Undefined
+// removes it.
+func (vm VM) SetPrivate(ov Value, name string, v Value) { vm.setHidden(Obj(ov), vm.privKey(name), v) }
+
+func (vm VM) setHidden(o Obj, k Key, v Value) {
+	s := o.shape(vm)
+	if i := s.find(k); i >= 0 {
+		vm.replace(o, s, prSlot(s.props(), i), v)
+		return
+	}
+	if v != Undefined {
+		// Read-only, so that no fast path copies it with the rest.
+		vm.addProp(o, k, v, 0)
+	}
+}
+
+func (vm VM) getHidden(o Obj, k Key) Value {
+	s := o.shape(vm)
+	i := s.find(k)
+	if i < 0 {
+		return Undefined
+	}
+	return o.slot(s, prSlot(s.props(), i))
+}
+
+func (vm VM) Private(ov Value, name string) Value { return vm.getHidden(Obj(ov), vm.privKey(name)) }
+
+// Attached values are in a KVals: the head of the list of free places, then the
+// values; a free place has the next one.
+
+const freeMark Value = 0x1a // with the next place from bit 8 on; no other value is like it
+
+func isFreeMark(v Value) bool { return v&0xff == freeMark && v>>40 == 0 }
+
+func (vm VM) attachments(o Obj) Value {
+	if k := o.kind(); k == KHost || k == KGlobal {
+		return o.f(hfAttach)
+	}
+	return vm.getHidden(o, vm.privKey("goc.attached"))
+}
+
+func (vm VM) setAttachments(o Obj, v uintptr) {
+	if k := o.kind(); k == KHost || k == KGlobal {
+		o.setF(vm, hfAttach, Value(v))
+		return
+	}
+	vm.setHidden(o, vm.privKey("goc.attached"), Value(v))
+}
+
+// Attach keeps v alive as long as the object; the number is not 0.
+func (vm VM) Attach(ov, v Value) uint32 {
+	o := Obj(ov)
+	a := vm.attachments(o)
+	if a == Undefined {
+		c := vm.newVals(1, 4, freeMark)
+		vm.setAttachments(o, c)
+		a = Value(c)
+	}
+	c := uintptr(a)
+	if f := valsAt(c, 0); f != freeMark {
+		i := int(f >> 8)
+		stv(c+valsHdr, valsAt(c, i))
+		vm.valsSet(c, i, v)
+		return uint32(i)
+	}
+	n := valsLen(c)
+	if n == valsCap(c) {
+		q := vm.newVals(n, n*2, Undefined)
+		copyMem(q+valsHdr, c+valsHdr, n*8)
+		vm.setAttachments(o, q)
+		c = q
+	}
+	st32(c+8, uint32(n+1))
+	vm.valsSet(c, n, v)
+	return uint32(n)
+}
+
+func (vm VM) Attached(ov Value, id uint32) Value {
+	a := vm.attachments(Obj(ov))
+	if a == Undefined || id == 0 || int(id) >= valsLen(uintptr(a)) {
+		return Undefined
+	}
+	v := valsAt(uintptr(a), int(id))
+	if isFreeMark(v) {
+		return Undefined
+	}
+	return v
+}
+
+func (vm VM) DetachValue(ov Value, id uint32) {
+	a := vm.attachments(Obj(ov))
+	if a == Undefined || id == 0 || int(id) >= valsLen(uintptr(a)) || isFreeMark(valsAt(uintptr(a), int(id))) {
+		return
+	}
+	c := uintptr(a)
+	stv(c+valsHdr+uintptr(id)*8, valsAt(c, 0))
+	stv(c+valsHdr, Value(id)<<8|freeMark)
+}
+
+// --- collection ---
+
+// markHostRoots runs at the end of marking the roots.
+func (vm VM) markHostRoots(full bool) {
+	h := vm.hst()
+	if !h.on {
+		return
+	}
+	for a := h.hs; a < h.hp; a += 8 {
+		vm.markV(ldv(a))
+	}
+	for _, e := range h.escaped {
+		vm.markV(e.v)
+	}
+	for _, o := range h.scopes {
+		if o.realm != 0 {
+			vm.mark(o.realm)
+		}
+	}
+	vm.markV(h.pend)
+	vm.markV(h.pendAt)
+	vm.markV(h.thrownAt)
+	for _, v := range h.globals {
+		vm.markV(v)
+	}
+	for _, e := range h.keys {
+		vm.markV(Value(e.key))
+	}
+	for _, v := range h.privs {
+		vm.markV(v)
+	}
+	for _, s := range &h.scripts {
+		for _, v := range s.infos {
+			vm.markV(v)
+		}
+	}
+	for i := range h.mods {
+		vm.markV(h.mods[i].m)
+	}
+	for i := range h.ctxs {
+		c := &h.ctxs[i]
+		vm.markV(c.proxy)
+		for k := 0; k < len(c.ctors); k++ {
+			vm.markV(c.ctors[k])
+			vm.markV(c.shapes[k])
+			vm.markV(c.slots[k])
+		}
+	}
+	if !full {
+		// A small collection does not ask about the page's trees.
+		for _, e := range h.young {
+			if p := h.recs[int(e)].obj; p != 0 {
+				vm.mark(p)
+			}
+		}
+		return
+	}
+	vm.groupHosts()
+}
+
+// groupHosts links the wrappers of each tree into a ring, which traceHost
+// follows: who is reached keeps the others.
+func (vm VM) groupHosts() {
+	h := vm.hst()
+	h.refsIn.Clear()
+	h.recsIn.Clear()
+	for i := 0; i < len(h.recs); i++ {
+		if h.recs[i].obj != 0 {
+			h.refsIn = append(h.refsIn, h.recs[i].ref)
+			h.recsIn = append(h.recsIn, int32(i))
+			h.recs[i].next = -1
+		}
+	}
+	n := len(h.refsIn)
+	if n == 0 {
+		return
+	}
+	h.refsOut.Clear()
+	for i := 0; i < n; i++ {
+		h.refsOut = append(h.refsOut, HostRef{})
+	}
+	asked := false
+	if h.env != nil {
+		asked = h.env.Roots(vm, h.refsIn[:], h.refsOut[:])
+	}
+	if !asked {
+		for i := 0; i < n; i++ {
+			vm.mark(h.recs[int(h.recsIn[i])].obj)
+		}
+		return
+	}
+	size := 64
+	for size < n*2 {
+		size *= 2
+	}
+	if len(h.roots) != size {
+		h.roots = make(Vec[hostRoot], size)
+	} else {
+		zeroMem(unsafe.Of(&h.roots[0]).Addr(), size*hostRootSize)
+	}
+	m := uint32(size - 1)
+	for i := 0; i < n; i++ {
+		r := h.refsOut[i]
+		if r.isZero() {
+			r = h.refsIn[i]
+		}
+		e := h.recsIn[i]
+		j := r.hash(0) & m
+		for {
+			g := &h.roots[int(j)]
+			if g.first == 0 {
+				*g = hostRoot{r, e + 1, e + 1}
+				break
+			}
+			if g.root == r {
+				h.recs[int(g.last)-1].next = e
+				h.recs[int(e)].next = g.first - 1
+				g.last = e + 1
+				break
+			}
+			j = (j + 1) & m
+		}
+	}
+}
+
+const hostRootSize = 24
+
+func (vm VM) traceHost(o Obj) {
+	h := vm.x()
+	if !h.heap.full {
+		return
+	}
+	if e := o.f(hfRec); e.isInt() {
+		if n := h.hostState.recs[int(e.int())].next; n >= 0 {
+			vm.mark(h.hostState.recs[int(n)].obj)
+		}
+	}
+}
+
+func (vm VM) markHosts(full bool) {}
+
+// sweepHosts forgets what the collection found dead.
+func (vm VM) sweepHosts(full bool) {
+	h := vm.hst()
+	if !h.on {
+		return
+	}
+	h.young.Clear()
+	if len(vm.x().extra.finals) > 0 && h.env != nil {
+		h.env.Woken()
+	}
+	if !full {
+		return
+	}
+	color := vm.s().color
+	for i := 0; i < len(h.recs); i++ {
+		if p := h.recs[i].obj; p != 0 && gcOf(p) != color {
+			vm.takeRec(int32(i))
+			h.recs[i].obj = 0
+			h.free = append(h.free, int32(i))
+			h.dead = append(h.dead, h.recs[i].ref)
+		}
+	}
+	for i := range h.ctxs {
+		c := &h.ctxs[i]
+		if c.realm != 0 && gcOf(c.realm) != color {
+			c.realm = 0
+			// The next realm may get its address.
+			x := &vm.x().extra
+			x.iterRealm = 0
+			x.reRealm = 0
+			x.spRealm = 0
+			x.prRealm = 0
+		}
+	}
+}
+
+// finalizeHost: nothing outside the heap belongs to a wrapper.
+func (vm VM) finalizeHost(o Obj) {}
+
+// finalizeHostInfo runs when a host function's KInfo goes.
+func (vm VM) finalizeHostInfo(info uintptr) {
+	p := ldp(info + inData)
+	if p == 0 || ld32(p+hnFlags)&hnOwned == 0 {
+		return
+	}
+	h := vm.hst()
+	h.deadFns = append(h.deadFns, ld64(p+hnFn))
+	unsafe(cFree(p))
+}
+
+// Finalized returns the next HostRef whose last wrapper is gone, and drops the
+// functions that are.
+func (vm VM) Finalized() ?HostRef {
+	h := vm.hst()
+	for len(h.deadFns) > 0 {
+		f := h.deadFns.Pop() ?? 0
+		if h.env != nil {
+			h.env.DropFn(f)
+		}
+	}
+	for len(h.dead) > 0 {
+		r := h.dead.Pop() ?? HostRef{}
+		has := false
+		for _, w := range h.worlds {
+			has = has || vm.findRec(r, w) >= 0
+		}
+		if !has {
+			return r
+		}
+	}
+	return nil
+}
+
+// hostClosed runs when the heap is gone.
+func (vm VM) hostClosed() {
+	h := vm.hst()
+	if !h.on {
+		return
+	}
+	drop := func(vm VM, p uintptr) {
+		if p != 0 {
+			h := vm.hst()
+			h.deadFns = append(h.deadFns, ld64(p+hnFn))
+			unsafe(cFree(p))
+		}
+	}
+	for i := range h.classes {
+		c := &h.classes[i]
+		drop(vm, c.ctor)
+		for k := range c.members {
+			drop(vm, c.members[k].get)
+			drop(vm, c.members[k].set)
+		}
+		for k := 0; k < 2; k++ {
+			x := c.named
+			if k == 1 {
+				x = c.indexed
+			}
+			h.deadFns = append(h.deadFns, x.Get, x.Set, x.Query, x.Delete, x.Keys, x.Len)
+		}
+	}
+	h.dead.Clear()
+	for _, f := range h.deadFns {
+		if f != 0 && h.env != nil {
+			h.env.DropFn(f)
+		}
+	}
+	h.deadFns.Clear()
+	_ = unsafe(cMunmap(h.hs, handleRoom))
+	h.on = false
+}
+
+// CollectAll does a full collection and frees at once what it finds dead. When
+// no scope is open and no script runs, the native stack is not searched for
+// values: old words there would keep garbage.
+func (vm VM) CollectAll() {
+	h := vm.hst()
+	h.precise = len(h.scopes) == 0 && vm.s().frame <= vm.s().frames
+	vm.collect(true)
+	h.precise = false
+	vm.finishSweep()
+	vm.trim()
+}
+
+// trim gives back what is only kept to be quick the next time: the trees of
+// scripts, of which functions not called yet are parsed again if they ever are,
+// the graphs of the optimizing compiler, and the free pages of the heap.
+func (vm VM) trim() {
+	x := &vm.x().trees
+	for x.busy == 0 && len(x.e) > 0 {
+		vm.dropTree(len(x.e) - 1)
+	}
+	syntax.DropSpare()
+	if j := vm.x().jit; j != 0 {
+		if bg := vm.j().bg; bg != 0 {
+			bgAt(bg).dropPool()
+		}
+	}
+	h := vm.h()
+	for _, r := range h.runs {
+		vm.freePages(r.start, r.n)
+	}
+	h.warm = 0
+	vm.releaseHoles()
+}
+
+// RunFinalizers calls the callbacks of FinalizationRegistries that are due.
+func (vm VM) RunFinalizers() {
+	x := &vm.x().extra
+	if len(x.finals) == 0 {
+		return
+	}
+	l := vm.newList()
+	defer l.drop()
+	for _, v := range x.finals {
+		l.add(v)
+	}
+	x.finals.Clear()
+	for i := 0; i+1 < l.len(); i += 2 {
+		reg := Obj(l.at_(i))
+		old := vm.s().realm
+		if r := vm.realmOf(Obj(reg.f(0))); r != 0 {
+			vm.s().realm = r
+		}
+		if vm.call(reg.f(0), Undefined, l.at_(i+1)) == Exc {
+			vm.jobError()
+		}
+		vm.s().realm = old
+	}
+}
+
+// HeapInfo describes the heap, in bytes.
+type HeapInfo struct {
+	Used, Committed, Limit, External int
+	Wrappers, Globals, Contexts, Detached int
+	LimitReached bool
+}
+
+func (vm VM) HeapInfo() HeapInfo {
+	g := vm.h()
+	h := vm.hst()
+	c := vm.heapBytes()
+	i := HeapInfo{
+		Used: min(c, g.live+max(0, int(int64(max(youngBudget, g.live/3))-vm.s().budget))), Committed: c, Limit: int(g.max) << pageShift,
+		External: g.ext, Wrappers: h.nrecs, Globals: h.nglobals, LimitReached: vm.x().extra.limitReached,
+	}
+	for k := range h.ctxs {
+		if h.ctxs[k].realm != 0 {
+			i.Contexts++
+			if !h.ctxs[k].open {
+				i.Detached++
+			}
+		}
+	}
+	return i
+}
+
+// AdjustExternal tells of memory outside the heap that wrappers keep.
+func (vm VM) AdjustExternal(delta int) {
+	h := vm.hst()
+	d := delta
+	if h.external+d < 0 {
+		d = -h.external
+	}
+	h.external += d
+	vm.h().ext += d
+	if d > 0 {
+		vm.s().budget -= int64(d / 4)
+	}
+}

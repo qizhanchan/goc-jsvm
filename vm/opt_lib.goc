@@ -1,0 +1,203 @@
+package vm
+
+import (
+	"strings"
+
+	"github.com/qizhanchan/goc-jsvm/syntax"
+)
+
+// The array methods that call back, once more in JavaScript: optimized code
+// has these inlined instead of calling the built-in ones, so that the callback
+// can be inlined as well. They are only used for arrays with nothing special
+// about them, with a function as the first argument and none of the optional
+// ones. $push and $hole are instructions, see fnc.intrinsic.
+const optLib = `'use strict';[
+function forEach(f){for(let i=0,n=this.length;i<n;i++){const v=this[i];if(v!==void 0||i in this)f(v,i,this)}},
+function map(f){const r=[];for(let i=0,n=this.length;i<n;i++){const v=this[i];if(v!==void 0||i in this)$push(r,f(v,i,this));else $hole(r)}return r},
+function filter(f){const r=[];for(let i=0,n=this.length;i<n;i++){const v=this[i];if((v!==void 0||i in this)&&f(v,i,this))$push(r,v)}return r},
+function some(f){for(let i=0,n=this.length;i<n;i++){const v=this[i];if((v!==void 0||i in this)&&f(v,i,this))return true}return false},
+function every(f){for(let i=0,n=this.length;i<n;i++){const v=this[i];if((v!==void 0||i in this)&&!f(v,i,this))return false}return true},
+function find(f){for(let i=0,n=this.length;i<n;i++){const v=this[i];if(f(v,i,this))return v}},
+function findIndex(f){for(let i=0,n=this.length;i<n;i++)if(f(this[i],i,this))return i;return -1},
+function reduce(f,a){for(let i=0,n=this.length;i<n;i++){const v=this[i];if(v!==void 0||i in this)a=f(a,v,i,this)}return a},
+function reduceRight(f,a){for(let i=this.length-1;i>=0;i--){const v=this[i];if(v!==void 0||i in this)a=f(a,v,i,this)}return a},
+function sort(f,$sort,$few){if(!$few)return $sort.call(this,f);const n=this.length,t=[0,0,0,0,0,0,0,0,0,0,0,0];for(let i=0;i<n;i++)t[i]=this[i];
+if(n>1){let j=2;if(+f(t[1],t[0])<0){while(j<n&&+f(t[j],t[j-1])<0)j++;for(let p=0,q=j-1;p<q;p++,q--){const x=t[p];t[p]=t[q];t[q]=x}}else{while(j<n&&!(+f(t[j],t[j-1])<0))j++}
+for(;j<n;j++){const x=t[j];let lo=0,hi=j;while(lo<hi){const m=(lo+hi)>>1;if(+f(x,t[m])<0)hi=m;else lo=m+1}for(let k=j;k>lo;k--)t[k]=t[k-1];t[lo]=x}}
+for(let i=0;i<n;i++)this[i]=t[i];return this},
+]`
+
+// libSort is the index of sort in optLib: sortFew once more, with the built-in
+// function and what jSortFew said about the array as two more arguments.
+const libSort = 9
+
+// libOf is the index in optLib of what stands for the built-in fn when called
+// with argc arguments, or -1.
+func libOf(fn uintptr, argc int) int {
+	k := -1
+	switch fn {
+	case rawFn(arrForEach):
+		k = 0
+	case rawFn(arrMap):
+		k = 1
+	case rawFn(arrFilter):
+		k = 2
+	case rawFn(arrSome):
+		k = 3
+	case rawFn(arrEvery):
+		k = 4
+	case rawFn(arrFind):
+		k = 5
+	case rawFn(arrFindIndex):
+		k = 6
+	case rawFn(arrReduce):
+		k = 7
+	case rawFn(arrReduceRight):
+		k = 8
+	case rawFn(arrSort):
+		k = libSort
+	default:
+		return -1
+	}
+	if want := 1 + b2i(k == 7 || k == 8); argc != want {
+		return -1
+	}
+	return k
+}
+
+// intrinsic compiles a call in optLib of a name with a $.
+func (c *fnc) intrinsic(n *const syntax.Node, want int32) (int32, bool) {
+	x := c.node(n.A)
+	if x.Kind != syntax.KIdent {
+		return 0, false
+	}
+	r := c.refOf(n.A)
+	if r.name != "$push" && r.name != "$hole" {
+		return 0, false
+	}
+	m := c.next
+	a := c.expr(c.kid(n, 0), -1)
+	if r.name == "$push" {
+		v := c.expr(c.kid(n, 1), -1)
+		_ = c.emit(opArrPush, int(a), int(v), 0)
+	} else {
+		_ = c.emit(opArrHole, int(a), 0, 0)
+	}
+	c.next = m
+	d := want
+	if d < 0 {
+		d = c.tmp()
+	}
+	_ = c.emit(opUndef, int(d), 0, 0)
+	return d, true
+}
+
+// loadOptLib compiles the functions for the current realm.
+func (vm VM) loadOptLib() {
+	if vm.in(rOptLib).isObj() {
+		return
+	}
+	src := Source{Text: Vec[byte](strings.Clone(optLib)), URL: "goc-jsvm:array", lib: true}
+	t, err := syntax.ParseScript(src.Text[:])
+	if err != nil {
+		panic("goc-jsvm: optLib: " + err.Msg)
+	}
+	sc := vm.newScript(&src, false, &t)
+	vm.x().extra.lastScript-- // nobody is to see it
+	o := compileOpts{completion: true}
+	r := vm.runInfo(vm.compileProgram(&t, &sc, &o))
+	vm.setIn(rOptLib, r)
+	for i := 0; i < int(Obj(r).arrLen()); i++ {
+		f := Obj(valsAt(Obj(r).elems(), i))
+		_ = vm.ensureCode(f.info())
+		code := codeOf(f.info())
+		if code.base == 0 {
+			vm.jitCompile(code)
+		}
+	}
+}
+
+func jPlainSpecies(vm VM, o Value) Value { return boolV(o.isObj() && vm.plainSpecies(Obj(o))) }
+
+// jSortFew tells whether array o is one that arrSort hands to sortFew as it
+// is: a few elements, no holes and nothing undefined among them, so that
+// reading them is seen by nobody.
+func jSortFew(vm VM, o Value) Value {
+	a := Obj(o)
+	if !o.isKind(KArray) || !vm.denseRead(a) || !vm.denseWrite(a) {
+		return False
+	}
+	e := a.elems()
+	n := valsLen(e)
+	if n > sortFewMax || uint32(n) != a.arrLen() {
+		return False
+	}
+	for i := 0; i < n; i++ {
+		if v := valsAt(e, i); v == Empty || v == Undefined {
+			return False
+		}
+	}
+	return True
+}
+
+// library puts the body of an array method in place of its call.
+func (b *bld) library(d, base int, f int32, args []const int32, info uintptr) bool {
+	k := libOf(ldp(info+inNative), len(args))
+	lib := b.vm.in(rOptLib)
+	if k < 0 || !lib.isObj() {
+		return false
+	}
+	g := b.o.g()
+	cb := b.o.at(args[0])
+	known := cb.op == oClosure || cb.op == oVal && Value(cb.x).isKind(KFunc)
+	guess := Value(0)
+	if !known && b.cd().jitState/jsTry == 0 {
+		if x := Value(b.peek(args[0])); x.isKind(KFunc) && ldp(Obj(x).info()+inNative) == 0 {
+			guess = x
+		}
+	}
+	if k == libSort && !known && guess == 0 {
+		return false // sort(undefined) is no mistake
+	}
+	body := valsAt(Obj(lib).elems(), k)
+	in := Obj(body).info()
+	if g.inl[int(b.inl)].depth+1 >= maxInline || !b.inlinable(in, false) {
+		return false
+	}
+	code := unsafe(unsafe.FromAddr[Code](ldp(in + inCode)).Raw())
+	fl := analyze(code, 0)
+	if fl.bad != "" {
+		return false
+	}
+	_ = b.guard(oCkFunc, repNone, f, -1, uint64(info))
+	this := b.get(base + 1)
+	_ = b.guard(oCkShape, repNone, this, -1, uint64(Shape(b.vm.in(rArrayShape)).id()))
+	_ = b.guard(oCkArr, repNone, this, -1, 0)
+	fn := args[0]
+	if guess != 0 {
+		_ = b.guard(oCkVal, repNone, fn, -1, uint64(guess))
+		fn = b.val(guess)
+	} else if !known {
+		_ = b.guard(oCkFn, repNone, fn, -1, 0)
+	}
+	if k == 1 || k == 2 {
+		// It changes nothing, so that the call can still be done over.
+		v := b.emit(oRun, repTag, this, -1, -1, uint64(rawFn(jPlainSpecies)))
+		b.o.at(v).fs = b.during()
+		_ = b.guard(oCkVal, repNone, v, -1, uint64(True))
+	}
+	b.nextLib = true
+	own := b.val(body)
+	var as Vec[int32]
+	as = append(as, fn)
+	for i := 1; i < len(args); i++ {
+		as = append(as, args[i])
+	}
+	if k == libSort {
+		few := b.emit(oRun, repTag, this, -1, -1, uint64(rawFn(jSortFew)))
+		b.o.at(few).fs = b.during()
+		as = append(as, f, few)
+	}
+	b.inlineCall(d, base, own, this, -1, as[:], in, false, code, move fl)
+	return true
+}

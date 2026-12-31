@@ -1,0 +1,180 @@
+package wasm
+
+// Things only the JavaScript API needs.
+
+// Options are the compile options of the API. The zero value has none.
+type Options struct {
+	JSString  bool   // the functions of module "wasm:js-string" are built in
+	Constants bool   // so are string constants, as imports of module Name
+	Name      string
+}
+
+// CompileWith is Compile with options.
+func CompileWith(move bytes Vec[byte], o Options) (ModuleRef, error) {
+	m, err := decode(move bytes)
+	if err != nil {
+		return _, err
+	}
+	if o.JSString || o.Constants {
+		if e := m.setBuiltins(&o); e != nil {
+			return _, e
+		}
+	}
+	return finishCompile(move m)
+}
+
+// The functions of js-string and their types: e externref, x (ref extern), i i32,
+// a a nullable array of mutable i16.
+var jsStrings = [13][2]string{
+	{"cast", "e:x"}, {"test", "e:i"}, {"fromCharCode", "i:x"}, {"fromCodePoint", "i:x"}, {"charCodeAt", "ei:i"},
+	{"codePointAt", "ei:i"}, {"length", "e:i"}, {"concat", "ee:x"}, {"substring", "eii:x"}, {"equals", "ee:i"},
+	{"compare", "ee:i"}, {"fromCharCodeArray", "aii:x"}, {"intoCharCodeArray", "eai:i"},
+}
+
+func (m *Module) setBuiltins(o *const Options) error {
+	for i := range len(m.imports) {
+		d := m.imports[i]
+		if o.Constants && d.module == o.Name {
+			g := d.kind == KindGlobal && !m.globals[int(d.index)].mut
+			if g {
+				t := m.globals[int(d.index)].t
+				g = t.IsRef() && t.heap() == hExtern
+			}
+			if !g {
+				return Box(CompileError{Msg: "String constant import #" + itoa(i) + " \"" + d.name + "\" must be an immutable global subtyping externref", Offset: int(d.pos), Func: -1})
+			}
+			m.imports[i].builtin = true
+			continue
+		}
+		if d.kind != KindFunc || !o.JSString || d.module != "wasm:js-string" {
+			continue
+		}
+		for _, f := range jsStrings {
+			if f[0] != d.name {
+				continue
+			}
+			if !m.typeIs(m.funcs[int(d.index)].typ, f[1]) {
+				return Box(CompileError{Msg: "Imported builtin function \"wasm:js-string\" \"" + d.name + "\" has incorrect signature", Offset: int(d.pos), Func: -1})
+			}
+			m.imports[i].builtin = true
+		}
+	}
+	return nil
+}
+
+func (m *const Module) typeIs(t uint32, text string) bool {
+	if m.types[int(t)].kind != defFunc {
+		return false
+	}
+	s := &m.types[int(t)].sig
+	want := ""
+	for _, p := range s.Params {
+		want += m.letter(p)
+	}
+	want += ":"
+	for _, p := range s.Results {
+		want += m.letter(p)
+	}
+	return want == text
+}
+
+func (m *const Module) letter(t ValType) string {
+	switch t {
+	case I32:
+		return "i"
+	case ExternRef:
+		return "e"
+	case ExternRef.nonNull():
+		return "x"
+	}
+	if t.indexed() && t.Nullable() && m.types[int(t.heap())].isI16Array() {
+		return "a"
+	}
+	return "?"
+}
+
+// shortName cuts names for messages.
+func shortName(s string) string {
+	if len(s) > 50 {
+		return s[:47] + "..."
+	}
+	return s
+}
+
+// TypeNamed returns the type that a descriptor of the API names, Bottom if there
+// is none.
+func TypeNamed(s string) ValType {
+	switch s {
+	case "i32":
+		return I32
+	case "i64":
+		return I64
+	case "f32":
+		return F32
+	case "f64":
+		return F64
+	case "v128":
+		return V128
+	case "externref":
+		return ExternRef
+	case "anyfunc":
+		return FuncRef
+	case "exnref":
+		return ExnRef
+	case "anyref":
+		return refType(hAny, true)
+	case "eqref":
+		return refType(hEq, true)
+	case "structref":
+		return refType(hStruct, true)
+	case "arrayref":
+		return refType(hArray, true)
+	case "i31ref":
+		return refType(hI31, true)
+	}
+	return Bottom
+}
+
+// SigOf returns the signature of a number from Func.SigID.
+func SigOf(id uint32) FuncType { return canonFuncSig(id) }
+
+// Indexed reports whether t is a reference to a defined type.
+func (t ValType) Indexed() bool { return t.indexed() }
+
+// HeapName is the name of the heap type of a reference.
+func (t ValType) HeapName() string { return heapName(t.heap()) }
+
+// OnlyNull reports whether t is a reference type whose only value is null.
+func (t ValType) OnlyNull() bool {
+	if !t.IsRef() {
+		return false
+	}
+	switch t.heap() {
+	case hNone, hNoExtern, hNoFunc, hNoExn:
+		return true
+	}
+	return false
+}
+
+// MemoryBytes is what the module's own memories take at first.
+func (m *const Module) MemoryBytes() int {
+	n := 0
+	for i := m.impMems; i < len(m.mems); i++ {
+		n += int(m.mems[i].lim.min) * PageSize
+	}
+	return n
+}
+
+// ID is a number no other module of the process has.
+func (m *const Module) ID() uint64 { return m.id }
+
+// TagIndex is the index of a tag in the instance's module, -1 if it has none.
+func (i Instance) TagIndex(t Tag) int {
+	m := i.module()
+	for k := range len(m.tags) {
+		if ldp(uintptr(i)+uintptr(m.layout.tags+8*k)) == uintptr(t) {
+			return k
+		}
+	}
+	return -1
+}

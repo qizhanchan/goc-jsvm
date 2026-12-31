@@ -1,0 +1,1792 @@
+package vm
+
+import (
+	"mem"
+	"sync/atomic"
+
+	"github.com/qizhanchan/goc-jsvm/regex"
+)
+
+// RegExp (ECMA-262 §22.2).
+
+// Fields of a KRegExp. lastIndex is an ordinary property, the first.
+const (
+	reSource = iota
+	reFlags  // string
+	reProg   // raw *reData
+	reMaster // the literal's object this is a copy of, whose reference to the pattern counts for both; or undefined
+	reCount
+)
+
+// reData is a compiled pattern, shared by the objects of one literal.
+type reData struct {
+	prog  regex.Prog
+	flags regex.Flags
+	refs  int32
+}
+
+func (vm VM) setupRegExp() {
+	p := vm.protoObj(rRegExpProto, vm.in(rObjectProto))
+	c := vm.ctorG("RegExp", 2, regExpCtor, p.v())
+	vm.setIn(rRegExp, c.v())
+	_ = vm.getterSym(c, sySpecies, "[Symbol.species]", returnThis)
+	_ = vm.fn(c, "escape", 1, regExpEscape)
+	legacy := func(name string, get NativeFn) {
+		g := vm.native("get "+name, 0, get)
+		set := Undefined
+		if vm.x().extra.likeChrome {
+			set = vm.native("set "+name, 1, legacyIgnore).v()
+		}
+		vm.accessor(c, vm.keyOfText(name), g.v(), set)
+	}
+	for _, name := range [2]string{"input", "$_"} {
+		g := vm.native("get "+name, 0, legacyInput)
+		set := vm.native("set "+name, 1, legacySetInput)
+		vm.accessor(c, vm.atomKey(name), g.v(), set.v())
+	}
+	legacy("lastMatch", legacyMatch)
+	legacy("$&", legacyMatch)
+	legacy("lastParen", legacyParen)
+	legacy("$+", legacyParen)
+	legacy("leftContext", legacyLeft)
+	legacy("$`", legacyLeft)
+	legacy("rightContext", legacyRight)
+	legacy("$'", legacyRight)
+	legacy("$1", legacy1)
+	legacy("$2", legacy2)
+	legacy("$3", legacy3)
+	legacy("$4", legacy4)
+	legacy("$5", legacy5)
+	legacy("$6", legacy6)
+	legacy("$7", legacy7)
+	legacy("$8", legacy8)
+	legacy("$9", legacy9)
+
+	vm.setIn(rRegExpExec, vm.fn(p, "exec", 1, reExecFn).v())
+	_ = vm.getter(p, "dotAll", reDotAll)
+	vm.setIn(rRegExpFlagsGet, vm.getter(p, "flags", reFlagsGet).v())
+	_ = vm.getter(p, "global", reGlobal)
+	_ = vm.getter(p, "hasIndices", reHasIndices)
+	_ = vm.getter(p, "ignoreCase", reIgnoreCase)
+	_ = vm.getter(p, "multiline", reMultiline)
+	_ = vm.getter(p, "source", reSourceGet)
+	_ = vm.getter(p, "sticky", reSticky)
+	_ = vm.getter(p, "unicode", reUnicode)
+	_ = vm.getter(p, "unicodeSets", reUnicodeSets)
+	_ = vm.fn(p, "compile", 2, reCompile)
+	_ = vm.fn(p, "toString", 0, reToString)
+	_ = vm.fn(p, "test", 1, reTest)
+	_ = vm.fnSym(p, syMatch, "[Symbol.match]", 1, reMatch)
+	_ = vm.fnSym(p, syMatchAll, "[Symbol.matchAll]", 1, reMatchAll)
+	_ = vm.fnSym(p, syReplace, "[Symbol.replace]", 2, reReplace)
+	_ = vm.fnSym(p, sySearch, "[Symbol.search]", 1, reSearch)
+	_ = vm.fnSym(p, sySplit, "[Symbol.split]", 2, reSplit)
+	q := vm.protoObj(rRegExpIterProto, vm.in(rIteratorProto))
+	_ = vm.fn(q, "next", 0, reIterNext)
+	vm.tag(q, "RegExp String Iterator")
+
+	s := vm.rootShape(p.v(), 0, clsOther)
+	vm.setIn(rRegExpShape, Value(vm.addKey(s, vm.nm(nLastIndex), AW)))
+	s = Shape(vm.in(rArrayShape))
+	s = vm.addKey(s, vm.nm(nIndex), AttrAll)
+	s = vm.addKey(s, vm.nm(nInput), AttrAll)
+	vm.setIn(rMatchShape, Value(vm.addKey(s, vm.nm(nGroups), AttrAll)))
+}
+
+func reDataOf(o Obj) *reData { return unsafe(unsafe.FromAddr[reData](rawP(o.f(reProg))).Raw()) }
+
+func (vm VM) dropReData(p uintptr) {
+	d := unsafe(unsafe.FromAddr[reData](p).Raw())
+	d.refs--
+	if d.refs == 0 {
+		b := unsafe(unsafe.Adopt(unsafe.FromAddr[reData](p)))
+		b.refs = 0
+	}
+}
+
+func (vm VM) finalizeRegExp(o Obj) {
+	if p := o.f(reProg); p != Undefined && rawP(p) != 0 && o.f(reMaster) == Undefined {
+		vm.dropReData(rawP(p))
+	}
+}
+
+// compileRe compiles a pattern; 0 if it threw. The last ones are remembered,
+// for code that makes the same RegExp again and again.
+func (vm VM) compileRe(p, f Str) uintptr {
+	key := string(vm.wtf8(f, false)) + "/" + string(vm.wtf8(p, false))
+	x := &vm.x().extra
+	if d, ok := x.regexps[key]; ok {
+		return d
+	}
+	if d, ok := x.regexpsOld[key]; ok {
+		delete(x.regexpsOld, key)
+		vm.keepRe(key, d)
+		return d
+	}
+	ft := vm.textOf(f)
+	fu := ft.units()
+	fl, ok := regex.ParseFlags(fu[:])
+	if !ok {
+		_ = vm.throwSyntax("Invalid flags supplied to RegExp constructor '" + vm.goStr(f) + "'")
+		return 0
+	}
+	pt := vm.textOf(p)
+	pu := pt.units()
+	prog, err := regex.Compile(pu[:], fl)
+	if err != nil {
+		_ = vm.throwSyntax("Invalid regular expression: /" + vm.goStr(p) + "/" + vm.goStr(f) + ": " + err.Msg)
+		return 0
+	}
+	d := unsafe.Leak(Box(reData{prog: move prog, flags: fl, refs: 1})).Addr()
+	vm.keepRe(key, d)
+	return d
+}
+
+// keepRe remembers a compiled pattern. There are two generations: what was not
+// used for the whole of one goes.
+func (vm VM) keepRe(key string, d uintptr) {
+	x := &vm.x().extra
+	if len(x.regexps) >= 1024 {
+		for _, q := range x.regexpsOld {
+			vm.dropReData(q)
+		}
+		x.regexpsOld = mem.Take(&x.regexps)
+		x.regexps = map[string]uintptr{}
+	}
+	x.regexps[key] = d
+}
+
+func (vm VM) allocRegExp(proto Value) Obj {
+	s := Shape(vm.in(rRegExpShape))
+	if proto != vm.in(rRegExpProto) {
+		s = vm.addKey(vm.rootShape(proto, 0, clsOther), vm.nm(nLastIndex), AW)
+	}
+	o := vm.newObjShape(KRegExp, s, reCount, 0)
+	stv(uintptr(o)+objFields+reProg*8, rawV(0))
+	t := vm.newVals(1, 1, intV(0))
+	stp(uintptr(o)+objSlots, t)
+	vm.barrier(uintptr(o))
+	return o
+}
+
+func (vm VM) initRegExp(o Obj, p, f Str) bool {
+	d := vm.compileRe(p, f)
+	if d == 0 {
+		return false
+	}
+	unsafe(unsafe.FromAddr[reData](d).Raw()).refs++
+	old := rawP(o.f(reProg))
+	if o.f(reMaster) != Undefined {
+		old = 0
+		o.setF(vm, reMaster, Undefined)
+	}
+	st8(uintptr(o)&^(pageSize-1)+pgFinal, 1)
+	o.setF(vm, reSource, p.v())
+	o.setF(vm, reFlags, vm.str(unsafe(unsafe.FromAddr[reData](d).Raw()).flags.String()).v())
+	o.setF(vm, reProg, rawV(d))
+	if old != 0 {
+		vm.dropReData(old)
+	}
+	return true
+}
+
+// reLiteral is a literal: consts[i] is its pattern at first, then the object made
+// of that, which the others are copies of.
+func (vm VM) reLiteral(consts uintptr, i int, f Str) Value {
+	p := valsAt(consts, i)
+	if !p.isKind(KRegExp) {
+		v := vm.newRegExp(Str(p), f, vm.in(rRegExpProto))
+		if v == Exc {
+			return Exc
+		}
+		addFlags(Obj(v).slots(), vfShared)
+		vm.valsSet(consts, i, v)
+		p = v
+	}
+	return vm.copyRe(Obj(p)).v()
+}
+
+func (vm VM) copyRe(m Obj) Obj {
+	o := vm.allocRegExp(vm.in(rRegExpProto))
+	d := rawP(m.f(reProg))
+	c := uintptr(o) + objFields
+	stv(c+reMaster*8, m.v())
+	stv(c+reSource*8, m.f(reSource))
+	stv(c+reFlags*8, m.f(reFlags))
+	stv(c+reProg*8, rawV(d))
+	return o
+}
+
+// reOnce is reLiteral where only test or exec is called on the object, see
+// noteOnce: that may be the one in the constants, unless script has replaced
+// those.
+func (vm VM) reOnce(consts uintptr, i int, f Str) Value {
+	if p := valsAt(consts, i); p.isKind(KRegExp) && vm.pristine(Obj(p)) && vm.x().extra.testOK {
+		return p
+	}
+	return vm.reLiteral(consts, i, f)
+}
+
+// reArgOnce is reLiteral for the first argument of a call of match, replace or
+// search (sym: the index in reSymOK): with the original method of a string, at
+// base, it may be the one in the constants.
+func (vm VM) reArgOnce(consts uintptr, i int, f Str, base uintptr, sym int) Value {
+	p := valsAt(consts, i)
+	callee, this := ldv(base), ldv(base+8)
+	if !p.isKind(KRegExp) || !this.isStr() || !callee.isKind(KFunc) || !vm.pristine(Obj(p)) || !vm.x().extra.reSymOK[sym] {
+		return vm.reLiteral(consts, i, f)
+	}
+	info := Obj(callee).info()
+	want := rawFn(strMatch)
+	switch sym {
+	case 1:
+		want = rawFn(strReplace)
+	case 2:
+		want = rawFn(strSearch)
+	default:
+	}
+	if ldp(info+inNative) != want || ldp(info+inRealm) != vm.s().realm {
+		return vm.reLiteral(consts, i, f)
+	}
+	return p
+}
+
+// reArgOwn sees to it that the regular expression a method of String got is not
+// the one in the constants when it is handed on to script: by then that can
+// have changed what RegExp.prototype does.
+func (vm VM) reArgOwn(a Args) Value {
+	v := a.at(0)
+	if v.isKind(KRegExp) && flagsOf(Obj(v).slots())&vfShared != 0 {
+		v = vm.copyRe(Obj(v)).v()
+		stv(a.f().args, v)
+	}
+	return v
+}
+
+// reOwn is what script may see of o: a copy if it is the one in the constants.
+func (vm VM) reOwn(o Obj) Obj {
+	if o.kind() == KRegExp && flagsOf(o.slots())&vfShared != 0 {
+		return vm.copyRe(o)
+	}
+	return o
+}
+
+// protoCalls: the property k of RegExp.prototype is the built-in fn.
+func (vm VM) protoCalls(k Key, fn uintptr) bool {
+	p := Obj(vm.in(rRegExpProto))
+	i := vm.slotOf(p, k)
+	if i < 0 {
+		return false
+	}
+	v := p.slot(p.shape(vm), i)
+	return v.isKind(KFunc) && ldp(Obj(v).info()+inNative) == fn && ldp(Obj(v).info()+inRealm) == vm.s().realm
+}
+
+// reDirect: a method of String got a string and a regular expression nothing
+// was done to, so it can go on in the method for sym (an index into reSymOK)
+// with the two exchanged.
+func (vm VM) reDirect(a Args, sym int) bool {
+	re, s := a.at(0), a.this()
+	if !s.isStr() || !re.isKind(KRegExp) || !vm.pristine(Obj(re)) || !vm.x().extra.reSymOK[sym] {
+		return false
+	}
+	p := a.f().args
+	stv(p-8, re)
+	stv(p, s)
+	return true
+}
+
+func (vm VM) newRegExp(p, f Str, proto Value) Value {
+	o := vm.allocRegExp(proto)
+	if !vm.initRegExp(o, p, f) {
+		return Exc
+	}
+	return o.v()
+}
+
+// isRegExp is IsRegExp: 1, 0, -1 thrown.
+func (vm VM) isRegExp(v Value) int {
+	if !v.isObj() {
+		return 0
+	}
+	m := vm.getK(Obj(v), vm.sy(syMatch))
+	if m == Exc {
+		return -1
+	}
+	if m != Undefined {
+		return b2i(vm.truthy(m))
+	}
+	return b2i(v.isKind(KRegExp))
+}
+
+func regExpCtor(vm VM, a Args) Value {
+	p, f := a.at(0), a.at(1)
+	is := vm.isRegExp(p)
+	if is < 0 {
+		return Exc
+	}
+	nt := a.newTarget()
+	if nt == Undefined {
+		nt = a.fn().v()
+		if is > 0 && f == Undefined {
+			c := vm.getN(Obj(p), nConstructor)
+			if c == Exc {
+				return Exc
+			}
+			if c == nt {
+				return p
+			}
+		}
+	}
+	if p.isKind(KRegExp) {
+		if f == Undefined {
+			f = Obj(p).f(reFlags)
+		}
+		p = Obj(p).f(reSource)
+	} else if is > 0 {
+		src := vm.getN(Obj(p), nSource)
+		if src == Exc {
+			return Exc
+		}
+		if f == Undefined {
+			f = vm.getN(Obj(p), nFlags)
+			if f == Exc {
+				return Exc
+			}
+		}
+		p = src
+	}
+	proto := vm.protoFrom(nt, rRegExpProto)
+	if proto == Exc {
+		return Exc
+	}
+	o := vm.allocRegExp(proto)
+	ps, fs, ok := vm.reArgs(p, f)
+	if !ok || !vm.initRegExp(o, ps, fs) {
+		return Exc
+	}
+	return o.v()
+}
+
+func (vm VM) reArgs(p, f Value) (ps, fs Str, ok bool) {
+	ps = vm.s().empty
+	fs = ps
+	if p != Undefined {
+		p = vm.toStr(p)
+		if p == Exc {
+			return ps, fs, false
+		}
+		ps = Str(p)
+	}
+	if f != Undefined {
+		f = vm.toStr(f)
+		if f == Exc {
+			return ps, fs, false
+		}
+		fs = Str(f)
+	}
+	return ps, fs, true
+}
+
+func reCompile(vm VM, a Args) Value {
+	o := vm.recv(a, KRegExp, "RegExp.prototype.compile")
+	if o == 0 {
+		return Exc
+	}
+	p, f := a.at(0), a.at(1)
+	if p.isKind(KRegExp) {
+		if f != Undefined {
+			return vm.throwType("Invalid flags supplied to RegExp constructor")
+		}
+		f = Obj(p).f(reFlags)
+		p = Obj(p).f(reSource)
+	}
+	ps, fs, ok := vm.reArgs(p, f)
+	if !ok || !vm.initRegExp(o, ps, fs) || !vm.setLastIndex(o, 0) {
+		return Exc
+	}
+	return o.v()
+}
+
+// --- lastIndex ---
+
+func (vm VM) setLastIndex(o Obj, i int) bool {
+	s := o.shape(vm)
+	if s == Shape(vm.in(rRegExpShape)) {
+		stv(o.slots()+valsHdr, intV(int32(i)))
+		return true
+	}
+	return vm.setOrThrow(o, vm.nm(nLastIndex), intV(int32(i)))
+}
+
+// --- executing ---
+
+// match runs the compiled pattern from an index; caps has room for all groups.
+// 1 match, 0 none, -1 threw.
+func (vm VM) match(o Obj, s Str, from int, caps *Vec[int32], sticky bool) int {
+	n := (reDataOf(o).prog.NumGroups() + 1) * 2
+	if len(caps) > n {
+		caps.Truncate(n)
+	}
+	for len(caps) < n {
+		*caps = append(*caps, -1) // keeps the memory
+	}
+	return vm.matchIn(o, s, from, caps[:], sticky)
+}
+
+// matchIn is match with the captures in caps, which is as long as they are.
+func (vm VM) matchIn(o Obj, s Str, from int, caps []int32, sticky bool) int {
+	d := reDataOf(o)
+	n := len(caps)
+	if d.prog.TooLarge {
+		_ = vm.throwSyntax("Invalid regular expression: /" + vm.goStr(Str(o.f(reSource))) + "/" + d.flags.String() + ": Regular expression too large")
+		return -1
+	}
+	st := &vm.x().extra.reStack
+	t := vm.textOf(s)
+	r := regex.NoMatch
+	if t.two {
+		r = d.prog.Exec16(t.u16(), from, sticky, caps, st)
+	} else {
+		r = d.prog.Exec8(t.b8(), from, sticky, caps, st)
+	}
+	switch r {
+	case regex.Match:
+		vm.matched(s, caps)
+		return 1
+	case regex.NoMatch:
+		return 0
+	case regex.Interrupted:
+		if !vm.checkInterrupt() {
+			return -1
+		}
+		// It was something else: start again.
+		return vm.matchIn(o, s, from, caps, sticky)
+	default:
+		_ = vm.throwRange("Maximum call stack size exceeded")
+		return -1
+	}
+}
+
+// matched keeps what RegExp.$1 and the like tell of a match.
+func (vm VM) matched(s Str, caps []const int32) {
+	x := &vm.x().extra
+	n := len(caps)
+	x.lastInput = s.v()
+	x.lastGroups = n/2 - 1
+	k := min(n, 20)
+	for i := 0; i < k; i++ {
+		x.lastCaps[i] = caps[i]
+	}
+	for i := k; i < x.lastFill; i++ {
+		x.lastCaps[i] = -1
+	}
+	x.lastFill = k
+	if n > 20 {
+		x.lastParen = [2]int32{caps[n-2], caps[n-1]}
+	} else {
+		x.lastParen = [2]int32{x.lastCaps[n-2], x.lastCaps[n-1]}
+	}
+}
+
+// quick is builtinExec for what most calls are: a lastIndex that nothing can be
+// seen to read or write, a one-byte string, the pattern's machine code at hand.
+// 1 with the captures at the start of extra.caps, 0, or -1 with nothing done:
+// then it has to go the long way.
+func (vm VM) quick(o Obj, s Str) int {
+	d := reDataOf(o)
+	if d.prog.TooLarge || s.flags()&SFRope != 0 || s.two() ||
+		o.shape(vm) != Shape(vm.in(rRegExpShape)) || !ldv(o.slots()+valsHdr).isInt() {
+		return -1
+	}
+	x := &vm.x().extra
+	n := (d.prog.NumGroups() + 1) * 2
+	if len(x.caps) < n {
+		return -1
+	}
+	from := 0
+	track := d.flags&(regex.Global|regex.Sticky) != 0
+	if track {
+		from = int(ldv(o.slots() + valsHdr).int())
+		if uint(from) > uint(s.len()) {
+			return -1
+		}
+	}
+	switch d.prog.Quick8(bytesAt(s.chars(), s.len()), from, d.flags&regex.Sticky != 0, x.caps[:n], &x.reStack) {
+	case regex.NoMatch:
+		if track {
+			stv(o.slots()+valsHdr, intV(0))
+		}
+		return 0
+	case regex.Match:
+		if track {
+			stv(o.slots()+valsHdr, intV(x.caps[1]))
+		}
+		vm.matched(s, x.caps[:n])
+		return 1
+	default:
+		return -1
+	}
+}
+
+// builtinExec is RegExpBuiltinExec up to the captures: 1, 0, -1. caps only grows:
+// the captures are at its start, see capsOf. Patterns with few and with many
+// groups take turns here.
+func (vm VM) builtinExec(o Obj, s Str, caps *Vec[int32]) int {
+	li := int64(0)
+	if o.shape(vm) == Shape(vm.in(rRegExpShape)) && ldv(o.slots()+valsHdr).isInt() {
+		li = max(0, int64(ldv(o.slots()+valsHdr).int()))
+	} else {
+		v := vm.getN(o, nLastIndex)
+		if v == Exc {
+			return -1
+		}
+		ok := true
+		li, ok = vm.toLength(v)
+		if !ok {
+			return -1
+		}
+	}
+	fl := reDataOf(o).flags
+	track := fl&(regex.Global|regex.Sticky) != 0
+	if !track {
+		li = 0
+	}
+	if li > int64(s.len()) {
+		if track && !vm.setLastIndex(o, 0) {
+			return -1
+		}
+		return 0
+	}
+	n := capsOf(o)
+	for len(caps) < n {
+		*caps = append(*caps, -1)
+	}
+	r := vm.matchIn(o, s, int(li), caps[:n], fl&regex.Sticky != 0)
+	if r < 0 {
+		return -1
+	}
+	if track {
+		e := 0
+		if r > 0 {
+			e = int(caps[1])
+		}
+		if !vm.setLastIndex(o, e) {
+			return -1
+		}
+	}
+	return r
+}
+
+// capsOf is how many numbers the captures of o are.
+func capsOf(o Obj) int { return (reDataOf(o).prog.NumGroups() + 1) * 2 }
+
+func (vm VM) capV(s Str, caps []const int32, i int) Value {
+	if caps[i*2] < 0 {
+		return Undefined
+	}
+	return vm.substr(s, int(caps[i*2]), int(caps[i*2+1])).v()
+}
+
+// matchObj makes the result array of exec.
+func (vm VM) matchObj(o Obj, s Str, caps []const int32) Value {
+	d := reDataOf(o)
+	n := len(caps) / 2
+	r := vm.newArray(n)
+	for i := 0; i < n; i++ {
+		v := vm.capV(s, caps, i)
+		vm.valsSet(r.elems(), i, v)
+	}
+	groups := Undefined
+	names := d.prog.Names()
+	if len(names) > 0 {
+		groups = vm.newPlainProto(Null).v()
+		for i := 0; i < len(names); i++ {
+			vm.nameGroup(Obj(groups), names[i].Name[:], valsAt(r.elems(), names[i].Index))
+		}
+	}
+	sl := vm.newVals(4, 4, Undefined)
+	stv(sl+valsHdr, intV(caps[0]))
+	stv(sl+valsHdr+8, s.v())
+	stv(sl+valsHdr+16, groups)
+	stp(uintptr(r)+objSlots, sl)
+	r.setShape(vm, Shape(vm.in(rMatchShape)))
+	if d.flags&regex.HasIndices != 0 {
+		ind := vm.newArray(n)
+		for i := 0; i < n; i++ {
+			v := Undefined
+			if caps[i*2] >= 0 {
+				v = vm.arrayOf(intV(caps[i*2]), intV(caps[i*2+1])).v()
+			}
+			vm.valsSet(ind.elems(), i, v)
+		}
+		g := Undefined
+		if len(names) > 0 {
+			g = vm.newPlainProto(Null).v()
+			for i := 0; i < len(names); i++ {
+				vm.nameGroup(Obj(g), names[i].Name[:], valsAt(ind.elems(), names[i].Index))
+			}
+		}
+		vm.putN(ind, nGroups, g)
+		vm.putN(r, nIndices, ind.v())
+	}
+	return r.v()
+}
+
+// nameGroup sets a group's property; of groups with the same name the one that
+// took part wins.
+func (vm VM) nameGroup(g Obj, name []const uint16, v Value) {
+	k := vm.keyOfStr(vm.strFrom16(name))
+	if v == Undefined {
+		var d Desc
+		if vm.ownOrdinary(g, k, &d) {
+			return
+		}
+	}
+	vm.put(g, k, v)
+}
+
+// execV is RegExpBuiltinExec.
+func (vm VM) execV(o Obj, s Str) Value {
+	r := vm.quick(o, s)
+	if r == 0 {
+		return Null
+	}
+	caps := mem.Take(&vm.x().extra.caps)
+	if r < 0 {
+		r = vm.builtinExec(o, s, &caps)
+	}
+	v := Null
+	if r < 0 {
+		v = Exc
+	} else if r != 0 {
+		v = vm.matchObj(o, s, caps[:capsOf(o)])
+	}
+	vm.x().extra.caps = move caps
+	return v
+}
+
+// regExec is RegExpExec.
+func (vm VM) regExec(o Obj, s Value) Value {
+	f := vm.getN(o, nExec)
+	if f == Exc {
+		return Exc
+	}
+	if f == vm.in(rRegExpExec) && o.kind() == KRegExp {
+		return vm.execV(o, Str(s))
+	}
+	if isCallable(f) {
+		r := vm.call(f, o.v(), s)
+		if r != Exc && !r.isObj() && r != Null {
+			return vm.throwTypeK("object null is not a function", 0, r)
+		}
+		return r
+	}
+	if o.kind() != KRegExp {
+		return vm.throwTypeK("Method RegExp.prototype.exec called on incompatible receiver %v", 0, o.v())
+	}
+	return vm.execV(o, Str(s))
+}
+
+// pristine: nothing a script did can be seen while the regexp works, so the
+// methods need not go through properties.
+func (vm VM) pristine(o Obj) bool {
+	if o.kind() != KRegExp || o.shape(vm) != Shape(vm.in(rRegExpShape)) || !ldv(o.slots()+valsHdr).isInt() {
+		return false
+	}
+	x := &vm.x().extra
+	s := vm.s()
+	if x.reEpoch == s.epoch && x.reRealm == s.realm {
+		return x.reOK
+	}
+	return vm.pristineNow()
+}
+
+// pristineNow finds out what pristine keeps for an epoch. It is apart because
+// goc clears the variables of a function on entry, whichever way it then goes:
+// the common way through pristine has none.
+func (vm VM) pristineNow() bool {
+	x := &vm.x().extra
+	s := vm.s()
+	p := Obj(vm.in(rRegExpProto))
+	x.execAt = vm.slotOf(p, vm.nm(nExec))
+	x.reCtorAt = vm.slotOf(p, vm.nm(nConstructor))
+	x.testOK = vm.protoCalls(vm.keyOfText("test"), rawFn(reTest))
+	x.reSymOK = [4]bool{vm.protoCalls(vm.sy(syMatch), rawFn(reMatch)), vm.protoCalls(vm.sy(syReplace), rawFn(reReplace)), vm.protoCalls(vm.sy(sySearch), rawFn(reSearch)), vm.protoCalls(vm.sy(sySplit), rawFn(reSplit))}
+	ok := x.execAt >= 0 && x.reCtorAt >= 0
+	var d Desc
+	ok = ok && vm.ownOrdinary(p, vm.nm(nFlags), &d) && d.get == vm.in(rRegExpFlagsGet)
+	names := [8]string{"hasIndices", "global", "ignoreCase", "multiline", "dotAll", "unicode", "unicodeSets", "sticky"}
+	for i := 0; i < 8 && ok; i++ {
+		ok = vm.ownOrdinary(p, vm.keyOfText(names[i]), &d) && d.get.isKind(KFunc) && infoFlags(Obj(d.get).info())&ifNative != 0
+	}
+	c := vm.plainGet(p, vm.nm(nConstructor))
+	ok = ok && c.isObj() && vm.ownOrdinary(Obj(c), vm.sy(sySpecies), &d) && d.get.isKind(KFunc) && infoFlags(Obj(d.get).info())&ifNative != 0
+	x.reOK = ok && vm.slotIs(p, x.execAt, rRegExpExec) && vm.slotIs(p, x.reCtorAt, rRegExp)
+	vm.holdFuncs(p) // from here on a change of any of them is a new epoch
+	x.reEpoch = s.epoch
+	x.reRealm = s.realm
+	return x.reOK
+}
+
+func reExecFn(vm VM, a Args) Value {
+	o := vm.recv(a, KRegExp, "RegExp.prototype.exec")
+	if o == 0 {
+		return Exc
+	}
+	s := vm.toStr(a.at(0))
+	if s == Exc {
+		return Exc
+	}
+	return vm.execV(o, Str(s))
+}
+
+func (vm VM) reThis(a Args, name string) Obj {
+	if !a.this().isObj() {
+		_ = vm.throwReceiver(name, a.this())
+		return 0
+	}
+	return Obj(a.this())
+}
+
+func reTest(vm VM, a Args) Value {
+	o := vm.reThis(a, "RegExp.prototype.test")
+	if o == 0 {
+		return Exc
+	}
+	s := vm.toStr(a.at(0))
+	if s == Exc {
+		return Exc
+	}
+	if vm.pristine(o) {
+		r := vm.quick(o, Str(s))
+		if r < 0 {
+			caps := mem.Take(&vm.x().extra.caps)
+			r = vm.builtinExec(o, Str(s), &caps)
+			vm.x().extra.caps = move caps
+		}
+		if r < 0 {
+			return Exc
+		}
+		return boolV(r > 0)
+	}
+	r := vm.regExec(vm.reOwn(o), s)
+	if r == Exc {
+		return Exc
+	}
+	return boolV(r != Null)
+}
+
+// --- flags and source ---
+
+func (vm VM) reFlag(a Args, f regex.Flags, name string) Value {
+	t := a.this()
+	if t.isKind(KRegExp) {
+		return boolV(reDataOf(Obj(t)).flags&f != 0)
+	}
+	if t == vm.in(rRegExpProto) {
+		return Undefined
+	}
+	return vm.throwTypeK("RegExp.prototype."+name+" getter called on non-RegExp object", 0, t)
+}
+
+func reDotAll(vm VM, a Args) Value      { return vm.reFlag(a, regex.DotAll, "dotAll") }
+func reGlobal(vm VM, a Args) Value      { return vm.reFlag(a, regex.Global, "global") }
+func reHasIndices(vm VM, a Args) Value  { return vm.reFlag(a, regex.HasIndices, "hasIndices") }
+func reIgnoreCase(vm VM, a Args) Value  { return vm.reFlag(a, regex.IgnoreCase, "ignoreCase") }
+func reMultiline(vm VM, a Args) Value   { return vm.reFlag(a, regex.Multiline, "multiline") }
+func reSticky(vm VM, a Args) Value      { return vm.reFlag(a, regex.Sticky, "sticky") }
+func reUnicode(vm VM, a Args) Value     { return vm.reFlag(a, regex.Unicode, "unicode") }
+func reUnicodeSets(vm VM, a Args) Value { return vm.reFlag(a, regex.UnicodeSets, "unicodeSets") }
+
+func reFlagsGet(vm VM, a Args) Value {
+	o := vm.reThis(a, "RegExp.prototype.flags getter")
+	if o == 0 {
+		return Exc
+	}
+	if vm.pristine(o) {
+		return o.f(reFlags)
+	}
+	names := [8]string{"hasIndices", "global", "ignoreCase", "multiline", "dotAll", "unicode", "unicodeSets", "sticky"}
+	out := ""
+	for i := 0; i < 8; i++ {
+		v := vm.getK(o, vm.keyOfText(names[i]))
+		if v == Exc {
+			return Exc
+		}
+		if vm.truthy(v) {
+			out += "dgimsuvy"[i : i+1]
+		}
+	}
+	return vm.str(out).v()
+}
+
+func reSourceGet(vm VM, a Args) Value {
+	t := a.this()
+	if !t.isKind(KRegExp) {
+		if t == vm.in(rRegExpProto) {
+			return vm.str("(?:)").v()
+		}
+		return vm.throwTypeK("RegExp.prototype.source getter called on non-RegExp object", 0, t)
+	}
+	src := Str(Obj(t).f(reSource))
+	u := vm.textOf(src)
+	if u.n == 0 {
+		return vm.str("(?:)").v()
+	}
+	// EscapeRegExpPattern.
+	var b strBuilder
+	changed := false
+	class := false
+	for i := 0; i < u.n; i++ {
+		c := u.at(i)
+		esc := false
+		if c == '\\' && i+1 < u.n {
+			i++
+			d := u.at(i)
+			if d == '\n' || d == '\r' || d == 0x2028 || d == 0x2029 {
+				// \ and a line end: the escape of the line end says it all.
+				changed = true
+				c = d
+				esc = true
+			} else {
+				b.char('\\')
+				b.char(d)
+				continue
+			}
+		}
+		switch c {
+		case '/':
+			if !class && !esc {
+				b.char('\\')
+				changed = true
+			}
+			b.char('/')
+		case '\n':
+			b.ascii("\\n")
+			changed = true
+		case '\r':
+			b.ascii("\\r")
+			changed = true
+		case 0x2028:
+			b.ascii("\\u2028")
+			changed = true
+		case 0x2029:
+			b.ascii("\\u2029")
+			changed = true
+		default:
+			if c == '[' {
+				class = true
+			} else if c == ']' {
+				class = false
+			}
+			b.char(c)
+		}
+	}
+	if !changed {
+		return src.v()
+	}
+	return b.done(vm)
+}
+
+func reToString(vm VM, a Args) Value {
+	o := vm.reThis(a, "RegExp.prototype.toString")
+	if o == 0 {
+		return Exc
+	}
+	s := vm.getN(o, nSource)
+	if s != Exc {
+		s = vm.toStr(s)
+	}
+	if s == Exc {
+		return Exc
+	}
+	f := vm.getN(o, nFlags)
+	if f != Exc {
+		f = vm.toStr(f)
+	}
+	if f == Exc {
+		return Exc
+	}
+	var b strBuilder
+	b.char('/')
+	b.str(vm, Str(s))
+	b.char('/')
+	b.str(vm, Str(f))
+	return b.done(vm)
+}
+
+func regExpEscape(vm VM, a Args) Value {
+	if !a.at(0).isStr() {
+		return vm.throwTypeK("%v is not a string", 0, a.at(0))
+	}
+	t := vm.textOf(Str(a.at(0)))
+	var b strBuilder
+	hex := "0123456789abcdef"
+	for i := 0; i < t.n; i++ {
+		r, k := t.codePoint(i)
+		alnum := r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z'
+		if i == 0 && alnum {
+			b.ascii("\\x")
+			b.char(uint16(hex[int(r>>4)]))
+			b.char(uint16(hex[int(r&15)]))
+			continue
+		}
+		if k == 2 {
+			b.rune(r)
+			i++
+			continue
+		}
+		switch r {
+		case '^', '$', '\\', '.', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|', '/':
+			b.char('\\')
+			b.char(uint16(r))
+		case '\t':
+			b.ascii("\\t")
+		case '\n':
+			b.ascii("\\n")
+		case '\v':
+			b.ascii("\\v")
+		case '\f':
+			b.ascii("\\f")
+		case '\r':
+			b.ascii("\\r")
+		default:
+			punct := false
+			for _, p := range ",-=<>#&!%:;@~'`\"" {
+				if p == r {
+					punct = true
+				}
+			}
+			if !punct && !isSpace(uint16(r)) && r&^0x7ff != 0xd800 {
+				b.char(uint16(r))
+				continue
+			}
+			if r < 256 {
+				b.ascii("\\x")
+			} else {
+				b.ascii("\\u")
+				b.char(uint16(hex[int(r>>12&15)]))
+				b.char(uint16(hex[int(r>>8&15)]))
+			}
+			b.char(uint16(hex[int(r>>4&15)]))
+			b.char(uint16(hex[int(r&15)]))
+		}
+	}
+	return b.done(vm)
+}
+
+// --- the symbol methods ---
+
+func advance(t *const text, i int, unicode bool) int {
+	if !unicode || i >= t.n {
+		return i + 1
+	}
+	_, k := t.codePoint(i)
+	return i + k
+}
+
+// genericFlags reads the flags property as the generic methods do.
+func (vm VM) genericFlags(o Obj) (global, unicode, ok bool) {
+	f := vm.getN(o, nFlags)
+	if f != Exc {
+		f = vm.toStr(f)
+	}
+	if f == Exc {
+		return false, false, false
+	}
+	t := vm.textOf(Str(f))
+	for i := 0; i < t.n; i++ {
+		c := t.at(i)
+		if c == 'g' {
+			global = true
+		} else if c == 'u' || c == 'v' {
+			unicode = true
+		}
+	}
+	return global, unicode, true
+}
+
+// bumpEmpty moves lastIndex on after an empty match.
+func (vm VM) bumpEmpty(o Obj, s Str, unicode bool) bool {
+	v := vm.getN(o, nLastIndex)
+	if v == Exc {
+		return false
+	}
+	li, ok := vm.toLength(v)
+	if !ok {
+		return false
+	}
+	t := vm.textOf(s)
+	n := float64(li) + 1
+	if li < int64(t.n) {
+		n = float64(advance(&t, int(li), unicode))
+	}
+	return vm.setOrThrow(o, vm.nm(nLastIndex), numV(n))
+}
+
+func reMatch(vm VM, a Args) Value {
+	o := vm.reThis(a, "RegExp.prototype.@@match")
+	if o == 0 {
+		return Exc
+	}
+	sv := vm.toStr(a.at(0))
+	if sv == Exc {
+		return Exc
+	}
+	s := Str(sv)
+	if vm.pristine(o) {
+		fl := reDataOf(o).flags
+		if fl&regex.Global == 0 {
+			return vm.execV(o, s)
+		}
+		uni := fl&(regex.Unicode|regex.UnicodeSets) != 0
+		out := vm.newArray(0)
+		_ = vm.setLastIndex(o, 0)
+		var caps Vec[int32]
+		at := 0
+		for at <= s.len() {
+			r := vm.match(o, s, at, &caps, fl&regex.Sticky != 0)
+			if r < 0 {
+				return Exc
+			}
+			if r == 0 {
+				break
+			}
+			vm.push(out, vm.substr(s, int(caps[0]), int(caps[1])).v())
+			at = int(caps[1])
+			if caps[0] == caps[1] {
+				t := vm.textOf(s)
+				at = advance(&t, at, uni)
+			}
+		}
+		if out.arrLen() == 0 {
+			return Null
+		}
+		return out.v()
+	}
+	o = vm.reOwn(o)
+	global, unicode, ok := vm.genericFlags(o)
+	if !ok {
+		return Exc
+	}
+	if !global {
+		return vm.regExec(o, sv)
+	}
+	if !vm.setOrThrow(o, vm.nm(nLastIndex), intV(0)) {
+		return Exc
+	}
+	out := vm.newArray(0)
+	for {
+		r := vm.regExec(o, sv)
+		if r == Exc {
+			return Exc
+		}
+		if r == Null {
+			if out.arrLen() == 0 {
+				return Null
+			}
+			return out.v()
+		}
+		m := vm.getIdx(Obj(r), 0)
+		if m != Exc {
+			m = vm.toStr(m)
+		}
+		if m == Exc {
+			return Exc
+		}
+		vm.push(out, m)
+		if Str(m).len() == 0 && !vm.bumpEmpty(o, s, unicode) {
+			return Exc
+		}
+	}
+}
+
+// Fields of a KRegExpIter: matcher, string, global, unicode, done.
+func reMatchAll(vm VM, a Args) Value {
+	o := vm.reThis(a, "RegExp.prototype.@@matchAll")
+	if o == 0 {
+		return Exc
+	}
+	s := vm.toStr(a.at(0))
+	if s == Exc {
+		return Exc
+	}
+	c := vm.speciesOf(o, vm.in(rRegExp))
+	if c == Exc {
+		return Exc
+	}
+	f := vm.getN(o, nFlags)
+	if f != Exc {
+		f = vm.toStr(f)
+	}
+	if f == Exc {
+		return Exc
+	}
+	m := vm.construct(c, c, o.v(), f)
+	if m == Exc {
+		return Exc
+	}
+	v := vm.getN(o, nLastIndex)
+	if v == Exc {
+		return Exc
+	}
+	li, ok := vm.toLength(v)
+	if !ok || !vm.setOrThrow(Obj(m), vm.nm(nLastIndex), numV(float64(li))) {
+		return Exc
+	}
+	g, u := false, false
+	t := vm.textOf(Str(f))
+	for i := 0; i < t.n; i++ {
+		x := t.at(i)
+		g = g || x == 'g'
+		u = u || x == 'u' || x == 'v'
+	}
+	it := vm.newObj(KRegExpIter, vm.in(rRegExpIterProto), 5)
+	it.setF(vm, 0, m)
+	it.setF(vm, 1, s)
+	it.setF(vm, 2, boolV(g))
+	it.setF(vm, 3, boolV(u))
+	it.setF(vm, 4, False)
+	return it.v()
+}
+
+func reIterNext(vm VM, a Args) Value {
+	it := vm.recv(a, KRegExpIter, "%RegExpStringIterator%.prototype.next")
+	if it == 0 {
+		return Exc
+	}
+	if it.f(4) == True {
+		return vm.iterResult(Undefined, true)
+	}
+	r := vm.regExec(Obj(it.f(0)), it.f(1))
+	if r == Exc {
+		it.setF(vm, 4, True)
+		return Exc
+	}
+	if r == Null {
+		it.setF(vm, 4, True)
+		return vm.iterResult(Undefined, true)
+	}
+	if it.f(2) != True {
+		it.setF(vm, 4, True)
+		return vm.iterResult(r, false)
+	}
+	m := vm.getIdx(Obj(r), 0)
+	if m != Exc {
+		m = vm.toStr(m)
+	}
+	if m == Exc {
+		return Exc
+	}
+	if Str(m).len() == 0 && !vm.bumpEmpty(Obj(it.f(0)), Str(it.f(1)), it.f(3) == True) {
+		return Exc
+	}
+	return vm.iterResult(r, false)
+}
+
+func reSearch(vm VM, a Args) Value {
+	o := vm.reThis(a, "RegExp.prototype.@@search")
+	if o == 0 {
+		return Exc
+	}
+	s := vm.toStr(a.at(0))
+	if s == Exc {
+		return Exc
+	}
+	if vm.pristine(o) {
+		var caps Vec[int32]
+		r := vm.match(o, Str(s), 0, &caps, reDataOf(o).flags&regex.Sticky != 0)
+		if r < 0 {
+			return Exc
+		}
+		if r == 0 {
+			return intV(-1)
+		}
+		return intV(caps[0])
+	}
+	o = vm.reOwn(o)
+	k := vm.nm(nLastIndex)
+	old := vm.getK(o, k)
+	if old == Exc {
+		return Exc
+	}
+	if !sameValue(old, intV(0)) && !vm.setOrThrow(o, k, intV(0)) {
+		return Exc
+	}
+	r := vm.regExec(o, s)
+	if r == Exc {
+		return Exc
+	}
+	cur := vm.getK(o, k)
+	if cur == Exc {
+		return Exc
+	}
+	if !sameValue(cur, old) && !vm.setOrThrow(o, k, old) {
+		return Exc
+	}
+	if r == Null {
+		return intV(-1)
+	}
+	return vm.getN(Obj(r), nIndex)
+}
+
+func reReplace(vm VM, a Args) Value {
+	o := vm.reThis(a, "RegExp.prototype.@@replace")
+	if o == 0 {
+		return Exc
+	}
+	sv := vm.toStr(a.at(0))
+	if sv == Exc {
+		return Exc
+	}
+	rep := a.at(1)
+	fn := isCallable(rep)
+	if !fn {
+		rep = vm.toStr(rep)
+		if rep == Exc {
+			return Exc
+		}
+	}
+	if vm.pristine(o) {
+		return vm.fastReplace(o, Str(sv), rep, fn)
+	}
+	return vm.slowReplace(vm.reOwn(o), Str(sv), rep, fn)
+}
+
+func (vm VM) fastReplace(o Obj, s Str, rep Value, fn bool) Value {
+	d := reDataOf(o)
+	fl := d.flags
+	global := fl&regex.Global != 0
+	sticky := fl&regex.Sticky != 0
+	uni := fl&(regex.Unicode|regex.UnicodeSets) != 0
+	named := len(d.prog.Names()) > 0
+	var b strBuilder
+	var caps Vec[int32]
+	at := 0
+	if global {
+		_ = vm.setLastIndex(o, 0)
+	} else if sticky {
+		at = int(ldv(o.slots() + valsHdr).int())
+		if at < 0 {
+			at = 0
+		}
+		if at > s.len() {
+			_ = vm.setLastIndex(o, 0)
+			return s.v()
+		}
+	}
+	// A replacement without $ is copied as it is.
+	plain := !fn
+	if plain {
+		rt := vm.textOf(Str(rep))
+		for i := 0; i < rt.n; i++ {
+			if rt.at(i) == '$' {
+				plain = false
+				break
+			}
+		}
+	}
+	last := 0
+	any := false
+	// A callback can use the regexp again, or compile it anew: the matches are
+	// found first, as the specification has it.
+	var all Vec[int32]
+	groups := 0
+	for at <= s.len() {
+		r := vm.match(o, s, at, &caps, sticky)
+		if r < 0 {
+			return Exc
+		}
+		if r == 0 {
+			break
+		}
+		any = true
+		if fn || named {
+			groups = len(caps)
+			all = append(all, caps[:]...)
+		} else {
+			t := vm.textOf(s)
+			w := t.sub(last, int(caps[0]))
+			b.text(&w)
+			if plain {
+				b.str(vm, Str(rep))
+			} else if !vm.substitute(&b, Str(rep), s, caps[:], Undefined, Undefined) {
+				return Exc
+			}
+			last = int(caps[1])
+		}
+		if !global {
+			if sticky {
+				_ = vm.setLastIndex(o, int(caps[1]))
+			}
+			break
+		}
+		at = int(caps[1])
+		if caps[0] == caps[1] {
+			t := vm.textOf(s)
+			at = advance(&t, at, uni)
+		}
+	}
+	if !any {
+		if sticky && !global {
+			_ = vm.setLastIndex(o, 0)
+		}
+		return s.v()
+	}
+	if groups > 0 {
+		// The groups objects need the names, which compile() could change.
+		objs := vm.newArray(0)
+		if named {
+			for i := 0; i < len(all); i += groups {
+				g := vm.newPlainProto(Null)
+				names := d.prog.Names()
+				for j := 0; j < len(names); j++ {
+					v := vm.capV(s, all[i:i+groups], names[j].Index)
+					vm.nameGroup(g, names[j].Name[:], v)
+				}
+				vm.push(objs, g.v())
+			}
+		}
+		for i := 0; i < len(all); i += groups {
+			c := all[i : i+groups]
+			t := vm.textOf(s)
+			w := t.sub(last, int(c[0]))
+			b.text(&w)
+			g := Undefined
+			if named {
+				g = valsAt(objs.elems(), i/groups)
+			}
+			if fn {
+				args := vm.newArray(0)
+				for j := 0; j < groups/2; j++ {
+					vm.push(args, vm.capV(s, c, j))
+				}
+				vm.push(args, intV(c[0]))
+				vm.push(args, s.v())
+				if named {
+					vm.push(args, g)
+				}
+				r := vm.callList(rep, Undefined, args, Undefined)
+				if r != Exc {
+					r = vm.toStr(r)
+				}
+				if r == Exc {
+					return Exc
+				}
+				b.str(vm, Str(r))
+			} else if !vm.substitute(&b, Str(rep), s, c, Undefined, g) {
+				return Exc
+			}
+			last = int(c[1])
+		}
+	}
+	t := vm.textOf(s)
+	w := t.sub(last, t.n)
+	b.text(&w)
+	return b.done(vm)
+}
+
+func (vm VM) slowReplace(o Obj, s Str, rep Value, fn bool) Value {
+	global, unicode, ok := vm.genericFlags(o)
+	if !ok {
+		return Exc
+	}
+	if global && !vm.setOrThrow(o, vm.nm(nLastIndex), intV(0)) {
+		return Exc
+	}
+	results := vm.newArray(0)
+	for {
+		r := vm.regExec(o, s.v())
+		if r == Exc {
+			return Exc
+		}
+		if r == Null {
+			break
+		}
+		vm.push(results, r)
+		if !global {
+			break
+		}
+		m := vm.getIdx(Obj(r), 0)
+		if m != Exc {
+			m = vm.toStr(m)
+		}
+		if m == Exc {
+			return Exc
+		}
+		if Str(m).len() == 0 && !vm.bumpEmpty(o, s, unicode) {
+			return Exc
+		}
+	}
+	var b strBuilder
+	next := 0
+	for i := 0; i < int(results.arrLen()); i++ {
+		r := Obj(valsAt(results.elems(), i))
+		n, ok := vm.lenOf(r)
+		if !ok {
+			return Exc
+		}
+		m := vm.getIdx(r, 0)
+		if m != Exc {
+			m = vm.toStr(m)
+		}
+		if m == Exc {
+			return Exc
+		}
+		iv := vm.getN(r, nIndex)
+		if iv == Exc {
+			return Exc
+		}
+		pf, ok := vm.toInteger(iv)
+		if !ok {
+			return Exc
+		}
+		pos := int(min(max(pf, 0), float64(s.len())))
+		list := vm.newArray(0)
+		for j := int64(1); j < n; j++ {
+			v := vm.getAt(r, j)
+			if v == Exc {
+				return Exc
+			}
+			if v != Undefined {
+				v = vm.toStr(v)
+				if v == Exc {
+					return Exc
+				}
+			}
+			vm.push(list, v)
+		}
+		g := vm.getN(r, nGroups)
+		if g == Exc {
+			return Exc
+		}
+		x := Undefined
+		var sub strBuilder
+		if fn {
+			args := vm.newArray(0)
+			vm.push(args, m)
+			for j := 0; j < int(list.arrLen()); j++ {
+				vm.push(args, valsAt(list.elems(), j))
+			}
+			vm.push(args, intV(int32(pos)))
+			vm.push(args, s.v())
+			if g != Undefined {
+				vm.push(args, g)
+			}
+			x = vm.callList(rep, Undefined, args, Undefined)
+			if x != Exc {
+				x = vm.toStr(x)
+			}
+			if x == Exc {
+				return Exc
+			}
+		} else {
+			if g != Undefined {
+				g = vm.toObj(g)
+				if g == Exc {
+					return Exc
+				}
+			}
+			if !vm.substituteM(&sub, Str(rep), s, Str(m), pos, list.v(), g) {
+				return Exc
+			}
+			x = sub.done(vm)
+			if x == Exc {
+				return Exc
+			}
+		}
+		if pos >= next {
+			t := vm.textOf(s)
+			w := t.sub(next, pos)
+			b.text(&w)
+			b.str(vm, Str(x))
+			next = pos + Str(m).len()
+		}
+	}
+	if next >= s.len() {
+		return b.done(vm)
+	}
+	t := vm.textOf(s)
+	w := t.sub(next, t.n)
+	b.text(&w)
+	return b.done(vm)
+}
+
+// substituteM is substitute when the matched text need not be what the string
+// has at the position.
+func (vm VM) substituteM(b *strBuilder, rep, s, m Str, pos int, list, groups Value) bool {
+	caps := [2]int32{int32(pos), int32(pos + m.len())}
+	if pos+m.len() <= s.len() && vm.strEq(vm.substr(s, pos, pos+m.len()), m) {
+		return vm.substitute(b, rep, s, caps[:], list, groups)
+	}
+	// Let it work on a string that has the match in that place.
+	t := vm.substr(s, 0, pos)
+	x := vm.concat(t, m)
+	if x == Exc {
+		return false
+	}
+	if pos+m.len() < s.len() {
+		x = vm.concat(Str(x), vm.substr(s, pos+m.len(), s.len()))
+		if x == Exc {
+			return false
+		}
+	}
+	return vm.substitute(b, rep, Str(x), caps[:], list, groups)
+}
+
+func reSplit(vm VM, a Args) Value {
+	o := vm.reThis(a, "RegExp.prototype.@@split")
+	if o == 0 {
+		return Exc
+	}
+	sv := vm.toStr(a.at(0))
+	if sv == Exc {
+		return Exc
+	}
+	s := Str(sv)
+	lim := ^uint32(0)
+	if vm.pristine(o) && (a.at(1) == Undefined || a.at(1).isNum()) {
+		if a.at(1) != Undefined {
+			lim, _ = vm.toUint32(a.at(1))
+		}
+		return vm.fastSplit(o, s, lim)
+	}
+	c := vm.speciesOf(o, vm.in(rRegExp))
+	if c == Exc {
+		return Exc
+	}
+	f := vm.getN(o, nFlags)
+	if f != Exc {
+		f = vm.toStr(f)
+	}
+	if f == Exc {
+		return Exc
+	}
+	uni, sticky := false, false
+	t := vm.textOf(Str(f))
+	for i := 0; i < t.n; i++ {
+		x := t.at(i)
+		uni = uni || x == 'u' || x == 'v'
+		sticky = sticky || x == 'y'
+	}
+	if !sticky {
+		f = vm.concat(Str(f), vm.str("y"))
+	}
+	m := vm.construct(c, c, o.v(), f)
+	if m == Exc {
+		return Exc
+	}
+	if a.at(1) != Undefined {
+		ok := true
+		lim, ok = vm.toUint32(a.at(1))
+		if !ok {
+			return Exc
+		}
+	}
+	out := vm.newArray(0)
+	if lim == 0 {
+		return out.v()
+	}
+	n := s.len()
+	if n == 0 {
+		z := vm.regExec(Obj(m), sv)
+		if z == Exc {
+			return Exc
+		}
+		if z == Null {
+			vm.push(out, sv)
+		}
+		return out.v()
+	}
+	p, q := 0, 0
+	for q < n {
+		if !vm.setOrThrow(Obj(m), vm.nm(nLastIndex), intV(int32(q))) {
+			return Exc
+		}
+		z := vm.regExec(Obj(m), sv)
+		if z == Exc {
+			return Exc
+		}
+		t := vm.textOf(s)
+		if z == Null {
+			q = advance(&t, q, uni)
+			continue
+		}
+		ev := vm.getN(Obj(m), nLastIndex)
+		if ev == Exc {
+			return Exc
+		}
+		e64, ok := vm.toLength(ev)
+		if !ok {
+			return Exc
+		}
+		e := int(min(e64, int64(n)))
+		if e == p {
+			q = advance(&t, q, uni)
+			continue
+		}
+		vm.push(out, vm.substr(s, p, q).v())
+		if out.arrLen() == lim {
+			return out.v()
+		}
+		p = e
+		k, ok := vm.lenOf(Obj(z))
+		if !ok {
+			return Exc
+		}
+		for i := int64(1); i < k; i++ {
+			v := vm.getAt(Obj(z), i)
+			if v == Exc {
+				return Exc
+			}
+			vm.push(out, v)
+			if out.arrLen() == lim {
+				return out.v()
+			}
+		}
+		q = p
+	}
+	vm.push(out, vm.substr(s, p, n).v())
+	return out.v()
+}
+
+func (vm VM) fastSplit(o Obj, s Str, lim uint32) Value {
+	out := vm.newArray(0)
+	if lim == 0 {
+		return out.v()
+	}
+	fl := reDataOf(o).flags
+	uni := fl&(regex.Unicode|regex.UnicodeSets) != 0
+	n := s.len()
+	var caps Vec[int32]
+	if n == 0 {
+		r := vm.match(o, s, 0, &caps, true)
+		if r < 0 {
+			return Exc
+		}
+		if r == 0 {
+			vm.push(out, s.v())
+		}
+		return out.v()
+	}
+	p, q := 0, 0
+	for q < n {
+		r := vm.match(o, s, q, &caps, false)
+		if r < 0 {
+			return Exc
+		}
+		if r == 0 || int(caps[0]) >= n {
+			break
+		}
+		e := int(caps[1])
+		if e == p || e == int(caps[0]) && int(caps[0]) == p {
+			t := vm.textOf(s)
+			q = advance(&t, max(q, int(caps[0])), uni)
+			continue
+		}
+		vm.push(out, vm.substr(s, p, int(caps[0])).v())
+		if out.arrLen() == lim {
+			return out.v()
+		}
+		for i := 1; i < len(caps)/2; i++ {
+			vm.push(out, vm.capV(s, caps[:], i))
+			if out.arrLen() == lim {
+				return out.v()
+			}
+		}
+		p = e
+		q = e
+		if caps[0] == caps[1] {
+			t := vm.textOf(s)
+			q = advance(&t, e, uni)
+		}
+	}
+	vm.push(out, vm.substr(s, p, n).v())
+	return out.v()
+}
+
+// --- RegExp.$1 and friends ---
+
+// legacyIgnore is the setter of RegExp.$1 and the others in Chrome.
+func legacyIgnore(vm VM, a Args) Value { return Undefined }
+
+func (vm VM) legacyCheck(a Args) bool {
+	if a.this() != vm.in(rRegExp) && !vm.x().extra.likeChrome {
+		_ = vm.throwType("Receiver is not RegExp")
+		return false
+	}
+	return true
+}
+
+func (vm VM) legacyPart(a Args, i, j int32) Value {
+	if !vm.legacyCheck(a) {
+		return Exc
+	}
+	s := vm.x().extra.lastInput
+	if !s.isStr() || i < 0 {
+		return vm.s().empty.v()
+	}
+	return vm.substr(Str(s), int(i), int(j)).v()
+}
+
+func legacyInput(vm VM, a Args) Value {
+	if !vm.legacyCheck(a) {
+		return Exc
+	}
+	if s := vm.x().extra.legacyInput; s.isStr() {
+		return s
+	}
+	if s := vm.x().extra.lastInput; s.isStr() {
+		return s
+	}
+	return vm.s().empty.v()
+}
+
+func legacySetInput(vm VM, a Args) Value {
+	if !vm.legacyCheck(a) {
+		return Exc
+	}
+	s := vm.toStr(a.at(0))
+	if s == Exc {
+		return Exc
+	}
+	vm.x().extra.legacyInput = s
+	return Undefined
+}
+
+func (vm VM) legacyN(a Args, n int) Value {
+	c := vm.x().extra.lastCaps
+	return vm.legacyPart(a, c[n*2], c[n*2+1])
+}
+
+func legacyMatch(vm VM, a Args) Value { return vm.legacyN(a, 0) }
+func legacyParen(vm VM, a Args) Value {
+	x := &vm.x().extra
+	if x.lastGroups == 0 {
+		return vm.legacyPart(a, -1, -1)
+	}
+	return vm.legacyPart(a, x.lastParen[0], x.lastParen[1])
+}
+func legacyLeft(vm VM, a Args) Value { return vm.legacyPart(a, 0, vm.x().extra.lastCaps[0]) }
+func legacyRight(vm VM, a Args) Value {
+	x := &vm.x().extra
+	if !x.lastInput.isStr() {
+		return vm.legacyPart(a, -1, -1)
+	}
+	return vm.legacyPart(a, x.lastCaps[1], int32(Str(x.lastInput).len()))
+}
+func legacy1(vm VM, a Args) Value { return vm.legacyN(a, 1) }
+func legacy2(vm VM, a Args) Value { return vm.legacyN(a, 2) }
+func legacy3(vm VM, a Args) Value { return vm.legacyN(a, 3) }
+func legacy4(vm VM, a Args) Value { return vm.legacyN(a, 4) }
+func legacy5(vm VM, a Args) Value { return vm.legacyN(a, 5) }
+func legacy6(vm VM, a Args) Value { return vm.legacyN(a, 6) }
+func legacy7(vm VM, a Args) Value { return vm.legacyN(a, 7) }
+func legacy8(vm VM, a Args) Value { return vm.legacyN(a, 8) }
+func legacy9(vm VM, a Args) Value { return vm.legacyN(a, 9) }
+
+// initRegex lets a running match notice an interrupt.
+func (vm VM) initRegex() {
+	unsafe(vm.x().extra.reStack.SetInterrupt(unsafe(unsafe.FromAddr[atomic.Uint32](uintptr(vm) + interruptOffset).Raw())))
+}

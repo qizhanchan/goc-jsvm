@@ -1,0 +1,1236 @@
+package asm
+
+import (
+	"fmt"
+	"strings"
+)
+
+// The encoder cases: every instruction method, called with random operands
+// next to the assembly text it should mean. gen_table.sh has LLVM assemble the
+// texts and records the words; table_test.goc compares.
+
+type asmCase struct {
+	text string
+	word uint32
+}
+
+type gen struct {
+	a     Asm
+	seed  uint64
+	cases Vec[asmCase]
+}
+
+func (g *gen) rnd(n int) int {
+	g.seed ^= g.seed << 13
+	g.seed ^= g.seed >> 7
+	g.seed ^= g.seed << 17
+	return int(g.seed >> 8 % uint64(n))
+}
+
+// add records the one instruction just emitted.
+func (g *gen) add(text string) {
+	if len(g.a.code) != 1 {
+		panic(fmt.Sprintf("%s: %d words", text, len(g.a.code)))
+	}
+	g.cases = append(g.cases, asmCase{text: text, word: g.a.code[0]})
+	g.a.Reset()
+}
+
+const samples = 5
+
+var condNames = [15]string{"eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al"}
+var shiftText = [4]string{"lsl", "lsr", "asr", "ror"}
+var extText = [8]string{"uxtb", "uxth", "uxtw", "uxtx", "sxtb", "sxth", "sxtw", "sxtx"}
+var arrText = [8]string{"8b", "16b", "4h", "8h", "2s", "4s", "1d", "2d"}
+var laneText = [4]string{"b", "h", "s", "d"}
+
+func rt(r Reg) string {
+	if r == SP {
+		return "sp"
+	}
+	if r == WSP {
+		return "wsp"
+	}
+	c := "x"
+	if !r.Is64() {
+		c = "w"
+	}
+	if r.Num() == 31 {
+		return c + "zr"
+	}
+	return fmt.Sprintf("%s%d", c, r.Num())
+}
+
+func ft(r FReg) string { return fmt.Sprintf("%c%d", rune("bhsdq"[int(r.Size())]), r.Num()) }
+
+func vt(r FReg, t Arr) string { return fmt.Sprintf("v%d.%s", r.Num(), arrText[int(t)]) }
+
+func wide(t Arr) Arr { return t | 1 + 2 }
+
+// reg returns a random register of 0 to 31, the zero register now and then.
+func (g *gen) reg(x64 bool) Reg {
+	r := Reg(g.rnd(32))
+	if !x64 {
+		r |= 32
+	}
+	return r
+}
+
+func (g *gen) base() Reg {
+	if g.rnd(4) == 0 {
+		return SP
+	}
+	return Reg(g.rnd(31))
+}
+
+// freg returns a random register whose view has 1<<size bytes.
+func (g *gen) freg(size int) FReg { return FReg(g.rnd(32) | size<<5) }
+func (g *gen) vreg() FReg         { return g.freg(4) }
+func (g *gen) cond() Cond         { return Cond(g.rnd(14)) }
+
+func bits(x64 bool) int {
+	if x64 {
+		return 64
+	}
+	return 32
+}
+
+// both runs f a few times for each width.
+func (g *gen) both(f func(g *gen, x64 bool)) {
+	for i := range samples * 2 {
+		f(g, i&1 == 0)
+	}
+}
+
+func (g *gen) times(n int, f func(g *gen, i int)) {
+	for i := range n {
+		f(g, i)
+	}
+}
+
+func (g *gen) rrr(name string, f func(a *Asm, d, n, m Reg)) {
+	g.both(func(g *gen, x bool) {
+		d, n, m := g.reg(x), g.reg(x), g.reg(x)
+		f(&g.a, d, n, m)
+		g.add(fmt.Sprintf("%s %s, %s, %s", name, rt(d), rt(n), rt(m)))
+	})
+}
+
+func (g *gen) rr(name string, f func(a *Asm, d, n Reg)) {
+	g.both(func(g *gen, x bool) {
+		d, n := g.reg(x), g.reg(x)
+		f(&g.a, d, n)
+		g.add(fmt.Sprintf("%s %s, %s", name, rt(d), rt(n)))
+	})
+}
+
+func (g *gen) shifted(name string, ror bool, f func(a *Asm, d, n, m Reg, s Shift, amount uint)) {
+	g.both(func(g *gen, x bool) {
+		for s := range 3 {
+			if ror && g.rnd(4) == 0 {
+				s = 3
+			}
+			d, n, m, k := g.reg(x), g.reg(x), g.reg(x), g.rnd(bits(x))
+			f(&g.a, d, n, m, Shift(s), uint(k))
+			g.add(fmt.Sprintf("%s %s, %s, %s, %s #%d", name, rt(d), rt(n), rt(m), shiftText[s], k))
+		}
+	})
+}
+
+func (g *gen) extended(name string, flags bool, f func(a *Asm, d, n, m Reg, e Extend, amount uint)) {
+	g.both(func(g *gen, x bool) {
+		for e := range 8 {
+			mx := e&3 == 3
+			if mx && !x {
+				continue
+			}
+			n := g.base()
+			d := g.base()
+			if flags {
+				d = g.reg(x)
+			}
+			if !x {
+				n, d = n.W(), d.W()
+			}
+			m, k := g.reg(mx), g.rnd(5)
+			f(&g.a, d, n, m, Extend(e), uint(k))
+			g.add(fmt.Sprintf("%s %s, %s, %s, %s #%d", name, rt(d), rt(n), rt(m), extText[e], k))
+		}
+	})
+}
+
+func (g *gen) addImm(name string, flags bool, f func(a *Asm, d, n Reg, v int64)) {
+	g.both(func(g *gen, x bool) {
+		n := g.base()
+		d := g.base()
+		if flags {
+			d = g.reg(x)
+		}
+		if !x {
+			n, d = n.W(), d.W()
+		}
+		v := g.rnd(4096)
+		f(&g.a, d, n, int64(v))
+		g.add(fmt.Sprintf("%s %s, %s, #%d", name, rt(d), rt(n), v))
+		f(&g.a, d, n, int64(v)<<12)
+		g.add(fmt.Sprintf("%s %s, %s, #%d, lsl #12", name, rt(d), rt(n), v))
+	})
+}
+
+func (g *gen) logicImm(name string, flags bool, f func(a *Asm, d, n Reg, v uint64)) {
+	for range samples {
+		g.both(func(g *gen, x bool) {
+			size := 2 << uint(g.rnd(5+bits(x)/64))
+			v := ones(uint32(1 + g.rnd(size-1)))
+			r := uint(g.rnd(size))
+			v = (v>>r | v<<(uint(size)-r)) & ones(uint32(size))
+			for s := size; s < bits(x); s *= 2 {
+				v |= v << uint(s)
+			}
+			n := g.reg(x)
+			d := g.base()
+			if flags {
+				d = g.reg(x)
+			}
+			if !x {
+				d = d.W()
+			}
+			f(&g.a, d, n, v)
+			g.add(fmt.Sprintf("%s %s, %s, #0x%x", name, rt(d), rt(n), v))
+		})
+	}
+}
+
+func (g *gen) shiftImm(name string, f func(a *Asm, d, n Reg, amount uint)) {
+	g.both(func(g *gen, x bool) {
+		d, n, k := g.reg(x), g.reg(x), g.rnd(bits(x))
+		f(&g.a, d, n, uint(k))
+		g.add(fmt.Sprintf("%s %s, %s, #%d", name, rt(d), rt(n), k))
+	})
+}
+
+func (g *gen) field(name string, f func(a *Asm, d, n Reg, lsb, width uint)) {
+	g.both(func(g *gen, x bool) {
+		d, n, lsb := g.reg(x), g.reg(x), g.rnd(bits(x))
+		w := 1 + g.rnd(bits(x)-lsb)
+		f(&g.a, d, n, uint(lsb), uint(w))
+		g.add(fmt.Sprintf("%s %s, %s, #%d, #%d", name, rt(d), rt(n), lsb, w))
+	})
+}
+
+func (g *gen) sel(name string, f func(a *Asm, d, n, m Reg, c Cond)) {
+	g.both(func(g *gen, x bool) {
+		d, n, m, c := g.reg(x), g.reg(x), g.reg(x), g.cond()
+		f(&g.a, d, n, m, c)
+		g.add(fmt.Sprintf("%s %s, %s, %s, %s", name, rt(d), rt(n), rt(m), condNames[int(c)]))
+	})
+}
+
+func (g *gen) ls(name string, scale int, xs, ws bool, f func(a *Asm, t Reg, m Mem)) {
+	g.both(func(g *gen, x bool) {
+		if x && !xs || !x && !ws {
+			x = !x
+		}
+		t := g.reg(x)
+		g.mems(scale, t.Num(), func(a *Asm, m Mem) { f(a, t, m) }, name+" "+rt(t), name)
+	})
+}
+
+func (g *gen) lsF(name string, f func(a *Asm, t FReg, m Mem)) {
+	for range samples {
+		for size := range 5 {
+			t := g.freg(size)
+			g.mems(size, 99, func(a *Asm, m Mem) { f(a, t, m) }, name+" "+ft(t), name)
+		}
+	}
+}
+
+// mems goes through the addressing modes; t is the number of the register
+// transferred, which the base must not be if it changes.
+func (g *gen) mems(scale int, t uint32, f func(a *Asm, m Mem), head, name string) {
+	b := g.base()
+	off := g.rnd(4096) << uint(scale)
+	f(&g.a, Ptr(b, int64(off)))
+	g.add(fmt.Sprintf("%s, [%s, #%d]", head, rt(b), off))
+	off = -1 - g.rnd(256)
+	f(&g.a, Ptr(b, int64(off)))
+	unscaled := strings.Replace(strings.Replace(head, "ldr", "ldur", 1), "str", "stur", 1)
+	if name == "prfm" {
+		unscaled = strings.Replace(head, "prfm", "prfum", 1)
+	}
+	g.add(fmt.Sprintf("%s, [%s, #%d]", unscaled, rt(b), off))
+	for e := range 8 {
+		if e&2 == 0 {
+			continue
+		}
+		i := g.reg(e&1 != 0)
+		f(&g.a, IdxExt(b, i, Extend(e), 0))
+		ext := ", " + extText[e]
+		if e == 3 {
+			ext = ""
+		}
+		g.add(fmt.Sprintf("%s, [%s, %s%s]", head, rt(b), rt(i), ext))
+		if scale == 0 {
+			continue
+		}
+		if e == 3 {
+			ext = ", lsl"
+		}
+		f(&g.a, IdxExt(b, i, Extend(e), uint(scale)))
+		g.add(fmt.Sprintf("%s, [%s, %s%s #%d]", head, rt(b), rt(i), ext, scale))
+	}
+	if name == "prfm" || b.Num() == t {
+		return
+	}
+	off = g.rnd(512) - 256
+	f(&g.a, PreIdx(b, int64(off)))
+	g.add(fmt.Sprintf("%s, [%s, #%d]!", head, rt(b), off))
+	f(&g.a, PostIdx(b, int64(off)))
+	g.add(fmt.Sprintf("%s, [%s], #%d", head, rt(b), off))
+}
+
+func (g *gen) pairMems(scale int, t1, t2 uint32, head string, f func(a *Asm, m Mem)) {
+	b := g.base()
+	off := (g.rnd(128) - 64) << uint(scale)
+	f(&g.a, Ptr(b, int64(off)))
+	g.add(fmt.Sprintf("%s, [%s, #%d]", head, rt(b), off))
+	if b != SP && (b.Num() == t1 || b.Num() == t2) {
+		return
+	}
+	f(&g.a, PreIdx(b, int64(off)))
+	g.add(fmt.Sprintf("%s, [%s, #%d]!", head, rt(b), off))
+	f(&g.a, PostIdx(b, int64(off)))
+	g.add(fmt.Sprintf("%s, [%s], #%d", head, rt(b), off))
+}
+
+func (g *gen) pair(name string, scale int, f func(a *Asm, t, t2 Reg, m Mem)) {
+	g.both(func(g *gen, x bool) {
+		s := scale
+		if s == 0 {
+			s = bits(x)/64 + 2
+		} else {
+			x = true
+		}
+		t, t2 := g.reg(x), g.reg(x)
+		if t == t2 {
+			t2 ^= 1
+		}
+		g.pairMems(s, t.Num(), t2.Num(), fmt.Sprintf("%s %s, %s", name, rt(t), rt(t2)), func(a *Asm, m Mem) { f(a, t, t2, m) })
+	})
+}
+
+func (g *gen) pairF(name string, f func(a *Asm, t, t2 FReg, m Mem)) {
+	for i := range samples * 3 {
+		s := 2 + i%3
+		t, t2 := g.freg(s), g.freg(s)
+		if t == t2 {
+			t2 ^= 1
+		}
+		g.pairMems(s, 99, 99, fmt.Sprintf("%s %s, %s", name, ft(t), ft(t2)), func(a *Asm, m Mem) { f(a, t, t2, m) })
+	}
+}
+
+var widthText = [4]string{"b", "h", "", ""}
+
+// Atomics with one value register.
+func (g *gen) atom1(name string, f func(a *Asm, w Width, t, n Reg)) {
+	for i := range samples * 4 {
+		w := i & 3
+		t, n := g.reg(w == 3), g.base()
+		f(&g.a, Width(w), t, n)
+		g.add(fmt.Sprintf("%s%s %s, [%s]", name, widthText[w], rt(t), rt(n)))
+	}
+}
+
+func (g *gen) atomSt(name string, f func(a *Asm, w Width, st, t, n Reg)) {
+	for i := range samples * 4 {
+		w := i & 3
+		t, n := g.reg(w == 3), g.base()
+		st := g.reg(false)
+		for st.Num() == t.Num() || st.Num() == n.Num() {
+			st = g.reg(false)
+		}
+		f(&g.a, Width(w), st, t, n)
+		g.add(fmt.Sprintf("%s%s %s, %s, [%s]", name, widthText[w], rt(st), rt(t), rt(n)))
+	}
+}
+
+var orderText = [4]string{"", "l", "a", "al"}
+
+func (g *gen) lse(name string, f func(a *Asm, o Order, w Width, s, t, n Reg)) {
+	for i := range 16 {
+		w, o := i&3, i>>2
+		s, t, n := g.reg(w == 3), g.reg(w == 3), g.base()
+		f(&g.a, Order(o), Width(w), s, t, n)
+		g.add(fmt.Sprintf("%s%s%s %s, %s, [%s]", name, orderText[o], widthText[w], rt(s), rt(t), rt(n)))
+	}
+}
+
+func (g *gen) f3(name string, f func(a *Asm, d, n, m FReg)) {
+	for i := range samples * 3 {
+		s := 1 + i%3
+		d, n, m := g.freg(s), g.freg(s), g.freg(s)
+		f(&g.a, d, n, m)
+		g.add(fmt.Sprintf("%s %s, %s, %s", name, ft(d), ft(n), ft(m)))
+	}
+}
+
+func (g *gen) f4(name string, f func(a *Asm, d, n, m, ra FReg)) {
+	for i := range samples * 3 {
+		s := 1 + i%3
+		d, n, m, r := g.freg(s), g.freg(s), g.freg(s), g.freg(s)
+		f(&g.a, d, n, m, r)
+		g.add(fmt.Sprintf("%s %s, %s, %s, %s", name, ft(d), ft(n), ft(m), ft(r)))
+	}
+}
+
+func (g *gen) f2(name string, f func(a *Asm, d, n FReg)) {
+	for i := range samples * 3 {
+		s := 1 + i%3
+		d, n := g.freg(s), g.freg(s)
+		f(&g.a, d, n)
+		g.add(fmt.Sprintf("%s %s, %s", name, ft(d), ft(n)))
+	}
+}
+
+func (g *gen) toInt(name string, f func(a *Asm, d Reg, n FReg)) {
+	for i := range samples * 4 {
+		d, n := g.reg(i&1 == 0), g.freg(1+i%3)
+		f(&g.a, d, n)
+		g.add(fmt.Sprintf("%s %s, %s", name, rt(d), ft(n)))
+	}
+}
+
+func (g *gen) fromInt(name string, f func(a *Asm, d FReg, n Reg)) {
+	for i := range samples * 4 {
+		d, n := g.freg(1+i%3), g.reg(i&1 == 0)
+		f(&g.a, d, n)
+		g.add(fmt.Sprintf("%s %s, %s", name, ft(d), rt(n)))
+	}
+}
+
+// Vectors: allowed is the set of arrangements, as in the encoder.
+
+func (g *gen) arrs(allowed uint32, f func(g *gen, t Arr)) {
+	for i := range 24 {
+		if allowed>>uint(i%8)&1 != 0 {
+			f(g, Arr(i%8))
+		}
+	}
+}
+
+func (g *gen) v3(name string, allowed uint32, f func(a *Asm, t Arr, d, n, m FReg)) {
+	g.arrs(allowed, func(g *gen, t Arr) {
+		d, n, m := g.vreg(), g.vreg(), g.vreg()
+		f(&g.a, t, d, n, m)
+		g.add(fmt.Sprintf("%s %s, %s, %s", name, vt(d, t), vt(n, t), vt(m, t)))
+	})
+}
+
+func (g *gen) v2(name string, allowed uint32, f func(a *Asm, t Arr, d, n FReg)) {
+	g.arrs(allowed, func(g *gen, t Arr) {
+		d, n := g.vreg(), g.vreg()
+		f(&g.a, t, d, n)
+		g.add(fmt.Sprintf("%s %s, %s", name, vt(d, t), vt(n, t)))
+	})
+}
+
+func (g *gen) v2zero(name string, allowed uint32, zero string, f func(a *Asm, t Arr, d, n FReg)) {
+	g.arrs(allowed, func(g *gen, t Arr) {
+		d, n := g.vreg(), g.vreg()
+		f(&g.a, t, d, n)
+		g.add(fmt.Sprintf("%s %s, %s, %s", name, vt(d, t), vt(n, t), zero))
+	})
+}
+
+func two(name string, t Arr) string {
+	if t&1 != 0 {
+		return name + "2"
+	}
+	return name
+}
+
+// Shapes of the widening instructions: which operands are the wide ones.
+func (g *gen) vlong(name string, allowed uint32, nWide bool, f func(a *Asm, t Arr, d, n, m FReg)) {
+	g.arrs(allowed, func(g *gen, t Arr) {
+		d, n, m := g.vreg(), g.vreg(), g.vreg()
+		f(&g.a, t, d, n, m)
+		nt := t
+		if nWide {
+			nt = wide(t)
+		}
+		g.add(fmt.Sprintf("%s %s, %s, %s", two(name, t), vt(d, wide(t)), vt(n, nt), vt(m, t)))
+	})
+}
+
+func (g *gen) vhigh(name string, f func(a *Asm, t Arr, d, n, m FReg)) {
+	g.arrs(arrBHS, func(g *gen, t Arr) {
+		d, n, m := g.vreg(), g.vreg(), g.vreg()
+		f(&g.a, t, d, n, m)
+		g.add(fmt.Sprintf("%s %s, %s, %s", two(name, t), vt(d, t), vt(n, wide(t)), vt(m, wide(t))))
+	})
+}
+
+func (g *gen) narrow(name string, allowed uint32, f func(a *Asm, t Arr, d, n FReg)) {
+	g.arrs(allowed, func(g *gen, t Arr) {
+		d, n := g.vreg(), g.vreg()
+		f(&g.a, t, d, n)
+		g.add(fmt.Sprintf("%s %s, %s", two(name, t), vt(d, t), vt(n, wide(t))))
+	})
+}
+
+func (g *gen) across(name string, long int, f func(a *Asm, t Arr, d, n FReg)) {
+	g.arrs(arrAcross, func(g *gen, t Arr) {
+		d, n := g.vreg(), g.vreg()
+		f(&g.a, t, d, n)
+		g.add(fmt.Sprintf("%s %s%d, %s", name, "bhsd"[int(t>>1)+long:int(t>>1)+long+1], d.Num(), vt(n, t)))
+	})
+}
+
+func (g *gen) vshift(name string, allowed uint32, right bool, f func(a *Asm, t Arr, d, n FReg, s uint)) {
+	g.arrs(allowed, func(g *gen, t Arr) {
+		d, n, s := g.vreg(), g.vreg(), g.rnd(8<<uint(t>>1))
+		if right {
+			s++
+		}
+		f(&g.a, t, d, n, uint(s))
+		g.add(fmt.Sprintf("%s %s, %s, #%d", name, vt(d, t), vt(n, t), s))
+	})
+}
+
+func (g *gen) shiftNarrow(name string, f func(a *Asm, t Arr, d, n FReg, s uint)) {
+	g.arrs(arrBHS, func(g *gen, t Arr) {
+		d, n, s := g.vreg(), g.vreg(), 1+g.rnd(8<<uint(t>>1))
+		f(&g.a, t, d, n, uint(s))
+		g.add(fmt.Sprintf("%s %s, %s, #%d", two(name, t), vt(d, t), vt(n, wide(t)), s))
+	})
+}
+
+func (g *gen) widen(name string, f func(a *Asm, t Arr, d, n FReg, s uint)) {
+	g.arrs(arrBHS, func(g *gen, t Arr) {
+		d, n, s := g.vreg(), g.vreg(), g.rnd(8<<uint(t>>1))
+		f(&g.a, t, d, n, uint(s))
+		g.add(fmt.Sprintf("%s %s, %s, #%d", two(name, t), vt(d, wide(t)), vt(n, t), s))
+	})
+}
+
+func (g *gen) vlist(name string, f func(a *Asm, t Arr, d FReg, count uint, n Reg)) {
+	g.arrs(0xff, func(g *gen, t Arr) {
+		d, n, c := g.vreg(), g.base(), 1+g.rnd(4)
+		f(&g.a, t, d, uint(c), n)
+		g.add(fmt.Sprintf("%s %s, [%s]", name, listText(d, t, c), rt(n)))
+	})
+}
+
+func listText(d FReg, t Arr, count int) string {
+	s := "{ "
+	for i := range count {
+		if i > 0 {
+			s += ", "
+		}
+		s += vt(FReg((int(d.Num())+i)%32), t)
+	}
+	return s + " }"
+}
+
+func (g *gen) vlane(name string, f func(a *Asm, w Width, d FReg, i uint, n Reg)) {
+	for k := range 32 {
+		w := k & 3
+		d, n, i := g.vreg(), g.base(), g.rnd(16>>uint(w))
+		f(&g.a, Width(w), d, uint(i), n)
+		g.add(fmt.Sprintf("%s { v%d.%s }[%d], [%s]", name, d.Num(), laneText[w], i, rt(n)))
+	}
+}
+
+func (g *gen) integer() {
+	g.rrr("adc", Asm.Adc)
+	g.rrr("adcs", Asm.Adcs)
+	g.rrr("sbc", Asm.Sbc)
+	g.rrr("sbcs", Asm.Sbcs)
+	g.rrr("mul", Asm.Mul)
+	g.rrr("mneg", Asm.Mneg)
+	g.rrr("sdiv", Asm.Sdiv)
+	g.rrr("udiv", Asm.Udiv)
+	g.rrr("lsl", Asm.Lsl)
+	g.rrr("lsr", Asm.Lsr)
+	g.rrr("asr", Asm.Asr)
+	g.rrr("ror", Asm.Ror)
+	g.rrr("add", Asm.Add)
+	g.rrr("adds", Asm.Adds)
+	g.rrr("sub", Asm.Sub)
+	g.rrr("subs", Asm.Subs)
+	g.rrr("and", Asm.And)
+	g.rrr("orr", Asm.Orr)
+	g.rrr("eor", Asm.Eor)
+	g.rrr("ands", Asm.Ands)
+	g.rrr("bic", Asm.Bic)
+	g.rrr("orn", Asm.Orn)
+	g.rrr("eon", Asm.Eon)
+	g.rrr("bics", Asm.Bics)
+	g.rr("rbit", Asm.Rbit)
+	g.rr("clz", Asm.Clz)
+	g.rr("cls", Asm.Cls)
+	g.rr("rev16", Asm.Rev16)
+	g.rr("rev", Asm.Rev)
+	g.rr("neg", Asm.Neg)
+	g.rr("negs", Asm.Negs)
+	g.rr("mvn", Asm.Mvn)
+	g.rr("mov", Asm.Mov)
+	g.rr("cmp", Asm.Cmp)
+	g.rr("cmn", Asm.Cmn)
+	g.rr("tst", Asm.Tst)
+	g.shifted("add", false, Asm.AddSh)
+	g.shifted("adds", false, Asm.AddsSh)
+	g.shifted("sub", false, Asm.SubSh)
+	g.shifted("subs", false, Asm.SubsSh)
+	g.shifted("and", true, Asm.AndSh)
+	g.shifted("orr", true, Asm.OrrSh)
+	g.shifted("eor", true, Asm.EorSh)
+	g.shifted("ands", true, Asm.AndsSh)
+	g.shifted("bic", true, Asm.BicSh)
+	g.shifted("orn", true, Asm.OrnSh)
+	g.shifted("eon", true, Asm.EonSh)
+	g.shifted("bics", true, Asm.BicsSh)
+	g.extended("add", false, Asm.AddExt)
+	g.addImm("add", false, Asm.AddI)
+	g.extended("adds", true, Asm.AddsExt)
+	g.addImm("adds", true, Asm.AddsI)
+	g.extended("sub", false, Asm.SubExt)
+	g.addImm("sub", false, Asm.SubI)
+	g.extended("subs", true, Asm.SubsExt)
+	g.addImm("subs", true, Asm.SubsI)
+	g.logicImm("and", false, Asm.AndI)
+	g.logicImm("orr", false, Asm.OrrI)
+	g.logicImm("eor", false, Asm.EorI)
+	g.logicImm("ands", true, Asm.AndsI)
+	g.shiftImm("lsl", Asm.LslI)
+	g.shiftImm("lsr", Asm.LsrI)
+	g.shiftImm("asr", Asm.AsrI)
+	g.shiftImm("ror", Asm.RorI)
+	g.field("ubfx", Asm.Ubfx)
+	g.field("sbfx", Asm.Sbfx)
+	g.field("bfxil", Asm.Bfxil)
+	g.field("bfi", Asm.Bfi)
+	g.field("ubfiz", Asm.Ubfiz)
+	g.field("sbfiz", Asm.Sbfiz)
+	g.sel("csel", Asm.Csel)
+	g.sel("csinc", Asm.Csinc)
+	g.sel("csinv", Asm.Csinv)
+	g.sel("csneg", Asm.Csneg)
+	g.both(func(g *gen, x bool) {
+		d, n, m, k := g.reg(x), g.reg(x), g.reg(x), g.rnd(bits(x))
+		g.a.Extr(d, n, m, uint(k))
+		g.add(fmt.Sprintf("extr %s, %s, %s, #%d", rt(d), rt(n), rt(m), k))
+		r := g.reg(x)
+		g.a.Madd(d, n, m, r)
+		g.add(fmt.Sprintf("madd %s, %s, %s, %s", rt(d), rt(n), rt(m), rt(r)))
+		g.a.Msub(d, n, m, r)
+		g.add(fmt.Sprintf("msub %s, %s, %s, %s", rt(d), rt(n), rt(m), rt(r)))
+		c := g.cond()
+		g.a.Cset(d, c)
+		g.add(fmt.Sprintf("cset %s, %s", rt(d), condNames[int(c)]))
+		g.a.Csetm(d, c)
+		g.add(fmt.Sprintf("csetm %s, %s", rt(d), condNames[int(c)]))
+		if n.Num() != 31 {
+			g.a.Cinc(d, n, c)
+			g.add(fmt.Sprintf("cinc %s, %s, %s", rt(d), rt(n), condNames[int(c)]))
+			g.a.Cinv(d, n, c)
+			g.add(fmt.Sprintf("cinv %s, %s, %s", rt(d), rt(n), condNames[int(c)]))
+		}
+		g.a.Cneg(d, n, c)
+		g.add(fmt.Sprintf("cneg %s, %s, %s", rt(d), rt(n), condNames[int(c)]))
+		f, i := g.rnd(16), g.rnd(32)
+		g.a.Ccmp(n, m, uint32(f), c)
+		g.add(fmt.Sprintf("ccmp %s, %s, #%d, %s", rt(n), rt(m), f, condNames[int(c)]))
+		g.a.Ccmn(n, m, uint32(f), c)
+		g.add(fmt.Sprintf("ccmn %s, %s, #%d, %s", rt(n), rt(m), f, condNames[int(c)]))
+		g.a.CcmpI(n, uint32(i), uint32(f), c)
+		g.add(fmt.Sprintf("ccmp %s, #%d, #%d, %s", rt(n), i, f, condNames[int(c)]))
+		g.a.CcmnI(n, uint32(i), uint32(f), c)
+		g.add(fmt.Sprintf("ccmn %s, #%d, #%d, %s", rt(n), i, f, condNames[int(c)]))
+		h, v := g.rnd(bits(x)/16)*16, g.rnd(65536)
+		g.a.Movz(d, uint32(v), uint(h))
+		g.add(fmt.Sprintf("movz %s, #%d, lsl #%d", rt(d), v, h))
+		g.a.Movn(d, uint32(v), uint(h))
+		g.add(fmt.Sprintf("movn %s, #%d, lsl #%d", rt(d), v, h))
+		g.a.Movk(d, uint32(v), uint(h))
+		g.add(fmt.Sprintf("movk %s, #%d, lsl #%d", rt(d), v, h))
+		w := g.reg(false)
+		g.a.Sxtb(d, w)
+		g.add(fmt.Sprintf("sxtb %s, %s", rt(d), rt(w)))
+		g.a.Sxth(d, w)
+		g.add(fmt.Sprintf("sxth %s, %s", rt(d), rt(w)))
+		g.a.Uxtb(d, w)
+		g.add(fmt.Sprintf("uxtb %s, %s", rt(d.W()), rt(w)))
+		g.a.Uxth(d, w)
+		g.add(fmt.Sprintf("uxth %s, %s", rt(d.W()), rt(w)))
+		g.a.Uxtw(d, w)
+		g.add(fmt.Sprintf("mov %s, %s", rt(d.W()), rt(w)))
+		g.a.Sxtw(d.X(), w)
+		g.add(fmt.Sprintf("sxtw %s, %s", rt(d.X()), rt(w)))
+	})
+	g.times(samples, func(g *gen, i int) {
+		d, r, n, m := g.reg(true), g.reg(true), g.reg(false), g.reg(false)
+		g.a.Smull(d, n, m)
+		g.add(fmt.Sprintf("smull %s, %s, %s", rt(d), rt(n), rt(m)))
+		g.a.Umull(d, n, m)
+		g.add(fmt.Sprintf("umull %s, %s, %s", rt(d), rt(n), rt(m)))
+		g.a.Smaddl(d, n, m, r)
+		g.add(fmt.Sprintf("smaddl %s, %s, %s, %s", rt(d), rt(n), rt(m), rt(r)))
+		g.a.Umaddl(d, n, m, r)
+		g.add(fmt.Sprintf("umaddl %s, %s, %s, %s", rt(d), rt(n), rt(m), rt(r)))
+		g.a.Smsubl(d, n, m, r)
+		g.add(fmt.Sprintf("smsubl %s, %s, %s, %s", rt(d), rt(n), rt(m), rt(r)))
+		g.a.Umsubl(d, n, m, r)
+		g.add(fmt.Sprintf("umsubl %s, %s, %s, %s", rt(d), rt(n), rt(m), rt(r)))
+		g.a.Smulh(d, n.X(), m.X())
+		g.add(fmt.Sprintf("smulh %s, %s, %s", rt(d), rt(n.X()), rt(m.X())))
+		g.a.Umulh(d, n.X(), m.X())
+		g.add(fmt.Sprintf("umulh %s, %s, %s", rt(d), rt(n.X()), rt(m.X())))
+		g.a.Rev32(d, r)
+		g.add(fmt.Sprintf("rev32 %s, %s", rt(d), rt(r)))
+	})
+	for _, sp := range []const Reg{SP, WSP} {
+		x := sp&32 | X7
+		g.a.Mov(sp, x)
+		g.add("mov " + rt(sp) + ", " + rt(x))
+		g.a.Mov(x, sp)
+		g.add("mov " + rt(x) + ", " + rt(sp))
+		g.a.Add(sp, sp, x)
+		g.add("add " + rt(sp) + ", " + rt(sp) + ", " + rt(x))
+		g.a.Cmp(sp, x)
+		g.add("cmp " + rt(sp) + ", " + rt(x))
+	}
+}
+
+func (g *gen) branches() {
+	// Distances: to labels here, .+n for LLVM.
+	g.times(20, func(g *gen, i int) {
+		x := i&1 == 0
+		// 1 to 200 words back or ahead, by hand: labels are tested elsewhere.
+		far := g.rnd(400) - 200
+		r, c := g.reg(x), g.cond()
+		bit := g.rnd(bits(x))
+		g.branch(fix26, far, 0x14000000)
+		g.add(fmt.Sprintf("b #%d", far*4))
+		g.branch(fix26, far, 0x94000000)
+		g.add(fmt.Sprintf("bl #%d", far*4))
+		g.branch(fix19, far, 0x54000000|uint32(c))
+		g.add(fmt.Sprintf("b.%s #%d", condNames[int(c)], far*4))
+		g.branch(fix19, far, 0x34000000|r.sf()|r.Num())
+		g.add(fmt.Sprintf("cbz %s, #%d", rt(r), far*4))
+		g.branch(fix19, far, 0x35000000|r.sf()|r.Num())
+		g.add(fmt.Sprintf("cbnz %s, #%d", rt(r), far*4))
+		g.branch(fix14, far, tb(0x36000000, r, uint(bit)))
+		g.add(fmt.Sprintf("tbz %s, #%d, #%d", rt(r), bit, far*4))
+		g.branch(fix14, far, tb(0x37000000, r, uint(bit)))
+		g.add(fmt.Sprintf("tbnz %s, #%d, #%d", rt(r), bit, far*4))
+		g.branch(fixAdr, far, 0x10000000|r.Num())
+		g.add(fmt.Sprintf("adr %s, #%d", rt(r.X()), far*4))
+		g.branch(fixLit, far, 0x18000000|r.sf()>>1|r.Num())
+		g.add(fmt.Sprintf("ldr %s, #%d", rt(r), far*4))
+		f := g.freg(2 + i%3)
+		g.branch(fixLit, far, litF(f))
+		g.add(fmt.Sprintf("ldr %s, #%d", ft(f), far*4))
+		if r.Num() != 31 {
+			g.a.Br(r.X())
+			g.add("br " + rt(r.X()))
+			g.a.Blr(r.X())
+			g.add("blr " + rt(r.X()))
+		}
+	})
+}
+
+func (g *gen) branch(k fixKind, d int, w uint32) {
+	g.a.Emit(w)
+	g.a.patch(k, 0, d)
+}
+
+func (g *gen) system() {
+	g.a.Nop()
+	g.add("nop")
+	g.a.Yield()
+	g.add("yield")
+	g.a.Wfe()
+	g.add("wfe")
+	g.a.Sev()
+	g.add("sev")
+	g.a.Csdb()
+	g.add("csdb")
+	g.a.Paciasp()
+	g.add("paciasp")
+	g.a.Pacibsp()
+	g.add("pacibsp")
+	g.a.Autiasp()
+	g.add("autiasp")
+	g.a.Autibsp()
+	g.add("autibsp")
+	g.a.Bti()
+	g.add("bti")
+	g.a.BtiC()
+	g.add("bti c")
+	g.a.BtiJ()
+	g.add("bti j")
+	g.a.BtiJC()
+	g.add("bti jc")
+	g.a.Ret()
+	g.add("ret")
+	g.a.Isb()
+	g.add("isb")
+	g.a.Clrex()
+	g.add("clrex")
+	g.a.Brk(1234)
+	g.add("brk #1234")
+	g.a.Udf(77)
+	g.add("udf #77")
+	g.a.Dmb(ISHLD)
+	g.add("dmb ishld")
+	g.a.Dsb(ISHLD)
+	g.add("dsb ishld")
+	g.a.Dmb(ISHST)
+	g.add("dmb ishst")
+	g.a.Dsb(ISHST)
+	g.add("dsb ishst")
+	g.a.Dmb(ISH)
+	g.add("dmb ish")
+	g.a.Dsb(ISH)
+	g.add("dsb ish")
+	g.a.Dmb(LD)
+	g.add("dmb ld")
+	g.a.Dsb(LD)
+	g.add("dsb ld")
+	g.a.Dmb(ST)
+	g.add("dmb st")
+	g.a.Dsb(ST)
+	g.add("dsb st")
+	g.a.Dmb(SY)
+	g.add("dmb sy")
+	g.a.Dsb(SY)
+	g.add("dsb sy")
+	g.a.Mrs(X9, NZCV)
+	g.add("mrs x9, NZCV")
+	g.a.Msr(NZCV, X11)
+	g.add("msr NZCV, x11")
+	g.a.Mrs(X9, FPCR)
+	g.add("mrs x9, FPCR")
+	g.a.Msr(FPCR, X11)
+	g.add("msr FPCR, x11")
+	g.a.Mrs(X9, FPSR)
+	g.add("mrs x9, FPSR")
+	g.a.Msr(FPSR, X11)
+	g.add("msr FPSR, x11")
+	g.a.Mrs(X9, TPIDR_EL0)
+	g.add("mrs x9, TPIDR_EL0")
+	g.a.Msr(TPIDR_EL0, X11)
+	g.add("msr TPIDR_EL0, x11")
+	g.a.Mrs(X9, TPIDRRO_EL0)
+	g.add("mrs x9, TPIDRRO_EL0")
+	g.a.Mrs(X9, CNTVCT_EL0)
+	g.add("mrs x9, CNTVCT_EL0")
+}
+
+func (g *gen) memory() {
+	g.ls("ldrb", 0, false, true, Asm.Ldrb)
+	g.ls("strb", 0, false, true, Asm.Strb)
+	g.ls("ldrh", 1, false, true, Asm.Ldrh)
+	g.ls("strh", 1, false, true, Asm.Strh)
+	g.ls("ldrsb", 0, true, true, Asm.Ldrsb)
+	g.ls("ldrsh", 1, true, true, Asm.Ldrsh)
+	g.ls("ldrsw", 2, true, false, Asm.Ldrsw)
+	g.ls("ldr", 2, false, true, Asm.Ldr)
+	g.ls("ldr", 3, true, false, Asm.Ldr)
+	g.lsF("ldr", Asm.LdrF)
+	g.ls("str", 2, false, true, Asm.Str)
+	g.ls("str", 3, true, false, Asm.Str)
+	g.lsF("str", Asm.StrF)
+	g.mems(3, 99, Asm.Prfm, "prfm pldl1keep", "prfm")
+	g.mems(3, 99, Asm.PrfmSt, "prfm pstl1keep", "prfm")
+	g.pair("ldp", 0, Asm.Ldp)
+	g.pairF("ldp", Asm.LdpF)
+	g.pair("stp", 0, Asm.Stp)
+	g.pairF("stp", Asm.StpF)
+	g.pair("ldpsw", 2, Asm.Ldpsw)
+	g.atom1("ldxr", Asm.Ldxr)
+	g.atom1("ldaxr", Asm.Ldaxr)
+	g.atom1("ldar", Asm.Ldar)
+	g.atom1("stlr", Asm.Stlr)
+	g.atom1("ldapr", Asm.Ldapr)
+	g.atomSt("stxr", Asm.Stxr)
+	g.atomSt("stlxr", Asm.Stlxr)
+	g.lse("ldadd", Asm.Ldadd)
+	g.lse("ldclr", Asm.Ldclr)
+	g.lse("ldeor", Asm.Ldeor)
+	g.lse("ldset", Asm.Ldset)
+	g.lse("ldsmax", Asm.Ldsmax)
+	g.lse("ldsmin", Asm.Ldsmin)
+	g.lse("ldumax", Asm.Ldumax)
+	g.lse("ldumin", Asm.Ldumin)
+	g.lse("swp", Asm.Swp)
+	g.lse("cas", Asm.Cas)
+	g.both(func(g *gen, x bool) {
+		t, t2, n := g.reg(x), g.reg(x), g.base()
+		if t == t2 {
+			t2 ^= 1
+		}
+		g.a.Ldxp(t, t2, n)
+		g.add(fmt.Sprintf("ldxp %s, %s, [%s]", rt(t), rt(t2), rt(n)))
+		g.a.Ldaxp(t, t2, n)
+		g.add(fmt.Sprintf("ldaxp %s, %s, [%s]", rt(t), rt(t2), rt(n)))
+		st := W0
+		for st.Num() == t.Num() || st.Num() == t2.Num() || st.Num() == n.Num() {
+			st++
+		}
+		g.a.Stxp(st, t, t2, n)
+		g.add(fmt.Sprintf("stxp %s, %s, %s, [%s]", rt(st), rt(t), rt(t2), rt(n)))
+		g.a.Stlxp(st, t, t2, n)
+		g.add(fmt.Sprintf("stlxp %s, %s, %s, [%s]", rt(st), rt(t), rt(t2), rt(n)))
+		s, v, o := Reg(g.rnd(15)*2)|t&32, Reg(g.rnd(15)*2)|t&32, g.rnd(4)
+		g.a.Casp(Order(o), s, v, n)
+		g.add(fmt.Sprintf("casp%s %s, %s, %s, %s, [%s]", orderText[o], rt(s), rt(s+1), rt(v), rt(v+1), rt(n)))
+	})
+}
+
+func (g *gen) floats() {
+	g.f3("fadd", Asm.Fadd)
+	g.f3("fsub", Asm.Fsub)
+	g.f3("fmul", Asm.Fmul)
+	g.f3("fdiv", Asm.Fdiv)
+	g.f3("fnmul", Asm.Fnmul)
+	g.f3("fmax", Asm.Fmax)
+	g.f3("fmin", Asm.Fmin)
+	g.f3("fmaxnm", Asm.Fmaxnm)
+	g.f3("fminnm", Asm.Fminnm)
+	g.f4("fmadd", Asm.Fmadd)
+	g.f4("fmsub", Asm.Fmsub)
+	g.f4("fnmadd", Asm.Fnmadd)
+	g.f4("fnmsub", Asm.Fnmsub)
+	g.f2("fmov", Asm.Fmov)
+	g.f2("fabs", Asm.Fabs)
+	g.f2("fneg", Asm.Fneg)
+	g.f2("fsqrt", Asm.Fsqrt)
+	g.f2("frintn", Asm.Frintn)
+	g.f2("frintp", Asm.Frintp)
+	g.f2("frintm", Asm.Frintm)
+	g.f2("frintz", Asm.Frintz)
+	g.f2("frinta", Asm.Frinta)
+	g.f2("frintx", Asm.Frintx)
+	g.f2("frinti", Asm.Frinti)
+	g.f2("fcmp", Asm.Fcmp)
+	g.f2("fcmpe", Asm.Fcmpe)
+	g.toInt("fcvtzs", Asm.Fcvtzs)
+	g.toInt("fcvtzu", Asm.Fcvtzu)
+	g.toInt("fcvtns", Asm.Fcvtns)
+	g.toInt("fcvtnu", Asm.Fcvtnu)
+	g.toInt("fcvtas", Asm.Fcvtas)
+	g.toInt("fcvtau", Asm.Fcvtau)
+	g.toInt("fcvtps", Asm.Fcvtps)
+	g.toInt("fcvtpu", Asm.Fcvtpu)
+	g.toInt("fcvtms", Asm.Fcvtms)
+	g.toInt("fcvtmu", Asm.Fcvtmu)
+	g.fromInt("scvtf", Asm.Scvtf)
+	g.fromInt("ucvtf", Asm.Ucvtf)
+	g.times(samples*3, func(g *gen, i int) {
+		s := 1 + i%3
+		d, n, m, c := g.freg(s), g.freg(s), g.freg(s), g.cond()
+		g.a.Fcsel(d, n, m, c)
+		g.add(fmt.Sprintf("fcsel %s, %s, %s, %s", ft(d), ft(n), ft(m), condNames[int(c)]))
+		f := g.rnd(16)
+		g.a.Fccmp(n, m, uint32(f), c)
+		g.add(fmt.Sprintf("fccmp %s, %s, #%d, %s", ft(n), ft(m), f, condNames[int(c)]))
+		g.a.Fcmp0(n)
+		g.add(fmt.Sprintf("fcmp %s, #0.0", ft(n)))
+		g.a.Fcmpe0(n)
+		g.add(fmt.Sprintf("fcmpe %s, #0.0", ft(n)))
+		o := g.freg(1 + (i+1+i/3%2)%3)
+		if o.Size() != d.Size() {
+			g.a.Fcvt(d, o)
+			g.add(fmt.Sprintf("fcvt %s, %s", ft(d), ft(o)))
+		}
+		v := floatImmValue(uint32(g.rnd(256)))
+		g.a.FmovI(d, v)
+		g.add(fmt.Sprintf("fmov %s, #%.8f", ft(d), v))
+		r := g.reg(s == 3)
+		g.a.FmovFromGP(d, r)
+		g.add(fmt.Sprintf("fmov %s, %s", ft(d), rt(r)))
+		g.a.FmovToGP(r, n)
+		g.add(fmt.Sprintf("fmov %s, %s", rt(r), ft(n)))
+		g.a.FmovHiFromGP(d, r.X())
+		g.add(fmt.Sprintf("fmov v%d.d[1], %s", d.Num(), rt(r.X())))
+		g.a.FmovHiToGP(r.X(), n)
+		g.add(fmt.Sprintf("fmov %s, v%d.d[1]", rt(r.X()), n.Num()))
+		g.a.Fjcvtzs(r.W(), n.D())
+		g.add(fmt.Sprintf("fjcvtzs %s, %s", rt(r.W()), ft(n.D())))
+	})
+}
+
+func (g *gen) vectors() {
+	g.v3("add", arrBHSD, Asm.VAdd)
+	g.v3("sub", arrBHSD, Asm.VSub)
+	g.v3("sqadd", arrBHSD, Asm.VSqadd)
+	g.v3("uqadd", arrBHSD, Asm.VUqadd)
+	g.v3("sqsub", arrBHSD, Asm.VSqsub)
+	g.v3("uqsub", arrBHSD, Asm.VUqsub)
+	g.v3("addp", arrBHSD, Asm.VAddp)
+	g.v3("cmeq", arrBHSD, Asm.VCmeq)
+	g.v3("cmtst", arrBHSD, Asm.VCmtst)
+	g.v3("cmgt", arrBHSD, Asm.VCmgt)
+	g.v3("cmge", arrBHSD, Asm.VCmge)
+	g.v3("cmhi", arrBHSD, Asm.VCmhi)
+	g.v3("cmhs", arrBHSD, Asm.VCmhs)
+	g.v3("sshl", arrBHSD, Asm.VSshl)
+	g.v3("ushl", arrBHSD, Asm.VUshl)
+	g.v3("sqshl", arrBHSD, Asm.VSqshl)
+	g.v3("uqshl", arrBHSD, Asm.VUqshl)
+	g.v3("srshl", arrBHSD, Asm.VSrshl)
+	g.v3("urshl", arrBHSD, Asm.VUrshl)
+	g.v3("uzp1", arrBHSD, Asm.VUzp1)
+	g.v3("uzp2", arrBHSD, Asm.VUzp2)
+	g.v3("trn1", arrBHSD, Asm.VTrn1)
+	g.v3("trn2", arrBHSD, Asm.VTrn2)
+	g.v3("zip1", arrBHSD, Asm.VZip1)
+	g.v3("zip2", arrBHSD, Asm.VZip2)
+	g.v3("mul", arrBHS, Asm.VMul)
+	g.v3("mla", arrBHS, Asm.VMla)
+	g.v3("mls", arrBHS, Asm.VMls)
+	g.v3("shadd", arrBHS, Asm.VShadd)
+	g.v3("uhadd", arrBHS, Asm.VUhadd)
+	g.v3("srhadd", arrBHS, Asm.VSrhadd)
+	g.v3("urhadd", arrBHS, Asm.VUrhadd)
+	g.v3("smax", arrBHS, Asm.VSmax)
+	g.v3("umax", arrBHS, Asm.VUmax)
+	g.v3("smin", arrBHS, Asm.VSmin)
+	g.v3("umin", arrBHS, Asm.VUmin)
+	g.v3("sabd", arrBHS, Asm.VSabd)
+	g.v3("uabd", arrBHS, Asm.VUabd)
+	g.v3("saba", arrBHS, Asm.VSaba)
+	g.v3("uaba", arrBHS, Asm.VUaba)
+	g.v3("smaxp", arrBHS, Asm.VSmaxp)
+	g.v3("umaxp", arrBHS, Asm.VUmaxp)
+	g.v3("sminp", arrBHS, Asm.VSminp)
+	g.v3("uminp", arrBHS, Asm.VUminp)
+	g.v3("sqdmulh", arrHS, Asm.VSqdmulh)
+	g.v3("sqrdmulh", arrHS, Asm.VSqrdmulh)
+	g.v3("and", arrBytes, Asm.VAnd)
+	g.v3("bic", arrBytes, Asm.VBic)
+	g.v3("orr", arrBytes, Asm.VOrr)
+	g.v3("orn", arrBytes, Asm.VOrn)
+	g.v3("eor", arrBytes, Asm.VEor)
+	g.v3("bsl", arrBytes, Asm.VBsl)
+	g.v3("bit", arrBytes, Asm.VBit)
+	g.v3("bif", arrBytes, Asm.VBif)
+	g.v3("fadd", arrF, Asm.VFadd)
+	g.v3("fsub", arrF, Asm.VFsub)
+	g.v3("fmul", arrF, Asm.VFmul)
+	g.v3("fdiv", arrF, Asm.VFdiv)
+	g.v3("fmla", arrF, Asm.VFmla)
+	g.v3("fmls", arrF, Asm.VFmls)
+	g.v3("fmax", arrF, Asm.VFmax)
+	g.v3("fmin", arrF, Asm.VFmin)
+	g.v3("fmaxnm", arrF, Asm.VFmaxnm)
+	g.v3("fminnm", arrF, Asm.VFminnm)
+	g.v3("fabd", arrF, Asm.VFabd)
+	g.v3("faddp", arrF, Asm.VFaddp)
+	g.v3("fcmeq", arrF, Asm.VFcmeq)
+	g.v3("fcmge", arrF, Asm.VFcmge)
+	g.v3("fcmgt", arrF, Asm.VFcmgt)
+	g.v2("fabs", arrF, Asm.VFabs)
+	g.v2("fneg", arrF, Asm.VFneg)
+	g.v2("fsqrt", arrF, Asm.VFsqrt)
+	g.v2("frintn", arrF, Asm.VFrintn)
+	g.v2("frintm", arrF, Asm.VFrintm)
+	g.v2("frintp", arrF, Asm.VFrintp)
+	g.v2("frintz", arrF, Asm.VFrintz)
+	g.v2("frinta", arrF, Asm.VFrinta)
+	g.v2("frintx", arrF, Asm.VFrintx)
+	g.v2("frinti", arrF, Asm.VFrinti)
+	g.v2("scvtf", arrF, Asm.VScvtf)
+	g.v2("ucvtf", arrF, Asm.VUcvtf)
+	g.v2("fcvtzs", arrF, Asm.VFcvtzs)
+	g.v2("fcvtzu", arrF, Asm.VFcvtzu)
+	g.v2("fcvtns", arrF, Asm.VFcvtns)
+	g.v2("fcvtms", arrF, Asm.VFcvtms)
+	g.v2("fcvtps", arrF, Asm.VFcvtps)
+	g.v2("fcvtas", arrF, Asm.VFcvtas)
+	g.v2("rev64", arrBHS, Asm.VRev64)
+	g.v2("cls", arrBHS, Asm.VCls)
+	g.v2("clz", arrBHS, Asm.VClz)
+	g.v2("rev16", arrBytes, Asm.VRev16)
+	g.v2("cnt", arrBytes, Asm.VCnt)
+	g.v2("not", arrBytes, Asm.VNot)
+	g.v2("rbit", arrBytes, Asm.VRbit)
+	g.v2("rev32", 0x0f, Asm.VRev32)
+	g.v2("abs", arrBHSD, Asm.VAbs)
+	g.v2("neg", arrBHSD, Asm.VNeg)
+	g.v2("sqabs", arrBHSD, Asm.VSqabs)
+	g.v2("sqneg", arrBHSD, Asm.VSqneg)
+	g.v2zero("cmeq", arrBHSD, "#0", Asm.VCmeq0)
+	g.v2zero("fcmeq", arrF, "#0.0", Asm.VFcmeq0)
+	g.v2zero("cmgt", arrBHSD, "#0", Asm.VCmgt0)
+	g.v2zero("fcmgt", arrF, "#0.0", Asm.VFcmgt0)
+	g.v2zero("cmge", arrBHSD, "#0", Asm.VCmge0)
+	g.v2zero("fcmge", arrF, "#0.0", Asm.VFcmge0)
+	g.v2zero("cmle", arrBHSD, "#0", Asm.VCmle0)
+	g.v2zero("fcmle", arrF, "#0.0", Asm.VFcmle0)
+	g.v2zero("cmlt", arrBHSD, "#0", Asm.VCmlt0)
+	g.v2zero("fcmlt", arrF, "#0.0", Asm.VFcmlt0)
+	g.vlong("saddl", arrBHS, false, Asm.VSaddl)
+	g.vlong("uaddl", arrBHS, false, Asm.VUaddl)
+	g.vlong("ssubl", arrBHS, false, Asm.VSsubl)
+	g.vlong("usubl", arrBHS, false, Asm.VUsubl)
+	g.vlong("sabdl", arrBHS, false, Asm.VSabdl)
+	g.vlong("uabdl", arrBHS, false, Asm.VUabdl)
+	g.vlong("sabal", arrBHS, false, Asm.VSabal)
+	g.vlong("uabal", arrBHS, false, Asm.VUabal)
+	g.vlong("smull", arrBHS, false, Asm.VSmull)
+	g.vlong("umull", arrBHS, false, Asm.VUmull)
+	g.vlong("smlal", arrBHS, false, Asm.VSmlal)
+	g.vlong("umlal", arrBHS, false, Asm.VUmlal)
+	g.vlong("smlsl", arrBHS, false, Asm.VSmlsl)
+	g.vlong("umlsl", arrBHS, false, Asm.VUmlsl)
+	g.vlong("sqdmull", arrHS, false, Asm.VSqdmull)
+	g.vlong("pmull", arrBytes, false, Asm.VPmull)
+	g.vlong("saddw", arrBHS, true, Asm.VSaddw)
+	g.vlong("uaddw", arrBHS, true, Asm.VUaddw)
+	g.vlong("ssubw", arrBHS, true, Asm.VSsubw)
+	g.vlong("usubw", arrBHS, true, Asm.VUsubw)
+	g.vhigh("addhn", Asm.VAddhn)
+	g.vhigh("subhn", Asm.VSubhn)
+	g.narrow("xtn", arrBHS, Asm.VXtn)
+	g.narrow("sqxtn", arrBHS, Asm.VSqxtn)
+	g.narrow("uqxtn", arrBHS, Asm.VUqxtn)
+	g.narrow("sqxtun", arrBHS, Asm.VSqxtun)
+	g.narrow("fcvtn", arrHS, Asm.VFcvtn)
+	g.across("addv", 0, Asm.VAddv)
+	g.across("saddlv", 1, Asm.VSaddlv)
+	g.across("uaddlv", 1, Asm.VUaddlv)
+	g.across("smaxv", 0, Asm.VSmaxv)
+	g.across("umaxv", 0, Asm.VUmaxv)
+	g.across("sminv", 0, Asm.VSminv)
+	g.across("uminv", 0, Asm.VUminv)
+	g.vshift("shl", arrBHSD, false, Asm.VShlI)
+	g.vshift("sqshl", arrBHSD, false, Asm.VSqshlI)
+	g.vshift("uqshl", arrBHSD, false, Asm.VUqshlI)
+	g.vshift("sqshlu", arrBHSD, false, Asm.VSqshluI)
+	g.vshift("sli", arrBHSD, false, Asm.VSliI)
+	g.vshift("sshr", arrBHSD, true, Asm.VSshrI)
+	g.vshift("ushr", arrBHSD, true, Asm.VUshrI)
+	g.vshift("srshr", arrBHSD, true, Asm.VSrshrI)
+	g.vshift("urshr", arrBHSD, true, Asm.VUrshrI)
+	g.vshift("ssra", arrBHSD, true, Asm.VSsraI)
+	g.vshift("usra", arrBHSD, true, Asm.VUsraI)
+	g.vshift("srsra", arrBHSD, true, Asm.VSrsraI)
+	g.vshift("ursra", arrBHSD, true, Asm.VUrsraI)
+	g.vshift("sri", arrBHSD, true, Asm.VSriI)
+	g.shiftNarrow("shrn", Asm.VShrnI)
+	g.shiftNarrow("rshrn", Asm.VRshrnI)
+	g.shiftNarrow("sqshrn", Asm.VSqshrnI)
+	g.shiftNarrow("sqrshrn", Asm.VSqrshrnI)
+	g.shiftNarrow("uqshrn", Asm.VUqshrnI)
+	g.shiftNarrow("uqrshrn", Asm.VUqrshrnI)
+	g.shiftNarrow("sqshrun", Asm.VSqshrunI)
+	g.shiftNarrow("sqrshrun", Asm.VSqrshrunI)
+	g.widen("sshll", Asm.VSshllI)
+	g.widen("ushll", Asm.VUshllI)
+	g.vlist("ld1", Asm.VLd1)
+	g.vlist("st1", Asm.VSt1)
+	g.vlane("ld1", Asm.VLd1Lane)
+	g.vlane("st1", Asm.VSt1Lane)
+	g.arrs(arrBytes, func(g *gen, t Arr) {
+		d, n, m := g.vreg(), g.vreg(), g.vreg()
+		s := t + 4
+		g.a.VSdot(t, d, n, m)
+		g.add(fmt.Sprintf("sdot %s, %s, %s", vt(d, s), vt(n, t), vt(m, t)))
+		g.a.VUdot(t, d, n, m)
+		g.add(fmt.Sprintf("udot %s, %s, %s", vt(d, s), vt(n, t), vt(m, t)))
+		i := g.rnd(8 << uint(t))
+		g.a.VExt(t, d, n, m, uint(i))
+		g.add(fmt.Sprintf("ext %s, %s, %s, #%d", vt(d, t), vt(n, t), vt(m, t), i))
+		for c := 1; c <= 4; c++ {
+			g.a.VTbl(t, d, n, uint(c), m)
+			g.add(fmt.Sprintf("tbl %s, %s, %s", vt(d, t), listText(n, T16B, c), vt(m, t)))
+			g.a.VTbx(t, d, n, uint(c), m)
+			g.add(fmt.Sprintf("tbx %s, %s, %s", vt(d, t), listText(n, T16B, c), vt(m, t)))
+		}
+		v := g.rnd(256)
+		g.a.VMovi(t, d, uint32(v), 0)
+		g.add(fmt.Sprintf("movi %s, #%d", vt(d, t), v))
+	})
+	g.arrs(arrHS, func(g *gen, t Arr) {
+		d, n := g.vreg(), g.vreg()
+		g.a.VFcvtl(t, d, n)
+		g.add(fmt.Sprintf("%s %s, %s", two("fcvtl", t), vt(d, wide(t)), vt(n, t)))
+		v, s := g.rnd(256), g.rnd(1<<uint(t>>1))*8
+		g.a.VMovi(t, d, uint32(v), uint(s))
+		g.add(fmt.Sprintf("movi %s, #%d, lsl #%d", vt(d, t), v, s))
+		g.a.VMvni(t, d, uint32(v), uint(s))
+		g.add(fmt.Sprintf("mvni %s, #%d, lsl #%d", vt(d, t), v, s))
+	})
+	g.arrs(arrF, func(g *gen, t Arr) {
+		d, v := g.vreg(), floatImmValue(uint32(g.rnd(256)))
+		g.a.VFmovI(t, d, v)
+		g.add(fmt.Sprintf("fmov %s, #%.8f", vt(d, t), v))
+	})
+	g.arrs(arrBHS, func(g *gen, t Arr) {
+		d, n := g.vreg(), g.vreg()
+		half := Arr(int(t) + 2 - (int(t)&1)) | t&1
+		g.a.VSaddlp(t, d, n)
+		g.add(fmt.Sprintf("saddlp %s, %s", vt(d, half), vt(n, t)))
+		g.a.VUaddlp(t, d, n)
+		g.add(fmt.Sprintf("uaddlp %s, %s", vt(d, half), vt(n, t)))
+	})
+	g.arrs(arrBHSD, func(g *gen, t Arr) {
+		d, n, r := g.vreg(), g.vreg(), g.reg(t == T2D)
+		w := t.width()
+		lanes := 16 >> uint(w)
+		i, j := g.rnd(lanes), g.rnd(lanes)
+		l := laneText[int(w)]
+		g.a.VDup(t, d, n, uint(i))
+		g.add(fmt.Sprintf("dup %s, v%d.%s[%d]", vt(d, t), n.Num(), l, i))
+		g.a.VDupGP(t, d, r)
+		g.add(fmt.Sprintf("dup %s, %s", vt(d, t), rt(r)))
+		s := g.freg(int(w))
+		g.a.VDupScalar(s, n, uint(i))
+		g.add(fmt.Sprintf("dup %s, v%d.%s[%d]", ft(s), n.Num(), l, i))
+		g.a.VIns(w, d, uint(i), r)
+		g.add(fmt.Sprintf("ins v%d.%s[%d], %s", d.Num(), l, i, rt(r)))
+		g.a.VInsV(w, d, uint(i), n, uint(j))
+		g.add(fmt.Sprintf("ins v%d.%s[%d], v%d.%s[%d]", d.Num(), l, i, n.Num(), l, j))
+		g.a.VUmov(w, r, n, uint(i))
+		g.add(fmt.Sprintf("umov %s, v%d.%s[%d]", rt(r), n.Num(), l, i))
+		if w != Dword {
+			g.a.VSmov(w, r.X(), n, uint(i))
+			g.add(fmt.Sprintf("smov %s, v%d.%s[%d]", rt(r.X()), n.Num(), l, i))
+			if w != Word {
+				g.a.VSmov(w, r, n, uint(i))
+				g.add(fmt.Sprintf("smov %s, v%d.%s[%d]", rt(r), n.Num(), l, i))
+			}
+		}
+	})
+	g.arrs(0xff, func(g *gen, t Arr) {
+		d, n := g.vreg(), g.base()
+		g.a.VLd1r(t, d, n)
+		g.add(fmt.Sprintf("ld1r { %s }, [%s]", vt(d, t), rt(n)))
+		b := g.rnd(256)
+		v := uint64(0)
+		for i := range 8 {
+			if b>>uint(i)&1 != 0 {
+				v |= 0xff << (8 * uint(i))
+			}
+		}
+		g.a.VMoviBytes(d, v)
+		g.add(fmt.Sprintf("movi %s, #0x%x", vt(d, T2D), v))
+		g.a.AddpD(d, d)
+		g.add(fmt.Sprintf("addp d%d, %s", d.Num(), vt(d, T2D)))
+	})
+}
+
+func allCases() Vec[asmCase] {
+	g := gen{seed: 0x9e3779b97f4a7c15}
+	g.integer()
+	g.branches()
+	g.system()
+	g.memory()
+	g.floats()
+	g.vectors()
+	return move g.cases
+}

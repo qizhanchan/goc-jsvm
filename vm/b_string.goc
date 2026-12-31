@@ -1,0 +1,1376 @@
+package vm
+
+import "github.com/qizhanchan/goc-jsvm/unicodex"
+
+// String (ECMA-262 §22.1).
+
+func (vm VM) setupString() {
+	p := Obj(vm.newStringObj(vm.s().empty, vm.in(rObjectProto)))
+	vm.setIn(rStringProto, p.v())
+	c := vm.ctorG("String", 1, stringCtor, p.v())
+	_ = vm.fn(c, "fromCharCode", 1, stringFromCharCode)
+	_ = vm.fn(c, "fromCodePoint", 1, stringFromCodePoint)
+	_ = vm.fn(c, "raw", 1, stringRaw)
+	_ = vm.fn(p, "anchor", 1, strAnchor)
+	_ = vm.fn(p, "at", 1, strAt)
+	_ = vm.fn(p, "big", 0, strBig)
+	_ = vm.fn(p, "blink", 0, strBlink)
+	_ = vm.fn(p, "bold", 0, strBold)
+	_ = vm.fn(p, "charAt", 1, strCharAt)
+	_ = vm.fn(p, "charCodeAt", 1, strCharCodeAt)
+	_ = vm.fn(p, "codePointAt", 1, strCodePointAt)
+	_ = vm.fn(p, "concat", 1, strConcat)
+	_ = vm.fn(p, "endsWith", 1, strEndsWith)
+	_ = vm.fn(p, "fontcolor", 1, strFontcolor)
+	_ = vm.fn(p, "fontsize", 1, strFontsize)
+	_ = vm.fn(p, "fixed", 0, strFixed)
+	_ = vm.fn(p, "includes", 1, strIncludes)
+	_ = vm.fn(p, "indexOf", 1, strIndexOf)
+	_ = vm.fn(p, "italics", 0, strItalics)
+	_ = vm.fn(p, "lastIndexOf", 1, strLastIndexOf)
+	_ = vm.fn(p, "link", 1, strLink)
+	_ = vm.fn(p, "localeCompare", 1, strLocaleCompare)
+	_ = vm.fn(p, "match", 1, strMatch)
+	_ = vm.fn(p, "matchAll", 1, strMatchAll)
+	_ = vm.fn(p, "normalize", 0, strNormalize)
+	_ = vm.fn(p, "padEnd", 1, strPadEnd)
+	_ = vm.fn(p, "padStart", 1, strPadStart)
+	_ = vm.fn(p, "repeat", 1, strRepeat)
+	_ = vm.fn(p, "replace", 2, strReplace)
+	_ = vm.fn(p, "replaceAll", 2, strReplaceAll)
+	_ = vm.fn(p, "search", 1, strSearch)
+	_ = vm.fn(p, "slice", 2, strSlice)
+	_ = vm.fn(p, "small", 0, strSmall)
+	_ = vm.fn(p, "split", 2, strSplit)
+	_ = vm.fn(p, "strike", 0, strStrike)
+	_ = vm.fn(p, "sub", 0, strSub)
+	_ = vm.fn(p, "substr", 2, strSubstr)
+	_ = vm.fn(p, "substring", 2, strSubstring)
+	_ = vm.fn(p, "sup", 0, strSup)
+	_ = vm.fn(p, "startsWith", 1, strStartsWith)
+	_ = vm.fn(p, "toString", 0, strToString)
+	_ = vm.fn(p, "trim", 0, strTrim)
+	ts := vm.fn(p, "trimStart", 0, strTrimStart)
+	vm.putA(p, vm.atomKey("trimLeft"), ts.v(), AWC)
+	te := vm.fn(p, "trimEnd", 0, strTrimEnd)
+	vm.putA(p, vm.atomKey("trimRight"), te.v(), AWC)
+	_ = vm.fn(p, "toLocaleLowerCase", 0, strToLocaleLower)
+	_ = vm.fn(p, "toLocaleUpperCase", 0, strToLocaleUpper)
+	_ = vm.fn(p, "toLowerCase", 0, strToLower)
+	_ = vm.fn(p, "toUpperCase", 0, strToUpper)
+	_ = vm.fn(p, "valueOf", 0, strValueOf)
+	_ = vm.fnSym(p, syIterator, "[Symbol.iterator]", 0, strIterator)
+	_ = vm.fn(p, "isWellFormed", 0, strIsWellFormed)
+	_ = vm.fn(p, "toWellFormed", 0, strToWellFormed)
+	q := vm.protoObj(rStringIterProto, vm.in(rIteratorProto))
+	_ = vm.fn(q, "next", 0, strIterNext)
+	vm.tag(q, "String Iterator")
+}
+
+func stringCtor(vm VM, a Args) Value {
+	s := vm.s().empty.v()
+	if a.len() > 0 {
+		v := a.at(0)
+		if !a.isNew() && v.isSym() {
+			return vm.str(vm.symText(v)).v()
+		}
+		s = vm.toStr(v)
+		if s == Exc {
+			return Exc
+		}
+	}
+	if !a.isNew() {
+		return s
+	}
+	p := vm.protoFrom(a.newTarget(), rStringProto)
+	if p == Exc {
+		return Exc
+	}
+	return vm.newStringObj(Str(s), p)
+}
+
+func stringFromCharCode(vm VM, a Args) Value {
+	n := a.len()
+	if n == 1 {
+		c, ok := vm.toInt32(a.at(0))
+		if !ok {
+			return Exc
+		}
+		return vm.charStr(uint16(c)).v()
+	}
+	// Mostly they are all small integers.
+	ints, all := true, uint32(0)
+	for i := 0; i < n; i++ {
+		x := a.at(i)
+		if !x.isInt() {
+			ints = false
+			break
+		}
+		all |= uint32(x.int()) & 0xffff
+	}
+	if ints && n > 0 {
+		s := vm.newStr(n, all > 0xff)
+		p := uintptr(s) + strData
+		for i := 0; i < n; i++ {
+			c := uint32(a.at(i).int())
+			if all > 0xff {
+				st16(p+uintptr(i)*2, uint16(c))
+			} else {
+				st8(p+uintptr(i), uint8(c))
+			}
+		}
+		return s.v()
+	}
+	var b strBuilder
+	for i := 0; i < n; i++ {
+		c, ok := vm.toInt32(a.at(i))
+		if !ok {
+			return Exc
+		}
+		b.char(uint16(c))
+	}
+	return b.done(vm)
+}
+
+func stringFromCodePoint(vm VM, a Args) Value {
+	var b strBuilder
+	for i := 0; i < a.len(); i++ {
+		f, ok := vm.toNum(a.at(i))
+		if !ok {
+			return Exc
+		}
+		if !(f >= 0 && f <= 0x10ffff) || truncInt(f) != f {
+			return vm.throwRange("Invalid code point " + vm.goStr(vm.numToStr(f)))
+		}
+		b.rune(rune(f))
+	}
+	return b.done(vm)
+}
+
+func stringRaw(vm VM, a Args) Value {
+	c := vm.toObj(a.at(0))
+	if c == Exc {
+		return Exc
+	}
+	r := vm.getN(Obj(c), nRaw)
+	if r != Exc {
+		r = vm.toObj(r)
+	}
+	if r == Exc {
+		return Exc
+	}
+	n, ok := vm.lenOf(Obj(r))
+	if !ok {
+		return Exc
+	}
+	var b strBuilder
+	for i := int64(0); i < n; i++ {
+		v := vm.getAt(Obj(r), i)
+		if v != Exc {
+			v = vm.toStr(v)
+		}
+		if v == Exc {
+			return Exc
+		}
+		b.str(vm, Str(v))
+		if i+1 < n && i+1 < int64(a.len()) {
+			v = vm.toStr(a.at(int(i + 1)))
+			if v == Exc {
+				return Exc
+			}
+			b.str(vm, Str(v))
+		}
+	}
+	return b.done(vm)
+}
+
+// thisStr is ToString(RequireObjectCoercible(this)).
+func (vm VM) thisStr(a Args, name string) Value {
+	t := a.this()
+	if t.isStr() {
+		return t
+	}
+	return vm.thisStrSlow(t, name)
+}
+
+func (vm VM) thisStrSlow(t Value, name string) Value {
+	if t.isNullish() {
+		return vm.throwType("String.prototype." + name + " called on null or undefined")
+	}
+	return vm.toStr(t)
+}
+
+func (vm VM) stringValue(a Args, name string) Value {
+	t := a.this()
+	if t.isStr() {
+		return t
+	}
+	if t.isKind(KStringObj) {
+		return Obj(t).f(0)
+	}
+	return vm.throwType("String.prototype." + name + " requires that 'this' be a String")
+}
+
+func strToString(vm VM, a Args) Value { return vm.stringValue(a, "toString") }
+func strValueOf(vm VM, a Args) Value  { return vm.stringValue(a, "valueOf") }
+
+// strPos evaluates an integer argument for the character methods.
+func (vm VM) strPos(s Value, a Args) (float64, bool) {
+	if s == Exc {
+		return 0, false
+	}
+	v := a.at(0)
+	if v.isInt() {
+		return float64(v.int()), true
+	}
+	return vm.toInteger(v)
+}
+
+func strCharAt(vm VM, a Args) Value {
+	if t, i := a.this(), a.at(0); t.isStr() && i.isInt() && Str(t).flags()&(SF2|SFRope|SFSlice) == 0 {
+		if uint32(i.int()) >= uint32(Str(t).len()) {
+			return vm.s().empty.v()
+		}
+		return Value(ldp(vm.s().chars + uintptr(ld8(uintptr(t)+strData+uintptr(i.int())))*8))
+	}
+	s := vm.thisStr(a, "charAt")
+	f, ok := vm.strPos(s, a)
+	if !ok {
+		return Exc
+	}
+	if f < 0 || f >= float64(Str(s).len()) {
+		return vm.s().empty.v()
+	}
+	t := vm.textOf(Str(s))
+	return vm.charStr(t.at(int(f))).v()
+}
+
+func strCharCodeAt(vm VM, a Args) Value {
+	s := vm.thisStr(a, "charCodeAt")
+	f, ok := vm.strPos(s, a)
+	if !ok {
+		return Exc
+	}
+	if f < 0 || f >= float64(Str(s).len()) {
+		return nanValue
+	}
+	t := vm.textOf(Str(s))
+	return intV(int32(t.at(int(f))))
+}
+
+func (t *const text) codePoint(i int) (rune, int) {
+	c := t.at(i)
+	if c&0xfc00 == 0xd800 && i+1 < t.n {
+		if d := t.at(i + 1); d&0xfc00 == 0xdc00 {
+			return rune(c&0x3ff)<<10 + rune(d&0x3ff) + 0x10000, 2
+		}
+	}
+	return rune(c), 1
+}
+
+func strCodePointAt(vm VM, a Args) Value {
+	s := vm.thisStr(a, "codePointAt")
+	f, ok := vm.strPos(s, a)
+	if !ok {
+		return Exc
+	}
+	if f < 0 || f >= float64(Str(s).len()) {
+		return Undefined
+	}
+	t := vm.textOf(Str(s))
+	r, _ := t.codePoint(int(f))
+	return intV(int32(r))
+}
+
+func strAt(vm VM, a Args) Value {
+	s := vm.thisStr(a, "at")
+	f, ok := vm.strPos(s, a)
+	if !ok {
+		return Exc
+	}
+	n := float64(Str(s).len())
+	if f < 0 {
+		f += n
+	}
+	if f < 0 || f >= n {
+		return Undefined
+	}
+	t := vm.textOf(Str(s))
+	return vm.charStr(t.at(int(f))).v()
+}
+
+func strConcat(vm VM, a Args) Value {
+	s := vm.thisStr(a, "concat")
+	for i := 0; i < a.len() && s != Exc; i++ {
+		v := vm.toStr(a.at(i))
+		if v == Exc {
+			return Exc
+		}
+		s = vm.concat(Str(s), Str(v))
+	}
+	return s
+}
+
+// notRegExp: startsWith and friends refuse regular expressions.
+func (vm VM) notRegExp(v Value, name string) bool {
+	if v.isStr() {
+		return true
+	}
+	return vm.notRegExpSlow(v, name)
+}
+
+func (vm VM) notRegExpSlow(v Value, name string) bool {
+	r := vm.isRegExp(v)
+	if r > 0 {
+		_ = vm.throwType("First argument to String.prototype." + name + " must not be a regular expression")
+	}
+	return r == 0
+}
+
+func (vm VM) clampPos(v Value, n, def int) (int, bool) {
+	if v == Undefined {
+		return def, true
+	}
+	if v.isInt() {
+		return min(max(int(v.int()), 0), n), true
+	}
+	return vm.clampPosSlow(v, n)
+}
+
+func (vm VM) clampPosSlow(v Value, n int) (int, bool) {
+	f, ok := vm.toInteger(v)
+	if !ok {
+		return 0, false
+	}
+	return int(min(max(f, 0), float64(n))), true
+}
+
+// plainPair says that s.method(x) is called with nothing else, both strings,
+// neither a rope.
+func plainPair(a Args, s, x Value) bool {
+	return a.len() == 1 && s.isStr() && x.isStr() && (Str(s).flags()|Str(x).flags())&SFRope == 0
+}
+
+func flatText(s Str) text { return text{s.chars(), s.len(), s.two()} }
+
+func strIncludes(vm VM, a Args) Value {
+	if s, x := a.this(), a.at(0); plainPair(a, s, x) {
+		t, u := flatText(Str(s)), flatText(Str(x))
+		return boolV(t.find(&u, 0) >= 0)
+	}
+	s := vm.thisStr(a, "includes")
+	if s == Exc || !vm.notRegExp(a.at(0), "includes") {
+		return Exc
+	}
+	x := vm.toStr(a.at(0))
+	if x == Exc {
+		return Exc
+	}
+	i, ok := vm.clampPos(a.at(1), Str(s).len(), 0)
+	if !ok {
+		return Exc
+	}
+	t, u := vm.textOf(Str(s)), vm.textOf(Str(x))
+	return boolV(t.find(&u, i) >= 0)
+}
+
+func strIndexOf(vm VM, a Args) Value {
+	if s, x := a.this(), a.at(0); plainPair(a, s, x) {
+		t, u := flatText(Str(s)), flatText(Str(x))
+		return intV(int32(t.find(&u, 0)))
+	}
+	s := vm.thisStr(a, "indexOf")
+	if s == Exc {
+		return Exc
+	}
+	x := vm.toStr(a.at(0))
+	if x == Exc {
+		return Exc
+	}
+	i, ok := vm.clampPos(a.at(1), Str(s).len(), 0)
+	if !ok {
+		return Exc
+	}
+	t, u := vm.textOf(Str(s)), vm.textOf(Str(x))
+	return intV(int32(t.find(&u, i)))
+}
+
+func strLastIndexOf(vm VM, a Args) Value {
+	s := vm.thisStr(a, "lastIndexOf")
+	if s == Exc {
+		return Exc
+	}
+	x := vm.toStr(a.at(0))
+	if x == Exc {
+		return Exc
+	}
+	f, ok := vm.toNum(a.at(1))
+	if !ok {
+		return Exc
+	}
+	n := Str(s).len()
+	i := n
+	if f == f {
+		i = int(min(max(truncInt(f), 0), float64(n)))
+	}
+	t, u := vm.textOf(Str(s)), vm.textOf(Str(x))
+	return intV(int32(t.findLast(&u, i)))
+}
+
+func strStartsWith(vm VM, a Args) Value {
+	if s, x := a.this(), a.at(0); plainPair(a, s, x) {
+		t, u := flatText(Str(s)), flatText(Str(x))
+		if u.n > t.n {
+			return False
+		}
+		w := t.sub(0, u.n)
+		return boolV(w.equal(&u))
+	}
+	s := vm.thisStr(a, "startsWith")
+	if s == Exc || !vm.notRegExp(a.at(0), "startsWith") {
+		return Exc
+	}
+	x := vm.toStr(a.at(0))
+	if x == Exc {
+		return Exc
+	}
+	i, ok := vm.clampPos(a.at(1), Str(s).len(), 0)
+	if !ok {
+		return Exc
+	}
+	t, u := vm.textOf(Str(s)), vm.textOf(Str(x))
+	if i+u.n > t.n {
+		return False
+	}
+	w := t.sub(i, i+u.n)
+	return boolV(w.equal(&u))
+}
+
+func strEndsWith(vm VM, a Args) Value {
+	if s, x := a.this(), a.at(0); plainPair(a, s, x) {
+		t, u := flatText(Str(s)), flatText(Str(x))
+		if u.n > t.n {
+			return False
+		}
+		w := t.sub(t.n-u.n, t.n)
+		return boolV(w.equal(&u))
+	}
+	s := vm.thisStr(a, "endsWith")
+	if s == Exc || !vm.notRegExp(a.at(0), "endsWith") {
+		return Exc
+	}
+	x := vm.toStr(a.at(0))
+	if x == Exc {
+		return Exc
+	}
+	n := Str(s).len()
+	i, ok := vm.clampPos(a.at(1), n, n)
+	if !ok {
+		return Exc
+	}
+	t, u := vm.textOf(Str(s)), vm.textOf(Str(x))
+	if u.n > i {
+		return False
+	}
+	w := t.sub(i-u.n, i)
+	return boolV(w.equal(&u))
+}
+
+func strLocaleCompare(vm VM, a Args) Value {
+	s := vm.thisStr(a, "localeCompare")
+	if s == Exc {
+		return Exc
+	}
+	x := vm.toStr(a.at(0))
+	if x == Exc {
+		return Exc
+	}
+	return vm.localeCompare(Str(s), Str(x), a.at(1), a.at(2))
+}
+
+func strNormalize(vm VM, a Args) Value {
+	s := vm.thisStr(a, "normalize")
+	if s == Exc {
+		return Exc
+	}
+	form := unicodex.NFC
+	if a.at(0) != Undefined {
+		f := vm.toStr(a.at(0))
+		if f == Exc {
+			return Exc
+		}
+		switch vm.goStr(Str(f)) {
+		case "NFC":
+		case "NFD":
+			form = unicodex.NFD
+		case "NFKC":
+			form = unicodex.NFKC
+		case "NFKD":
+			form = unicodex.NFKD
+		default:
+			return vm.throwRange("The normalization form should be one of NFC, NFD, NFKC, NFKD.")
+		}
+	}
+	t := vm.textOf(Str(s))
+	var out Vec[uint16]
+	if t.two {
+		if unicodex.IsNormalized(t.u16(), form) {
+			return s
+		}
+		unicodex.AppendNormalized(&out, t.u16(), form)
+	} else {
+		if unicodex.IsNormalized(t.b8(), form) {
+			return s
+		}
+		unicodex.AppendNormalized(&out, t.b8(), form)
+	}
+	return vm.strFrom16(out[:]).v()
+}
+
+func (vm VM) pad(a Args, start bool, name string) Value {
+	s := vm.thisStr(a, name)
+	if s == Exc {
+		return Exc
+	}
+	n, ok := vm.toLength(a.at(0))
+	if !ok {
+		return Exc
+	}
+	have := int64(Str(s).len())
+	if n <= have {
+		return s
+	}
+	f := vm.charStr(' ')
+	if a.at(1) != Undefined {
+		x := vm.toStr(a.at(1))
+		if x == Exc {
+			return Exc
+		}
+		f = Str(x)
+	}
+	if f.len() == 0 {
+		return s
+	}
+	if n > maxStrLen {
+		return vm.throwRange("Invalid string length")
+	}
+	k := int(n - have)
+	r := vm.repeat(f, (k+f.len()-1)/f.len())
+	if r == Exc {
+		return Exc
+	}
+	p := vm.substr(Str(r), 0, k)
+	if start {
+		return vm.concat(p, Str(s))
+	}
+	return vm.concat(Str(s), p)
+}
+
+func strPadStart(vm VM, a Args) Value { return vm.pad(a, true, "padStart") }
+func strPadEnd(vm VM, a Args) Value   { return vm.pad(a, false, "padEnd") }
+
+func (vm VM) repeat(s Str, n int) Value {
+	total := int64(s.len()) * int64(n)
+	if total > maxStrLen {
+		return vm.throwRange("Invalid string length")
+	}
+	if total == 0 {
+		return vm.s().empty.v()
+	}
+	if n == 1 {
+		return s.v()
+	}
+	r := vm.newStr(int(total), s.two())
+	b := uint(0)
+	if s.two() {
+		b = 1
+	}
+	at := uintptr(r) + strData
+	vm.copyChars(at, s.two(), s)
+	have := s.len() << b
+	size := int(total) << b
+	for have < size {
+		k := min(have, size-have)
+		copyMem(at+uintptr(have), at, k)
+		have += k
+	}
+	return r.v()
+}
+
+func strRepeat(vm VM, a Args) Value {
+	s := vm.thisStr(a, "repeat")
+	if s == Exc {
+		return Exc
+	}
+	f, ok := vm.toInteger(a.at(0))
+	if !ok {
+		return Exc
+	}
+	if f < 0 || f == inf {
+		return vm.throwRange("Invalid count value: " + vm.describe(a.at(0)))
+	}
+	if Str(s).len() == 0 {
+		return s
+	}
+	if f > maxStrLen {
+		return vm.throwRange("Invalid string length")
+	}
+	return vm.repeat(Str(s), int(f))
+}
+
+func strSlice(vm VM, a Args) Value {
+	s := vm.thisStr(a, "slice")
+	if s == Exc {
+		return Exc
+	}
+	n := int64(Str(s).len())
+	i, ok := vm.relIndex(a.at(0), n, 0)
+	if !ok {
+		return Exc
+	}
+	j, ok := vm.relIndex(a.at(1), n, n)
+	if !ok {
+		return Exc
+	}
+	if i >= j {
+		return vm.s().empty.v()
+	}
+	return vm.substr(Str(s), int(i), int(j)).v()
+}
+
+func strSubstring(vm VM, a Args) Value {
+	s := vm.thisStr(a, "substring")
+	if s == Exc {
+		return Exc
+	}
+	n := Str(s).len()
+	i, ok := vm.clampPos(a.at(0), n, 0)
+	if !ok {
+		return Exc
+	}
+	j, ok := vm.clampPos(a.at(1), n, n)
+	if !ok {
+		return Exc
+	}
+	return vm.substr(Str(s), min(i, j), max(i, j)).v()
+}
+
+func strSubstr(vm VM, a Args) Value {
+	s := vm.thisStr(a, "substr")
+	if s == Exc {
+		return Exc
+	}
+	n := int64(Str(s).len())
+	i, ok := vm.relIndex(a.at(0), n, 0)
+	if !ok {
+		return Exc
+	}
+	l := n - i
+	if a.at(1) != Undefined {
+		f, ok := vm.toInteger(a.at(1))
+		if !ok {
+			return Exc
+		}
+		l = int64(min(max(f, 0), float64(l)))
+	}
+	if l <= 0 {
+		return vm.s().empty.v()
+	}
+	return vm.substr(Str(s), int(i), int(i+l)).v()
+}
+
+func (vm VM) trimStr(a Args, left, right bool, name string) Value {
+	s := vm.thisStr(a, name)
+	if s == Exc {
+		return Exc
+	}
+	t := vm.textOf(Str(s))
+	u := t.trim(left, right)
+	if u.n == t.n {
+		return s
+	}
+	w := uint(0)
+	if t.two {
+		w = 1
+	}
+	i := int(u.p-t.p) >> w
+	return vm.substr(Str(s), i, i+u.n).v()
+}
+
+func strTrim(vm VM, a Args) Value      { return vm.trimStr(a, true, true, "trim") }
+func strTrimStart(vm VM, a Args) Value { return vm.trimStr(a, true, false, "trimStart") }
+func strTrimEnd(vm VM, a Args) Value   { return vm.trimStr(a, false, true, "trimEnd") }
+
+func (vm VM) changeCase(s Str, upper bool) Value {
+	t := vm.textOf(s)
+	if !t.two {
+		b := t.b8()
+		// Often there is nothing to change.
+		i := 0
+		if !upper {
+			// Eight at a time: no letter A to Z and nothing above ASCII.
+			const ones = uint64(0x0101010101010101)
+			for i+8 <= len(b) {
+				w := ld64(t.p + uintptr(i))
+				if (w|(w+ones*(0x80-'A'))&^(w+ones*(0x7f-'Z')))&(ones*0x80) != 0 {
+					break
+				}
+				i += 8
+			}
+		}
+		for i < len(b) {
+			c := b[i]
+			if c >= 0x80 || upper && c >= 'a' && c <= 'z' || !upper && c >= 'A' && c <= 'Z' {
+				break
+			}
+			i++
+		}
+		if i == len(b) {
+			return s.v()
+		}
+		if !upper {
+			r := vm.newStr(len(b), false)
+			d := uintptr(r) + strData
+			b = bytesAt(vm.textOf(s).p, len(b))
+			for i := 0; i < len(b); i++ {
+				c := b[i]
+				if c < 0x80 {
+					if c >= 'A' && c <= 'Z' {
+						c += 32
+					}
+				} else {
+					c = unicodex.Lower8(c)
+				}
+				st8(d+uintptr(i), c)
+			}
+			return r.v()
+		}
+		if asciiLen(t.p, t.n) == t.n {
+			r := vm.newStr(t.n, false)
+			d := uintptr(r) + strData
+			for j := uintptr(0); j < uintptr(t.n); j++ {
+				c := ld8(t.p + j)
+				if c >= 'a' && c <= 'z' {
+					c -= 32
+				}
+				st8(d+j, c)
+			}
+			return r.v()
+		}
+		var out Vec[uint8]
+		if unicodex.AppendUpper8(&out, b) {
+			return vm.strFrom8(out[:]).v()
+		}
+		var wide Vec[uint16]
+		unicodex.AppendUpper(&wide, b)
+		if len(wide) > maxStrLen {
+			return vm.throwRange("Invalid string length")
+		}
+		return vm.strFrom16(wide[:]).v()
+	}
+	var out Vec[uint16]
+	if upper {
+		unicodex.AppendUpper(&out, t.u16())
+	} else {
+		unicodex.AppendLower(&out, t.u16())
+	}
+	if len(out) > maxStrLen {
+		return vm.throwRange("Invalid string length")
+	}
+	return vm.strFrom16(out[:]).v()
+}
+
+func strToLower(vm VM, a Args) Value {
+	s := vm.thisStr(a, "toLowerCase")
+	if s == Exc {
+		return Exc
+	}
+	return vm.changeCase(Str(s), false)
+}
+
+func strToUpper(vm VM, a Args) Value {
+	s := vm.thisStr(a, "toUpperCase")
+	if s == Exc {
+		return Exc
+	}
+	return vm.changeCase(Str(s), true)
+}
+
+func strToLocaleLower(vm VM, a Args) Value {
+	s := vm.thisStr(a, "toLocaleLowerCase")
+	if s == Exc {
+		return Exc
+	}
+	return vm.localeCase(Str(s), a.at(0), false)
+}
+
+func strToLocaleUpper(vm VM, a Args) Value {
+	s := vm.thisStr(a, "toLocaleUpperCase")
+	if s == Exc {
+		return Exc
+	}
+	return vm.localeCase(Str(s), a.at(0), true)
+}
+
+func strIsWellFormed(vm VM, a Args) Value {
+	s := vm.thisStr(a, "isWellFormed")
+	if s == Exc {
+		return Exc
+	}
+	t := vm.textOf(Str(s))
+	return boolV(t.wellFormed())
+}
+
+func (t *const text) wellFormed() bool {
+	if !t.two {
+		return true
+	}
+	for i := 0; i < t.n; i++ {
+		r, k := t.codePoint(i)
+		if k == 1 && r&^0x7ff == 0xd800 {
+			return false
+		}
+		i += k - 1
+	}
+	return true
+}
+
+func strToWellFormed(vm VM, a Args) Value {
+	s := vm.thisStr(a, "toWellFormed")
+	if s == Exc {
+		return Exc
+	}
+	t := vm.textOf(Str(s))
+	if t.wellFormed() {
+		return s
+	}
+	var out Vec[uint16]
+	for i := 0; i < t.n; i++ {
+		r, k := t.codePoint(i)
+		if k == 1 && r&^0x7ff == 0xd800 {
+			out = append(out, 0xfffd)
+			continue
+		}
+		out = append(out, t.at(i))
+		if k == 2 {
+			i++
+			out = append(out, t.at(i))
+		}
+	}
+	return vm.strFrom16(out[:]).v()
+}
+
+func strIterator(vm VM, a Args) Value {
+	s := vm.thisStr(a, "[Symbol.iterator]")
+	if s == Exc {
+		return Exc
+	}
+	o := vm.newObj(KStringIter, vm.in(rStringIterProto), 2)
+	o.setF(vm, 0, s)
+	o.setF(vm, 1, intV(0))
+	return o.v()
+}
+
+func strIterNext(vm VM, a Args) Value {
+	it := vm.recv(a, KStringIter, "String Iterator.prototype.next")
+	if it == 0 {
+		return Exc
+	}
+	s := it.f(0)
+	if s == Undefined {
+		return vm.iterResult(Undefined, true)
+	}
+	i := int(it.f(1).int())
+	t := vm.textOf(Str(s))
+	if i >= t.n {
+		it.setF(vm, 0, Undefined)
+		return vm.iterResult(Undefined, true)
+	}
+	_, k := t.codePoint(i)
+	it.setF(vm, 1, intV(int32(i+k)))
+	return vm.iterResult(vm.substr(Str(s), i, i+k).v(), false)
+}
+
+// --- the HTML methods ---
+
+func (vm VM) htmlTag(a Args, name, tag, attr string) Value {
+	s := vm.thisStr(a, name)
+	if s == Exc {
+		return Exc
+	}
+	var b strBuilder
+	b.ascii("<" + tag)
+	if attr != "" {
+		v := vm.toStr(a.at(0))
+		if v == Exc {
+			return Exc
+		}
+		b.ascii(" " + attr + "=\"")
+		t := vm.textOf(Str(v))
+		for i := 0; i < t.n; i++ {
+			if t.at(i) == '"' {
+				b.ascii("&quot;")
+			} else {
+				b.char(t.at(i))
+			}
+		}
+		b.ascii("\"")
+	}
+	b.ascii(">")
+	b.str(vm, Str(s))
+	b.ascii("</" + tag + ">")
+	return b.done(vm)
+}
+
+func strAnchor(vm VM, a Args) Value    { return vm.htmlTag(a, "anchor", "a", "name") }
+func strBig(vm VM, a Args) Value       { return vm.htmlTag(a, "big", "big", "") }
+func strBlink(vm VM, a Args) Value     { return vm.htmlTag(a, "blink", "blink", "") }
+func strBold(vm VM, a Args) Value      { return vm.htmlTag(a, "bold", "b", "") }
+func strFixed(vm VM, a Args) Value     { return vm.htmlTag(a, "fixed", "tt", "") }
+func strFontcolor(vm VM, a Args) Value { return vm.htmlTag(a, "fontcolor", "font", "color") }
+func strFontsize(vm VM, a Args) Value  { return vm.htmlTag(a, "fontsize", "font", "size") }
+func strItalics(vm VM, a Args) Value   { return vm.htmlTag(a, "italics", "i", "") }
+func strLink(vm VM, a Args) Value      { return vm.htmlTag(a, "link", "a", "href") }
+func strSmall(vm VM, a Args) Value     { return vm.htmlTag(a, "small", "small", "") }
+func strStrike(vm VM, a Args) Value    { return vm.htmlTag(a, "strike", "strike", "") }
+func strSub(vm VM, a Args) Value       { return vm.htmlTag(a, "sub", "sub", "") }
+func strSup(vm VM, a Args) Value       { return vm.htmlTag(a, "sup", "sup", "") }
+
+// --- methods that ask the argument ---
+
+// delegate looks for a method under a well-known symbol of an object argument:
+// Undefined if there is none.
+func (vm VM) delegate(v Value, sym int) Value {
+	if !v.isObj() {
+		return Undefined
+	}
+	return vm.method(v, vm.sy(sym))
+}
+
+func (vm VM) needThis(a Args, name string) bool {
+	if a.this().isNullish() {
+		_ = vm.throwType("String.prototype." + name + " called on null or undefined")
+		return false
+	}
+	return true
+}
+
+// viaRegExp makes a regular expression of the argument and calls its method.
+func (vm VM) viaRegExp(a Args, sym int, flags string) Value {
+	s := vm.toStr(a.this())
+	if s == Exc {
+		return Exc
+	}
+	p := vm.s().empty.v()
+	if a.at(0) != Undefined {
+		p = vm.toStr(a.at(0))
+		if p == Exc {
+			return Exc
+		}
+	}
+	r := vm.newRegExp(Str(p), vm.str(flags), vm.in(rRegExpProto))
+	if r == Exc {
+		return Exc
+	}
+	m := vm.getK(Obj(r), vm.sy(sym))
+	if m == Exc {
+		return Exc
+	}
+	return vm.call(m, r, s)
+}
+
+func strMatch(vm VM, a Args) Value {
+	if !vm.needThis(a, "match") {
+		return Exc
+	}
+	if vm.reDirect(a, 0) {
+		return reMatch(vm, a)
+	}
+	m := vm.delegate(vm.reArgOwn(a), syMatch)
+	if m != Undefined {
+		if m == Exc {
+			return Exc
+		}
+		return vm.call(m, a.at(0), a.this())
+	}
+	return vm.viaRegExp(a, syMatch, "")
+}
+
+// needGlobal: matchAll and replaceAll want the g flag.
+func (vm VM) needGlobal(v Value, name string) bool {
+	r := vm.isRegExp(v)
+	if r <= 0 {
+		return r == 0
+	}
+	f := vm.getN(Obj(v), nFlags)
+	if f == Exc {
+		return false
+	}
+	if f.isNullish() {
+		_ = vm.throwType("String.prototype." + name + " called with a non-global RegExp argument")
+		return false
+	}
+	f = vm.toStr(f)
+	if f == Exc {
+		return false
+	}
+	t := vm.textOf(Str(f))
+	for i := 0; i < t.n; i++ {
+		if t.at(i) == 'g' {
+			return true
+		}
+	}
+	_ = vm.throwType("String.prototype." + name + " called with a non-global RegExp argument")
+	return false
+}
+
+func strMatchAll(vm VM, a Args) Value {
+	if !vm.needThis(a, "matchAll") {
+		return Exc
+	}
+	if a.at(0).isObj() {
+		if !vm.needGlobal(a.at(0), "matchAll") {
+			return Exc
+		}
+		m := vm.delegate(a.at(0), syMatchAll)
+		if m != Undefined {
+			if m == Exc {
+				return Exc
+			}
+			return vm.call(m, a.at(0), a.this())
+		}
+	}
+	return vm.viaRegExp(a, syMatchAll, "g")
+}
+
+func strSearch(vm VM, a Args) Value {
+	if !vm.needThis(a, "search") {
+		return Exc
+	}
+	if vm.reDirect(a, 2) {
+		return reSearch(vm, a)
+	}
+	_ = vm.reArgOwn(a)
+	m := vm.delegate(a.at(0), sySearch)
+	if m != Undefined {
+		if m == Exc {
+			return Exc
+		}
+		return vm.call(m, a.at(0), a.this())
+	}
+	return vm.viaRegExp(a, sySearch, "")
+}
+
+func strReplace(vm VM, a Args) Value    { return vm.replaceStr(a, false, "replace") }
+func strReplaceAll(vm VM, a Args) Value { return vm.replaceStr(a, true, "replaceAll") }
+
+func (vm VM) replaceStr(a Args, all bool, name string) Value {
+	if !vm.needThis(a, name) {
+		return Exc
+	}
+	pat, rep := a.at(0), a.at(1)
+	if !all && rep.isStr() && vm.reDirect(a, 1) {
+		return reReplace(vm, a)
+	}
+	if !(pat.isKind(KRegExp) && vm.pristine(Obj(pat)) && vm.x().extra.reSymOK[1]) {
+		pat = vm.reArgOwn(a)
+	}
+	if pat.isObj() {
+		if all && !vm.needGlobal(pat, name) {
+			return Exc
+		}
+		m := vm.delegate(pat, syReplace)
+		if m != Undefined {
+			if m == Exc {
+				return Exc
+			}
+			return vm.call(m, pat, a.this(), rep)
+		}
+	}
+	s := vm.toStr(a.this())
+	if s == Exc {
+		return Exc
+	}
+	p := vm.toStr(pat)
+	if p == Exc {
+		return Exc
+	}
+	fn := isCallable(rep)
+	if !fn {
+		rep = vm.toStr(rep)
+		if rep == Exc {
+			return Exc
+		}
+	}
+	t, u := vm.textOf(Str(s)), vm.textOf(Str(p))
+	at := t.find(&u, 0)
+	if at < 0 {
+		return s
+	}
+	plain := false // nothing to put into the replacement
+	if !fn {
+		r := vm.textOf(Str(rep))
+		plain = true
+		for i := 0; i < r.n && plain; i++ {
+			plain = r.at(i) != '$'
+		}
+	}
+	if plain && !all && !t.two {
+		// One place, one-byte text: the result is written at once.
+		if r := vm.textOf(Str(rep)); !r.two {
+			if n := t.n - u.n + r.n; n > 1 && n <= maxStrLen {
+				out := vm.newStr(n, false)
+				d := uintptr(out) + strData
+				copyMem(d, t.p, at)
+				copyMem(d+uintptr(at), r.p, r.n)
+				copyMem(d+uintptr(at+r.n), t.p+uintptr(at+u.n), t.n-at-u.n)
+				return out.v()
+			}
+		}
+	}
+	var b strBuilder
+	last := 0
+	step := max(1, u.n)
+	for at >= 0 {
+		w := t.sub(last, at)
+		b.text(&w)
+		if fn {
+			r := vm.call(rep, Undefined, p, intV(int32(at)), s)
+			if r != Exc {
+				r = vm.toStr(r)
+			}
+			if r == Exc {
+				return Exc
+			}
+			b.str(vm, Str(r))
+			t = vm.textOf(Str(s))
+			u = vm.textOf(Str(p))
+		} else if plain {
+			b.str(vm, Str(rep))
+		} else {
+			caps := [2]int32{int32(at), int32(at + u.n)}
+			if !vm.substitute(&b, Str(rep), Str(s), caps[:], Undefined, Undefined) {
+				return Exc
+			}
+		}
+		last = at + u.n
+		if !all || at+step > t.n {
+			break
+		}
+		at = t.find(&u, at+step)
+	}
+	w := t.sub(last, t.n)
+	b.text(&w)
+	return b.done(vm)
+}
+
+// substitute is GetSubstitution. caps are the offsets of the match and its
+// groups; if they are not known, list is an engine array of the groups' values.
+func (vm VM) substitute(b *strBuilder, rep, s Str, caps []const int32, list, groups Value) bool {
+	r := vm.textOf(rep)
+	t := vm.textOf(s)
+	m := len(caps)/2 - 1
+	if list != Undefined {
+		m = int(Obj(list).arrLen())
+	}
+	i := 0
+	for i < r.n && b.len() <= maxStrLen {
+		c := r.at(i)
+		if c != '$' || i+1 >= r.n {
+			b.char(c)
+			i++
+			continue
+		}
+		d := r.at(i + 1)
+		switch {
+		case d == '$':
+			b.char('$')
+			i += 2
+		case d == '&':
+			w := t.sub(int(caps[0]), int(caps[1]))
+			b.text(&w)
+			i += 2
+		case d == '`':
+			w := t.sub(0, int(caps[0]))
+			b.text(&w)
+			i += 2
+		case d == '\'':
+			w := t.sub(min(int(caps[1]), t.n), t.n)
+			b.text(&w)
+			i += 2
+		case d >= '0' && d <= '9':
+			n := int(d - '0')
+			k := 2
+			if i+2 < r.n && r.at(i+2) >= '0' && r.at(i+2) <= '9' {
+				if x := n*10 + int(r.at(i+2)-'0'); x >= 1 && x <= m {
+					n = x
+					k = 3
+				}
+			}
+			if n < 1 || n > m {
+				b.char('$')
+				i++
+				continue
+			}
+			if list != Undefined {
+				if v := valsAt(Obj(list).elems(), n-1); v.isStr() {
+					b.str(vm, Str(v))
+				}
+			} else if caps[n*2] >= 0 {
+				w := t.sub(int(caps[n*2]), int(caps[n*2+1]))
+				b.text(&w)
+			}
+			i += k
+		case d == '<' && groups != Undefined:
+			j := i + 2
+			for j < r.n && r.at(j) != '>' {
+				j++
+			}
+			if j >= r.n {
+				b.char('$')
+				i++
+				continue
+			}
+			k := vm.keyOfStr(vm.substr(rep, i+2, j))
+			v := vm.get(Obj(groups), k, groups)
+			if v == Exc {
+				return false
+			}
+			if v != Undefined {
+				v = vm.toStr(v)
+				if v == Exc {
+					return false
+				}
+				b.str(vm, Str(v))
+			}
+			i = j + 1
+			r = vm.textOf(rep)
+			t = vm.textOf(s)
+		default:
+			b.char('$')
+			i++
+		}
+	}
+	return true
+}
+
+// splitStr is s.split(x) for a separator that is not empty: the parts are
+// counted first, so that the array is made once.
+func (vm VM) splitStr(s, x Str) Value {
+	t, u := vm.textOf(s), vm.textOf(x)
+	one := !t.two && !u.two && u.n == 1
+	c := uint8(0)
+	if one {
+		c = ld8(u.p)
+	}
+	parts := 1
+	if one {
+		for i := uintptr(0); i < uintptr(t.n); i++ {
+			if ld8(t.p+i) == c {
+				parts++
+			}
+		}
+	} else {
+		for last := 0; ; parts++ {
+			i := t.find(&u, last)
+			if i < 0 {
+				break
+			}
+			last = i + u.n
+		}
+	}
+	if parts == 1 {
+		out := vm.newArray(1)
+		stv(out.elems()+valsHdr, s.v())
+		return out.v()
+	}
+	out := vm.newArray(parts)
+	e := out.elems()
+	last := 0
+	for k := 0; k < parts-1; k++ {
+		i := last
+		if one {
+			for ld8(t.p+uintptr(i)) != c {
+				i++
+			}
+		} else {
+			i = t.find(&u, last)
+		}
+		vm.valsSet(e, k, vm.substr(s, last, i).v())
+		last = i + u.n
+	}
+	vm.valsSet(e, parts-1, vm.substr(s, last, t.n).v())
+	return out.v()
+}
+
+func strSplit(vm VM, a Args) Value {
+	if !vm.needThis(a, "split") {
+		return Exc
+	}
+	sep, lim := a.at(0), a.at(1)
+	if lim == Undefined && sep.isStr() && a.this().isStr() && Str(sep).len() > 0 {
+		return vm.splitStr(Str(a.this()), Str(sep))
+	}
+	if lim == Undefined && vm.reDirect(a, 3) {
+		return reSplit(vm, a)
+	}
+	m := vm.delegate(sep, sySplit)
+	if m != Undefined {
+		if m == Exc {
+			return Exc
+		}
+		return vm.call(m, sep, a.this(), lim)
+	}
+	s := vm.toStr(a.this())
+	if s == Exc {
+		return Exc
+	}
+	n := ^uint32(0)
+	if lim != Undefined {
+		ok := true
+		n, ok = vm.toUint32(lim)
+		if !ok {
+			return Exc
+		}
+	}
+	x := vm.toStr(sep)
+	if x == Exc {
+		return Exc
+	}
+	out := vm.newArray(0)
+	if n == 0 {
+		return out.v()
+	}
+	if sep == Undefined {
+		vm.push(out, s)
+		return out.v()
+	}
+	t, u := vm.textOf(Str(s)), vm.textOf(Str(x))
+	if t.n == 0 {
+		if u.n > 0 {
+			vm.push(out, s)
+		}
+		return out.v()
+	}
+	if u.n == 0 {
+		k := min(int(n), t.n)
+		for i := 0; i < k; i++ {
+			vm.push(out, vm.charStr(t.at(i)).v())
+		}
+		return out.v()
+	}
+	last := 0
+	for {
+		i := t.find(&u, last)
+		if i < 0 {
+			break
+		}
+		vm.push(out, vm.substr(Str(s), last, i).v())
+		if out.arrLen() == n {
+			return out.v()
+		}
+		last = i + u.n
+	}
+	vm.push(out, vm.substr(Str(s), last, t.n).v())
+	return out.v()
+}

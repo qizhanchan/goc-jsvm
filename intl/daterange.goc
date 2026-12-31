@@ -1,0 +1,722 @@
+package intl
+
+// Ranges of dates, after ICU's DateIntervalFormat.
+
+const (
+	ivEra = iota
+	ivYear
+	ivMonth
+	ivDate
+	ivHalf
+	ivHour
+	ivMinute
+	ivSecond
+	ivMilli
+	ivCount
+)
+
+// ivPat is the pattern for ranges whose largest different field is one: two
+// parts, or a whole pattern in second.
+type ivPat struct {
+	set           bool
+	first, second string
+	later         bool // the end is written first
+}
+
+type interval struct {
+	pats     [ivCount]ivPat
+	fallback string
+	glue     string
+	date     string // patterns of the date and of the time alone
+	time     string
+	single   string
+}
+
+// ivSkels are the skeletons of a calendar with patterns for ranges.
+type ivTable struct {
+	keys Vec[string]
+	vals Vec[string]
+}
+
+func (t *const ivTable) get(sk, field string) string {
+	for i := 0; i < len(t.keys); i++ {
+		k := t.keys[i]
+		if len(k) == len(sk)+2 && k[len(sk)] == '/' && k[:len(sk)] == sk && k[len(sk)+1:] == field {
+			return t.vals[i]
+		}
+	}
+	return ""
+}
+
+func (t *const ivTable) pattern(sk string, f int) string {
+	switch f {
+	case ivEra:
+		return t.get(sk, "G")
+	case ivYear:
+		return t.get(sk, "y")
+	case ivMonth:
+		return t.get(sk, "M")
+	case ivDate:
+		return t.get(sk, "d")
+	case ivHalf:
+		if p := t.get(sk, "B"); p != "" {
+			return p
+		}
+		return t.get(sk, "a")
+	case ivHour:
+		if p := t.get(sk, "H"); p != "" {
+			return p
+		}
+		return t.get(sk, "h")
+	case ivMinute:
+		return t.get(sk, "m")
+	}
+	return ""
+}
+
+func widths(s string) [58]int {
+	var w [58]int
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'z' {
+			w[int(s[i]-'A')]++
+		}
+	}
+	return w
+}
+
+func without(s string, drop string) string {
+	b := Vec[byte]{}
+	for i := 0; i < len(s); i++ {
+		if indexByte(drop, s[i]) < 0 {
+			b = append(b, s[i])
+		}
+	}
+	return string(b)
+}
+
+func indexByte(s string, c byte) int {
+	for i := 0; i < len(s); i++ {
+		if s[i] == c {
+			return i
+		}
+	}
+	return -1
+}
+
+// best finds the closest skeleton; how is -1 when fields differ, 0 for the same
+// one, 1 for other widths, 2 for other letters.
+func (t *const ivTable) best(sk string) (best string, how int) {
+	in := sk
+	alt := false
+	for i := 0; i < len(sk); i++ {
+		if indexByte("zkKab", sk[i]) >= 0 {
+			alt = true
+		}
+	}
+	if alt {
+		in = replaceByte(replaceByte(replaceByte(without(sk, "ab"), 'z', 'v'), 'k', 'H'), 'K', 'h')
+	}
+	w := widths(in)
+	dist := 0x7fffffff
+	last := ""
+	for i := 0; i < len(t.keys); i++ {
+		k := t.keys[i]
+		if len(k) < 3 || k[len(k)-2] != '/' {
+			continue
+		}
+		k = k[:len(k)-2]
+		if k == last {
+			continue
+		}
+		last = k
+		x := widths(k)
+		d := 0
+		diff := 1
+		for j := 0; j < 58; j++ {
+			a, b := w[j], x[j]
+			switch {
+			case a == b:
+			case a == 0 || b == 0:
+				diff = -1
+				d += 0x1000
+			case j == 'M'-'A' && (a <= 2) != (b <= 2):
+				d += 0x100
+			default:
+				d += max(a-b, b-a)
+			}
+		}
+		if d < dist {
+			best = k
+			dist = d
+			how = diff
+		}
+		if d == 0 {
+			how = 0
+			break
+		}
+	}
+	if alt && how != -1 {
+		how = 2
+	}
+	return best, how
+}
+
+// splitRange finds where the second date of a pattern starts: at the first
+// field that comes again.
+func splitRange(p string) int {
+	var seen [58]bool
+	quote := false
+	prev := byte(0)
+	count := 0
+	i := 0
+	found := false
+	for ; i < len(p); i++ {
+		c := p[i]
+		if c != prev && count > 0 {
+			if seen[int(prev-'A')] {
+				found = true
+				break
+			}
+			seen[int(prev-'A')] = true
+			count = 0
+		}
+		if c == '\'' {
+			if i+1 < len(p) && p[i+1] == '\'' {
+				i++
+			} else {
+				quote = !quote
+			}
+		} else if !quote && isLetter(c) {
+			prev = c
+			count++
+		}
+	}
+	if count > 0 && !found && !seen[int(prev-'A')] {
+		count = 0
+	}
+	return i - count
+}
+
+func (v *interval) set(f int, p string, later bool) {
+	const latest = "latestFirst:"
+	const earliest = "earliestFirst:"
+	if len(p) > len(latest) && p[:len(latest)] == latest {
+		later = true
+		p = p[len(latest):]
+	} else if len(p) > len(earliest) && p[:len(earliest)] == earliest {
+		later = false
+		p = p[len(earliest):]
+	}
+	i := splitRange(p)
+	v.pats[f] = ivPat{true, p[:i], p[i:], later}
+}
+
+func (v *interval) whole(f int, p string) { v.pats[f] = ivPat{set: true, second: p} }
+
+// ignored tells whether a pattern has no field as small as f.
+func ignored(p string, f int) bool {
+	lv := [ivCount]int{0, 10, 20, 30, 40, 50, 60, 70, 80}[f]
+	quote := false
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		if c == '\'' {
+			quote = !quote
+			continue
+		}
+		if quote || !isLetter(c) {
+			continue
+		}
+		l := -1
+		switch c {
+		case 'G', 'z', 'Z', 'v', 'V':
+			l = 0
+		case 'y', 'Y', 'u', 'r', 'U':
+			l = 10
+		case 'M', 'L', 'Q', 'q', 'w':
+			l = 20
+		case 'd', 'E', 'e', 'c', 'D', 'F', 'g', 'W':
+			l = 30
+		case 'a', 'A':
+			l = 40
+		case 'h', 'H', 'k', 'K':
+			l = 50
+		case 'm':
+			l = 60
+		case 's':
+			l = 70
+		case 'S':
+			l = 80
+		}
+		if lv <= l {
+			return false
+		}
+	}
+	return true
+}
+
+// adjustRange gives the fields of a pattern the widths of the skeleton.
+func adjustRange(in, best, p string, how int) string {
+	if how == 2 {
+		if indexByte(in, 'z') >= 0 {
+			p = swapLetter(p, 'v', 'z')
+		}
+		if indexByte(in, 'K') >= 0 {
+			p = swapLetter(p, 'h', 'K')
+		}
+		if indexByte(in, 'k') >= 0 {
+			p = swapLetter(p, 'H', 'k')
+		}
+		if indexByte(in, 'b') >= 0 {
+			p = swapLetter(p, 'a', 'b')
+		}
+	}
+	w := widths(in)
+	x := widths(best)
+	for _, c := range []const byte{'a', 'b'} {
+		if indexByte(p, c) >= 0 && x[int(c-'A')] == 0 {
+			x[int(c-'A')] = 1
+		}
+	}
+	b := Vec[byte]{}
+	quote := false
+	for i := 0; i < len(p); {
+		c := p[i]
+		if c == '\'' {
+			quote = !quote
+		}
+		b = append(b, c)
+		i++
+		if quote || !isLetter(c) {
+			continue
+		}
+		n := 1
+		for i < len(p) && p[i] == c {
+			b = append(b, c)
+			n++
+			i++
+		}
+		k := c
+		if k == 'L' {
+			k = 'M'
+		}
+		if have, want := x[int(k-'A')], w[int(k-'A')]; have == n && want > have {
+			for j := have; j < want; j++ {
+				b = append(b, c)
+			}
+		}
+	}
+	return string(b)
+}
+
+func swapLetter(p string, from, to byte) string {
+	b := Vec[byte]{}
+	quote := false
+	for i := 0; i < len(p); i++ {
+		if p[i] == '\'' {
+			quote = !quote
+		}
+		if !quote && p[i] == from {
+			b = append(b, to)
+		} else {
+			b = append(b, p[i])
+		}
+	}
+	return string(b)
+}
+
+// setFrom takes the pattern of a field from the data. ext and extBest grow by
+// the letters of the fields that are missing.
+func (v *interval) setFrom(t *const ivTable, f int, sk, best string, how int, ext, extBest *string, grow bool) bool {
+	p := t.pattern(best, f)
+	if p == "" {
+		if ignored(best, f) {
+			return false
+		}
+		if f == ivHalf {
+			if p = t.pattern(best, ivHour); p != "" {
+				v.set(f, adjustRange(sk, best, p, how), false)
+			}
+			return false
+		}
+		if grow {
+			l := [4]string{"G", "y", "M", "d"}[f]
+			*ext = l + sk
+			*extBest = l + best
+			sk = *ext
+			p = t.pattern(*extBest, f)
+			if p == "" && how == 0 {
+				b, h := t.best(*extBest)
+				if b != "" && h != -1 {
+					p = t.pattern(b, f)
+					best = b
+					how = h
+				}
+			} else if p != "" {
+				best = *extBest
+			}
+		}
+	}
+	if p != "" {
+		if how != 0 {
+			p = adjustRange(sk, best, p, how)
+		}
+		v.set(f, p, false)
+		return grow && *ext != ""
+	}
+	return false
+}
+
+func (f *const DateFmt) bestFor(sk string) string {
+	def := f.O.Def
+	if f.O.Hour != 0 {
+		def = f.O.Hour
+	}
+	return bestPattern(f.O.L, f.data, f.O.NS, sk, def, false)
+}
+
+func newInterval(f *const DateFmt) interval {
+	pat := parseSkel(f.Pattern)
+	sk := pat.text()
+	var v interval
+	v.single = f.bestFor(sk)
+	d := calDomain(f.data)
+	pre := "c/" + f.data + "/intervalFormats/"
+	t := ivTable{}
+	keys := Vec[string]{}
+	vals := Vec[string]{}
+	f.O.L.each(d, pre, func(k, x string) {
+		keys = append(keys, k)
+		vals = append(vals, x)
+	})
+	t.keys = move keys
+	t.vals = move vals
+	v.fallback = f.O.L.get(d, pre+"fallback") ?? "{0} – {1}"
+	std := split(f.O.L.str(dMain, "c/gregorian/DateTimePatterns"), 0x1f)
+	v.glue = std[8]
+	// The skeleton in halves, with plain widths.
+	date := Vec[byte]{}
+	time := Vec[byte]{}
+	nd := Vec[byte]{}
+	nt := Vec[byte]{}
+	conv := hourMeta(sk)
+	var c [128]int
+	for i := 0; i < len(conv); i++ {
+		x := conv[i]
+		c[int(x)]++
+		switch x {
+		case 'E', 'd', 'M', 'y':
+			date = append(date, x)
+		case 'G', 'Y', 'u', 'Q', 'q', 'L', 'l', 'W', 'w', 'D', 'F', 'g', 'e', 'c', 'U', 'r':
+			date = append(date, x)
+			nd = append(nd, x)
+		case 'h', 'H', 'k', 'K', 'm', 'z', 'v':
+			time = append(time, x)
+		case 'O', 'x', 'X':
+			// ICU has no place for them.
+		default:
+			time = append(time, x)
+			nt = append(nt, x)
+		}
+	}
+	for i := 0; i < c['y']; i++ {
+		nd = append(nd, 'y')
+	}
+	many := func(b *Vec[byte], x byte, n, plain, top int) {
+		if n == 0 {
+			return
+		}
+		if n <= plain {
+			n = 1
+		}
+		for i := 0; i < min(n, top); i++ {
+			*b = append(move *b, x)
+		}
+	}
+	many(&nd, 'M', c['M'], 2, 5)
+	many(&nd, 'E', c['E'], 3, 5)
+	many(&nd, 'd', c['d'], 9, 1)
+	for _, x := range []const byte{'h', 'H', 'k', 'K'} {
+		many(&nt, x, c[int(x)], 9, 1)
+	}
+	many(&nt, 'm', c['m'], 9, 1)
+	many(&nt, 'z', c['z'], 99, 1)
+	many(&nt, 'v', c['v'], 99, 1)
+	ds, ts, nds, nts := string(date), string(time), string(nd), string(nt)
+	key := nts
+	if key == "" {
+		key = nds
+	}
+	best, how := t.best(key)
+	found := false
+	if best != "" {
+		if nds != "" {
+			v.date = f.bestFor(nds)
+		}
+		if nts != "" {
+			v.time = f.bestFor(nts)
+		}
+		if how != -1 {
+			found = true
+			ext := ""
+			extBest := ""
+			if nts == "" {
+				v.setFrom(&t, ivDate, key, best, how, &ext, &extBest, true)
+				if v.setFrom(&t, ivMonth, key, best, how, &ext, &extBest, true) {
+					best = extBest
+					key = ext
+				}
+				v.setFrom(&t, ivYear, key, best, how, &ext, &extBest, true)
+				v.setFrom(&t, ivEra, key, best, how, &ext, &extBest, true)
+			} else {
+				v.setFrom(&t, ivMinute, key, best, how, &ext, &extBest, false)
+				v.setFrom(&t, ivHour, key, best, how, &ext, &extBest, false)
+				v.setFrom(&t, ivHalf, key, best, how, &ext, &extBest, false)
+			}
+		}
+	}
+	if ts != "" && ds == "" {
+		p := f.bestFor("yMd" + ts)
+		v.whole(ivDate, p)
+		v.whole(ivMonth, p)
+		v.whole(ivYear, p)
+		v.whole(ivEra, f.bestFor("GyMd"+ts))
+	} else if found && ts != "" {
+		s := sk
+		if indexByte(ds, 'd') < 0 {
+			s = "d" + s
+			v.whole(ivDate, f.bestFor(s))
+		}
+		if indexByte(ds, 'M') < 0 {
+			s = "M" + s
+			v.whole(ivMonth, f.bestFor(s))
+		}
+		if indexByte(ds, 'y') < 0 {
+			s = "y" + s
+			v.whole(ivYear, f.bestFor(s))
+		}
+		if indexByte(ds, 'G') < 0 {
+			s = "G" + s
+			v.whole(ivEra, f.bestFor(s))
+		}
+		dp := f.bestFor(ds)
+		for i := ivHalf; i <= ivMinute; i++ {
+			if v.pats[i].first != "" {
+				later := v.pats[i].later
+				p := fill3(v.glue, v.pats[i].first+v.pats[i].second, dp, "")
+				v.set(i, p, later)
+			}
+		}
+	}
+	return v
+}
+
+// hourMeta puts the day period behind the hour, as ICU does.
+func hourMeta(s string) string {
+	hour := byte(0)
+	n := 0
+	dp := byte(0)
+	dn := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case 'h', 'H', 'k', 'K':
+			hour = s[i]
+			n++
+		case 'a', 'b', 'B':
+			dp = s[i]
+			dn++
+		}
+	}
+	if hour == 0 {
+		return s
+	}
+	if dp == 0 {
+		dp = 'a'
+	}
+	b := Vec[byte]{}
+	done := false
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case 'a', 'b', 'B':
+		case 'h', 'H', 'k', 'K':
+			if done {
+				continue
+			}
+			done = true
+			b = append(b, hour)
+			if hour == 'h' || hour == 'K' {
+				w := 1
+				if dn >= 5 || n >= 5 {
+					w = 5
+				} else if dn >= 3 || n >= 3 {
+					w = 3
+				}
+				for j := 0; j < w; j++ {
+					b = append(b, dp)
+				}
+			}
+		default:
+			b = append(b, s[i])
+		}
+	}
+	return string(b)
+}
+
+// AppendRange formats the range of two times.
+func (f *DateFmt) AppendRange(out *Out, a, b float64) {
+	if !f.ivOK {
+		f.iv = newInterval(f)
+		f.ivOK = true
+	}
+	want := out.Want
+	out.Want = true
+	n := len(out.P)
+	last := f.rangeOf(out, a, b)
+	if want && last >= 0 {
+		overlap(out, n, last)
+	}
+	out.Want = want
+}
+
+// overlap finds the two spans of a range: from the first to the last field that
+// is there twice. What is outside belongs to both dates.
+func overlap(out *Out, n, first int) {
+	const far = 0x7fffffff
+	a0, a1, b0, b1 := int32(far), int32(0), int32(far), int32(0)
+	for i := n; i < len(out.P); i++ {
+		if out.P[i].Type == PtLiteral {
+			continue
+		}
+		for j := i + 1; j < len(out.P); j++ {
+			if out.P[j].Type != PtLiteral && out.P[i].Tag == out.P[j].Tag {
+				a0 = min(a0, out.P[i].Start)
+				a1 = max(a1, out.P[i].End)
+				b0 = min(b0, out.P[j].Start)
+				b1 = max(b1, out.P[j].End)
+				break
+			}
+		}
+	}
+	sa, sb := SrcStart, SrcEnd
+	if first == 1 {
+		sa, sb = sb, sa
+	}
+	for i := n; i < len(out.P); i++ {
+		p := &out.P[i]
+		if p.Start >= a0 && p.End <= a1 {
+			p.Src = sa
+		} else if p.Start >= b0 && p.End <= b1 {
+			p.Src = sb
+		}
+	}
+}
+
+// rangeOf writes a range and tells which date is first, -1 when there is one
+// only.
+func (f *const DateFmt) rangeOf(out *Out, a, b float64) int {
+	x := f.moment(a)
+	y := f.moment(b)
+	f.fields(&x)
+	f.fields(&y)
+	field := -1
+	switch {
+	case x.f.era != y.f.era:
+		field = ivEra
+	case x.f.year != y.f.year:
+		field = ivYear
+	case x.f.month != y.f.month:
+		field = ivMonth
+	case x.f.day != y.f.day:
+		field = ivDate
+	case x.hour/12 != y.hour/12:
+		field = ivHalf
+	case x.hour != y.hour:
+		field = ivHour
+	case x.min != y.min:
+		field = ivMinute
+	case x.sec != y.sec:
+		field = ivSecond
+	case x.ms != y.ms:
+		field = ivMilli
+	default:
+		f.write(out, &f.pat, &x)
+		return -1
+	}
+	v := &f.iv
+	p := v.pats[field]
+	if p.first == "" {
+		whole := v.single
+		if p.second != "" {
+			whole = p.second
+		} else {
+			if ignored(whole, field) {
+				f.write(out, &f.pat, &x)
+				return -1
+			}
+			if field >= ivHalf && v.date != "" && v.time != "" {
+				dp := f.compile(v.date, false)
+				tp := f.compile(v.time, false)
+				g := v.glue
+				i := index(g, "{0}")
+				j := index(g, "{1}")
+				r := 0
+				gluePiece(out, g[:min(i, j)])
+				if i < j {
+					r = f.pair(out, v.fallback, &tp, &x, &y)
+				} else {
+					f.write(out, &dp, &x)
+				}
+				gluePiece(out, g[min(i, j)+3:max(i, j)])
+				if i < j {
+					f.write(out, &dp, &x)
+				} else {
+					r = f.pair(out, v.fallback, &tp, &x, &y)
+				}
+				gluePiece(out, g[max(i, j)+3:])
+				return r
+			}
+		}
+		sp := f.compile(whole, false)
+		return f.pair(out, v.fallback, &sp, &x, &y)
+	}
+	one := f.compile(p.first, false)
+	two := f.compile(p.second, false)
+	if p.later {
+		f.write(out, &one, &y)
+		f.write(out, &two, &x)
+		return 1
+	}
+	f.write(out, &one, &x)
+	f.write(out, &two, &y)
+	return 0
+}
+
+func gluePiece(out *Out, s string) {
+	if s != "" {
+		out.add(PtLiteral, plain(s))
+	}
+}
+
+// pair writes both dates whole.
+func (f *const DateFmt) pair(out *Out, fallback string, p *const datePat, x, y *moment) int {
+	i := index(fallback, "{0}")
+	j := index(fallback, "{1}")
+	r := 0
+	gluePiece(out, fallback[:min(i, j)])
+	if i < j {
+		f.write(out, p, x)
+	} else {
+		f.write(out, p, y)
+		r = 1
+	}
+	gluePiece(out, fallback[min(i, j)+3:max(i, j)])
+	if i < j {
+		f.write(out, p, y)
+	} else {
+		f.write(out, p, x)
+	}
+	gluePiece(out, fallback[max(i, j)+3:])
+	return r
+}
+
+// plain has the thin and narrow spaces as plain ones.
+func plain(s string) string { return replace(replace(s, "\u2009", " "), "\u202f", " ") }

@@ -1,0 +1,86 @@
+package vm
+
+// Raw memory. Everything the engine keeps in its heap is reached through
+// these; the accessors of each cell type give the offsets a meaning.
+
+func ld64(a uintptr) uint64      { return unsafe(unsafe.FromAddr[uint64](a).Load()) }
+func ld32(a uintptr) uint32      { return unsafe(unsafe.FromAddr[uint32](a).Load()) }
+func ld16(a uintptr) uint16      { return unsafe(unsafe.FromAddr[uint16](a).Load()) }
+func ld8(a uintptr) uint8        { return unsafe(unsafe.FromAddr[uint8](a).Load()) }
+func ldp(a uintptr) uintptr      { return unsafe(unsafe.FromAddr[uintptr](a).Load()) }
+func ldv(a uintptr) Value        { return unsafe(unsafe.FromAddr[Value](a).Load()) }
+func st64(a uintptr, v uint64)   { unsafe(unsafe.FromAddr[uint64](a).Store(v)) }
+func st32(a uintptr, v uint32)   { unsafe(unsafe.FromAddr[uint32](a).Store(v)) }
+func st16(a uintptr, v uint16)   { unsafe(unsafe.FromAddr[uint16](a).Store(v)) }
+func st8(a uintptr, v uint8)     { unsafe(unsafe.FromAddr[uint8](a).Store(v)) }
+func stp(a uintptr, v uintptr)   { unsafe(unsafe.FromAddr[uintptr](a).Store(v)) }
+func stv(a uintptr, v Value)     { unsafe(unsafe.FromAddr[Value](a).Store(v)) }
+
+unsafe @extern("memcpy")
+unsafe func cMemcpy(dst, src uintptr, n uint64) uintptr
+
+unsafe @extern("memmove")
+unsafe func cMemmove(dst, src uintptr, n uint64) uintptr
+
+unsafe @extern("memset")
+unsafe func cMemset(dst uintptr, c int32, n uint64) uintptr
+
+unsafe @extern("memcmp")
+unsafe func cMemcmp(a, b uintptr, n uint64) int32
+
+unsafe @extern("malloc")
+unsafe func cMalloc(n uint64) uintptr
+
+unsafe @extern("calloc")
+unsafe func cCalloc(n, size uint64) uintptr
+
+unsafe @extern("realloc")
+unsafe func cRealloc(p uintptr, n uint64) uintptr
+
+unsafe @extern("free")
+unsafe func cFree(p uintptr)
+
+unsafe @extern("mmap")
+unsafe func cMmap(a uintptr, n uint64, prot, flags, fd int32, off int64) uintptr
+
+unsafe @extern("munmap")
+unsafe func cMunmap(a uintptr, n uint64) int32
+
+unsafe @extern("madvise")
+unsafe func cMadvise(a uintptr, n uint64, advice int32) int32
+
+func copyMem(dst, src uintptr, n int) {
+	if n > 0 {
+		_ = unsafe(cMemcpy(dst, src, uint64(n)))
+	}
+}
+
+func moveMem(dst, src uintptr, n int) {
+	if n > 0 {
+		_ = unsafe(cMemmove(dst, src, uint64(n)))
+	}
+}
+
+func zeroMem(dst uintptr, n int) {
+	if n > 0 {
+		_ = unsafe(cMemset(dst, 0, uint64(n)))
+	}
+}
+
+// bytesAt views n bytes at a. The caller keeps them alive and unmoved.
+func bytesAt(a uintptr, n int) []const byte {
+	if n == 0 {
+		return []const byte{}
+	}
+	return unsafe(unsafe.FromAddr[[1 << 40]byte](a).Raw())[:n]
+}
+
+func u16At(a uintptr, n int) []const uint16 {
+	if n == 0 {
+		return []const uint16{}
+	}
+	return unsafe(unsafe.FromAddr[[1 << 39]uint16](a).Raw())[:n]
+}
+
+// bytesRW is bytesAt for writing.
+func bytesRW(a uintptr, n int) []byte { return unsafe(unsafe.FromAddr[[1 << 40]byte](a).Raw())[:n] }

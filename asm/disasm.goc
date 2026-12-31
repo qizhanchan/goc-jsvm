@@ -1,0 +1,892 @@
+package asm
+
+import (
+	"fmt"
+	"strings"
+)
+
+// Disasm lists code that runs at addr, one line per word: the address, the
+// word and the instruction, with branch targets as addresses. It knows the
+// instructions Asm emits and prints them as LLVM does; anything else, data
+// included, comes out as .word.
+func Disasm(words []const uint32, addr uintptr) string {
+	var b strings.Builder
+	for i, w := range words {
+		pc := uint64(addr) + uint64(i)*4
+		fmt.Fprintf(&b, "%x: %08x  %s\n", pc, w, disasmAt(w, pc, true))
+	}
+	return b.String()
+}
+
+// disasmOne prints one instruction, branch targets as distances.
+func disasmOne(w uint32) string { return disasmAt(w, 0, false) }
+
+// insn is an instruction being printed.
+type insn struct {
+	w   uint32
+	pc  uint64
+	abs bool // print targets as addresses
+}
+
+func disasmAt(w uint32, pc uint64, abs bool) string {
+	i := insn{w: w, pc: pc, abs: abs}
+	s := ""
+	switch w >> 25 & 15 {
+	case 0:
+		if w>>16 == 0 {
+			s = fmt.Sprintf("udf #%d", w)
+		}
+	case 8, 9:
+		s = i.dataImm()
+	case 10, 11:
+		s = i.branch()
+	case 4, 6, 12, 14:
+		s = i.loadStore()
+	case 5, 13:
+		s = i.dataReg()
+	case 7, 15:
+		s = i.float()
+	}
+	if s == "" {
+		return fmt.Sprintf(".word 0x%08x", w)
+	}
+	return s
+}
+
+var condText = [16]string{"eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al", "nv"}
+var shiftName = [4]string{"lsl", "lsr", "asr", "ror"}
+var extName = [8]string{"uxtb", "uxth", "uxtw", "uxtx", "sxtb", "sxth", "sxtw", "sxtx"}
+
+func (i insn) bit(n uint) bool           { return i.w>>n&1 != 0 }
+func (i insn) at(lo, bits uint) uint32   { return i.w >> lo & (1<<bits - 1) }
+func (i insn) signed(lo, bits uint) int  { return int(int32(i.w<<(32-lo-bits)) >> (32 - bits)) }
+func (i insn) d() uint32                 { return i.w & 31 }
+func (i insn) n() uint32                 { return i.w >> 5 & 31 }
+func (i insn) m() uint32                 { return i.w >> 16 & 31 }
+func (i insn) ra() uint32                { return i.w >> 10 & 31 }
+func (i insn) x() bool                   { return i.w>>31 != 0 }
+
+func gr(r uint32, x bool) string {
+	c := "w"
+	if x {
+		c = "x"
+	}
+	if r == 31 {
+		return c + "zr"
+	}
+	return fmt.Sprintf("%s%d", c, r)
+}
+
+// grs is gr where 31 is SP.
+func grs(r uint32, x bool) string {
+	if r != 31 {
+		return gr(r, x)
+	}
+	if x {
+		return "sp"
+	}
+	return "wsp"
+}
+
+func fr(r, size uint32) string { return fmt.Sprintf("%s%d", "bhsdq"[int(size):int(size)+1], r) }
+
+func (i insn) target(d int) string {
+	if i.abs {
+		return fmt.Sprintf("0x%x", i.pc+uint64(int64(d)))
+	}
+	return fmt.Sprintf("#%d", d)
+}
+
+func (i insn) dataImm() string {
+	x := i.x()
+	rd, rn := i.d(), i.n()
+	switch i.at(23, 3) {
+	case 0, 1:
+		if x {
+			return ""
+		}
+		return "adr " + gr(rd, true) + ", " + i.target(i.signed(5, 19)*4+int(i.at(29, 2)))
+	case 2:
+		return i.addImm(x, rd, rn)
+	case 4:
+		v, ok := logicalImmValue(i.w, x)
+		if !ok {
+			return ""
+		}
+		op := i.at(29, 2)
+		if op == 3 && rd == 31 {
+			return fmt.Sprintf("tst %s, #0x%x", gr(rn, x), v)
+		}
+		dst := grs(rd, x)
+		if op == 3 {
+			dst = gr(rd, x)
+		}
+		if op == 1 && rn == 31 && !isWide(v, x) {
+			return fmt.Sprintf("mov %s, #%d", dst, asSigned(v, x))
+		}
+		return fmt.Sprintf("%s %s, %s, #0x%x", [4]string{"and", "orr", "eor", "ands"}[int(op)], dst, gr(rn, x), v)
+	case 5:
+		return i.moveWide(x, rd)
+	case 6:
+		if i.bit(22) != x {
+			return ""
+		}
+		return i.bitfield(x, rd, rn)
+	case 7:
+		if i.bit(22) != x || i.at(29, 2) != 0 || i.bit(21) {
+			return ""
+		}
+		if rn == i.m() {
+			return fmt.Sprintf("ror %s, %s, #%d", gr(rd, x), gr(rn, x), i.at(10, 6))
+		}
+		return fmt.Sprintf("extr %s, %s, %s, #%d", gr(rd, x), gr(rn, x), gr(i.m(), x), i.at(10, 6))
+	}
+	return ""
+}
+
+func asSigned(v uint64, x bool) int64 {
+	if x {
+		return int64(v)
+	}
+	return int64(int32(uint32(v)))
+}
+
+// isWide reports whether one MOVZ or MOVN makes v.
+func isWide(v uint64, x bool) bool {
+	n, m := 4, ^uint64(0)
+	if !x {
+		n, m = 2, 0xffffffff
+	}
+	for h := range n {
+		k := uint64(0xffff) << (16 * uint(h))
+		if v&^k == 0 || ^v&m&^k == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+var addName = [4]string{"add", "adds", "sub", "subs"}
+
+func (i insn) addImm(x bool, rd, rn uint32) string {
+	op := i.at(29, 2)
+	imm := i.at(10, 12)
+	tail := fmt.Sprintf("#%d", imm)
+	if i.bit(22) {
+		tail += ", lsl #12"
+	}
+	if op&1 != 0 && rd == 31 {
+		return fmt.Sprintf("%s %s, %s", [2]string{"cmn", "cmp"}[int(op>>1)], grs(rn, x), tail)
+	}
+	if op == 0 && i.at(10, 13) == 0 && (rd == 31 || rn == 31) {
+		return "mov " + grs(rd, x) + ", " + grs(rn, x)
+	}
+	dst := grs(rd, x)
+	if op&1 != 0 {
+		dst = gr(rd, x)
+	}
+	return addName[int(op)] + " " + dst + ", " + grs(rn, x) + ", " + tail
+}
+
+func (i insn) moveWide(x bool, rd uint32) string {
+	op, h, v := i.at(29, 2), i.at(21, 2), uint64(i.at(5, 16))
+	if op == 1 || !x && h > 1 {
+		return ""
+	}
+	name := [4]string{"movn", "", "movz", "movk"}[int(op)]
+	if op != 3 && !(v == 0 && h != 0) {
+		full := v << (16 * h)
+		if op == 0 {
+			full = ^full
+		}
+		if op != 0 || x || v != 0xffff {
+			return fmt.Sprintf("mov %s, #%d", gr(rd, x), asSigned(full, x))
+		}
+	}
+	s := fmt.Sprintf("%s %s, #%d", name, gr(rd, x), v)
+	if h != 0 {
+		s += fmt.Sprintf(", lsl #%d", h*16)
+	}
+	return s
+}
+
+func (i insn) bitfield(x bool, rd, rn uint32) string {
+	op, r, s := i.at(29, 2), i.at(16, 6), i.at(10, 6)
+	width := uint32(32)
+	if x {
+		width = 64
+	}
+	if op == 3 || r >= width || s >= width {
+		return ""
+	}
+	dn := gr(rd, x) + ", " + gr(rn, x)
+	if op == 1 {
+		if s < r {
+			if rn == 31 {
+				return fmt.Sprintf("bfc %s, #%d, #%d", gr(rd, x), width-r, s+1)
+			}
+			return fmt.Sprintf("bfi %s, #%d, #%d", dn, width-r, s+1)
+		}
+		return fmt.Sprintf("bfxil %s, #%d, #%d", dn, r, s-r+1)
+	}
+	c := [3]string{"s", "", "u"}[int(op)]
+	if s == width-1 {
+		return fmt.Sprintf("%s %s, #%d", [3]string{"asr", "", "lsr"}[int(op)], dn, r)
+	}
+	if op == 2 && s+1 == r {
+		return fmt.Sprintf("lsl %s, #%d", dn, width-r)
+	}
+	if s < r {
+		return fmt.Sprintf("%sbfiz %s, #%d, #%d", c, dn, width-r, s+1)
+	}
+	if r == 0 && (op == 0 || !x) {
+		switch s {
+		case 7:
+			return c + "xtb " + gr(rd, x) + ", " + gr(rn, false)
+		case 15:
+			return c + "xth " + gr(rd, x) + ", " + gr(rn, false)
+		case 31:
+			return c + "xtw " + gr(rd, x) + ", " + gr(rn, false)
+		}
+	}
+	return fmt.Sprintf("%sbfx %s, #%d, #%d", c, dn, r, s-r+1)
+}
+
+func (i insn) branch() string {
+	w := i.w
+	switch {
+	case w&0x7c000000 == 0x14000000:
+		return [2]string{"b ", "bl "}[int(w>>31)] + i.target(i.signed(0, 26)*4)
+	case w&0xff000010 == 0x54000000:
+		return "b." + condText[int(w&15)] + " " + i.target(i.signed(5, 19)*4)
+	case w&0x7e000000 == 0x34000000:
+		return [2]string{"cbz ", "cbnz "}[int(i.at(24, 1))] + gr(i.d(), i.x()) + ", " + i.target(i.signed(5, 19)*4)
+	case w&0x7e000000 == 0x36000000:
+		return fmt.Sprintf("%s %s, #%d, %s", [2]string{"tbz", "tbnz"}[int(i.at(24, 1))], gr(i.d(), i.x()), i.at(19, 5)|w>>31<<5, i.target(i.signed(5, 14)*4))
+	case w&0xfffffc1f == 0xd61f0000:
+		return "br " + gr(i.n(), true)
+	case w&0xfffffc1f == 0xd63f0000:
+		return "blr " + gr(i.n(), true)
+	case w == 0xd65f03c0:
+		return "ret"
+	case w&0xfffffc1f == 0xd65f0000:
+		return "ret " + gr(i.n(), true)
+	case w&0xffe0001f == 0xd4200000:
+		return fmt.Sprintf("brk #0x%x", i.at(5, 16))
+	case w == 0xd5033fdf:
+		return "isb"
+	case w == 0xd5033f5f:
+		return "clrex"
+	case w&0xfffff0ff == 0xd50330bf:
+		return "dmb " + barrierText(i.at(8, 4))
+	case w&0xfffff0ff == 0xd503309f:
+		return "dsb " + barrierText(i.at(8, 4))
+	case w&0xfffff01f == 0xd503201f:
+		return hintText(i.at(5, 7))
+	case w&0xfff00000 == 0xd5300000:
+		if s := sysText(i.at(5, 15)); s != "" {
+			return "mrs " + gr(i.d(), true) + ", " + s
+		}
+	case w&0xfff00000 == 0xd5100000:
+		if s := sysText(i.at(5, 15)); s != "" {
+			return "msr " + s + ", " + gr(i.d(), true)
+		}
+	}
+	return ""
+}
+
+func barrierText(b uint32) string {
+	return [16]string{"#0", "oshld", "oshst", "osh", "#4", "nshld", "nshst", "nsh", "#8", "ishld", "ishst", "ish", "#12", "ld", "st", "sy"}[int(b)]
+}
+
+func hintText(n uint32) string {
+	switch n {
+	case 0:
+		return "nop"
+	case 1:
+		return "yield"
+	case 2:
+		return "wfe"
+	case 4:
+		return "sev"
+	case 20:
+		return "csdb"
+	case 25:
+		return "paciasp"
+	case 27:
+		return "pacibsp"
+	case 29:
+		return "autiasp"
+	case 31:
+		return "autibsp"
+	case 32:
+		return "bti"
+	case 34:
+		return "bti c"
+	case 36:
+		return "bti j"
+	case 38:
+		return "bti jc"
+	}
+	return fmt.Sprintf("hint #%d", n)
+}
+
+func sysText(s uint32) string {
+	switch SysReg(s) {
+	case NZCV:
+		return "NZCV"
+	case FPCR:
+		return "FPCR"
+	case FPSR:
+		return "FPSR"
+	case TPIDR_EL0:
+		return "TPIDR_EL0"
+	case TPIDRRO_EL0:
+		return "TPIDRRO_EL0"
+	case CNTVCT_EL0:
+		return "CNTVCT_EL0"
+	}
+	return ""
+}
+
+func (i insn) dataReg() string {
+	x := i.x()
+	rd, rn, rm := i.d(), i.n(), i.m()
+	op := i.at(29, 2)
+	three := func() string { return " " + gr(rd, x) + ", " + gr(rn, x) + ", " + gr(rm, x) }
+	if !i.bit(28) {
+		if i.bit(24) && i.bit(21) {
+			return i.addExt(x, rd, rn, rm)
+		}
+		if !x && i.bit(15) {
+			return ""
+		}
+		tail := ""
+		if s := i.at(22, 2); s != 0 || i.at(10, 6) != 0 {
+			tail = fmt.Sprintf(", %s #%d", shiftName[int(s)], i.at(10, 6))
+		}
+		if i.bit(24) {
+			if i.at(22, 2) == 3 {
+				return ""
+			}
+			if op&1 != 0 && rd == 31 {
+				return [2]string{"cmn ", "cmp "}[int(op>>1)] + gr(rn, x) + ", " + gr(rm, x) + tail
+			}
+			if op >= 2 && rn == 31 {
+				return [2]string{"neg ", "negs "}[int(op&1)] + gr(rd, x) + ", " + gr(rm, x) + tail
+			}
+			return addName[int(op)] + three() + tail
+		}
+		if i.bit(21) {
+			if op == 1 && rn == 31 {
+				return "mvn " + gr(rd, x) + ", " + gr(rm, x) + tail
+			}
+			return [4]string{"bic", "orn", "eon", "bics"}[int(op)] + three() + tail
+		}
+		if op == 1 && rn == 31 && tail == "" {
+			return "mov " + gr(rd, x) + ", " + gr(rm, x)
+		}
+		if op == 3 && rd == 31 {
+			return "tst " + gr(rn, x) + ", " + gr(rm, x) + tail
+		}
+		return [4]string{"and", "orr", "eor", "ands"}[int(op)] + three() + tail
+	}
+	if i.bit(24) {
+		return i.mul(x, rd, rn, rm)
+	}
+	c := i.at(12, 4)
+	switch i.at(21, 3) {
+	case 0:
+		if i.at(10, 6) != 0 {
+			return ""
+		}
+		if op >= 2 && rn == 31 {
+			return [2]string{"ngc ", "ngcs "}[int(op&1)] + gr(rd, x) + ", " + gr(rm, x)
+		}
+		return [4]string{"adc", "adcs", "sbc", "sbcs"}[int(op)] + three()
+	case 2:
+		if op&1 == 0 || i.bit(10) || i.bit(4) {
+			return ""
+		}
+		name := [2]string{"ccmn", "ccmp"}[int(op>>1)]
+		if i.bit(11) {
+			return fmt.Sprintf("%s %s, #%d, #%d, %s", name, gr(rn, x), rm, i.w&15, condText[int(c)])
+		}
+		return fmt.Sprintf("%s %s, %s, #%d, %s", name, gr(rn, x), gr(rm, x), i.w&15, condText[int(c)])
+	case 4:
+		if op&1 != 0 || i.bit(11) {
+			return ""
+		}
+		k := op | i.at(10, 1)
+		if k != 0 && rn == rm && c < 14 && (rn != 31 || k == 3) {
+			return fmt.Sprintf("%s %s, %s, %s", [4]string{"", "cinc", "cinv", "cneg"}[int(k)], gr(rd, x), gr(rn, x), condText[int(c^1)])
+		}
+		if (k == 1 || k == 2) && rn == 31 && rm == 31 && c < 14 {
+			return [2]string{"cset ", "csetm "}[int(k-1)] + gr(rd, x) + ", " + condText[int(c^1)]
+		}
+		return [4]string{"csel", "csinc", "csinv", "csneg"}[int(k)] + three() + ", " + condText[int(c)]
+	case 6:
+		if op == 2 && rm == 0 {
+			k := i.at(10, 6)
+			if k > 5 || !x && k == 3 {
+				return ""
+			}
+			name := [6]string{"rbit", "rev16", "rev", "rev", "clz", "cls"}[int(k)]
+			if x && k == 2 {
+				name = "rev32"
+			}
+			return name + " " + gr(rd, x) + ", " + gr(rn, x)
+		}
+		if op != 0 {
+			return ""
+		}
+		switch k := i.at(10, 6); k {
+		case 2:
+			return "udiv" + three()
+		case 3:
+			return "sdiv" + three()
+		case 8, 9, 10, 11:
+			return shiftName[int(k-8)] + three()
+		}
+	}
+	return ""
+}
+
+func (i insn) addExt(x bool, rd, rn, rm uint32) string {
+	op, e, k := i.at(29, 2), i.at(13, 3), i.at(10, 3)
+	if k > 4 || i.at(22, 2) != 0 {
+		return ""
+	}
+	src := gr(rm, x && e&3 == 3)
+	tail := ", " + extName[int(e)]
+	plain := uint32(2)
+	if x {
+		plain = 3
+	}
+	if e == plain && (rn == 31 || rd == 31 && op&1 == 0) {
+		tail = ""
+		if k != 0 {
+			tail = ", lsl"
+		}
+	}
+	if k != 0 {
+		tail += fmt.Sprintf(" #%d", k)
+	}
+	if op&1 != 0 && rd == 31 {
+		return [2]string{"cmn ", "cmp "}[int(op>>1)] + grs(rn, x) + ", " + src + tail
+	}
+	dst := grs(rd, x)
+	if op&1 != 0 {
+		dst = gr(rd, x)
+	}
+	return addName[int(op)] + " " + dst + ", " + grs(rn, x) + ", " + src + tail
+}
+
+func (i insn) mul(x bool, rd, rn, rm uint32) string {
+	if i.at(29, 2) != 0 {
+		return ""
+	}
+	sub := i.bit(15)
+	ra := i.ra()
+	k := i.at(21, 3)
+	if k == 0 {
+		s := " " + gr(rd, x) + ", " + gr(rn, x) + ", " + gr(rm, x)
+		if ra == 31 {
+			if sub {
+				return "mneg" + s
+			}
+			return "mul" + s
+		}
+		if sub {
+			return "msub" + s + ", " + gr(ra, x)
+		}
+		return "madd" + s + ", " + gr(ra, x)
+	}
+	if !x {
+		return ""
+	}
+	u := "s"
+	if k >= 4 {
+		u = "u"
+	}
+	switch k & 3 {
+	case 1:
+		s := " " + gr(rd, true) + ", " + gr(rn, false) + ", " + gr(rm, false)
+		if ra == 31 {
+			if sub {
+				return u + "mnegl" + s
+			}
+			return u + "mull" + s
+		}
+		if sub {
+			return u + "msubl" + s + ", " + gr(ra, true)
+		}
+		return u + "maddl" + s + ", " + gr(ra, true)
+	case 2:
+		if ra == 31 && !sub {
+			return u + "mulh " + gr(rd, true) + ", " + gr(rn, true) + ", " + gr(rm, true)
+		}
+	}
+	return ""
+}
+
+func (i insn) loadStore() string {
+	w := i.w
+	if w&0x3b000000 == 0x18000000 {
+		return i.loadLiteral()
+	}
+	if w&0x3a000000 == 0x28000000 {
+		return i.pairs()
+	}
+	if w&0x3f000000 == 0x08000000 {
+		return i.exclusive()
+	}
+	if w&0xbf800000 == 0x0c000000 || w&0xbf800000 == 0x0d000000 {
+		return i.structures()
+	}
+	if w&0x3a000000 != 0x38000000 {
+		return ""
+	}
+	size, opc, fp := i.at(30, 2), i.at(22, 2), i.bit(26)
+	b := "[" + grs(i.n(), true)
+	if !i.bit(24) && i.bit(21) && i.at(10, 2) == 0 && !fp {
+		return i.lse(size, b+"]")
+	}
+	name, reg, scale := "", "", size
+	if fp {
+		name = [2]string{"str", "ldr"}[int(opc&1)]
+		if opc >= 2 {
+			if size != 0 {
+				return ""
+			}
+			scale = 4
+		}
+		reg = fr(i.d(), scale)
+	} else {
+		sx := opc >= 2
+		switch {
+		case size == 3 && opc == 2:
+			name = "prfm"
+			reg = prefetchText(i.d())
+		case size == 3 && opc == 3 || size == 2 && opc == 3:
+			return ""
+		case !sx:
+			name = [2]string{"str", "ldr"}[int(opc)] + [4]string{"b", "h", "", ""}[int(size)]
+			reg = gr(i.d(), size == 3)
+		default:
+			name = "ldrs" + [4]string{"b", "h", "w", ""}[int(size)]
+			reg = gr(i.d(), opc == 2)
+		}
+	}
+	if i.bit(24) {
+		if v := i.at(10, 12); v != 0 {
+			return fmt.Sprintf("%s %s, %s, #%d]", name, reg, b, v<<scale)
+		}
+		return name + " " + reg + ", " + b + "]"
+	}
+	if i.bit(21) {
+		e := i.at(13, 3)
+		if i.at(10, 2) != 2 || e&2 == 0 {
+			return ""
+		}
+		s := name + " " + reg + ", " + b + ", " + gr(i.m(), e&1 != 0)
+		if e == 3 {
+			if i.bit(12) {
+				s += fmt.Sprintf(", lsl #%d", scale)
+			}
+			return s + "]"
+		}
+		s += ", " + extName[int(e)]
+		if i.bit(12) {
+			s += fmt.Sprintf(" #%d", scale)
+		}
+		return s + "]"
+	}
+	off := i.signed(12, 9)
+	switch i.at(10, 2) {
+	case 0:
+		name = strings.Replace(name, "r", "ur", 1)
+		if name == "purfm" {
+			name = "prfum"
+		}
+		if off == 0 {
+			return name + " " + reg + ", " + b + "]"
+		}
+		return fmt.Sprintf("%s %s, %s, #%d]", name, reg, b, off)
+	case 1:
+		return fmt.Sprintf("%s %s, %s], #%d", name, reg, b, off)
+	case 3:
+		return fmt.Sprintf("%s %s, %s, #%d]!", name, reg, b, off)
+	}
+	return ""
+}
+
+func prefetchText(op uint32) string {
+	if op>>3 == 3 || op>>1&3 == 3 {
+		return fmt.Sprintf("#%d", op)
+	}
+	return [3]string{"pld", "pli", "pst"}[int(op>>3)] + [3]string{"l1", "l2", "l3"}[int(op>>1&3)] + [2]string{"keep", "strm"}[int(op&1)]
+}
+
+func (i insn) loadLiteral() string {
+	size := i.at(30, 2)
+	to := i.target(i.signed(5, 19) * 4)
+	if i.bit(26) {
+		if size == 3 {
+			return ""
+		}
+		return "ldr " + fr(i.d(), size+2) + ", " + to
+	}
+	switch size {
+	case 0, 1:
+		return "ldr " + gr(i.d(), size == 1) + ", " + to
+	case 2:
+		return "ldrsw " + gr(i.d(), true) + ", " + to
+	}
+	return ""
+}
+
+func (i insn) pairs() string {
+	opc, fp, load := i.at(30, 2), i.bit(26), i.bit(22)
+	name := "stp "
+	if load {
+		name = "ldp "
+	}
+	if opc == 3 {
+		return ""
+	}
+	scale := opc + 2
+	r1, r2 := fr(i.d(), scale), fr(i.ra(), scale)
+	if !fp {
+		scale = 2 + opc>>1
+		if opc == 1 {
+			if !load {
+				return ""
+			}
+			name = "ldpsw "
+		}
+		r1, r2 = gr(i.d(), opc != 0), gr(i.ra(), opc != 0)
+	}
+	off := i.signed(15, 7) << scale
+	s := name + r1 + ", " + r2 + ", [" + grs(i.n(), true)
+	switch i.at(23, 2) {
+	case 1:
+		return fmt.Sprintf("%s], #%d", s, off)
+	case 2:
+		if off == 0 {
+			return s + "]"
+		}
+		return fmt.Sprintf("%s, #%d]", s, off)
+	case 3:
+		return fmt.Sprintf("%s, #%d]!", s, off)
+	}
+	return ""
+}
+
+var sizeText = [4]string{"b", "h", "", ""}
+
+func (i insn) exclusive() string {
+	size, l, o0 := i.at(30, 2), i.bit(22), i.bit(15)
+	x := size == 3
+	b := ", [" + grs(i.n(), true) + "]"
+	sz := sizeText[int(size)]
+	t := gr(i.d(), x)
+	pick := func(k bool, yes, no string) string {
+		if k {
+			return yes
+		}
+		return no
+	}
+	switch i.at(21, 1) | i.at(23, 1)<<1 {
+	case 0:
+		if i.ra() != 31 {
+			return ""
+		}
+		if l {
+			return pick(o0, "ldaxr", "ldxr") + sz + " " + t + b
+		}
+		return pick(o0, "stlxr", "stxr") + sz + " " + gr(i.m(), false) + ", " + t + b
+	case 1:
+		if size < 2 {
+			// Compare and swap a pair.
+			x = size == 1
+			if i.ra() != 31 {
+				return ""
+			}
+			s, v := i.m(), i.d()
+			return "casp" + pick(l, "a", "") + pick(o0, "l", "") + " " + gr(s, x) + ", " + gr(s+1, x) + ", " + gr(v, x) + ", " + gr(v+1, x) + b
+		}
+		p := t + ", " + gr(i.ra(), x) + b
+		if l {
+			return pick(o0, "ldaxp ", "ldxp ") + p
+		}
+		return pick(o0, "stlxp ", "stxp ") + gr(i.m(), false) + ", " + p
+	case 2:
+		if i.ra() != 31 || i.m() != 31 || !o0 {
+			return ""
+		}
+		return pick(l, "ldar", "stlr") + sz + " " + t + b
+	case 3:
+		if i.ra() != 31 {
+			return ""
+		}
+		return "cas" + pick(l, "a", "") + pick(o0, "l", "") + sz + " " + gr(i.m(), x) + ", " + t + b
+	}
+	return ""
+}
+
+func (i insn) lse(size uint32, b string) string {
+	x := size == 3
+	op := i.at(12, 4)
+	sz := sizeText[int(size)]
+	order := [4]string{"", "l", "a", "al"}[int(i.at(22, 2))]
+	if op == 12 && i.m() == 31 && order == "a" {
+		return "ldapr" + sz + " " + gr(i.d(), x) + ", " + b
+	}
+	if op > 8 {
+		return ""
+	}
+	if op == 8 {
+		return "swp" + order + sz + " " + gr(i.m(), x) + ", " + gr(i.d(), x) + ", " + b
+	}
+	name := [8]string{"add", "clr", "eor", "set", "smax", "smin", "umax", "umin"}[int(op)]
+	if i.d() == 31 && !i.bit(23) {
+		return "st" + name + order + sz + " " + gr(i.m(), x) + ", " + b
+	}
+	return "ld" + name + order + sz + " " + gr(i.m(), x) + ", " + gr(i.d(), x) + ", " + b
+}
+
+func (i insn) float() string {
+	w := i.w
+	if !i.bit(28) || i.bit(30) {
+		return i.vector()
+	}
+	if i.bit(29) {
+		return i.vector()
+	}
+	if w&0x5f000000 == 0x1f000000 && !i.x() {
+		size := scalarSize(i.at(22, 2))
+		if size == 0 {
+			return ""
+		}
+		k := i.at(21, 1)<<1 | i.at(15, 1)
+		return [4]string{"fmadd ", "fmsub ", "fnmadd ", "fnmsub "}[int(k)] + fr(i.d(), size) + ", " + fr(i.n(), size) + ", " + fr(i.m(), size) + ", " + fr(i.ra(), size)
+	}
+	if !i.bit(21) || i.bit(24) {
+		return ""
+	}
+	if i.at(10, 6) == 0 {
+		return i.floatInt()
+	}
+	size := scalarSize(i.at(22, 2))
+	if size == 0 || i.x() {
+		return ""
+	}
+	d, n, m := fr(i.d(), size), fr(i.n(), size), fr(i.m(), size)
+	c := condText[int(i.at(12, 4))]
+	switch i.at(10, 2) {
+	case 1:
+		if i.bit(4) {
+			return ""
+		}
+		return fmt.Sprintf("fccmp %s, %s, #%d, %s", n, m, w&15, c)
+	case 2:
+		if k := i.at(12, 4); k <= 8 {
+			return [9]string{"fmul ", "fdiv ", "fadd ", "fsub ", "fmax ", "fmin ", "fmaxnm ", "fminnm ", "fnmul "}[int(k)] + d + ", " + n + ", " + m
+		}
+		return ""
+	case 3:
+		return "fcsel " + d + ", " + n + ", " + m + ", " + c
+	}
+	if i.bit(12) {
+		if i.at(5, 5) != 0 {
+			return ""
+		}
+		return fmt.Sprintf("fmov %s, #%.8f", d, floatImmValue(i.at(13, 8)))
+	}
+	if i.bit(13) {
+		name := "fcmp "
+		if i.bit(4) {
+			name = "fcmpe "
+		}
+		if i.at(14, 2) != 0 || i.at(0, 3) != 0 {
+			return ""
+		}
+		if i.bit(3) {
+			return name + n + ", #0.0"
+		}
+		return name + n + ", " + m
+	}
+	if i.bit(14) {
+		k := i.at(15, 6)
+		switch {
+		case k >= 4 && k <= 7:
+			to := scalarSize(k & 3)
+			if to == 0 || to == size {
+				return ""
+			}
+			return "fcvt " + fr(i.d(), to) + ", " + n
+		case k < 16 && k != 13:
+			return [16]string{"fmov ", "fabs ", "fneg ", "fsqrt ", "", "", "", "", "frintn ", "frintp ", "frintm ", "frintz ", "frinta ", "", "frintx ", "frinti "}[int(k)] + d + ", " + n
+		}
+	}
+	return ""
+}
+
+// scalarSize is the log2 of the size in bytes for a type field, 0 for none.
+func scalarSize(t uint32) uint32 { return [4]uint32{2, 3, 0, 1}[int(t)] }
+
+func (i insn) floatInt() string {
+	x := i.x()
+	t, k := i.at(22, 2), i.at(16, 5)
+	if t == 2 {
+		if x && k == 0xe {
+			return "fmov " + gr(i.d(), true) + fmt.Sprintf(", v%d.d[1]", i.n())
+		}
+		if x && k == 0xf {
+			return fmt.Sprintf("fmov v%d.d[1], ", i.d()) + gr(i.n(), true)
+		}
+		return ""
+	}
+	size := scalarSize(t)
+	if k == 0x1e && t == 1 && !x {
+		return "fjcvtzs " + gr(i.d(), false) + ", " + fr(i.n(), 3)
+	}
+	name := ""
+	switch k {
+	case 2:
+		name = "scvtf "
+	case 3:
+		name = "ucvtf "
+	case 7:
+		name = "fmov "
+	}
+	if (k == 6 || k == 7) && size != 1 && (size == 3) != x {
+		return ""
+	}
+	if name != "" {
+		return name + fr(i.d(), size) + ", " + gr(i.n(), x)
+	}
+	switch k {
+	case 0, 1, 4, 5, 8, 9, 0x10, 0x11, 0x18, 0x19:
+		r := ""
+		switch k >> 2 {
+		case 0:
+			r = "n"
+		case 1:
+			r = "a"
+		case 2:
+			r = "p"
+		case 4:
+			r = "m"
+		case 6:
+			r = "z"
+		}
+		name = "fcvt" + r + [2]string{"s ", "u "}[int(k&1)]
+	case 6:
+		name = "fmov "
+	default:
+		return ""
+	}
+	return name + gr(i.d(), x) + ", " + fr(i.n(), size)
+}

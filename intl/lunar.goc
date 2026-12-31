@@ -1,0 +1,95 @@
+package intl
+
+// LunarYear is a year of the Chinese or the Korean calendar.
+type LunarYear struct {
+	Start  int64 // its first day
+	Months int
+	Leap   int // which month is the leap one, 0 for none
+	Len    [13]uint8
+}
+
+func lunarTable(y int, korea bool) (uint32, bool) {
+	if i := y - lunarStart; i >= 0 && i < len(chinaYears) {
+		if korea {
+			return koreaYears[i], true
+		}
+		return chinaYears[i], true
+	}
+	if y >= 1900 && y < lunarStart {
+		return qingYears[y-1900], true
+	}
+	return 0, false
+}
+
+// LunarOf is the year that starts in a year of the Gregorian calendar, from the
+// tables or approximated.
+func LunarOf(y int, korea bool) LunarYear {
+	r := LunarYear{Months: 12}
+	x, ok := lunarTable(y, korea)
+	if !ok {
+		off := int64(8 * 3600000)
+		if y < 1900 {
+			off = 1397 * 86400000 / (180 * 24)
+		} else if korea {
+			off = 9 * 3600000
+		}
+		simpleLunar(&r, y, off)
+		return r
+	}
+	r.Start = DaysFrom(int64(y), 1, 1) + int64(x>>17)
+	r.Leap = int(x >> 13 & 15)
+	if r.Leap != 0 {
+		r.Months = 13
+	}
+	for i := 0; i < r.Months; i++ {
+		r.Len[i] = uint8(29 + x>>uint(i)&1)
+	}
+	return r
+}
+
+// before is the last moment of a period that falls on a day or before it.
+func before(day, base, period int64) int64 {
+	return base + floorDiv((day+1)*86400000-1-base, period)*period
+}
+
+// simpleLunar is ICU4X's approximation for the years without a table: mean new
+// moons and solar terms of equal length.
+func simpleLunar(r *LunarYear, y int, off int64) {
+	const msDay = 86400000
+	const yearLen = 146097 * msDay / 400
+	const termLen = 146097 * msDay / 4800
+	const moonLen = 295305888531 * 864 / 100000
+	const solstice = 10947*msDay + (7*60+44)*60000 // 22 December 1999
+	const newMoon = 10962*msDay + (18*60+14)*60000 // 6 January 2000
+	dayOf := func(t int64) int64 { return floorDiv(t, msDay) }
+	term := before(DaysFrom(int64(y), 1, 1)-1, solstice+off, yearLen)
+	moon := before(dayOf(term), newMoon+off, moonLen)
+	next := moon + moonLen
+	k := -2
+	had := false
+	for k < 0 || dayOf(next) <= dayOf(term) && !had {
+		if dayOf(next) <= dayOf(term) && !had {
+			had = true
+		} else {
+			k++
+			term += termLen
+		}
+		moon = next
+		next += moonLen
+	}
+	r.Start = dayOf(moon)
+	r.Months = 0
+	for k < 12 || dayOf(next) <= dayOf(term) && !had {
+		r.Len[r.Months] = uint8(dayOf(next) - dayOf(moon))
+		r.Months++
+		if dayOf(next) <= dayOf(term) && !had {
+			had = true
+			r.Leap = r.Months
+		} else {
+			k++
+			term += termLen
+		}
+		moon = next
+		next += moonLen
+	}
+}

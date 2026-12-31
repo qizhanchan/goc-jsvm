@@ -1,0 +1,272 @@
+package asm
+
+import (
+	"sync"
+	"sync/atomic"
+)
+
+// CodeSpace is a region of executable memory that holds code objects. It may
+// be used from several threads at once, and code in it may run while others
+// are added, patched or freed; only an object that is freed or overwritten
+// must not be running.
+//
+// No address is writable and executable at the same time for a running thread:
+// on macOS the region is MAP_JIT memory whose protection is switched for the
+// writing thread only, on Linux the same memory is mapped twice, once to write
+// and once to run.
+//
+// Destroying a CodeSpace unmaps it.
+type CodeSpace struct {
+	base  uintptr // where the code runs
+	alias uintptr // added to an address: where it is written
+	size  int
+	page  int
+	mode  spaceMode
+	state sync.Mutex[blocks]
+}
+
+type spaceMode uint8
+
+const (
+	modeJIT     spaceMode = iota // macOS: per-thread protection
+	modeDual                     // Linux: two mappings
+	modeProtect                  // Linux without memfd: mprotect around writes
+)
+
+// DefaultSpace is the size to use for NewCodeSpace: within it any BL or B
+// reaches any other place, since they reach 128 MB either way.
+const DefaultSpace = 128 << 20
+
+// Granule is the alignment code objects have at least.
+const Granule = 32
+
+// A free range gives its pages back once this much of it has been written.
+const releaseSize = 64 << 10
+
+var available sync.Lazy[bool]
+
+// Available reports whether generated code can run in this process: an arm64
+// CPU and a system that allows executable memory. It tries once.
+func Available() bool {
+	return *available.Get(func() bool {
+		s := NewCodeSpace(1 << 16)
+		if s == nil {
+			return false
+		}
+		var a Asm
+		a.MovImm(X0, 0x1234567)
+		a.Ret()
+		p := s.Install(&a)
+		return p != 0 && unsafe(Call0(p)) == 0x1234567
+	})
+}
+
+// NewCodeSpace reserves a region of size bytes, rounded up to whole pages. It
+// takes memory only as code is written. It returns nil if the system refuses
+// or this is not arm64. Install and the like panic if a code object needs a
+// direct branch further than 128 MB, which can only happen above DefaultSpace.
+func NewCodeSpace(size int) ?CodeSpace {
+	if size <= 0 || size > 1<<31 {
+		bad("code space size out of range")
+	}
+	page := pageSize()
+	if page == 0 {
+		return nil
+	}
+	size = (size + page - 1) &^ (page - 1)
+	m := mapCode(size)
+	if m.base == 0 {
+		return nil
+	}
+	return newSpace(m, size, page)
+}
+
+type mapping struct {
+	base, alias uintptr
+	mode        spaceMode
+}
+
+func newSpace(m mapping, size, page int) CodeSpace {
+	return CodeSpace{base: m.base, alias: m.alias, size: size, page: page, mode: m.mode, state: sync.NewMutex(newBlocks(size))}
+}
+
+drop (s *CodeSpace) {
+	unmapCode(s)
+}
+
+// Base and Size give the region.
+func (s *const CodeSpace) Base() uintptr { return s.base }
+func (s *const CodeSpace) Size() int     { return s.size }
+
+// Contains reports whether an address is in the region.
+func (s *const CodeSpace) Contains(p uintptr) bool { return p-s.base < uintptr(s.size) }
+
+// Used returns the bytes taken by code objects.
+func (s *const CodeSpace) Used() int {
+	n := 0
+	s.state.With(func(b *blocks) { n = b.used })
+	return n
+}
+
+// Alloc reserves size bytes at a multiple of align (a power of two up to
+// 65536; 0 means Granule) and returns their address, or 0 if there is no room.
+// What is there before Write is undefined.
+func (s *const CodeSpace) Alloc(size, align int) uintptr {
+	if size <= 0 || size > 1<<30 || align < 0 || align&(align-1) != 0 || align > 1<<16 {
+		bad("code size or alignment out of range")
+	}
+	off := -1
+	s.state.With(func(b *blocks) {
+		var wasReleased bool
+		off, wasReleased = b.alloc(size, max(align, Granule))
+		if wasReleased {
+			from := off &^ (s.page - 1)
+			reuse(s, from, (off+size+s.page-1)&^(s.page-1)-from)
+		}
+	})
+	if off < 0 {
+		return 0
+	}
+	return s.base + uintptr(off)
+}
+
+// Free gives the object at p, an address from Alloc or Install, back. The
+// caller knows that no thread runs it or will return into it.
+func (s *const CodeSpace) Free(p uintptr) {
+	s.check(p, 1)
+	s.state.With(func(b *blocks) {
+		x := &b.all[int(b.free(int(p - s.base)))]
+		if int(x.dirty)*Granule < releaseSize {
+			return
+		}
+		// Only the whole pages inside.
+		from := (int(x.off)*Granule + s.page - 1) &^ (s.page - 1)
+		to := int(x.off+x.size) * Granule &^ (s.page - 1)
+		if to > from {
+			release(s, from, to-from)
+		}
+		x.released = true
+		x.dirty = 0
+	})
+}
+
+// SizeOf returns the size reserved for the object at p.
+func (s *const CodeSpace) SizeOf(p uintptr) int {
+	s.check(p, 1)
+	n := 0
+	s.state.With(func(b *blocks) { n = b.sizeOf(int(p - s.base)) })
+	return n
+}
+
+func (s *const CodeSpace) check(p uintptr, n int) {
+	if p-s.base >= uintptr(s.size) || n > s.size-int(p-s.base) {
+		bad("not an address of this code space")
+	}
+}
+
+// Write copies words to p and makes them ready to run. It must stay inside one
+// object that no thread is running.
+func (s *const CodeSpace) Write(p uintptr, words []const uint32) {
+	if len(words) == 0 {
+		return
+	}
+	if p&3 != 0 {
+		bad("code address not aligned")
+	}
+	s.check(p, len(words)*4)
+	s.writing(p, len(words)*4, func() {
+		dst := unsafe.FromAddr[uint32](p + s.alias)
+		for i, w := range words {
+			unsafe(dst.Add(i).Store(w))
+		}
+	})
+	flushCode(p, len(words)*4)
+}
+
+// Install finishes the code, places it at a multiple of Granule, applies its
+// relocations and writes it. It returns the address, 0 if there is no room.
+func (s *const CodeSpace) Install(a *Asm) uintptr { return s.InstallAt(a, Granule) }
+
+// InstallAt is Install with an alignment, as for Alloc.
+func (s *const CodeSpace) InstallAt(a *Asm, align int) uintptr {
+	a.Finish()
+	p := s.Alloc(a.Size(), align)
+	if p != 0 {
+		a.Link(p)
+		s.Write(p, a.Code())
+	}
+	return p
+}
+
+// writing runs f with the bytes from p on writable. In the mode that changes
+// the pages for everyone, one thread does so at a time.
+func (s *const CodeSpace) writing(p uintptr, n int, f func()) {
+	switch s.mode {
+	case modeDual:
+		f()
+	case modeJIT:
+		jitWrite(true)
+		f()
+		jitWrite(false)
+	case modeProtect:
+		s.state.With(func(b *blocks) {
+			protect(s, p, n, true)
+			f()
+			protect(s, p, n, false)
+		})
+	}
+}
+
+// PatchWord replaces one instruction atomically. The architecture lets other
+// threads run it meanwhile, seeing the old or the new one, only if both are
+// B, BL, NOP, BRK or another exception instruction; a thread sees the new one
+// at the latest after its next context synchronization (ISB, or a system
+// call). Other instructions may be changed only while nobody runs them.
+func (s *const CodeSpace) PatchWord(p uintptr, w uint32) {
+	if p&3 != 0 {
+		bad("code address not aligned")
+	}
+	s.check(p, 4)
+	s.writing(p, 4, func() {
+		unsafe(unsafe.FromAddr[atomic.Uint32](p + s.alias).Raw()).Store(w)
+	})
+	flushCode(p, 4)
+}
+
+// PatchBranch turns the instruction at p into a branch to target, a BL if link
+// is set. It is false, and nothing changes, if target is out of reach.
+func (s *const CodeSpace) PatchBranch(p, target uintptr, link bool) bool {
+	w, ok := BranchWord(p, target, link)
+	if ok {
+		s.PatchWord(p, w)
+	}
+	return ok
+}
+
+// Patch64 replaces 8 aligned bytes of data atomically: a constant of
+// LoadPatchable, a jump table entry. Threads may be running the code.
+func (s *const CodeSpace) Patch64(p uintptr, v uint64) {
+	if p&7 != 0 {
+		bad("code address not aligned")
+	}
+	s.check(p, 8)
+	s.writing(p, 8, func() {
+		unsafe(unsafe.FromAddr[atomic.Uint64](p + s.alias).Raw()).Store(v)
+	})
+}
+
+// PatchMov changes the constant of the MovPatchable at p, while nobody runs it.
+func (s *const CodeSpace) PatchMov(p uintptr, v uint64) {
+	s.check(p, 16)
+	var words [4]uint32
+	for i := range 4 {
+		words[i] = movWord(unsafe(unsafe.FromAddr[uint32](p).At(i)), i, v)
+	}
+	s.Write(p, words[:])
+}
+
+// ReadWord returns the instruction at p.
+func (s *const CodeSpace) ReadWord(p uintptr) uint32 {
+	s.check(p, 4)
+	return unsafe(unsafe.FromAddr[uint32](p).Load())
+}

@@ -1,0 +1,103 @@
+package vm
+
+import "fmt"
+
+// verify checks the heap after a collection: every live cell refers only to
+// live cells. It is on with Options.Verify.
+func (vm VM) verify(what string) {
+	s := vm.s()
+	h := vm.h()
+	bad := 0
+	for p := uint32(0); p < h.top; p++ {
+		pg := s.heapBase + uintptr(p)<<pageShift
+		if h.pages[p] == pageLarge {
+			bad += vm.verifyCell(pg + pageHdr, what)
+			continue
+		}
+		if h.pages[p] != pageSmall {
+			continue
+		}
+		size := uintptr(ld32(pg + pgSize))
+		n := int(ld32(pg + pgCells))
+		for i := 0; i < n && bad < 10; i++ {
+			bad += vm.verifyCell(pg+pageHdr+uintptr(i)*size, what)
+		}
+	}
+	if bad > 0 {
+		panic("goc-jsvm: the heap is broken")
+	}
+}
+
+func (vm VM) verifyCell(c uintptr, what string) int {
+	if ld64(c) == 0 || gcOf(c) != vm.s().color {
+		return 0
+	}
+	bad := 0
+	if vm.cellSize(c) != 0 && ld32(c&^(pageSize-1)+pgSize) != 0 && ld8(c&^(pageSize-1)+pgLive) == 0 {
+		fmt.Println(what, "cell", c-vm.s().heapBase, "kind", kindOf(c), "lives in a page that counts as dead")
+		bad++
+	}
+	check := func(p uintptr, field int) {
+		if p == 0 || p < vm.s().heapBase || p >= vm.s().heapEnd {
+			return
+		}
+		if ld64(p) == 0 || gcOf(p) != vm.s().color {
+			fmt.Println(what, "cell", c-vm.s().heapBase, "kind", kindOf(c), "field", field, "refers to dead", p-vm.s().heapBase, "kind", kindOf(p), "gc", gcOf(p))
+			bad++
+		}
+	}
+	k := kindOf(c)
+	if k >= KObject {
+		sh := vm.shapeAt(ld32(c))
+		if sh == 0 {
+			fmt.Println(what, "object", c-vm.s().heapBase, "kind", k, "without a shape, id", ld32(c))
+			return 1
+		}
+		check(sh, -3)
+		check(ldp(c+8), -2)
+		check(ldp(c+16), -1)
+		for i := 0; i < int(auxOf(c)); i++ {
+			if v := ldv(c + objFields + uintptr(i)*8); v.isCell() {
+				check(uintptr(v), i)
+			}
+		}
+		return bad
+	}
+	switch k {
+	case KVals:
+		for i := 0; i < valsLen(c); i++ {
+			if v := valsAt(c, i); v.isCell() {
+				if flagsOf(c)&(vfRegs|vfInner) == vfRegs && uintptr(v) >= vm.s().heapBase && uintptr(v) < vm.s().heapEnd && gcOf(uintptr(v)) != vm.s().color {
+					// Stale: the collector marks what is a cell when it comes by, so
+					// this was free then, and can have been taken again since.
+					continue
+				}
+				check(uintptr(v), i)
+			}
+		}
+	case KEnv:
+		check(uintptr(ldv(c+8))*uintptr(b2i(ldv(c+8).isCell())), -1)
+		for i := 0; i < int(ld32(c)); i++ {
+			if v := ldv(c + envHdr + uintptr(i)*8); v.isCell() {
+				check(uintptr(v), i)
+			}
+		}
+	case KShape:
+		if v := ldv(c + shProto); v.isCell() {
+			check(uintptr(v), 1)
+		}
+		check(ldp(c+shProps), 3)
+	case KProps:
+		for i := 0; i < int(ld32(c+prLen)); i++ {
+			check(uintptr(prKey(c, i)), i)
+		}
+	case KCell:
+		for i := 0; i < int(auxOf(c)); i++ {
+			if v := recAt(c, i); v.isCell() {
+				check(uintptr(v), i)
+			}
+		}
+	default:
+	}
+	return bad
+}

@@ -1,0 +1,638 @@
+package wasm
+
+import (
+	"math"
+	"math/bits"
+)
+
+// vec is a v128 as two words, little end first.
+type vec struct{ lo, hi uint64 }
+
+func (v vec) u8(i int) uint8 {
+	if i < 8 {
+		return uint8(v.lo >> uint(8*i))
+	}
+	return uint8(v.hi >> uint(8*i-64))
+}
+
+func (v vec) u16(i int) uint16 {
+	if i < 4 {
+		return uint16(v.lo >> uint(16*i))
+	}
+	return uint16(v.hi >> uint(16*i-64))
+}
+
+func (v vec) u32(i int) uint32 {
+	if i < 2 {
+		return uint32(v.lo >> uint(32*i))
+	}
+	return uint32(v.hi >> uint(32*i-64))
+}
+
+func (v vec) u64(i int) uint64 {
+	if i == 0 {
+		return v.lo
+	}
+	return v.hi
+}
+
+// lane returns lane i of 1<<size bytes, zero-extended.
+func (v vec) lane(size uint, i int) uint64 {
+	switch size {
+	case 0:
+		return uint64(v.u8(i))
+	case 1:
+		return uint64(v.u16(i))
+	case 2:
+		return uint64(v.u32(i))
+	}
+	return v.u64(i)
+}
+
+func (v vec) slane(size uint, i int) int64 { return sext(size, v.lane(size, i)) }
+
+func sext(size uint, x uint64) int64 {
+	n := 64 - 8<<size
+	return int64(x<<uint(n)) >> uint(n)
+}
+
+func (v *vec) set(size uint, i int, x uint64) {
+	w := uint(8) << size
+	at := uint(i) * w
+	mask := ^uint64(0) >> (64 - w)
+	if at < 64 {
+		v.lo = v.lo&^(mask<<at) | x&mask<<at
+	} else {
+		at -= 64
+		v.hi = v.hi&^(mask<<at) | x&mask<<at
+	}
+}
+
+func each(size uint, f func(i int) uint64) vec {
+	var r vec
+	for i := range 16 >> size {
+		r.set(size, i, f(i))
+	}
+	return r
+}
+
+func maskOf(b bool) uint64 {
+	if b {
+		return ^uint64(0)
+	}
+	return 0
+}
+
+func clampS(x int64, size uint) uint64 {
+	top := int64(1)<<(8<<size-1) - 1
+	return uint64(max(min(x, top), -top-1))
+}
+
+func clampU(x int64, size uint) uint64 {
+	top := int64(1)<<(8<<size) - 1
+	return uint64(max(min(x, top), 0))
+}
+
+// What the integer lane operations of all sizes have in common.
+const (
+	kAdd uint8 = 0 + iota
+	kSub
+	kMul
+	kEq
+	kNe
+	kLtS
+	kLtU
+	kGtS
+	kGtU
+	kLeS
+	kLeU
+	kGeS
+	kGeU
+	kMinS
+	kMinU
+	kMaxS
+	kMaxU
+	kAddSatS
+	kAddSatU
+	kSubSatS
+	kSubSatU
+	kAvgU
+)
+
+func laneOp(k uint8, size uint, a, b vec) vec {
+	return each(size, func(i int) uint64 {
+		x, y := a.lane(size, i), b.lane(size, i)
+		sx, sy := sext(size, x), sext(size, y)
+		switch k {
+		case kAdd:
+			return x + y
+		case kSub:
+			return x - y
+		case kMul:
+			return x * y
+		case kEq:
+			return maskOf(x == y)
+		case kNe:
+			return maskOf(x != y)
+		case kLtS:
+			return maskOf(sx < sy)
+		case kLtU:
+			return maskOf(x < y)
+		case kGtS:
+			return maskOf(sx > sy)
+		case kGtU:
+			return maskOf(x > y)
+		case kLeS:
+			return maskOf(sx <= sy)
+		case kLeU:
+			return maskOf(x <= y)
+		case kGeS:
+			return maskOf(sx >= sy)
+		case kGeU:
+			return maskOf(x >= y)
+		case kMinS:
+			return uint64(min(sx, sy))
+		case kMinU:
+			return min(x, y)
+		case kMaxS:
+			return uint64(max(sx, sy))
+		case kMaxU:
+			return max(x, y)
+		case kAddSatS:
+			return clampS(sx+sy, size)
+		case kAddSatU:
+			return clampU(int64(x+y), size)
+		case kSubSatS:
+			return clampS(sx-sy, size)
+		case kSubSatU:
+			return clampU(int64(x)-int64(y), size)
+		}
+		return (x + y + 1) >> 1
+	})
+}
+
+func floats32(a, b vec, f func(x, y float32) float32) vec {
+	return each(2, func(i int) uint64 { return bitsf(f(f32of(uint64(a.u32(i))), f32of(uint64(b.u32(i))))) })
+}
+
+func floats64(a, b vec, f func(x, y float64) float64) vec {
+	return each(3, func(i int) uint64 { return bitsd(f(f64of(a.u64(i)), f64of(b.u64(i)))) })
+}
+
+func cmp32(a, b vec, f func(x, y float32) bool) vec {
+	return each(2, func(i int) uint64 { return maskOf(f(f32of(uint64(a.u32(i))), f32of(uint64(b.u32(i))))) })
+}
+
+func cmp64(a, b vec, f func(x, y float64) bool) vec {
+	return each(3, func(i int) uint64 { return maskOf(f(f64of(a.u64(i)), f64of(b.u64(i)))) })
+}
+
+func shiftLanes(size uint, a vec, n uint32, kind int) vec {
+	s := uint(n) & (8<<size - 1)
+	return each(size, func(i int) uint64 {
+		switch kind {
+		case 0:
+			return a.lane(size, i) << s
+		case 1:
+			return uint64(a.slane(size, i) >> s)
+		}
+		return a.lane(size, i) >> s
+	})
+}
+
+// simd2 does the operations on two vectors.
+func simd2(op int, a, b vec) vec {
+	switch op {
+	case opI8x16Swizzle, opI8x16RelaxedSwizzle:
+		return each(0, func(i int) uint64 {
+			if k := b.u8(i); k < 16 {
+				return uint64(a.u8(int(k)))
+			}
+			return 0
+		})
+	case opS128And:
+		return vec{a.lo & b.lo, a.hi & b.hi}
+	case opS128AndNot:
+		return vec{a.lo &^ b.lo, a.hi &^ b.hi}
+	case opS128Or:
+		return vec{a.lo | b.lo, a.hi | b.hi}
+	case opS128Xor:
+		return vec{a.lo ^ b.lo, a.hi ^ b.hi}
+	case opF32x4Eq:
+		return cmp32(a, b, func(x, y float32) bool { return x == y })
+	case opF32x4Ne:
+		return cmp32(a, b, func(x, y float32) bool { return x != y })
+	case opF32x4Lt:
+		return cmp32(a, b, func(x, y float32) bool { return x < y })
+	case opF32x4Gt:
+		return cmp32(a, b, func(x, y float32) bool { return x > y })
+	case opF32x4Le:
+		return cmp32(a, b, func(x, y float32) bool { return x <= y })
+	case opF32x4Ge:
+		return cmp32(a, b, func(x, y float32) bool { return x >= y })
+	case opF64x2Eq:
+		return cmp64(a, b, func(x, y float64) bool { return x == y })
+	case opF64x2Ne:
+		return cmp64(a, b, func(x, y float64) bool { return x != y })
+	case opF64x2Lt:
+		return cmp64(a, b, func(x, y float64) bool { return x < y })
+	case opF64x2Gt:
+		return cmp64(a, b, func(x, y float64) bool { return x > y })
+	case opF64x2Le:
+		return cmp64(a, b, func(x, y float64) bool { return x <= y })
+	case opF64x2Ge:
+		return cmp64(a, b, func(x, y float64) bool { return x >= y })
+	case opF32x4Add:
+		return floats32(a, b, func(x, y float32) float32 { return x + y })
+	case opF32x4Sub:
+		return floats32(a, b, func(x, y float32) float32 { return x - y })
+	case opF32x4Mul:
+		return floats32(a, b, func(x, y float32) float32 { return x * y })
+	case opF32x4Div:
+		return floats32(a, b, func(x, y float32) float32 { return x / y })
+	case opF32x4Min, opF32x4RelaxedMin:
+		return floats32(a, b, fmin32)
+	case opF32x4Max, opF32x4RelaxedMax:
+		return floats32(a, b, fmax32)
+	case opF64x2Add:
+		return floats64(a, b, func(x, y float64) float64 { return x + y })
+	case opF64x2Sub:
+		return floats64(a, b, func(x, y float64) float64 { return x - y })
+	case opF64x2Mul:
+		return floats64(a, b, func(x, y float64) float64 { return x * y })
+	case opF64x2Div:
+		return floats64(a, b, func(x, y float64) float64 { return x / y })
+	case opF64x2Min, opF64x2RelaxedMin:
+		return floats64(a, b, fmin64)
+	case opF64x2Max, opF64x2RelaxedMax:
+		return floats64(a, b, fmax64)
+	// The pseudo ones pick a lane as it is, NaNs included.
+	case opF32x4Pmin, opF32x4Pmax:
+		return each(2, func(i int) uint64 {
+			x, y := uint64(a.u32(i)), uint64(b.u32(i))
+			if op == opF32x4Pmin && f32of(y) < f32of(x) || op == opF32x4Pmax && f32of(x) < f32of(y) {
+				return y
+			}
+			return x
+		})
+	case opF64x2Pmin, opF64x2Pmax:
+		return each(3, func(i int) uint64 {
+			x, y := a.u64(i), b.u64(i)
+			if op == opF64x2Pmin && f64of(y) < f64of(x) || op == opF64x2Pmax && f64of(x) < f64of(y) {
+				return y
+			}
+			return x
+		})
+	case opI8x16SConvertI16x8, opI8x16UConvertI16x8, opI16x8SConvertI32x4, opI16x8UConvertI32x4:
+		size := uint(0)
+		if op >= opI16x8SConvertI32x4 {
+			size = 1
+		}
+		signed := op == opI8x16SConvertI16x8 || op == opI16x8SConvertI32x4
+		half := 8 >> size
+		return each(size, func(i int) uint64 {
+			v := a
+			if i >= half {
+				v = b
+			}
+			x := v.slane(size+1, i%half)
+			if signed {
+				return clampS(x, size)
+			}
+			return clampU(x, size)
+		})
+	case opI16x8Q15MulRSatS, opI16x8RelaxedQ15MulRS:
+		return each(1, func(i int) uint64 { return clampS((a.slane(1, i)*b.slane(1, i)+0x4000)>>15, 1) })
+	case opI32x4DotI16x8S:
+		return each(2, func(i int) uint64 {
+			return uint64(a.slane(1, 2*i)*b.slane(1, 2*i) + a.slane(1, 2*i+1)*b.slane(1, 2*i+1))
+		})
+	case opI16x8DotI8x16I7x16S:
+		return each(1, func(i int) uint64 {
+			return uint64(a.slane(0, 2*i)*b.slane(0, 2*i) + a.slane(0, 2*i+1)*b.slane(0, 2*i+1))
+		})
+	}
+	if base, size := extMulOf(op); base != 0 {
+		k := op - base // low s, high s, low u, high u
+		half := 8 >> size
+		return each(size+1, func(i int) uint64 {
+			j := i
+			if k&1 != 0 {
+				j += half
+			}
+			if k < 2 {
+				return uint64(a.slane(size, j) * b.slane(size, j))
+			}
+			return a.lane(size, j) * b.lane(size, j)
+		})
+	}
+	k, size := laneOpOf(op)
+	return laneOp(k, size, a, b)
+}
+
+func extMulOf(op int) (int, uint) {
+	switch {
+	case op >= opI16x8ExtMulLowI8x16S && op <= opI16x8ExtMulHighI8x16U:
+		return opI16x8ExtMulLowI8x16S, 0
+	case op >= opI32x4ExtMulLowI16x8S && op <= opI32x4ExtMulHighI16x8U:
+		return opI32x4ExtMulLowI16x8S, 1
+	case op >= opI64x2ExtMulLowI32x4S && op <= opI64x2ExtMulHighI32x4U:
+		return opI64x2ExtMulLowI32x4S, 2
+	}
+	return 0, 0
+}
+
+// laneOpOf classifies an integer lane operation.
+func laneOpOf(op int) (uint8, uint) {
+	if op >= opI8x16Eq && op <= opI32x4GeU {
+		n := op - opI8x16Eq
+		return kEq + uint8(n%10), uint(n / 10)
+	}
+	switch op {
+	case opI64x2Eq:
+		return kEq, 3
+	case opI64x2Ne:
+		return kNe, 3
+	case opI64x2LtS:
+		return kLtS, 3
+	case opI64x2GtS:
+		return kGtS, 3
+	case opI64x2LeS:
+		return kLeS, 3
+	case opI64x2GeS:
+		return kGeS, 3
+	}
+	size := uint(op-opI8x16Abs) / 32
+	switch op - int(size)*32 {
+	case opI8x16Add:
+		return kAdd, size
+	case opI8x16AddSatS:
+		return kAddSatS, size
+	case opI8x16AddSatU:
+		return kAddSatU, size
+	case opI8x16Sub:
+		return kSub, size
+	case opI8x16SubSatS:
+		return kSubSatS, size
+	case opI8x16SubSatU:
+		return kSubSatU, size
+	case opI8x16MinS:
+		return kMinS, size
+	case opI8x16MinU:
+		return kMinU, size
+	case opI8x16MaxS:
+		return kMaxS, size
+	case opI8x16MaxU:
+		return kMaxU, size
+	case opI8x16RoundingAverageU:
+		return kAvgU, size
+	case opI16x8Mul - 32:
+		return kMul, size
+	}
+	panic("wasm: unknown vector instruction " + opName(op))
+}
+
+// simd1 does the operations on one vector that give a vector.
+func simd1(op int, a vec) vec {
+	switch op {
+	case opS128Not:
+		return vec{^a.lo, ^a.hi}
+	case opF32x4DemoteF64x2Zero:
+		return vec{bitsf(float32(f64of(a.lo))) | bitsf(float32(f64of(a.hi)))<<32, 0}
+	case opF64x2PromoteLowF32x4:
+		return vec{bitsd(float64(f32of(a.lo & 0xffffffff))), bitsd(float64(f32of(a.lo >> 32)))}
+	case opI8x16Abs, opI16x8Abs, opI32x4Abs, opI64x2Abs:
+		size := uint(op-opI8x16Abs) / 32
+		return each(size, func(i int) uint64 {
+			x := a.slane(size, i)
+			if x < 0 {
+				x = -x
+			}
+			return uint64(x)
+		})
+	case opI8x16Neg, opI16x8Neg, opI32x4Neg, opI64x2Neg:
+		size := uint(op-opI8x16Neg) / 32
+		return each(size, func(i int) uint64 { return -a.lane(size, i) })
+	case opI8x16Popcnt:
+		return each(0, func(i int) uint64 { return uint64(bits.OnesCount8(a.u8(i))) })
+	case opF32x4Ceil, opF32x4Floor, opF32x4Trunc, opF32x4NearestInt:
+		k := op - opF32x4Ceil + opF32Ceil
+		return each(2, func(i int) uint64 { return bitsf(round32(k, f32of(uint64(a.u32(i))))) })
+	case opF64x2Ceil, opF64x2Floor, opF64x2Trunc, opF64x2NearestInt:
+		k := opF64Ceil
+		switch op {
+		case opF64x2Floor:
+			k = opF64Floor
+		case opF64x2Trunc:
+			k = opF64Trunc
+		case opF64x2NearestInt:
+			k = opF64NearestInt
+		}
+		return each(3, func(i int) uint64 { return bitsd(round64(k, f64of(a.u64(i)))) })
+	case opF32x4Abs:
+		return each(2, func(i int) uint64 { return uint64(a.u32(i) &^ 0x80000000) })
+	case opF32x4Neg:
+		return each(2, func(i int) uint64 { return uint64(a.u32(i) ^ 0x80000000) })
+	case opF64x2Abs:
+		return vec{a.lo &^ (1 << 63), a.hi &^ (1 << 63)}
+	case opF64x2Neg:
+		return vec{a.lo ^ 1<<63, a.hi ^ 1<<63}
+	case opF32x4Sqrt:
+		return each(2, func(i int) uint64 { return bitsf(float32(math.Sqrt(float64(f32of(uint64(a.u32(i))))))) })
+	case opF64x2Sqrt:
+		return each(3, func(i int) uint64 { return bitsd(math.Sqrt(f64of(a.u64(i)))) })
+	case opI32x4SConvertF32x4, opI32x4RelaxedTruncF32x4S:
+		return each(2, func(i int) uint64 { return satS32(float64(f32of(uint64(a.u32(i))))) })
+	case opI32x4UConvertF32x4, opI32x4RelaxedTruncF32x4U:
+		return each(2, func(i int) uint64 { return satU32(float64(f32of(uint64(a.u32(i))))) })
+	case opF32x4SConvertI32x4:
+		return each(2, func(i int) uint64 { return bitsf(float32(int32(a.u32(i)))) })
+	case opF32x4UConvertI32x4:
+		return each(2, func(i int) uint64 { return bitsf(float32(int64(a.u32(i)))) })
+	case opI32x4TruncSatF64x2SZero, opI32x4RelaxedTruncF64x2SZero:
+		return vec{satS32(f64of(a.lo)) | satS32(f64of(a.hi))<<32, 0}
+	case opI32x4TruncSatF64x2UZero, opI32x4RelaxedTruncF64x2UZero:
+		return vec{satU32(f64of(a.lo)) | satU32(f64of(a.hi))<<32, 0}
+	case opF64x2ConvertLowI32x4S:
+		return vec{bitsd(float64(int32(a.u32(0)))), bitsd(float64(int32(a.u32(1))))}
+	case opF64x2ConvertLowI32x4U:
+		return vec{bitsd(float64(a.u32(0))), bitsd(float64(a.u32(1)))}
+	case opI16x8ExtAddPairwiseI8x16S, opI32x4ExtAddPairwiseI16x8S:
+		size := uint(op-opI16x8ExtAddPairwiseI8x16S) / 2
+		return each(size+1, func(i int) uint64 { return uint64(a.slane(size, 2*i) + a.slane(size, 2*i+1)) })
+	case opI16x8ExtAddPairwiseI8x16U, opI32x4ExtAddPairwiseI16x8U:
+		size := uint(op-opI16x8ExtAddPairwiseI8x16U) / 2
+		return each(size+1, func(i int) uint64 { return a.lane(size, 2*i) + a.lane(size, 2*i+1) })
+	}
+	// Widening: low s, high s, low u, high u.
+	base, size := opI16x8SConvertI8x16Low, uint(0)
+	if op >= opI64x2SConvertI32x4Low {
+		base, size = opI64x2SConvertI32x4Low, 2
+	} else if op >= opI32x4SConvertI16x8Low {
+		base, size = opI32x4SConvertI16x8Low, 1
+	}
+	k := op - base
+	if k < 0 || k > 3 {
+		panic("wasm: unknown vector instruction " + opName(op))
+	}
+	half := 8 >> size
+	return each(size+1, func(i int) uint64 {
+		if k&1 != 0 {
+			i += half
+		}
+		if k < 2 {
+			return uint64(a.slane(size, i))
+		}
+		return a.lane(size, i)
+	})
+}
+
+func splat(size uint, x uint64) vec { return each(size, func(i int) uint64 { return x }) }
+
+func loadVec(a uintptr) vec { return vec{ld64(a), ld64(a + 8)} }
+
+func storeVec(a uintptr, v vec) {
+	st64(a, v.lo)
+	st64(a+8, v.hi)
+}
+
+// simd does a vector instruction without a memory operand. The operands end
+// at sp; imm is what follows the opcode. It returns the new sp.
+func simd(op int, sp, imm uintptr) uintptr {
+	t := opTab[op]
+	switch t.cls {
+	case clsExtract:
+		a := loadVec(sp - 16)
+		i := int(ld32(imm))
+		x := a.lane(uint(t.size), i)
+		if op == opI8x16ExtractLaneS || op == opI16x8ExtractLaneS {
+			x = uint64(uint32(a.slane(uint(t.size), i)))
+		}
+		st64(sp-16, x)
+		return sp - 8
+	case clsReplace:
+		a := loadVec(sp - 24)
+		a.set(uint(t.size), int(ld32(imm)), ld64(sp-8))
+		storeVec(sp-24, a)
+		return sp - 8
+	}
+	switch op {
+	case opI8x16Shuffle:
+		a, b := loadVec(sp-32), loadVec(sp-16)
+		storeVec(sp-32, each(0, func(i int) uint64 {
+			k := int(ld8(imm + uintptr(i)))
+			if k < 16 {
+				return uint64(a.u8(k))
+			}
+			return uint64(b.u8(k - 16))
+		}))
+		return sp - 16
+	case opI8x16Splat, opI16x8Splat, opI32x4Splat, opI64x2Splat:
+		storeVec(sp-8, splat(uint(op-opI8x16Splat), ld64(sp-8)))
+		return sp + 8
+	case opF32x4Splat, opF64x2Splat:
+		storeVec(sp-8, splat(uint(op-opF32x4Splat)+2, ld64(sp-8)))
+		return sp + 8
+	case opV128AnyTrue:
+		a := loadVec(sp - 16)
+		st64(sp-16, b2i(a.lo|a.hi != 0))
+		return sp - 8
+	case opI8x16AllTrue, opI16x8AllTrue, opI32x4AllTrue, opI64x2AllTrue:
+		a := loadVec(sp - 16)
+		size := uint(op-opI8x16AllTrue) / 32
+		r := uint64(1)
+		for i := range 16 >> size {
+			if a.lane(size, i) == 0 {
+				r = 0
+			}
+		}
+		st64(sp-16, r)
+		return sp - 8
+	case opI8x16BitMask, opI16x8BitMask, opI32x4BitMask, opI64x2BitMask:
+		a := loadVec(sp - 16)
+		size := uint(op-opI8x16BitMask) / 32
+		r := uint64(0)
+		for i := range 16 >> size {
+			if a.slane(size, i) < 0 {
+				r |= 1 << uint(i)
+			}
+		}
+		st64(sp-16, r)
+		return sp - 8
+	case opI8x16Shl, opI16x8Shl, opI32x4Shl, opI64x2Shl,
+		opI8x16ShrS, opI16x8ShrS, opI32x4ShrS, opI64x2ShrS,
+		opI8x16ShrU, opI16x8ShrU, opI32x4ShrU, opI64x2ShrU:
+		n := op - opI8x16Shl
+		storeVec(sp-24, shiftLanes(uint(n/32), loadVec(sp-24), uint32(ld64(sp-8)), n%32))
+		return sp - 8
+	case opS128Select, opI8x16RelaxedLaneSelect, opI16x8RelaxedLaneSelect, opI32x4RelaxedLaneSelect, opI64x2RelaxedLaneSelect:
+		a, b, c := loadVec(sp-48), loadVec(sp-32), loadVec(sp-16)
+		storeVec(sp-48, vec{a.lo&c.lo | b.lo&^c.lo, a.hi&c.hi | b.hi&^c.hi})
+		return sp - 32
+	case opF32x4Qfma, opF32x4Qfms, opF64x2Qfma, opF64x2Qfms:
+		a, b, c := loadVec(sp-48), loadVec(sp-32), loadVec(sp-16)
+		if op == opF32x4Qfms || op == opF64x2Qfms {
+			if op == opF32x4Qfms {
+				a = simd1(opF32x4Neg, a)
+			} else {
+				a = simd1(opF64x2Neg, a)
+			}
+		}
+		if op <= opF32x4Qfms {
+			storeVec(sp-48, each(2, func(i int) uint64 {
+				return bitsf(cFmaf(f32of(uint64(a.u32(i))), f32of(uint64(b.u32(i))), f32of(uint64(c.u32(i)))))
+			}))
+		} else {
+			storeVec(sp-48, each(3, func(i int) uint64 { return bitsd(math.FMA(f64of(a.u64(i)), f64of(b.u64(i)), f64of(c.u64(i)))) }))
+		}
+		return sp - 32
+	case opI32x4DotI8x16I7x16AddS:
+		a, b, c := loadVec(sp-48), loadVec(sp-32), loadVec(sp-16)
+		storeVec(sp-48, each(2, func(i int) uint64 {
+			x := c.slane(2, i)
+			// The sums of pairs wrap at 16 bits, as in V8's baseline code;
+			// its optimizer has sdot, which does not. Both are allowed.
+			for j := 4 * i; j < 4*i+4; j += 2 {
+				x += int64(int16(a.slane(0, j)*b.slane(0, j) + a.slane(0, j+1)*b.slane(0, j+1)))
+			}
+			return uint64(x)
+		}))
+		return sp - 32
+	}
+	if t.sig>>8 == 0 {
+		storeVec(sp-16, simd1(op, loadVec(sp-16)))
+		return sp
+	}
+	storeVec(sp-32, simd2(op, loadVec(sp-32), loadVec(sp-16)))
+	return sp - 16
+}
+
+// simdLoad does the loads that change what they read. p is the checked
+// address, at the place of the result.
+func simdLoad(op int, p uintptr) vec {
+	switch op {
+	case opS128LoadMem:
+		return loadVec(p)
+	case opS128Load8Splat:
+		return splat(0, uint64(ld8(p)))
+	case opS128Load16Splat:
+		return splat(1, uint64(ld16(p)))
+	case opS128Load32Splat:
+		return splat(2, uint64(ld32(p)))
+	case opS128Load64Splat:
+		return splat(3, ld64(p))
+	case opS128Load32Zero:
+		return vec{uint64(ld32(p)), 0}
+	case opS128Load64Zero:
+		return vec{ld64(p), 0}
+	}
+	a := vec{ld64(p), 0}
+	n := op - opS128Load8x8S
+	size := uint(n / 2)
+	return each(size+1, func(i int) uint64 {
+		if n%2 == 0 {
+			return uint64(a.slane(size, i))
+		}
+		return a.lane(size, i)
+	})
+}

@@ -1,0 +1,757 @@
+package vm
+
+import (
+	"shared"
+	"strings"
+
+	"github.com/qizhanchan/goc-jsvm/syntax"
+)
+
+// What the debugger shows of the paused script: its frames, their variables,
+// and expressions evaluated there.
+
+type DebugFrame struct {
+	FrameInfo
+	Index int // for the functions below
+	// Where the function begins, from 0.
+	FnLine, FnColumn int
+	This   Value // held by the open scope
+	Return Value // Empty unless it is about to return
+	Context uint32
+}
+
+// PausedFrames are the frames of script, innermost first, at most limit.
+func (vm VM) PausedFrames(limit int) Vec[DebugFrame] {
+	var out Vec[DebugFrame]
+	s := vm.s()
+	d := vm.dbg()
+	top := true
+	for p := s.frame; p > s.frames && len(out) < limit; p -= frameSize {
+		f := frameAt(p)
+		if f.code == 0 {
+			continue
+		}
+		c := codeAt(p)
+		i := vm.infoData(c.info)
+		if i.script.lib || infoFlags(c.info)&ifFields != 0 {
+			continue // it stands for a built-in function
+		}
+		pos := c.dataRef().posOf(uint32((f.pc-c.ins)/8) - 1)
+		x := DebugFrame{Index: vm.depthOf(p), Return: Empty, Context: ctxOfRealm(ldp(c.info + inRealm))}
+		if top && d.pausePos != 0 {
+			pos = d.pausePos
+		}
+		if top && d.ret != Empty {
+			x.Return = vm.Hold(d.ret)
+		}
+		top = false
+		l, col := i.script.place(pos)
+		x.Line = l + 1
+		x.Column = col + 1
+		x.FnLine, x.FnColumn = i.script.place(i.paramsPos)
+		x.URL = i.script.name()
+		x.Script = i.script.id
+		x.Fn = Value(f.fn)
+		if i.fnFlags&syntax.FnProgram == 0 {
+			x.Function = vm.funcName(Obj(f.fn))
+		}
+		x.This = vm.Hold(vm.frameThis(p))
+		out = append(out, x)
+	}
+	return out
+}
+
+func (vm VM) funcName(o Obj) string {
+	n := ldv(o.info() + inName)
+	if p := vm.plainGet(o, vm.nm(nName)); o.shape(vm).flags()&SLazy == 0 && p.isStr() {
+		n = p
+	}
+	if n.isStr() {
+		return vm.goStr(Str(n))
+	}
+	return ""
+}
+
+// live is a value a register or slot has, undefined if it is none yet: a
+// register may still have what was there before.
+func (vm VM) live(v Value) Value {
+	if v == Empty || v.isCell() && (uintptr(v)&15 != 0 || vm.cellAt(uintptr(v)) != uintptr(v)) {
+		return Undefined
+	}
+	if v.isCell() {
+		if k := kindOf(uintptr(v)); k < KObject && k != KStr && k != KSym && k != KBig {
+			return Undefined
+		}
+	}
+	return v
+}
+
+func (vm VM) frameThis(p uintptr) Value {
+	f := frameAt(p)
+	c := codeAt(p)
+	d := c.dataRef()
+	at := uint32((f.pc-c.ins)/8) - 1
+	for i := range d.dscopes {
+		s := &d.dscopes[i]
+		if s.pseudo&1 != 0 && at >= s.start && at < s.end {
+			if e := ldv(reg(f.regs, uint64(s.env))); e.isCell() && vm.live2(e, KEnv) {
+				return vm.live(ldv(uintptr(e) + envHdr))
+			}
+		}
+	}
+	if d.thisReg >= 0 && c.flags&cfDerived != 0 {
+		return vm.live(ldv(reg(f.regs, uint64(d.thisReg))))
+	}
+	if c.flags&cfArrow != 0 {
+		_, v := vm.outerVar(p, pvThis)
+		return vm.live(v)
+	}
+	v := vm.live(ldv(f.args - 8))
+	if c.flags&(cfStrict|cfProgram) == 0 && !v.isObj() {
+		old := vm.s().realm
+		vm.s().realm = ldp(c.info + inRealm)
+		v = vm.sloppyThis(v)
+		vm.s().realm = old
+	}
+	return v
+}
+
+func (vm VM) live2(v Value, kind uint8) bool {
+	return v.isCell() && uintptr(v)&15 == 0 && vm.cellAt(uintptr(v)) == uintptr(v) && kindOf(uintptr(v)) == kind
+}
+
+// outerVar looks a name up in the environments the function of frame p was made in.
+func (vm VM) outerVar(p uintptr, name string) (bool, Value) {
+	f := frameAt(p)
+	s := vm.infoData(codeAt(p).info).outer
+	env := f.env
+	for s != nil {
+		if s.hasEnv {
+			if i := s.find(name); i >= 0 {
+				return true, vm.slotValue(env, s.vars[i].slot, s.vars[i].flags&svRef != 0)
+			}
+			env = ldv(uintptr(env) + 8)
+		}
+		s = parentOf(s)
+	}
+	return false, Undefined
+}
+
+func (vm VM) slotValue(env Value, slot int32, ref bool) Value {
+	v := ldv(uintptr(env) + envHdr + uintptr(slot)*8)
+	if ref && vm.live2(v, KRef) {
+		v = ldv(uintptr(v) + 8)
+	}
+	return v
+}
+
+func (vm VM) setSlotValue(env Value, slot int32, ref bool, v Value) {
+	at := uintptr(env) + envHdr + uintptr(slot)*8
+	if ref && vm.live2(ldv(at), KRef) {
+		r := uintptr(ldv(at))
+		stv(r+8, v)
+		vm.barrier(r)
+		return
+	}
+	stv(at, v)
+	vm.barrier(uintptr(env))
+}
+
+// varName is the name of a variable the compiler noted.
+func (vm VM) varName(c *const Code, v *const debugVar) string {
+	if v.pos&dvConst != 0 {
+		return vm.goStr(Str(ldv(c.consts + valsHdr + uintptr(v.pos&^dvConst)*8)))
+	}
+	if v.kind == syntax.VarArguments {
+		return "arguments"
+	}
+	src := vm.infoData(c.info).script.src[:]
+	n := int(v.pos)
+	for n < len(src) && (identByte(src[n]) || src[n] == '#' && n == int(v.pos)) {
+		n++
+	}
+	return string(src[int(v.pos):n])
+}
+
+// --- scopes ---
+
+// ScopeInfo is a scope of the chain; its kind is the protocol's.
+type ScopeInfo struct {
+	Kind, Name string
+	Object     Value
+	// Where it is in the script, from 0; Script 0: not known.
+	Script, Line, Column, EndLine, EndColumn int
+}
+
+// scopeAt finds scope n of a frame: a scope of its function (in: dscopes
+// index), or an environment around it.
+type scopeAt struct {
+	kind string
+	in   int // -1: none of the function's
+	env  Value
+	s    ?shared.Ptr[SScope]
+}
+
+func (vm VM) scopeOf(p uintptr, n int) ?scopeAt {
+	f := frameAt(p)
+	c := codeAt(p)
+	d := c.dataRef()
+	x := vm.infoData(c.info)
+	at := uint32((f.pc-c.ins)/8) - 1
+	for i := range d.dscopes {
+		s := &d.dscopes[i]
+		if at < s.start || at >= s.end {
+			continue
+		}
+		kind := "block"
+		visible := false
+		for k := int(s.first); k < int(s.first+s.n); k++ {
+			v := &d.dvars[k]
+			visible = visible || v.kind != syntax.VarPrivate
+			if v.kind == syntax.VarCatch {
+				kind = "catch"
+			}
+		}
+		switch s.kind {
+		case ssFunc, ssArrow:
+			kind = "local"
+			if x.fnFlags&syntax.FnModule != 0 {
+				kind = "module"
+			} else if x.fnFlags&syntax.FnProgram != 0 {
+				kind = "eval"
+				if !visible {
+					continue
+				}
+			}
+			visible = true
+		case ssWith:
+			kind = "with"
+			visible = true
+		case ssEvalVars:
+			kind = "local"
+			visible = true
+		default:
+		}
+		if !visible {
+			continue
+		}
+		if n == 0 {
+			e := Undefined
+			if s.env >= 0 {
+				e = ldv(reg(f.regs, uint64(s.env)))
+				if !vm.live2(e, KEnv) {
+					e = Undefined
+				}
+			}
+			return scopeAt{kind, i, e, nil}
+		}
+		n--
+	}
+	s := x.outer
+	env := f.env
+	for s != nil {
+		if s.hasEnv {
+			kind := "block"
+			visible := false
+			for i := range s.vars {
+				if b := s.vars[i].name; b == "" || b[0] != '%' && b[0] != '#' {
+					visible = true
+				}
+			}
+			switch s.kind {
+			case ssFunc, ssArrow, ssBody:
+				kind = "closure"
+				if s.flags&syntax.FnModule != 0 {
+					kind = "module"
+				}
+			case ssWith:
+				kind = "with"
+				visible = true
+			case ssEvalVars:
+				kind = "closure"
+				visible = true
+			default:
+			}
+			if visible {
+				if n == 0 {
+					return scopeAt{kind, -1, env, s}
+				}
+				n--
+			}
+			env = ldv(uintptr(env) + 8)
+		}
+		s = parentOf(s)
+	}
+	switch n {
+	case 0:
+		return scopeAt{"script", -1, Undefined, nil}
+	case 1:
+		return scopeAt{"global", -1, Undefined, nil}
+	default:
+		return nil
+	}
+}
+
+func (vm VM) frameOf(index int) uintptr {
+	s := vm.s()
+	p := s.frames + uintptr(index)*frameSize
+	if index <= 0 || p > s.frame || frameAt(p).code == 0 {
+		return 0
+	}
+	return p
+}
+
+// notYet: a let, const or class whose declaration has not run; its register may
+// have anything.
+func notYet(v *const debugVar, pos uint32) bool {
+	return v.flags&uint16(svLexical) != 0 && v.kind != syntax.VarFunc && v.pos&dvConst == 0 && v.pos >= pos
+}
+
+func (vm VM) framePos(p uintptr) uint32 {
+	c := codeAt(p)
+	return c.dataRef().stmtAt(uint32((frameAt(p).pc-c.ins)/8) - 1)
+}
+
+// FrameScope is scope n of a frame's chain, false if it has fewer.
+func (vm VM) FrameScope(frame, n int, out *ScopeInfo) bool {
+	p := vm.frameOf(frame)
+	if p == 0 {
+		return false
+	}
+	x := vm.scopeOf(p, n)
+	if x == nil {
+		return false
+	}
+	c := codeAt(p)
+	f := frameAt(p)
+	old := vm.s().realm
+	vm.s().realm = ldp(c.info + inRealm)
+	*out = ScopeInfo{Kind: x.kind}
+	switch {
+	case x.kind == "global":
+		out.Object = vm.Hold(vm.in(rGlobalThis))
+	case x.kind == "script":
+		o := vm.newPlainProto(Null)
+		out.Object = vm.Hold(o.v())
+		vm.eachLexical(func(name Key, v Value) { vm.putA(o, name, vm.live(v), AW|AE|AC) })
+	case x.kind == "with":
+		if x.env.isCell() {
+			out.Object = vm.Hold(ldv(uintptr(x.env) + envHdr))
+		} else {
+			out.Object = vm.Hold(vm.newPlainProto(Null).v())
+		}
+	case x.in >= 0:
+		o := vm.newPlainProto(Null)
+		out.Object = vm.Hold(o.v())
+		d := c.dataRef()
+		s := &d.dscopes[x.in]
+		if s.kind == ssEvalVars && x.env.isCell() {
+			vm.copyShown(o, ldv(uintptr(x.env)+envHdr))
+		}
+		pos := vm.framePos(p)
+		for k := int(s.first); k < int(s.first+s.n); k++ {
+			v := &d.dvars[k]
+			if v.kind == syntax.VarPrivate {
+				continue
+			}
+			vm.putA(o, vm.keyOfText(vm.varName(c, v)), vm.live(vm.readVar(f, s, v, pos)), AW|AE|AC)
+		}
+		i := vm.infoData(c.info)
+		out.Name = vm.funcName(Obj(f.fn))
+		out.Script = i.script.id
+		out.Line, out.Column = i.script.place(d.stmtAt(s.start))
+		out.EndLine, out.EndColumn = i.script.place(d.stmtAt(max(s.end, 1) - 1))
+		if x.kind == "local" {
+			out.Line, out.Column = i.script.place(i.paramsPos)
+			out.EndLine, out.EndColumn = i.script.place(i.end)
+		}
+	default:
+		o := vm.newPlainProto(Null)
+		out.Object = vm.Hold(o.v())
+		if s := x.s; s != nil {
+			if s.kind == ssEvalVars {
+				vm.copyShown(o, ldv(uintptr(x.env)+envHdr))
+			}
+			out.Name = s.name
+			for i := range s.vars {
+				v := &s.vars[i]
+				if v.name == "" || v.name[0] == '%' || v.name[0] == '#' {
+					continue
+				}
+				vm.putA(o, vm.keyOfText(v.name), vm.live(vm.slotValue(x.env, v.slot, v.flags&svRef != 0)), AW|AE|AC)
+			}
+		}
+	}
+	vm.s().realm = old
+	return true
+}
+
+func (vm VM) copyShown(o Obj, from Value) {
+	if !from.isObj() {
+		return
+	}
+	k := vm.Keys(from, 1)
+	if k == Exc {
+		_ = vm.takeExc()
+		return
+	}
+	for i := 0; i < int(Obj(k).arrLen()); i++ {
+		if key, ok := vm.toKey(valsAt(Obj(k).elems(), i)); ok {
+			vm.putA(o, key, vm.live(vm.plainGet(Obj(from), key)), AW|AE|AC)
+		}
+	}
+}
+
+func (vm VM) readVar(f *const Frame, s *const debugScope, v *const debugVar, pos uint32) Value {
+	if v.flags&dvEnv == 0 {
+		if notYet(v, pos) {
+			return Empty
+		}
+		return ldv(reg(f.regs, uint64(v.idx)))
+	}
+	e := ldv(reg(f.regs, uint64(s.env)))
+	if !vm.live2(e, KEnv) {
+		return Empty
+	}
+	return vm.slotValue(e, v.idx, v.flags&uint16(svRef) != 0)
+}
+
+// SetVar changes a variable of scope n of a frame: false if there is no such
+// variable, or it is constant.
+func (vm VM) SetVar(frame, n int, name string, val Value) bool {
+	p := vm.frameOf(frame)
+	if p == 0 {
+		return false
+	}
+	x := vm.scopeOf(p, n)
+	if x == nil {
+		return false
+	}
+	c := codeAt(p)
+	f := frameAt(p)
+	switch {
+	case x.kind == "with", x.kind == "global":
+		o := vm.in(rGlobalThis)
+		if x.kind == "with" {
+			o = ldv(uintptr(x.env) + envHdr)
+		}
+		return vm.setKey(o, vm.keyOfText(name), val, false)
+	case x.kind == "script":
+		return vm.setLexical(vm.keyOfText(name), val)
+	case x.in >= 0:
+		d := c.dataRef()
+		s := &d.dscopes[x.in]
+		for k := int(s.first); k < int(s.first+s.n); k++ {
+			v := &d.dvars[k]
+			if vm.varName(c, v) != name {
+				continue
+			}
+			if v.flags&uint16(svConst|svFuncName) != 0 {
+				return false
+			}
+			if v.flags&dvEnv == 0 {
+				stv(reg(f.regs, uint64(v.idx)), val)
+			} else if x.env.isCell() {
+				vm.setSlotValue(x.env, v.idx, v.flags&uint16(svRef) != 0, val)
+			}
+			return true
+		}
+	default:
+		if s := x.s; s != nil {
+			i := s.find(name)
+			if i < 0 || s.vars[i].flags&(svConst|svFuncName) != 0 {
+				return false
+			}
+			vm.setSlotValue(x.env, s.vars[i].slot, s.vars[i].flags&svRef != 0, val)
+			return true
+		}
+	}
+	return false
+}
+
+// SetReturn changes what the paused function is about to return.
+func (vm VM) SetReturn(v Value) bool {
+	d := vm.dbg()
+	if d.retReg == 0 || d.ret == Empty {
+		return false
+	}
+	stv(d.retReg, v)
+	d.ret = v
+	return true
+}
+
+// --- expressions ---
+
+func (vm VM) condition(text string) bool {
+	d := vm.dbg()
+	d.busy++
+	v := vm.EvaluateOn(vm.depthOf(vm.s().frame), text)
+	d.busy--
+	if v == Exc {
+		if vm.s().interrupt&intTerminate == 0 {
+			_ = vm.takeExc()
+		}
+		return false
+	}
+	return vm.truthy(v)
+}
+
+// EvaluateOn evaluates an expression as if it were in a frame. Variables in
+// registers are copied to an environment for it and back.
+func (vm VM) EvaluateOn(frame int, text string) Value {
+	p := vm.frameOf(frame)
+	if p == 0 {
+		return vm.throwType("no such frame")
+	}
+	s := vm.s()
+	f := frameAt(p)
+	c := codeAt(p)
+	d := c.dataRef()
+	info := vm.infoData(c.info)
+	at := uint32((f.pc-c.ins)/8) - 1
+	realm := s.realm
+	s.realm = ldp(c.info + inRealm)
+	vm.dbg().busy++
+	pos := vm.framePos(p)
+
+	// The function's own environments, outermost first.
+	outer := info.outer
+	env := f.env
+	for i := len(d.dscopes) - 1; i >= 0; i-- {
+		q := &d.dscopes[i]
+		if at < q.start || at >= q.end {
+			continue
+		}
+		e := Undefined
+		if q.env >= 0 {
+			e = ldv(reg(f.regs, uint64(q.env)))
+			if !vm.live2(e, KEnv) {
+				continue
+			}
+		}
+		if q.env < 0 && q.kind != ssFunc && q.kind != ssBody {
+			continue
+		}
+		o := SScope{parent: outer, kind: q.kind, hasEnv: q.env >= 0, flags: info.fnFlags}
+		if q.kind == ssFunc && info.fnFlags&syntax.FnArrow != 0 {
+			o.kind = ssArrow
+		}
+		if q.pseudo&1 != 0 {
+			fl := svConst
+			if c.flags&cfDerived != 0 {
+				fl |= svTDZ
+			}
+			o.vars = append(o.vars, SVar{pvThis, 0, fl})
+		}
+		if q.pseudo&2 != 0 {
+			o.vars = append(o.vars, SVar{pvTarget, 1, svConst}, SVar{pvFunc, 2, svConst})
+		}
+		for k := int(q.first); k < int(q.first+q.n); k++ {
+			v := &d.dvars[k]
+			if v.flags&dvEnv != 0 {
+				o.vars = append(o.vars, SVar{vm.varName(c, v), v.idx, uint8(v.flags)})
+			}
+		}
+		o.seal()
+		outer = shared.NewPtr(move o)
+		if q.env >= 0 {
+			env = e
+		}
+	}
+	// Then what is in registers, unless something nearer hides it.
+	regs := SScope{parent: outer, kind: ssBlock, hasEnv: true, flags: info.fnFlags}
+	vals := vm.newArray(0)
+	var from Vec[int32] // the registers
+	seen := map[string]bool{}
+	for i := range d.dscopes {
+		q := &d.dscopes[i]
+		if at < q.start || at >= q.end {
+			continue
+		}
+		for k := int(q.first); k < int(q.first+q.n); k++ {
+			v := &d.dvars[k]
+			name := vm.varName(c, v)
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			if v.flags&dvEnv != 0 {
+				continue
+			}
+			x := vm.readVar(f, q, v, pos)
+			fl := uint8(v.flags)
+			if x == Empty {
+				fl |= svTDZ
+			} else {
+				x = vm.live(x)
+			}
+			regs.vars = append(regs.vars, SVar{name, int32(len(from)), fl})
+			from = append(from, v.idx)
+			vm.push(vals, x)
+		}
+	}
+	if !seen["arguments"] && info.fnFlags&(syntax.FnArrow|syntax.FnProgram|syntax.FnFieldInit|syntax.FnStaticBlock) == 0 && strings.Contains(text, "arguments") &&
+		(c.flags&cfExtras != 0 || f.argc <= int32(c.nparams)) {
+		// The function has no use for it itself.
+		regs.vars = append(regs.vars, SVar{"arguments", int32(len(from)), svVar})
+		from = append(from, -1)
+		vm.push(vals, vm.plainArgs(f, c))
+	}
+	for i, name := range [3]string{pvThis, pvTarget, pvFunc} {
+		if vm.inChain(&outer, name) {
+			continue
+		}
+		v := Value(f.fn)
+		if i == 0 {
+			v = vm.frameThis(p)
+		} else if i == 1 {
+			v = f.newTarget
+		}
+		regs.vars = append(regs.vars, SVar{name, int32(len(from)), svConst})
+		from = append(from, -1)
+		vm.push(vals, v)
+	}
+	regs.seal()
+	n := len(from)
+	e := vm.newEnv(env, n)
+	for i := 0; i < n; i++ {
+		stv(e+envHdr+uintptr(i)*8, valsAt(vals.elems(), i))
+	}
+	outer = shared.NewPtr(move regs)
+	env = Value(e)
+	program := info.fnFlags&syntax.FnProgram != 0
+	if !program {
+		// Its vars are its own.
+		outer = shared.NewPtr(SScope{parent: outer, kind: ssEvalVars, hasEnv: true, flags: info.fnFlags})
+		q := vm.newEnv(env, 1)
+		stv(q+envHdr, vm.newObjShape(KObject, vm.rootShape(Null, 0, clsVarObj), 0, 0).v())
+		env = Value(q)
+	}
+	r := vm.runEval(text, &outer, env, c.flags&cfStrict != 0, !program)
+	for i := 0; i < n; i++ {
+		if from[i] < 0 {
+			continue
+		}
+		v := ldv(e + envHdr + uintptr(i)*8)
+		if v != valsAt(vals.elems(), i) && v != Empty {
+			stv(reg(f.regs, uint64(from[i])), v)
+		}
+	}
+	vm.dbg().busy--
+	s.realm = realm
+	return r
+}
+
+func (vm VM) inChain(s *const ?shared.Ptr[SScope], name string) bool {
+	p := *s
+	for p != nil {
+		if p.find(name) >= 0 {
+			return true
+		}
+		p = parentOf(p)
+	}
+	return false
+}
+
+func (vm VM) runEval(text string, outer *const ?shared.Ptr[SScope], env Value, strict, vars bool) Value {
+	cx := syntax.Context{Strict: strict}
+	ev := evalContext(outer, &cx)
+	src := Source{Text: append(Vec[byte]{}, text...)}
+	vm.inherit(&src)
+	t, err := syntax.ParseEval(src.Text[:], &cx)
+	sc := vm.newScript(&src, false, &t)
+	if !vm.checkTree(&t, &err, &sc) {
+		return Exc
+	}
+	vm.noteScript(&sc, &t)
+	o := compileOpts{outer: *outer, completion: true, evalVars: ev && vars}
+	info := vm.compileProgram(&t, &sc, &o)
+	if info == 0 {
+		return Exc
+	}
+	return vm.call(vm.makeFunc(info, env).v(), vm.in(rGlobalThis))
+}
+
+// CompileCheck parses a script: the message and place of its error, "" if it
+// has none.
+func CompileCheck(text string) (msg string, line, col int) {
+	_, err := syntax.ParseScript([]const byte(text))
+	if err == nil {
+		return "", 0, 0
+	}
+	sc := Script{lines: shared.NewVar(lineTable{}), src: append(Vec[byte]{}, text...)}
+	l, c := sc.place(err.Pos)
+	return "SyntaxError: " + err.Msg, l, c
+}
+
+func (vm VM) eachLexical(visit func(name Key, v Value)) {
+	k := vm.Keys(vm.in(rLexicals), 1)
+	if k == Exc {
+		_ = vm.takeExc()
+		return
+	}
+	for i := 0; i < int(Obj(k).arrLen()); i++ {
+		if key, ok := vm.toKey(valsAt(Obj(k).elems(), i)); ok {
+			if r := vm.lexRef(key); r != 0 {
+				visit(key, ldv(r+8))
+			}
+		}
+	}
+}
+
+// LexicalNames are the let, const and class declarations of scripts.
+func (vm VM) LexicalNames() Vec[string] {
+	var out Vec[string]
+	vm.eachLexical(func(name Key, v Value) { out = append(out, vm.keyText(name)) })
+	return out
+}
+
+func (vm VM) setLexical(k Key, v Value) bool {
+	r := vm.lexRef(k)
+	if r == 0 || vm.lexConst(k) {
+		return false
+	}
+	stv(r+8, v)
+	vm.barrier(r)
+	return true
+}
+
+// Harmless reports an expression that changes nothing, apart from what getters
+// do: it calls, constructs, assigns and deletes nothing.
+func Harmless(text string) bool {
+	t, err := syntax.ParseScript([]const byte(text))
+	if err != nil {
+		return true // it will not run
+	}
+	for i := 1; i < len(t.Nodes); i++ {
+		switch t.Nodes[i].Kind {
+		case syntax.KCall, syntax.KNew, syntax.KAssign, syntax.KUpdate, syntax.KTagged, syntax.KImportCall, syntax.KYield, syntax.KAwait,
+			syntax.KVar, syntax.KFuncDecl, syntax.KClass, syntax.KThrow, syntax.KDebugger, syntax.KFor, syntax.KForIn, syntax.KForOf, syntax.KWhile,
+			syntax.KDoWhile, syntax.KSpread, syntax.KArrayPattern:
+			return false
+		case syntax.KUnary:
+			if t.Nodes[i].Op == syntax.TDelete {
+				return false
+			}
+		default:
+		}
+	}
+	return true
+}
+
+// MatchText reports whether a regular expression matches somewhere in text;
+// false if it is not one.
+func (vm VM) MatchText(pattern, text string) bool {
+	s := vm.s()
+	s.gcOff++
+	exc := s.exc
+	r := vm.newRegExp(vm.str(pattern), vm.str(""), vm.in(rRegExpProto))
+	hit := false
+	if r != Exc {
+		var caps Vec[int32]
+		hit = vm.match(Obj(r), vm.str(text), 0, &caps, false) > 0
+	}
+	s.exc = exc
+	s.gcOff--
+	return hit
+}

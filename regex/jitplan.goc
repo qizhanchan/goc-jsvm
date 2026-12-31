@@ -1,0 +1,526 @@
+package regex
+
+// How machine code finds the positions worth an attempt: conditions on the
+// units at a few offsets from the start of a match, tested for 16 positions at
+// a time. They come from walking the program from its start, unit by unit.
+
+// maxOff is how many units after the start position are looked at, maxNeg how
+// many before it (for lookbehind).
+const (
+	maxOff = 16
+	maxNeg = 16
+)
+
+// A filter says that the unit at start+off is in set, or is the unit unit if
+// that is not negative. Offsets before the subject and behind its end do not
+// count.
+type filter struct {
+	off  int32
+	unit int32
+	set  first
+}
+
+type planKind uint8
+
+const (
+	planAll    planKind = iota // every position
+	planOnce                   // only position 0
+	planFilter                 // where the filters hold
+	// The pattern starts with an unbounded loop, followed by literal text: find
+	// the text by the filters, then go back over the units of the loop.
+	planLiteral
+)
+
+type scanPlan struct {
+	kind    planKind
+	filters Vec[filter]
+	before  int32 // no match starts before this position
+	// At position 0 other matches are possible; only zeroSet is known then.
+	zero    bool
+	zeroSet first
+	litLen  int32 // planLiteral: the length of the text
+	density int   // estimated candidates in 10000 positions
+	start   know  // what holds when an attempt starts
+}
+
+// offState is a point of the program reached after some number of units. f
+// restricts the next one.
+type offState struct {
+	pc, count int32
+	f         first
+}
+
+type offsets struct {
+	set  [16]first
+	unit [16]int32 // the only unit, -1 if there are several, -2 if none yet
+}
+
+func (o *offsets) add(at int, f first, unit int32) {
+	if f.none() {
+		return
+	}
+	o.set[at].union(f)
+	if o.unit[at] == -2 {
+		o.unit[at] = unit
+	} else if o.unit[at] != unit {
+		o.unit[at] = -1
+	}
+}
+
+func addState(l *Vec[offState], pc, count int32, f first) {
+	if f.none() {
+		return
+	}
+	for i := range len(*l) {
+		x := (*l)[i]
+		if x.pc == pc && x.count == count {
+			g := x.f
+			g.union(f)
+			if g == x.f {
+				return
+			}
+		}
+	}
+	*l = append(*l, offState{pc, count, f})
+}
+
+// walk collects the units possible at each offset for a match that starts at
+// from, at the start of the subject or behind it.
+func (g *const gen) walk(from int, atStart bool) offsets {
+	o := offsets{}
+	any := g.all()
+	any.end = false
+	for i := range maxOff {
+		o.unit[i] = -2
+	}
+	list := Vec[offState]{}
+	addState(&list, int32(from), 0, any)
+	steps := 0
+	at := 0
+	for at < maxOff {
+		next := Vec[offState]{}
+		open := false
+		tooMany := false
+		for i := 0; i < len(list); i++ {
+			steps++
+			if steps > 3000 || len(list) > 200 {
+				tooMany = true
+				break
+			}
+			e := list[i]
+			pc := int(e.pc)
+			in := g.code[pc]
+			f := e.f
+			switch in.Op {
+			case OpNoMatch, OpFail, OpAtEnd, OpLookNot:
+			case OpJmp:
+				addState(&list, in.X, 0, f)
+			case OpFork, OpForkTo:
+				addState(&list, in.X, 0, f)
+				addState(&list, int32(pc+1), 0, f)
+			case OpJmpNot:
+				addState(&list, int32(pc+1), 0, f.in(g.sets[in.X]))
+				addState(&list, in.Y, 0, f.out(g.sets[in.X]))
+			case OpForkIf:
+				addState(&list, int32(pc+1), 0, f.in(g.sets[in.X]))
+				addState(&list, in.Y, 0, f)
+			case OpJmpLess:
+				addState(&list, in.Z, 0, f)
+				addState(&list, int32(pc+1), 0, f)
+			case OpAtStart:
+				if atStart && at == 0 {
+					addState(&list, int32(pc+1), 0, f)
+				}
+			case OpLineEnd:
+				addState(&list, int32(pc+1), 0, f.in(g.lineClass()))
+			case OpNotNext:
+				addState(&list, int32(pc+1), 0, f.out(g.sets[in.X]))
+			case OpLineStart, OpWord, OpNotWord, OpNotPrev, OpSave, OpClear, OpZero, OpInc, OpEmpty:
+				addState(&list, int32(pc+1), 0, f)
+			case OpLook:
+				if end := g.behindLook(e.pc); end > 0 {
+					addState(&list, end, 0, f)
+				} else {
+					// A negative one: its fork leads behind it.
+					addState(&list, g.code[pc+1].X, 0, f)
+				}
+			case OpSwitch:
+				targets := Vec[int32]{}
+				sets := Vec[first]{}
+				g.switchSets(in, f, &targets, &sets)
+				for k, t := range targets {
+					addState(&list, t, 0, sets[k])
+				}
+			case OpSearch:
+				for k := range in.Y {
+					if u := g.p.Tables[int(in.X+2*k)]; u < 256 || g.u16 {
+						h := oneUnit(u)
+						h.intersect(f)
+						addState(&list, g.p.Tables[int(in.X+2*k+1)], 0, h)
+					}
+				}
+			case OpChar, OpMask, OpSet, OpAny, OpPoint:
+				t := f.in(g.headClass(in))
+				unit := int32(-1)
+				if in.Op == OpChar {
+					unit = in.X
+				}
+				o.add(at, t, unit)
+				if !t.none() {
+					addState(&next, int32(pc+1), 0, any)
+				}
+				open = open || in.Op == OpPoint && t.hi
+			case OpStr, OpStrMask:
+				t := f.in(g.strUnit(in, e.count))
+				unit := int32(-1)
+				if in.Op == OpStr || g.p.Units[int(in.X+in.Y+e.count)] == 0 {
+					unit = int32(g.p.Units[int(in.X+e.count)])
+				}
+				o.add(at, t, unit)
+				if !t.none() {
+					if e.count+1 == in.Y {
+						addState(&next, int32(pc+1), 0, any)
+					} else {
+						addState(&next, e.pc, e.count+1, any)
+					}
+				}
+			case OpLoop, OpLazy:
+				if e.count >= in.Y {
+					addState(&list, int32(pc+2), 0, f)
+				}
+				if in.Z < 0 || e.count < in.Z {
+					t := f.in(g.headClass(in))
+					o.add(at, t, -1)
+					open = open || in.B&loopWide != 0 && t.hi
+					if !t.none() {
+						k := e.count + 1
+						if in.Z < 0 {
+							k = min(k, in.Y)
+						}
+						addState(&next, e.pc, k, any)
+					}
+				}
+			default:
+				o.add(at, f, -1)
+				open = true
+			}
+		}
+		if tooMany {
+			break
+		}
+		at++
+		if open || len(next) == 0 {
+			break
+		}
+		list = move next
+	}
+	for ; at < maxOff; at++ {
+		o.set[at] = any
+		o.unit[at] = -1
+	}
+	return o
+}
+
+// weight estimates how often a unit is in text and code, in 10000.
+func weight(u int) int {
+	const letters = "etaoinsrhldcumfpgwybvk"
+	freq := [22]int{900, 700, 650, 600, 560, 560, 500, 480, 400, 330, 330, 260, 230, 200, 170, 160, 160, 150, 140, 110, 80, 60}
+	switch {
+	case u == ' ':
+		return 1500
+	case u == '\n':
+		return 150
+	case u < 32:
+		return 2
+	case u >= '0' && u <= '9':
+		return 80
+	case u >= 'A' && u <= 'Z':
+		return 30
+	case u >= 'a' && u <= 'z':
+		for i := range len(letters) {
+			if int(letters[i]) == u {
+				return freq[i]
+			}
+		}
+		return 15
+	case u < 128:
+		return 45
+	}
+	return 3
+}
+
+func (f *const filter) weight() int {
+	if f.unit > 255 {
+		return 20
+	}
+	k := 1
+	if f.set.hi {
+		k = 300
+	}
+	for u := range 256 {
+		if f.set.w[u>>6]>>(u&63)&1 != 0 {
+			k += weight(u)
+		}
+	}
+	return min(k, 10000)
+}
+
+// choose takes the best filters and returns the estimated density.
+func choose(from []const filter, dst *Vec[filter]) int {
+	density := 10000
+	for len(*dst) < 3 {
+		best, w := -1, 7600
+		if len(*dst) > 0 {
+			w = 5000
+		}
+		for i := range len(from) {
+			taken := false
+			x := from[i].weight()
+			w2 := x
+			for k := range len(*dst) {
+				d := (*dst)[k].off - from[i].off
+				taken = taken || d == 0
+				if d == 1 || d == -1 {
+					// Neighbours tend to be alike.
+					w2 = x + x/4 + 1
+				}
+			}
+			if !taken && w2 < w {
+				best = i
+				w = w2
+			}
+		}
+		if best < 0 {
+			break
+		}
+		*dst = append(*dst, from[best])
+		density = max(density*w/10000, 1)
+		if density < 30 {
+			break
+		}
+	}
+	return density
+}
+
+func (g *const gen) plan() scanPlan {
+	pl := scanPlan{}
+	sc := &g.p.Scan
+	any := g.all()
+	pl.start = know{next: any, prev: any, avail: sc.MinLen, top: -1, pend: -1, clean: true}
+	if sc.MinLen > 0 {
+		pl.start.next.end = false
+	}
+	if sc.Kind == ScanStart {
+		pl.kind = planOnce
+		pl.start.prev = first{end: true}
+		return pl
+	}
+	any.end = false
+
+	// What is fixed at the start: lookbehind and assertions.
+	var neg [17]first
+	var negUnit [17]int32
+	for i := range len(neg) {
+		neg[i] = any
+		negUnit[i] = -1
+	}
+	pc, off := 1, int32(0)
+	from := 1
+	word := -1
+	for range 16 {
+		in := g.code[pc]
+		k := int32(0)
+		switch in.Op {
+		case OpSave:
+		case OpWord, OpNotWord:
+			if off != 0 {
+				k = -1
+			} else {
+				word = pc
+			}
+		case OpLineStart:
+			if off != 0 {
+				k = -1
+			} else {
+				neg[1] = neg[1].in(g.lineClass())
+			}
+		case OpNotPrev:
+			if off != 0 {
+				k = -1
+			} else {
+				neg[1] = neg[1].out(g.sets[in.X])
+			}
+		case OpBack:
+			if off-in.X < -maxNeg {
+				k = -1
+			} else {
+				off -= in.X
+				pl.before = max(pl.before, -off)
+			}
+		case OpChar, OpMask, OpSet, OpAny:
+			k = 1
+		case OpStr, OpStrMask:
+			k = in.Y
+		default:
+			k = -1
+		}
+		if k < 0 || off+k > 0 {
+			break
+		}
+		for i := range k {
+			at := int(-(off + i))
+			neg[at] = neg[at].in(g.unitClassAt(in, i))
+			if in.Op == OpChar {
+				negUnit[at] = in.X
+			} else if in.Op == OpStr {
+				negUnit[at] = int32(g.p.Units[int(in.X+i)])
+			}
+		}
+		off += k
+		pc++
+		if off == 0 {
+			from = pc
+		}
+	}
+
+	o := g.walk(from, false)
+	z := g.walk(from, true)
+	if f := (first{sc.First, sc.High && g.u16, false}); !f.none() {
+		o.set[0].intersect(f)
+		z.set[0].intersect(f)
+	}
+	pl.zero = o.set != z.set
+	pl.zeroSet = z.set[0]
+	if word > 0 {
+		in := g.code[word]
+		c := g.wordClass(in.B)
+		a, b := o.set[0].in(c), o.set[0].out(c)
+		if a.none() || b.none() {
+			if a.none() == (in.Op == OpWord) {
+				neg[1] = neg[1].in(c)
+			} else {
+				neg[1] = neg[1].out(c)
+			}
+		}
+	}
+	list := Vec[filter]{}
+	for i := range maxOff {
+		f := filter{int32(i), o.unit[i], o.set[i]}
+		if f.set != any && !f.set.none() {
+			list = append(list, f)
+		}
+	}
+	for i := 1; i <= maxNeg; i++ {
+		f := filter{int32(-i), negUnit[i], neg[i]}
+		if f.set != any && !f.set.none() {
+			list = append(list, f)
+		}
+	}
+	pl.density = choose(list, &pl.filters)
+	if g.planText(&pl) || len(pl.filters) == 0 {
+		return pl
+	}
+	pl.kind = planFilter
+	if sc.MinLen == 0 {
+		pl.zeroSet = any
+	}
+	for _, f := range pl.filters {
+		if f.off == 0 {
+			pl.start.next = f.set
+			if pl.zero {
+				pl.start.next.union(pl.zeroSet)
+			}
+			pl.start.next.end = sc.MinLen == 0
+		} else if f.off == -1 {
+			pl.start.prev = f.set
+			pl.start.prev.end = true
+		}
+	}
+	return pl
+}
+
+// headClass is the class of the first unit of what a single-character
+// instruction or a loop takes.
+func (g *const gen) headClass(in Inst) cls {
+	c := cls{}
+	if in.Op == OpLoop || in.Op == OpLazy {
+		c = g.loopClass(in)
+	} else {
+		c = g.unitClass(in)
+	}
+	if g.u16 && (in.Op == OpPoint || in.B&loopWide != 0) && g.p.Sets[in.X].N32 > 0 && c.hi == hiNone {
+		c.hi = hiSome
+	}
+	return c
+}
+
+func (g *const gen) unitClassAt(in Inst, i int32) cls {
+	if in.Op == OpStr || in.Op == OpStrMask {
+		return g.strUnit(in, i)
+	}
+	return g.unitClass(in)
+}
+
+// planText tries planLiteral.
+func (g *const gen) planText(pl *scanPlan) bool {
+	if g.lead < 0 {
+		return false
+	}
+	loop := g.code[int(g.lead)]
+	if loop.Y > 16 || loop.Y == 0 && g.u16 && g.p.Unicode() {
+		return false
+	}
+	pc := int(g.lead) + 2
+	list := Vec[filter]{}
+	n := int32(0)
+	for n < maxOff {
+		in := g.code[pc]
+		k := int32(0)
+		switch in.Op {
+		case OpSave:
+		case OpChar, OpMask:
+			k = 1
+		case OpStr, OpStrMask:
+			k = in.Y
+		default:
+			k = -1
+		}
+		if k < 0 {
+			break
+		}
+		for i := range min(k, maxOff-n) {
+			all := g.all()
+			f := filter{n + i, -1, all.in(g.unitClassAt(in, i))}
+			if in.Op == OpChar {
+				f.unit = in.X
+			} else if in.Op == OpStr {
+				f.unit = int32(g.p.Units[int(in.X+i)])
+			}
+			if f.set.none() {
+				return false // no match in this width
+			}
+			list = append(list, f)
+		}
+		n += k
+		pc++
+	}
+	if len(list) == 0 {
+		return false
+	}
+	found := Vec[filter]{}
+	d := choose(list, &found)
+	if len(found) == 0 || d > 200 || d > pl.density/2 {
+		return false
+	}
+	pl.kind = planLiteral
+	pl.density = d
+	pl.filters = move found
+	pl.litLen = min(n, maxOff)
+	pl.zero = false
+	pl.before = 0
+	if loop.Y > 0 {
+		all := g.all()
+		pl.start.next = all.in(g.loopClass(loop))
+	}
+	return true
+}

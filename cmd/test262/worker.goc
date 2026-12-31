@@ -1,0 +1,265 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"thread"
+	"time"
+
+	"github.com/qizhanchan/goc-jsvm/shell"
+	"github.com/qizhanchan/goc-jsvm/vm"
+)
+
+type meta struct {
+	negative, phase                                 string
+	module, raw, onlyStrict, noStrict, async_, wait bool
+	includes                                        Vec[string]
+	features                                        string
+}
+
+func parseMeta(src string) meta {
+	var m meta
+	a := strings.Index(src, "/*---")
+	b := strings.Index(src, "---*/")
+	if a < 0 || b < a {
+		return m
+	}
+	section := ""
+	for _, line := range strings.Split(strings.ReplaceAll(src[a+5:b], "\r", "\n"), "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			continue
+		}
+		if line[0] != ' ' && line[0] != '\t' {
+			i := strings.Index(t, ":")
+			if i < 0 {
+				continue
+			}
+			section = t[:i]
+			t = strings.TrimSpace(t[i+1:])
+			if section == "negative" || t == "" {
+				continue
+			}
+		}
+		switch section {
+		case "negative":
+			if strings.HasPrefix(t, "type:") {
+				m.negative = strings.TrimSpace(t[5:])
+			} else if strings.HasPrefix(t, "phase:") {
+				m.phase = strings.TrimSpace(t[6:])
+			}
+		case "includes", "flags", "features":
+			t = strings.Trim(t, "[]- ")
+			for _, x := range strings.Split(t, ",") {
+				x = strings.TrimSpace(x)
+				if x == "" {
+					continue
+				}
+				if section == "includes" {
+					m.includes = append(m.includes, x)
+					continue
+				}
+				if section == "features" {
+					m.features += x + " "
+					continue
+				}
+				switch x {
+				case "module":
+					m.module = true
+				case "raw":
+					m.raw = true
+				case "onlyStrict":
+					m.onlyStrict = true
+				case "noStrict":
+					m.noStrict = true
+				case "async":
+					m.async_ = true
+				case "CanBlockIsFalse":
+					m.wait = true
+				default:
+				}
+			}
+		default:
+		}
+	}
+	return m
+}
+
+// started is when the running test began, for the watchdog; 0 when idle.
+var started atomic.Int64
+
+func worker() {
+	_ = thread.Spawn(Box(move func() {
+		for {
+			time.Sleep(200 * time.Millisecond)
+			if s := started.Load(); s != 0 && time.Now().UnixNano()-s > int64(limit()) {
+				fmt.Println("\nTIMEOUT")
+				os.Exit(3)
+			}
+		}
+	}))
+	for _, f := range os.Args()[2:] {
+		started.Store(time.Now().UnixNano())
+		r := runFile(f)
+		started.Store(0)
+		fmt.Println("@@" + strings.ReplaceAll(r, "\n", " | "))
+	}
+	os.Exit(0)
+}
+
+func limit() time.Duration {
+	if s := os.Getenv("TIMEOUT"); s != "" {
+		n, _ := strconv.Atoi(s)
+		return time.Duration(n) * time.Second
+	}
+	return 10 * time.Second
+}
+
+func read(path string) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+const skipped = "decorators IsHTMLDDA_ "
+
+func runFile(f string) string {
+	path := root() + "/test/" + f
+	src := read(path)
+	m := parseMeta(src)
+	for _, x := range strings.Split(m.features, " ") {
+		if x != "" && strings.Contains(skipped, x+" ") {
+			return "skip"
+		}
+	}
+	if m.module || m.raw || m.noStrict {
+		return runOne(path, src, &m, false)
+	}
+	if !m.onlyStrict {
+		if r := runOne(path, src, &m, false); r != "pass" {
+			return r
+		}
+	}
+	r := runOne(path, src, &m, true)
+	if r != "pass" {
+		return "strict: " + r
+	}
+	return r
+}
+
+func errorName(m vm.VM, e vm.Value) string {
+	if !e.IsObject() {
+		return m.Describe(e)
+	}
+	c := m.Get(e, "constructor")
+	if c == vm.Exc {
+		_ = m.TakeException()
+		return "?"
+	}
+	if c.IsObject() {
+		if n, ok := m.ToString(m.Get(c, "name")); ok {
+			return n
+		}
+	}
+	return "?"
+}
+
+func runOne(path, src string, t *const meta, strict bool) string {
+	stress, _ := strconv.Atoi(os.Getenv("GOCJS_STRESS"))
+	shell.Reset()
+	m := vm.New(vm.Options{Stress: stress, Verify: os.Getenv("GOCJS_VERIFY") != "",
+		NoJIT: os.Getenv("GOCJS_JIT") == "0", Eager: os.Getenv("GOCJS_JIT") == "eager" || os.Getenv("GOCJS_JIT") == "opt",
+		EagerOpt: os.Getenv("GOCJS_JIT") == "opt" || os.Getenv("GOCJS_JIT") == "bg", BgOpt: os.Getenv("GOCJS_JIT") == "bg", NoOpt: os.Getenv("GOCJS_JIT") == "base"})
+	_ = m.NewRealm()
+	var host Box[vm.Host] = Box(shell.Files{})
+	m.SetHost(move host)
+	_ = shell.Install262(m)
+	m.SetCanBlock(!t.wait)
+	shell.Capture()
+	r := runIn(m, path, src, t, strict)
+	_ = shell.Captured()
+	m.Close()
+	return r
+}
+
+func runIn(m vm.VM, path, src string, t *const meta, strict bool) string {
+	if !t.raw {
+		names := Vec[string]{"assert.js", "sta.js"}
+		if t.async_ {
+			names = append(names, "doneprintHandle.js")
+		}
+		for _, i := range t.includes {
+			names = append(names, i)
+		}
+		for _, n := range names {
+			if m.Run(vm.Source{Text: Vec[byte](read(root() + "/harness/" + n)), URL: n}) == vm.Exc {
+				return "harness " + n + ": " + m.Describe(m.TakeException())
+			}
+		}
+	}
+	if strict {
+		src = "\"use strict\";\n" + src
+	}
+	phase := "runtime"
+	r := vm.Undefined
+	if t.module {
+		mod := shell.Load(m, path, "")
+		if mod == vm.Exc {
+			r = mod
+			phase = "parse"
+		} else if !m.Link(mod) {
+			r = vm.Exc
+			phase = "resolution"
+		} else {
+			p := m.Evaluate(mod)
+			k := m.Keep(p)
+			m.RunJobs()
+			st, v := m.PromiseState(m.Kept(k))
+			if st == 2 {
+				r = m.Throw(v)
+			} else if st == 0 && !t.async_ {
+				return "the module did not finish"
+			}
+		}
+	} else {
+		r = m.Run(vm.Source{Text: Vec[byte](src), URL: path})
+		if r == vm.Exc && m.LastWasEarly() {
+			phase = "parse"
+		}
+	}
+	if r == vm.Exc {
+		e := m.TakeException()
+		n := errorName(m, e)
+		if t.negative == "" {
+			return m.Describe(e)
+		}
+		if n != t.negative {
+			return "expected " + t.negative + ", got " + m.Describe(e)
+		}
+		if t.phase == "parse" && phase != "parse" {
+			return "expected an early error, got it in the phase " + phase
+		}
+		return "pass"
+	}
+	if t.negative != "" {
+		return "expected " + t.negative + ", nothing was thrown"
+	}
+	shell.FinishJobs(m, 2000)
+	if t.async_ {
+		// Timers and agents may still be at work.
+		out := shell.Captured()
+		if strings.Contains(out, "Test262:AsyncTestComplete") {
+			return "pass"
+		}
+		if out == "" {
+			return "the test never called $DONE"
+		}
+		return strings.TrimSpace(out)
+	}
+	return "pass"
+}

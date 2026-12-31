@@ -1,0 +1,32 @@
+package vm
+
+import "testing"
+
+// A module that had to wait for the top-level await of another one is done
+// like any other: evaluating it again, as import() does, gives a promise that
+// is settled.
+func TestEvaluateAfterWaiting(t *testing.T) {
+	vm := New(Options{})
+	_ = vm.NewRealm()
+	mod := func(text string) uint32 { return vm.CompileHostModule(Source{Text: append(Vec[byte]{}, text...), URL: text}) }
+	last := mod("await null")
+	mid := mod("import 'last'; export default 3")
+	top := mod("import 'mid'")
+	if !vm.LinkHostModule(top, func(from uint32, r *const ModuleReq) uint32 {
+		if from == top {
+			return mid
+		}
+		return last
+	}) {
+		t.Fatal("not linked")
+		return
+	}
+	_ = vm.EvaluateHostModule(top)
+	vm.RunJobs()
+	for _, m := range [3]uint32{last, mid, top} {
+		if st, _ := vm.PromiseState(vm.EvaluateHostModule(m)); st != 1 {
+			t.Errorf("module %d: promise in state %d", m, st)
+		}
+	}
+	vm.Close()
+}

@@ -1,0 +1,80 @@
+package vm
+
+import (
+	"strconv"
+
+	"github.com/qizhanchan/goc-jsvm/wasm"
+)
+
+// Wasm functions in stack traces. The frames of State.frames know only of the
+// exported function through which wasm was entered; the wasm functions above it
+// come from the native stack, or after a trap from Store.Trace. In the record
+// that stackFrames makes a wasm function is its instance, offset and index.
+
+// wasmFrames is what putWasmFrames needs: the lists, one per entry of wasm,
+// innermost first.
+type wasmFrameList struct {
+	list  Vec[wasm.Frame] // all of them, each list ended by one with Func < 0
+	next  int
+}
+
+func (vm VM) wasmFrames(top uintptr, limit int) wasmFrameList {
+	var r wasmFrameList
+	if vm.x().wasm == 0 {
+		return r
+	}
+	w := vm.ws()
+	if w.trapped {
+		for _, f := range w.trace {
+			r.list = append(r.list, f)
+		}
+		r.list = append(r.list, wasm.Frame{Inst: 0, Func: -1})
+	}
+	for _, l := range w.store.LiveTrace(limit) {
+		for _, f := range l {
+			r.list = append(r.list, f)
+		}
+		r.list = append(r.list, wasm.Frame{Inst: 0, Func: -1})
+	}
+	return move r
+}
+
+// putWasmFrames writes the wasm functions above the native frame q, if it is that
+// of an exported function, and returns the next place; -1 if it is not.
+func (vm VM) putWasmFrames(r *wasmFrameList, a uintptr, i, n int, q uintptr) int {
+	if !isWasm(Obj(frameAt(q).fn).f(fnFields), wcFunc) {
+		return -1
+	}
+	for r.next < len(r.list) {
+		f := r.list[r.next]
+		r.next++
+		if f.Func < 0 {
+			break
+		}
+		if i >= n {
+			continue
+		}
+		o := vm.wasmObj(wcInstance, uintptr(f.Inst))
+		vm.valsSet(a, i*traceWords, o)
+		vm.valsSet(a, i*traceWords+1, intV(int32(f.Offset)))
+		vm.valsSet(a, i*traceWords+2, intV(int32(f.Func)))
+		i++
+	}
+	return i
+}
+
+func (vm VM) wasmFrameInfo(o Obj, offset, index int32) FrameInfo {
+	m := wasm.Instance(wasmPtr(o.v())).Module()
+	h := uint32(2166136261)
+	for i, b := range m.Get().Bytes() {
+		if i > 4096 {
+			break
+		}
+		h = (h ^ uint32(b)) * 16777619
+	}
+	u := strconv.FormatUint(uint64(h), 16)
+	for len(u) < 8 {
+		u = "0" + u
+	}
+	return FrameInfo{Function: m.Get().FuncName(int(index)), URL: "wasm://wasm/" + u, Line: 1, Column: int(offset), Wasm: int(index) + 1, Fn: Undefined, this: o.v(), pc: offset, flags: uint32(index)}
+}

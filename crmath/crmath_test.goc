@@ -1,0 +1,171 @@
+package crmath
+
+import (
+	"math"
+	"math/rand"
+	"testing"
+)
+
+func anyX(x float64) bool   { return true }
+func posX(x float64) bool   { return x > 0 }
+func unitX(x float64) bool  { return math.Abs(x) < 1 }
+func above1(x float64) bool { return x > -1 }
+
+// The fast ways must agree with the slow ones.
+func TestSlow(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	n := 1500
+	if testing.Short() {
+		n = 200
+	}
+	check := func(name string, f, slow func(float64) float64, lo, hi int, ok func(float64) bool) {
+		for i := 0; i < n; {
+			x := math.Ldexp(1+r.Float64(), lo+r.Intn(hi-lo+1))
+			if r.Intn(2) == 0 {
+				x = -x
+			}
+			if !ok(x) {
+				continue
+			}
+			i++
+			a, b := f(x), slow(x)
+			if a != b {
+				t.Errorf("%s(%v) = %v, slowly %v", name, x, a, b)
+				return
+			}
+		}
+	}
+	check("sin", Sin, slowSin, -26, 1023, anyX)
+	check("cos", Cos, slowCos, -26, 1023, anyX)
+	check("tan", Tan, slowTan, -26, 1023, anyX)
+	check("sin", Sin, slowSin, -26, 14, anyX)
+	check("cos", Cos, slowCos, -26, 14, anyX)
+	check("tan", Tan, slowTan, -26, 14, anyX)
+	check("asin", Asin, slowAsin, -26, -1, unitX)
+	check("acos", Acos, slowAcos, -60, -1, unitX)
+	check("exp", Exp, slowExp, -53, 9, anyX)
+	check("expm1", Expm1, slowExpm1, -53, 9, anyX)
+	check("sinh", Sinh, slowSinh, -27, 9, anyX)
+	check("cosh", Cosh, slowCosh, -26, 9, anyX)
+	check("tanh", Tanh, slowTanh, -27, 4, anyX)
+	check("tanh", Tanh, slowTanh, -3, 0, anyX)
+	check("tanh", Tanh, slowTanh, -6, -4, anyX)
+	check("log", Log, slowLog, -1022, 1023, posX)
+	check("log2", Log2, slowLog2, -1022, 1023, posX)
+	check("log10", Log10, slowLog10, -1022, 1023, posX)
+	check("log", Log, slowLog, -2, 2, posX)
+	check("log1p", Log1p, slowLog1p, -53, 1023, above1)
+	for range n {
+		y := math.Ldexp(1+r.Float64(), r.Intn(50)-25)
+		x := math.Ldexp(1+r.Float64(), r.Intn(20)-10)
+		a, b := Atan2(y, x), 0.0
+		if y > x {
+			b = slowAtan2(-x, y, pi2.h)
+		} else {
+			b = slowAtan2(y, x, 0)
+		}
+		if a != b {
+			t.Fatalf("atan2(%v, %v) = %v, slowly %v", y, x, a, b)
+		}
+	}
+}
+
+// Values that need more than 100 bits to tell, and other corners.
+func TestValues(t *testing.T) {
+	inf := math.Inf(1)
+	for i, c := range []const [2]float64{
+		{Sin(0x1.921fb54442d18p+1), 0x1.1a62633145c07p-53},
+		{Cos(6381956970095103 * 0x1p797), -4.6871659242546277e-19},
+		{Exp(709.782712893384), 1.797693134862273e+308},
+		{Exp(-745.1332191019411), 5e-324}, {Exp(-745.1332191019412), 0},
+		{Exp(709.782712893385), inf}, {Sinh(710.4758600739439), 1.7976931348621744e308},
+		{Log2(8), 3}, {Log2(5e-324), -1074}, {Log10(1000), 3}, {Log10(1e22), 22},
+		{Log(5e-324), -744.4400719213812}, {Cbrt(-27), -3}, {Cbrt(5e-324), 1.7031839360032603e-108},
+		{Acos(-1), math.Pi}, {Asin(1), math.Pi / 2}, {Atan2(0, -1), math.Pi},
+		{Atan2(-1, -1), -3 * math.Pi / 4}, {Expm1(-50), -1}, {Log1p(-1), -inf}, {Tanh(19.5), 1},
+	} {
+		if math.Abs(c[0]-c[1]) > 1e-15*math.Abs(c[1]) {
+			t.Errorf("%d: %v, want %v", i, c[0], c[1])
+		}
+	}
+	for _, x := range []const float64{math.NaN(), inf, -inf} {
+		if !isNaN(Sin(x)) || !isNaN(Cos(x)) || !isNaN(Tan(x)) || !isNaN(Asin(x)) || !isNaN(Acos(x)) {
+			t.Error("not NaN", x)
+		}
+	}
+	minus := math.Copysign(0, -1)
+	zero := func(name string, f func(float64) float64) {
+		if v := f(minus); v != 0 || !math.Signbit(v) {
+			t.Error("-0", name, v)
+		}
+	}
+	zero("Sin", Sin)
+	zero("Tan", Tan)
+	zero("Asin", Asin)
+	zero("Atan", Atan)
+	zero("Sinh", Sinh)
+	zero("Tanh", Tanh)
+	zero("Asinh", Asinh)
+	zero("Atanh", Atanh)
+	zero("Expm1", Expm1)
+	zero("Log1p", Log1p)
+	zero("Cbrt", Cbrt)
+}
+
+// How far the first two ways are off, against what is allowed.
+func TestSlack(t *testing.T) {
+	testSlack(t, false, slack)
+	testSlack(t, true, fineSlack)
+}
+
+func testSlack(t *testing.T, fine bool, allowed float64) {
+	r := rand.New(rand.NewSource(2))
+	worst := map[string]float64{}
+	see := func(name string, a dd, exact func(p float64) float64) {
+		// The slow way gives what is left after the head.
+		e := math.Abs(exact(a.h)-a.l) / math.Abs(a.h)
+		if e > worst[name] {
+			worst[name] = e
+		}
+	}
+	n := 3000
+	if testing.Short() {
+		n = 300
+	}
+	for range n {
+		x := math.Ldexp(1+r.Float64(), r.Intn(36)-26)
+		s, c := sinCos(x, fine)
+		sb, cb := sinCosBig(x)
+		see("sin", s, func(h float64) float64 { return float(sub(sb, fixed(h, prec)), 0) })
+		see("cos", c, func(h float64) float64 { return float(sub(cb, fixed(h, prec)), 0) })
+		tb := quo(sb, cb)
+		see("tan", s.div(c), func(h float64) float64 { return float(sub(tb, fixed(h, prec)), 0) })
+		y := math.Ldexp(1+r.Float64(), r.Intn(8)-7)
+		if r.Intn(2) == 0 {
+			y = 1 + math.Ldexp(r.Float64()-0.5, -r.Intn(20))
+		}
+		lb := logOfBig(y)
+		see("log", logOf(dd{y, 0}, 0, fine), func(h float64) float64 { return float(sub(lb, fixed(h, prec)), 0) })
+		v := math.Ldexp(r.Float64()-0.5, 9)
+		pb, m := expBig(fixed(v, prec))
+		pf, o := expOf(v, fine)
+		pb = shift(pb, m-o)
+		see("exp", pf, func(h float64) float64 { return float(sub(pb, fixed(h, prec)), 0) })
+		z := math.Ldexp(r.Float64()-0.5, 5-r.Intn(16))
+		eb, k := expBig(fixed(z, prec))
+		mb := sub(shift(eb, k), one())
+		see("expm1", expm1Of(z, fine), func(h float64) float64 { return float(sub(mb, fixed(h, prec)), 0) })
+		u := r.Float64() / 2
+		ab := angle(fixed(u, prec), other(fixed(u, prec)), math.Asin(u))
+		see("asin", asinOf(u, fine), func(h float64) float64 { return float(sub(ab, fixed(h, prec)), 0) })
+		w := 1 - u
+		bb := angle(other(fixed(w, prec)), fixed(w, prec), math.Acos(w))
+		see("acos", acosOf(w, fine), func(h float64) float64 { return float(sub(bb, fixed(h, prec)), 0) })
+	}
+	for name, e := range worst {
+		t.Logf("%s: 2^%.1f", name, math.Log2(e))
+		if e > allowed*0.5 {
+			t.Errorf("%s is off by 2^%.2f", name, math.Log2(e))
+		}
+	}
+}

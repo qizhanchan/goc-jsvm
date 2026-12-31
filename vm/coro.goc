@@ -1,0 +1,671 @@
+package vm
+
+// Coroutines: generators, async functions, async generators and modules.
+//
+// A coroutine is an object: KGenerator, KAsyncGenerator, or a KCell-like
+// KGenerator without a prototype for an async function. Its fields:
+const (
+	coFunc  = iota // the function
+	coRegs         // KVals: this, the arguments, the registers; undefined while it runs
+	coPC           // instruction index, int
+	coEnv
+	coState        // int: cs…
+	coPromise      // async functions: the promise of the result
+	coNew          // new.target
+	coQueue        // generators: the one that has it run by yield*, see genStep; async generators: the requests, an engine array of (mode, value, promise), or for a single one that runs already just its promise
+	coArgc
+	coCount
+)
+
+const (
+	csStart int32 = iota // before the first instruction of the body
+	csYield              // at a yield
+	csRun
+	csDone
+	csRet   // done, but next still gives the value returned, in coRegs
+	csAwait // an async generator waits for the promise of a return after its end
+)
+
+func (vm VM) newCoro(kind uint8, proto Value, f *const Frame) Obj {
+	return vm.newCoroShape(kind, vm.rootShape(proto, 0, clsOther), f)
+}
+
+func (vm VM) newCoroShape(kind uint8, sh Shape, f *const Frame) Obj {
+	o := vm.newObjShape(kind, sh, coCount, 0)
+	c := uintptr(o) + objFields
+	stv(c+coFunc*8, Value(f.fn))
+	stv(c+coEnv*8, f.env)
+	stv(c+coState*8, intV(csRun))
+	stv(c+coNew*8, f.newTarget)
+	stv(c+coArgc*8, intV(f.argc))
+	return o
+}
+
+// save copies the frame's registers into the coroutine.
+func (vm VM) save(o Obj, f *const Frame, code *const Code) {
+	extra := int(f.regs-f.args) / 8
+	n := extra + int(code.nregs)
+	r := o.f(coRegs)
+	c := uintptr(r)
+	if !r.isKind(KVals) || valsLen(c) != n+1 {
+		c = vm.rawVals(n + 1)
+		st32(c+8, uint32(n+1))
+		addFlags(c, vfRegs)
+		o.setF(vm, coRegs, Value(c))
+	}
+	// Stale registers can hold anything.
+	copyWords(c+valsHdr, f.args-8, n+1)
+	vm.barrier(c)
+	stv(uintptr(o)+objFields+coPC*8, intV(int32((f.pc-code.ins)/8)))
+	if vm.s().jitOn < 0 {
+		vm.debugSaved(o)
+	}
+}
+
+// copyWords copies n values a word at a time: the registers were just written
+// one by one, and wider loads of them would have to wait for those stores.
+func copyWords(dst, src uintptr, n int) {
+	for i := uintptr(0); i < uintptr(n); i++ {
+		stv(dst+i*8, ldv(src+i*8))
+	}
+}
+
+// genStart is the initial suspension: it returns what the call returns.
+func (vm VM) genStart(f *Frame, code *const Code, module bool) Value {
+	if module {
+		o := vm.newCoro(KGenerator, Null, f)
+		vm.save(o, f, code)
+		o.setF(vm, coState, intV(csStart))
+		return o.v()
+	}
+	kind := KGenerator
+	def := rGeneratorProto
+	if code.flags&cfAsync != 0 {
+		kind = KAsyncGenerator
+		def = rAsyncGeneratorProto
+	}
+	m := &vm.x().extra.genShapes[int(f.fn>>6&31)]
+	if m.fn == f.fn && m.fnShape == Obj(f.fn).shapeID() && ldv(Obj(f.fn).slots()+uintptr(m.off)) == m.proto {
+		o := vm.newCoroShape(kind, m.shape, f)
+		vm.save(o, f, code)
+		o.setF(vm, coState, intV(csStart))
+		return o.v()
+	}
+	p := Empty
+	off := uintptr(0)
+	if s := Obj(f.fn).shape(vm); s.flags()&(SDict|SLazy|SExotic) == 0 && s.inlineCap() == 0 {
+		if i := s.find(vm.nm(nPrototype)); i >= 0 && prAttrs(s.props(), i)&AA == 0 {
+			p = Obj(f.fn).slot(s, prSlot(s.props(), i))
+			off = valsHdr + uintptr(prSlot(s.props(), i))*8
+		}
+	}
+	if p == Empty {
+		p = vm.getN(Obj(f.fn), nPrototype)
+	}
+	if p == Exc {
+		return Exc
+	}
+	if !p.isObj() {
+		p = vm.in(def)
+	}
+	shape := vm.rootShape(p, 0, clsOther)
+	if off != 0 && ldv(Obj(f.fn).slots()+off) == p {
+		*m = genShape{f.fn, Obj(f.fn).shapeID(), uint32(off), p, shape}
+	}
+	o := vm.newCoroShape(kind, shape, f)
+	vm.save(o, f, code)
+	o.setF(vm, coState, intV(csStart))
+	return o.v()
+}
+
+// suspend stores the frame at a yield. The current instruction says where the
+// value sent in goes.
+func (vm VM) suspend(f *Frame, code *const Code, _ int) {
+	o := Obj(f.co)
+	vm.save(o, f, code)
+	o.setF(vm, coState, intV(csYield))
+}
+
+// resume runs a coroutine until it stops again: mode 0 next, 1 return, 2 throw.
+func (vm VM) resume(o Obj, v Value, mode int) Value {
+	s := vm.s()
+	sp := s.sp
+	r := vm.resumeAt(o, v, mode)
+	// pop only knows where a caller with bytecode ends: a job has none below it.
+	s.sp = sp
+	return r
+}
+
+func (vm VM) resumeAt(o Obj, v Value, mode int) Value {
+	s := vm.s()
+	fn := Obj(o.f(coFunc))
+	info := fn.info()
+	c := codeOf(info)
+	regs := uintptr(o.f(coRegs))
+	n := valsLen(regs)
+	base := s.sp
+	if base+uintptr(n+2)*8 > s.spLimit || s.frame >= s.frameEnd || vm.stackLowNow() {
+		return vm.throwOverflow()
+	}
+	stv(base, fn.v())
+	copyMem(base+8, regs+valsHdr, n*8)
+	p := s.frame + frameSize
+	f := frameAt(p)
+	f.args = base + 16
+	f.regs = f.args + uintptr(n-1-int(c.nregs))*8
+	f.fn = uintptr(fn)
+	f.code = ldp(info + inCode)
+	pc := o.f(coPC).int()
+	f.pc = c.ins + uintptr(pc)*8
+	f.env = o.f(coEnv)
+	f.newTarget = o.f(coNew)
+	f.co = o.v()
+	f.argc = o.f(coArgc).int()
+	f.dst = 0
+	f.flags = frEntry
+	if r := ldp(info + inRealm); r != s.realm {
+		f.flags |= frRealm
+		f.realm = s.realm
+		s.realm = r
+	}
+	s.frame = p
+	s.sp = f.regs + uintptr(c.nregs)*8
+	started := o.f(coState).int() != csStart
+	stv(uintptr(o)+objFields+coState*8, intV(csRun))
+	if started {
+		// The instruction it stopped at: yield or await.
+		if mode == 3 {
+			return vm.runThrow() // what is thrown is set already
+		}
+		w := ld64(f.pc - 8)
+		a := reg(f.regs, w>>16&0xffff)
+		op := iop(w)
+		if op == opBreak {
+			op = vm.realOp(f.pc-8, w)
+		}
+		if op == opYield {
+			if mode == 2 && w>>48&ycThrow == 0 {
+				_ = vm.throw(v)
+				return vm.runThrow()
+			}
+			stv(a, v)
+			stv(reg(f.regs, w>>32&0xffff), intV(int32(mode)))
+			if mode == 0 && w>>48&ycThrow != 0 && iop(ld64(f.pc)) == opInt && iop(ld64(f.pc+8)) == opJSEq && iop(ld64(f.pc+16)) == opInt && iop(ld64(f.pc+24)) == opJSEq {
+				f.pc += 32 // the tests of the mode in yieldStar
+			}
+		} else {
+			if mode == 2 {
+				_ = vm.throw(v)
+				return vm.runThrow()
+			}
+			stv(a, v)
+		}
+	}
+	return vm.run()
+}
+
+// runThrow is run with the pending exception thrown at the current place.
+func (vm VM) runThrow() Value {
+	s := vm.s()
+	f := frameAt(s.frame)
+	code := unsafe(unsafe.FromAddr[Code](f.code).Raw())
+	if vm.findHandler(f, code) {
+		return vm.run()
+	}
+	if code.flags&cfAsync != 0 && s.interrupt&intTerminate == 0 {
+		r := vm.asyncThrow(f, code)
+		vm.pop(f)
+		return r
+	}
+	vm.genDone(f)
+	vm.pop(f)
+	return Exc
+}
+
+func (vm VM) endGen(o Obj) {
+	stv(uintptr(o)+objFields+coState*8, intV(csDone))
+	stv(uintptr(o)+objFields+coRegs*8, Undefined)
+}
+
+func (vm VM) genDone(f *const Frame) {
+	if f.co == Empty {
+		return
+	}
+	o := Obj(f.co)
+	stv(uintptr(o)+objFields+coState*8, intV(csDone))
+	stv(uintptr(o)+objFields+coRegs*8, Undefined)
+}
+
+// --- generators ---
+
+func (vm VM) iterResult(v Value, done bool) Value {
+	o := vm.newObjShape(KObject, Shape(vm.in(rIterResultShape)), 2, 0)
+	c := uintptr(o) + objFields
+	stv(c, v)
+	stv(c+8, boolV(done))
+	return o.v()
+}
+
+func (vm VM) genResume(this, v Value, mode int, name string) Value {
+	if !this.isKind(KGenerator) || Obj(this).f(coPromise) != Undefined {
+		return vm.throwReceiver("[Generator].prototype."+name, this)
+	}
+	o := Obj(this)
+	st := o.f(coState).int()
+	if st == csRun {
+		return vm.throwType("Generator is already running")
+	}
+	if st == csRet {
+		r := o.f(coRegs)
+		vm.endGen(o)
+		if mode == 0 {
+			return vm.iterResult(r, true)
+		}
+		st = csDone
+	}
+	if st == csStart && mode != 0 {
+		st = csDone
+		stv(uintptr(o)+objFields+coState*8, intV(csDone))
+		stv(uintptr(o)+objFields+coRegs*8, Undefined)
+	}
+	if st == csDone {
+		switch mode {
+		case 0:
+			return vm.iterResult(Undefined, true)
+		case 1:
+			return vm.iterResult(v, true)
+		default:
+			return vm.throw(v)
+		}
+	}
+	if mode == 0 && v == Undefined && vm.x().jit != 0 && vm.s().jitOn >= 0 {
+		// Nothing is sent in: the step can be taken as for…of takes it.
+		switch r := vm.genFast(o); r {
+		case Empty:
+		case Exc:
+			return Exc
+		case NotFound:
+			return vm.iterResult(vm.x().genRet, true)
+		case genRawV:
+			return vm.x().genRaw // yield* hands results through as they are
+		default:
+			return vm.iterResult(r, false)
+		}
+	}
+	r := vm.resume(o, v, mode)
+	if r == Exc {
+		return Exc
+	}
+	if o.f(coState).int() == csDone {
+		return vm.iterResult(r, true)
+	}
+	// yield* hands results through as they are.
+	info := Obj(o.f(coFunc)).info()
+	w := ld64(codeOf(info).ins + uintptr(o.f(coPC).int()-1)*8)
+	if iC(w)&ycRaw != 0 {
+		return r
+	}
+	return vm.iterResult(r, false)
+}
+
+// --- async functions ---
+
+// await suspends the frame until the promise of v settles. It returns what the
+// caller of the frame gets: for the first await the function's promise.
+func (vm VM) awaitOp(f *Frame, code *const Code, v Value) Value {
+	first := false
+	if f.co == Empty {
+		o := vm.newCoroShape(KGenerator, Shape(vm.in(rAsyncCoShape)), f)
+		o.setF(vm, coPromise, vm.newPromise(vm.in(rPromiseProto)).v())
+		f.co = o.v()
+		first = true
+	}
+	o := Obj(f.co)
+	// What is there already needs neither a promise nor a reaction, unless the
+	// debugger wants to see them.
+	quick := v.isKind(KPromise)
+	if d := vm.dbg(); d.on || d.following {
+		quick = false
+	} else if !v.isObj() || !quick && vm.noThen(Obj(v)) {
+		// A plain object without then is a value like any other.
+		vm.save(o, f, code)
+		stv(uintptr(o)+objFields+coState*8, intV(csYield))
+		vm.enqueue(jbAwait, o.v(), v, True)
+		if first {
+			return o.f(coPromise)
+		}
+		return Undefined
+	}
+	p := vm.promiseResolve(v)
+	if p == Exc {
+		return Exc
+	}
+	vm.save(o, f, code)
+	stv(uintptr(o)+objFields+coState*8, intV(csYield))
+	if st := Obj(p).f(prState).int(); quick && st != 0 {
+		q := Obj(p)
+		if st != 1 && q.f(prHandled) != True {
+			vm.rejectionEvent(q, q.f(prResult), true)
+		}
+		q.setF(vm, prHandled, True)
+		vm.enqueue(jbAwait, o.v(), q.f(prResult), boolV(st == 1))
+		if first {
+			return o.f(coPromise)
+		}
+		return Undefined
+	}
+	if q := Obj(p); quick && q.f(prState) == intV(0) && q.f(prReactions) == Undefined {
+		// It needs no record as long as it is the only one.
+		q.setF(vm, prReactions, o.v())
+		stv(uintptr(q)+objFields+prHandled*8, True)
+	} else {
+		vm.addReaction(q, rcAwait, o.v(), Undefined, Undefined)
+	}
+	if first {
+		return o.f(coPromise)
+	}
+	return Undefined
+}
+
+// awaitDone continues a coroutine after an await, for the job jobs.cur if job
+// is set: it may do some of the next ones as well then.
+func (vm VM) awaitDone(o Obj, v Value, ok, job bool) {
+	mode := 0
+	if !ok {
+		mode = 2
+	}
+	r := Empty
+	if ok && vm.x().jit != 0 && vm.s().jitOn >= 0 {
+		job = job && o.kind() == KGenerator
+		r = vm.awaitFast(o, v, job)
+		if job {
+			cur := &vm.x().jobs.cur
+			o = Obj(cur.a)
+			v = cur.b
+		}
+	}
+	if r == Empty {
+		r = vm.resume(o, v, mode)
+	}
+	if r == Exc {
+		if vm.s().interrupt&intTerminate != 0 {
+			return
+		}
+		// Only a stack overflow gets here.
+		e := vm.takeExc()
+		if p := o.f(coPromise); p.isKind(KPromise) {
+			vm.settle(Obj(p), e, false)
+		}
+		return
+	}
+	if o.kind() == KAsyncGenerator {
+		vm.asyncGenStopped(o, r)
+	}
+}
+
+// asyncReturn ends an async function; it returns what its caller gets.
+func (vm VM) asyncReturn(f *Frame, code *const Code, v Value) Value {
+	if code.flags&cfGenerator != 0 {
+		vm.genDone(f)
+		return v
+	}
+	if f.co == Empty {
+		if !v.isObj() || vm.noThen(Obj(v)) {
+			return vm.newFulfilledPromise(v).v()
+		}
+		p := vm.newPromise(vm.in(rPromiseProto))
+		vm.resolvePromise(p, v)
+		return p.v()
+	}
+	o := Obj(f.co)
+	vm.genDone(f)
+	vm.resolvePromise(Obj(o.f(coPromise)), v)
+	return Undefined
+}
+
+// asyncThrow ends an async function with the pending exception.
+func (vm VM) asyncThrow(f *Frame, code *const Code) Value {
+	e := vm.takeExc()
+	if code.flags&cfGenerator != 0 {
+		if f.co == Empty {
+			// Thrown by the parameters.
+			return vm.throw(e)
+		}
+		o := Obj(f.co)
+		vm.genDone(f)
+		stv(uintptr(o)+objFields+coPromise*8, True) // it threw
+		vm.barrier(uintptr(o))
+		return e
+	}
+	if f.co == Empty {
+		p := vm.newPromise(vm.in(rPromiseProto))
+		vm.settle(p, e, false)
+		return p.v()
+	}
+	o := Obj(f.co)
+	vm.genDone(f)
+	vm.settle(Obj(o.f(coPromise)), e, false)
+	return Undefined
+}
+
+// --- async generators (ECMA-262 §27.6) ---
+
+// asyncGenCall is next, return or throw: it queues the request.
+func (vm VM) asyncGenCall(this, v Value, mode int, name string) Value {
+	p := vm.newPromise(vm.in(rPromiseProto))
+	if !this.isKind(KAsyncGenerator) {
+		_ = vm.throwType(name + " method called on incompatible receiver " + vm.describe(this))
+		vm.settle(p, vm.takeExc(), false)
+		return p.v()
+	}
+	o := Obj(this)
+	q := o.f(coQueue)
+	st := o.f(coState).int()
+	if (q == Undefined || q.isKind(KArray) && Obj(q).arrLen() == 0) && (st == csYield || st == csStart && mode == 0) {
+		o.setF(vm, coQueue, p.v())
+		if vm.asyncGenRun(o, v, mode) {
+			vm.asyncGenDrain(o)
+		}
+		return p.v()
+	}
+	if !q.isKind(KArray) {
+		one := q
+		q = vm.newArray(0).v()
+		o.setF(vm, coQueue, q)
+		if one != Undefined {
+			vm.push(Obj(q), intV(0))
+			vm.push(Obj(q), Undefined)
+			vm.push(Obj(q), one)
+		}
+	}
+	idle := Obj(q).arrLen() == 0
+	vm.push(Obj(q), intV(int32(mode)))
+	vm.push(Obj(q), v)
+	vm.push(Obj(q), p.v())
+	if idle && st != csRun && st != csAwait {
+		vm.asyncGenDrain(o)
+	}
+	return p.v()
+}
+
+// asyncNext is the call of next, the built-in one, of an async generator, with
+// the frame callNative makes for it but without the way there: generators that
+// take their values from one another nest, and every native call on the way
+// makes the processor's guesses of where returns go run out sooner.
+func (vm VM) asyncNext(o Obj, argc int, v Value) Value {
+	s := vm.s()
+	base := s.sp
+	if s.frame >= s.frameEnd || base+uintptr(argc+18)*8 > s.spLimit || vm.stackLowNow() {
+		return vm.throwOverflow()
+	}
+	fn := vm.in(rAsyncGenNext)
+	stv(base, fn)
+	stv(base+8, o.v())
+	stv(base+16, v)
+	p := s.frame + frameSize
+	f := frameAt(p)
+	f.args = base + 16
+	f.regs = base + 16
+	f.fn = uintptr(fn)
+	f.code = 0
+	f.pc = 0
+	f.env = Undefined
+	f.newTarget = Undefined
+	f.co = Empty
+	f.argc = int32(argc)
+	f.flags = frNative
+	s.frame = p
+	s.sp = base + 16 + uintptr(argc)*8
+	old := s.realm
+	s.realm = ldp(Obj(fn).info() + inRealm)
+	r := Exc
+	q := o.f(coQueue)
+	if st := o.f(coState).int(); (st == csYield || st == csStart) && (q == Undefined || q.isKind(KArray) && Obj(q).arrLen() == 0) {
+		// asyncGenCall for the only request, without the calls.
+		p := vm.newPromise(vm.in(rPromiseProto))
+		o.setF(vm, coQueue, p.v())
+		x := Empty
+		if vm.x().jit != 0 && s.jitOn >= 0 {
+			x = vm.awaitFast(o, v, false)
+		}
+		if x == Empty {
+			x = vm.resume(o, v, 0)
+		}
+		if vm.asyncGenRan(o, x) {
+			vm.asyncGenDrain(o)
+		}
+		r = p.v()
+	} else {
+		r = vm.asyncGenCall(o.v(), v, 0, "next")
+	}
+	s.realm = old
+	s.frame = p - frameSize
+	s.sp = base
+	return r
+}
+
+// asyncGenRun continues the generator for the first request; false if that is to
+// wait or all is to stop.
+func (vm VM) asyncGenRun(o Obj, v Value, mode int) bool {
+	r := Empty
+	if mode == 0 && vm.x().jit != 0 && vm.s().jitOn >= 0 {
+		r = vm.awaitFast(o, v, false)
+	}
+	if r == Empty {
+		r = vm.resume(o, v, mode)
+	}
+	return vm.asyncGenRan(o, r)
+}
+
+// asyncGenRan looks at what a run for the first request gave.
+func (vm VM) asyncGenRan(o Obj, r Value) bool {
+	if r == Exc {
+		if vm.s().interrupt&intTerminate != 0 {
+			return false
+		}
+		stv(uintptr(o)+objFields+coState*8, intV(csDone))
+		vm.settle(vm.asyncGenTake(o), vm.takeExc(), false)
+		return true
+	}
+	return vm.asyncGenStep(o, r)
+}
+
+func (vm VM) asyncGenTake(o Obj) Obj {
+	if p := o.f(coQueue); p.isKind(KPromise) {
+		stv(uintptr(o)+objFields+coQueue*8, Undefined)
+		return Obj(p)
+	}
+	q := Obj(o.f(coQueue))
+	e := q.elems()
+	p := valsAt(e, 2)
+	n := valsLen(e)
+	moveMem(e+valsHdr, e+valsHdr+24, (n-3)*8)
+	st32(e+8, uint32(n-3))
+	q.setArrLen(uint32(n - 3))
+	vm.barrier(e)
+	return Obj(p)
+}
+
+// asyncGenDrain starts on the first request in the queue.
+func (vm VM) asyncGenDrain(o Obj) {
+	for {
+		q := o.f(coQueue)
+		if !q.isKind(KArray) || Obj(q).arrLen() == 0 {
+			return
+		}
+		e := Obj(q).elems()
+		mode := int(valsAt(e, 0).int())
+		v := valsAt(e, 1)
+		st := o.f(coState).int()
+		if st == csStart && mode != 0 {
+			stv(uintptr(o)+objFields+coState*8, intV(csDone))
+			stv(uintptr(o)+objFields+coRegs*8, Undefined)
+			st = csDone
+		}
+		if st == csDone {
+			switch mode {
+			case 0:
+				vm.resolvePromise(vm.asyncGenTake(o), vm.iterResult(Undefined, true))
+				continue
+			case 2:
+				vm.settle(vm.asyncGenTake(o), v, false)
+				continue
+			default:
+			}
+			// return(v) after the end waits for v.
+			stv(uintptr(o)+objFields+coState*8, intV(csAwait))
+			p := vm.promiseResolve(v)
+			if p == Exc {
+				stv(uintptr(o)+objFields+coState*8, intV(csDone))
+				vm.settle(vm.asyncGenTake(o), vm.takeExc(), false)
+				continue
+			}
+			vm.addReaction(Obj(p), rcGenReturn, o.v(), Undefined, Undefined)
+			return
+		}
+		if !vm.asyncGenRun(o, v, mode) {
+			return
+		}
+	}
+}
+
+// asyncGenStep looks at how a run ended: at an await (false), at a yield or at
+// the end, which settle the first request.
+func (vm VM) asyncGenStep(o Obj, r Value) bool {
+	st := o.f(coState).int()
+	if st == csDone {
+		if o.f(coPromise) == True {
+			stv(uintptr(o)+objFields+coPromise*8, Undefined)
+			vm.settle(vm.asyncGenTake(o), r, false)
+		} else {
+			vm.resolvePromise(vm.asyncGenTake(o), vm.iterResult(r, true))
+		}
+		return true
+	}
+	info := Obj(o.f(coFunc)).info()
+	at := codeOf(info).ins + uintptr(o.f(coPC).int()-1)*8
+	if vm.realOp(at, ld64(at)) == opAwait {
+		stv(uintptr(o)+objFields+coState*8, intV(csRun))
+		return false
+	}
+	vm.resolvePromise(vm.asyncGenTake(o), vm.iterResult(r, false))
+	return true
+}
+
+func (vm VM) asyncGenStopped(o Obj, r Value) {
+	if vm.asyncGenStep(o, r) {
+		vm.asyncGenDrain(o)
+	}
+}
+
+// asyncGenReturned: the value of a return(v) after the end has settled.
+func (vm VM) asyncGenReturned(o Obj, v Value, ok bool) {
+	stv(uintptr(o)+objFields+coState*8, intV(csDone))
+	p := vm.asyncGenTake(o)
+	if ok {
+		vm.resolvePromise(p, vm.iterResult(v, true))
+	} else {
+		vm.settle(p, v, false)
+	}
+	vm.asyncGenDrain(o)
+}

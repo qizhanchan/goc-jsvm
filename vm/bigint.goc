@@ -1,0 +1,435 @@
+package vm
+
+import (
+	"math"
+	"math/big"
+)
+
+// A BigInt cell: 8 u32 limbs, u32 1 if negative; 16… the limbs, least first.
+// Zero has no limbs.
+
+const bigMaxLimbs = 1 << 18
+
+func bigLen(v Value) int    { return int(ld32(uintptr(v) + 8)) }
+func bigNeg(v Value) bool   { return ld32(uintptr(v)+12) != 0 }
+func bigLimb(v Value, i int) uint64 { return ld64(uintptr(v) + 16 + uintptr(i)*8) }
+
+func (vm VM) newBig(limbs int, neg bool) Value {
+	c := vm.alloc(16+max(limbs, 1)*8, header(shpBig, KBig, 0, 0))
+	st32(c+8, uint32(limbs))
+	st32(c+12, uint32(b2i(neg)))
+	return Value(c)
+}
+
+func (vm VM) bigFromU64(u uint64, neg bool) Value {
+	if u == 0 {
+		return vm.newBig(0, false)
+	}
+	v := vm.newBig(1, neg)
+	st64(uintptr(v)+16, u)
+	return v
+}
+
+func (vm VM) bigFromI64(i int64) Value {
+	if i < 0 {
+		return vm.bigFromU64(uint64(-i), true)
+	}
+	return vm.bigFromU64(uint64(i), false)
+}
+
+// bigGo and bigOf convert to and from the library's integers.
+func bigGo(v Value) big.Int {
+	n := bigLen(v)
+	b := make(Vec[byte], n*8)
+	for i := 0; i < n; i++ {
+		x := bigLimb(v, i)
+		for j := 0; j < 8; j++ {
+			b[(n-i)*8-1-j] = byte(x >> uint(j*8))
+		}
+	}
+	var z big.Int
+	_ = z.SetBytes(b[:])
+	if bigNeg(v) {
+		y := z.Clone()
+		_ = z.Neg(y)
+	}
+	return z
+}
+
+func (vm VM) bigOf(z *const big.Int) Value {
+	b := z.Bytes()
+	n := (len(b) + 7) / 8
+	if n > bigMaxLimbs {
+		return vm.throwRange("Maximum BigInt size exceeded")
+	}
+	v := vm.newBig(n, z.Sign() < 0)
+	for i := 0; i < n; i++ {
+		x := uint64(0)
+		for j := 0; j < 8; j++ {
+			k := len(b) - 1 - i*8 - j
+			if k >= 0 {
+				x |= uint64(b[k]) << uint(j*8)
+			}
+		}
+		st64(uintptr(v)+16+uintptr(i)*8, x)
+	}
+	return v
+}
+
+func bigEq(a, b Value) bool {
+	n := bigLen(a)
+	if n != bigLen(b) || bigNeg(a) != bigNeg(b) {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		if bigLimb(a, i) != bigLimb(b, i) {
+			return false
+		}
+	}
+	return true
+}
+
+func (vm VM) bigCmp(a, b Value) int {
+	na, nb := bigNeg(a), bigNeg(b)
+	if na != nb {
+		if na {
+			return -1
+		}
+		return 1
+	}
+	r := magCmp(a, b)
+	if na {
+		return -r
+	}
+	return r
+}
+
+// bigCmpNum compares with a number that is not NaN; NaN is never equal.
+func bigCmpNum(a Value, f float64) int {
+	if f != f {
+		return 2
+	}
+	if math.IsInf(f, 1) {
+		return -1
+	}
+	if math.IsInf(f, -1) {
+		return 1
+	}
+	z := bigGo(a)
+	t := math.Trunc(f)
+	y := bigFromFloat(t)
+	if c := z.Cmp(y); c != 0 {
+		return c
+	}
+	switch {
+	case f > t:
+		return -1
+	case f < t:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func bigFromFloat(f float64) big.Int {
+	m, e := math.Frexp(math.Abs(f))
+	x := uint64(m * (1 << 53))
+	var z big.Int
+	_ = z.SetUint64(x)
+	e -= 53
+	y := z.Clone()
+	if e > 0 {
+		_ = z.Lsh(y, uint(e))
+	} else if e < 0 {
+		_ = z.Rsh(y, uint(-e))
+	}
+	if f < 0 {
+		y = z.Clone()
+		_ = z.Neg(y)
+	}
+	return z
+}
+
+func (vm VM) numToBig(f float64) Value {
+	if f != math.Trunc(f) || math.IsInf(f, 0) {
+		return vm.throwRange("The number " + fmtNum(f) + " cannot be converted to a BigInt because it is not an integer")
+	}
+	z := bigFromFloat(f)
+	return vm.bigOf(&z)
+}
+
+// bigToNum is Number(big), rounded to even.
+func bigToNum(v Value) float64 {
+	n := bigLen(v)
+	if n == 0 {
+		return 0
+	}
+	if n > 16 {
+		if bigNeg(v) {
+			return math.Inf(-1)
+		}
+		return math.Inf(1)
+	}
+	hi := bigLimb(v, n-1)
+	sh := uint(0)
+	for hi>>63 == 0 {
+		hi <<= 1
+		sh++
+	}
+	sticky := false
+	if n > 1 {
+		lo := bigLimb(v, n-2)
+		if sh > 0 {
+			hi |= lo >> (64 - sh)
+		}
+		if lo<<sh != 0 {
+			sticky = true
+		}
+		for i := 0; i < n-2; i++ {
+			if bigLimb(v, i) != 0 {
+				sticky = true
+			}
+		}
+	}
+	if sticky {
+		hi |= 1
+	}
+	f := math.Ldexp(float64(hi), (n-1)*64-int(sh))
+	if bigNeg(v) {
+		return -f
+	}
+	return f
+}
+
+func (vm VM) bigToStr(v Value, radix int) Str {
+	if bigLen(v) == 0 {
+		return vm.charStr('0')
+	}
+	if bigLen(v) == 1 && radix == 10 {
+		var b [21]byte
+		i := 21
+		u := bigLimb(v, 0)
+		for u > 0 {
+			i--
+			b[i] = byte('0' + u%10)
+			u /= 10
+		}
+		if bigNeg(v) {
+			i--
+			b[i] = '-'
+		}
+		return vm.strFrom8(b[i:])
+	}
+	z := bigGo(v)
+	return vm.str(z.Text(radix))
+}
+
+// textToBig is StringToBigInt, undefined if the text is not one.
+func (vm VM) textToBig(t *const text) Value {
+	s := t.trim(true, true)
+	if s.n == 0 {
+		return vm.newBig(0, false)
+	}
+	radix := 10
+	neg := false
+	i := 0
+	if s.n > 2 && s.at(0) == '0' {
+		switch s.at(1) {
+		case 'x', 'X':
+			radix = 16
+		case 'o', 'O':
+			radix = 8
+		case 'b', 'B':
+			radix = 2
+		default:
+		}
+		if radix != 10 {
+			i = 2
+		}
+	}
+	if radix == 10 && (s.at(0) == '-' || s.at(0) == '+') {
+		neg = s.at(0) == '-'
+		i = 1
+	}
+	if i == s.n {
+		return Undefined
+	}
+	var b Vec[byte]
+	for j := i; j < s.n; j++ {
+		c := s.at(j)
+		if digitVal(c) >= radix {
+			return Undefined
+		}
+		b = append(b, byte(c))
+	}
+	var z big.Int
+	if z.SetString(string(b), radix) == nil {
+		return Undefined
+	}
+	if neg {
+		y := z.Clone()
+		_ = z.Neg(y)
+	}
+	return vm.bigOf(&z)
+}
+
+// toBig is ToBigInt.
+func (vm VM) toBig(v Value) Value {
+	v = vm.toPrim(v, hintNumber)
+	switch {
+	case v == Exc || v.isBig():
+		return v
+	case v.isBool():
+		return vm.bigFromI64(int64(v & 1))
+	case v.isStr():
+		t := vm.textOf(Str(v))
+		b := vm.textToBig(&t)
+		if b == Undefined {
+			return vm.throwSyntax("Cannot convert " + vm.goStr(Str(v)) + " to a BigInt")
+		}
+		return b
+	default:
+		return vm.throwTypeK("Cannot convert %v to a BigInt", 0, v)
+	}
+}
+
+// bigLow64 is the value modulo 2^64.
+func bigLow64(v Value) uint64 {
+	if bigLen(v) == 0 {
+		return 0
+	}
+	u := bigLimb(v, 0)
+	if bigNeg(v) {
+		return -u
+	}
+	return u
+}
+
+func bigSmall(v Value) (int64, bool) {
+	n := bigLen(v)
+	if n == 0 {
+		return 0, true
+	}
+	if n > 1 || bigLimb(v, 0)>>62 != 0 {
+		return 0, false
+	}
+	i := int64(bigLimb(v, 0))
+	if bigNeg(v) {
+		return -i, true
+	}
+	return i, true
+}
+
+func (vm VM) bigArith(op int, a, b Value) Value {
+	x, ok1 := bigSmall(a)
+	y, ok2 := bigSmall(b)
+	if ok1 && ok2 {
+		switch op {
+		case opAdd:
+			return vm.bigFromI64(x + y)
+		case opSub:
+			return vm.bigFromI64(x - y)
+		case opMul:
+			if x>>31 == x>>63 && y>>31 == y>>63 {
+				return vm.bigFromI64(x * y)
+			}
+		case opDiv:
+			if y != 0 {
+				return vm.bigFromI64(x / y)
+			}
+		case opMod:
+			if y != 0 {
+				return vm.bigFromI64(x % y)
+			}
+		case opAnd:
+			return vm.bigFromI64(x & y)
+		case opOr:
+			return vm.bigFromI64(x | y)
+		case opXor:
+			return vm.bigFromI64(x ^ y)
+		default:
+		}
+	}
+	n, m := bigLen(a), bigLen(b)
+	switch op {
+	case opAdd, opSub:
+		return vm.bigAdd(a, b, op == opSub)
+	case opMul:
+		if n+m > bigMaxLimbs {
+			return vm.throwRange("Maximum BigInt size exceeded")
+		}
+		if m > n {
+			return vm.bigArith(op, b, a)
+		}
+		if m <= bigSchool {
+			return vm.bigMul(a, b)
+		}
+	case opDiv, opMod:
+		if m == 0 {
+			return vm.throwRange("Division by zero")
+		}
+		if m <= bigSchool || n-m <= bigSchool {
+			return vm.bigDivMod(a, b, op == opMod)
+		}
+	case opAnd, opOr, opXor:
+		return vm.bigBits(op, a, b)
+	case opShl, opSar:
+		by := bigLimb0(b)
+		if (op == opShl) != bigNeg(b) {
+			if n == 0 {
+				return a
+			}
+			if m > 1 || by > bigMaxLimbs*64 {
+				return vm.throwRange("Maximum BigInt size exceeded")
+			}
+			return vm.bigShl(a, by)
+		}
+		if m > 1 {
+			by = ^uint64(0)
+		}
+		return vm.bigSar(a, by)
+	default:
+	}
+	p, q := bigGo(a), bigGo(b)
+	var z big.Int
+	switch op {
+	case opMul:
+		_ = z.Mul(p, q)
+	case opDiv, opMod:
+		if op == opDiv {
+			_ = z.Quo(p, q)
+		} else {
+			_ = z.Rem(p, q)
+		}
+	case opExp:
+		if q.Sign() < 0 {
+			return vm.throwRange("Exponent must be positive")
+		}
+		if p.Sign() == 0 || p.BitLen() == 1 {
+			// 0, 1 and -1.
+			if q.Sign() == 0 {
+				return vm.bigFromI64(1)
+			}
+			if p.Sign() >= 0 || q.Bit(0) != 0 {
+				return a
+			}
+			return vm.bigFromI64(1)
+		}
+		if bigLen(b) > 1 || bigLimb0(b)*uint64(p.BitLen()-1) > bigMaxLimbs*64 {
+			return vm.throwRange("Maximum BigInt size exceeded")
+		}
+		_ = z.Exp(p, q, nil)
+	case opShr:
+		return vm.throwType("BigInts have no unsigned right shift, use >> instead")
+	default:
+		panic("bigArith")
+	}
+	return vm.bigOf(&z)
+}
+
+func bigLimb0(v Value) uint64 {
+	if bigLen(v) == 0 {
+		return 0
+	}
+	return bigLimb(v, 0)
+}

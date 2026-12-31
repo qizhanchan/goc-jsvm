@@ -1,0 +1,759 @@
+package wasm
+
+import "github.com/qizhanchan/goc-jsvm/asm"
+
+// Control flow, calls and exceptions of the baseline compiler.
+
+func (b *baseline) nBranch(m *const Module, k int) int {
+	if b.ctl[k].kind == cLoop {
+		return b.ctl[k].bt.nParams(m)
+	}
+	return b.ctl[k].bt.nResults(m)
+}
+
+func (b *baseline) enter(m *const Module, kind uint8, bt blockType) int {
+	n := bt.nParams(m)
+	l := b.a.NewLabel()
+	b.ctl = append(b.ctl, bctl{kind: kind, bt: bt, base: int32(len(b.s) - n - b.locals), label: l, try: b.try, outer: b.try, hidden: -1})
+	return len(b.ctl) - 1
+}
+
+func (b *baseline) die(m *const Module) {
+	b.hasCond = false
+	b.r.skipDead(len(m.types))
+	b.dead = true
+}
+
+// jump leaves for a label; the code after it is not reached from here.
+func (b *baseline) jump(m *const Module, k int) {
+	if b.ctl[k].kind == cFunc {
+		b.ret(m)
+		return
+	}
+	n := b.nBranch(m, k)
+	if !b.ctl[k].set {
+		b.defineLabel(k, n)
+	}
+	b.mergeTo(k, n)
+	l := b.ctl[k].label
+	b.a.B(l)
+}
+
+// direct reports whether a branch to the label is nothing but the branch.
+func (b *baseline) direct(m *const Module, k int) bool {
+	if b.ctl[k].kind == cFunc {
+		return false
+	}
+	n := b.nBranch(m, k)
+	if !b.ctl[k].set {
+		b.defineLabel(k, n)
+	}
+	return !b.needsMoves(k, n)
+}
+
+// popCond takes a condition, from the flags if the instruction before left it
+// there, and jumps to the label if it holds, or if it does not.
+func (b *baseline) condJump(c vslot, fused, want bool, l asm.Label) {
+	if fused {
+		if want {
+			b.a.Bcond(b.cond, l)
+		} else {
+			b.a.Bcond(b.cond.Not(), l)
+		}
+		return
+	}
+	if want {
+		b.a.Cbnz(gr(c.reg, c.kind), l)
+	} else {
+		b.a.Cbz(gr(c.reg, c.kind), l)
+	}
+}
+
+// takeCond pops the condition into a register unless it is in the flags.
+func (b *baseline) takeCond() (vslot, bool) {
+	if b.hasCond {
+		b.hasCond = false
+		return vslot{}, true
+	}
+	r := b.popReg()
+	return vslot{kind: tI32, loc: lReg, reg: r}, false
+}
+
+func (b *baseline) brIf(m *const Module, k int, c vslot, fused bool) {
+	if b.direct(m, k) {
+		l := b.ctl[k].label
+		b.condJump(c, fused, true, l)
+		return
+	}
+	skip := b.a.NewLabel()
+	b.condJump(c, fused, false, skip)
+	b.jump(m, k)
+	b.a.Bind(skip)
+}
+
+func (b *baseline) brTable(m *const Module) {
+	n := int(b.r.u32(""))
+	var depths Vec[int32]
+	for range n + 1 {
+		d := int32(b.r.u32(""))
+		depths = append(depths, int32(len(b.ctl)-1)-d)
+	}
+	x := b.popReg()
+	// One place in the code per label, whatever number of entries it has.
+	var pads Vec[asm.Label]
+	var todo Vec[int32]
+	var labels Vec[asm.Label]
+	for range len(b.ctl) {
+		pads = append(pads, asm.Label(-1))
+	}
+	for _, k := range depths {
+		if pads[int(k)] == asm.Label(-1) {
+			if b.direct(m, int(k)) {
+				pads[int(k)] = b.ctl[int(k)].label
+			} else {
+				pads[int(k)] = b.a.NewLabel()
+				todo = append(todo, k)
+			}
+		}
+		labels = append(labels, pads[int(k)])
+	}
+	if n > 0 {
+		b.a.LoadConst(asm.X17, uint64(n))
+		b.a.Cmp(gr(x, tI32), asm.W17)
+		b.a.Bcond(asm.HS, labels[n])
+		b.a.Switch(gr(x, tI64), asm.X17, labels[:n])
+	} else {
+		b.a.B(labels[0])
+	}
+	for _, k := range todo {
+		b.a.Bind(pads[int(k)])
+		b.jump(m, int(k))
+	}
+}
+
+// ret puts the results where the caller expects them and returns.
+func (b *baseline) ret(m *const Module) {
+	n := b.ctl[0].bt.nResults(m)
+	_ = assignLocs(m.sigOf(uint32(b.index)).Results[:], &b.locs)
+	b.place(n, asm.X29, 16)
+	b.leave()
+	b.a.Ret()
+}
+
+func (b *baseline) leave() {
+	b.a.Mov(asm.SP, asm.X29)
+	b.a.Ldp(asm.X29, asm.X30, asm.PostIdx(asm.SP, 16))
+}
+
+// place brings the top n values to b.locs, those on the stack to base+off.
+// The state is not changed. x17 and v31 are used on the way.
+func (b *baseline) place(n int, base asm.Reg, off int32) {
+	first := len(b.s) - n
+	for i := range n {
+		l := b.locs[i]
+		if l.reg != regNone {
+			continue
+		}
+		v := b.s[first+i]
+		r := rScratch
+		if isFP(v.kind) {
+			r = 63
+		}
+		switch v.loc {
+		case lReg:
+			r = v.reg
+		case lConst:
+			b.loadConst(r, v.kind, v.c)
+		default:
+			b.loadReg(r, v.kind, v.off)
+		}
+		if isFP(v.kind) {
+			b.a.StrF(fr(r, v.kind), asm.Ptr(base, int64(off+l.off)))
+		} else {
+			b.a.Str(gr(r, tI64), asm.Ptr(base, int64(off+l.off)))
+		}
+	}
+	b.moves.Clear()
+	for i := range n {
+		if v := b.s[first+i]; v.loc == lReg && b.locs[i].reg != regNone {
+			b.moves = append(b.moves, move2{dst: b.locs[i].reg, src: v.reg})
+		}
+	}
+	b.doMoves()
+	for i := range n {
+		v, r := b.s[first+i], b.locs[i].reg
+		if r == regNone || v.loc == lReg {
+			continue
+		}
+		if v.loc == lConst {
+			b.loadConst(r, v.kind, v.c)
+		} else {
+			b.loadReg(r, v.kind, v.off)
+		}
+	}
+}
+
+// beforeCall saves what is in registers but for the top n values. A handler
+// around the call finds the locals in their slots.
+func (b *baseline) beforeCall(n int) {
+	for i := range len(b.s) - n {
+		if b.s[i].loc == lReg {
+			b.toMem(i)
+		}
+	}
+	if b.try >= 0 {
+		b.saveConsts()
+	}
+}
+
+func (b *baseline) reload() {
+	b.a.Ldr(asm.X28, asm.Ptr(asm.X29, -8))
+	b.a.Ldr(asm.X27, asm.Ptr(asm.X28, iMem0))
+}
+
+type callKind uint8
+
+const (
+	callDirect callKind = 0 + iota
+	callImport
+	callRef
+)
+
+// loadRef brings the function reference that an indirect call needs into a
+// register that neither arguments nor calls of helpers touch.
+const refMask uint64 = 0x07f80000
+
+func (b *baseline) tableRef(m *const Module) uint8 {
+	ty := int(b.r.u32(""))
+	tab := int(b.r.u32(""))
+	v := b.popSlot()
+	is64 := m.tables[tab].lim.is64
+	if !is64 && v.loc == lConst {
+		v.c = uint64(uint32(v.c))
+	}
+	x := gr(b.inReg(v), tI64)
+	d := b.allocIn(refMask)
+	r := gr(d, tI64)
+	b.a.Ldr(r, asm.Ptr(asm.X28, int64(m.layout.tables+8*tab)))
+	b.a.Ldr(asm.X17, asm.Ptr(r, tLen))
+	b.a.Cmp(asm.X17, x)
+	l := b.trapLabel(TrapTable)
+	b.a.Bcond(asm.LS, l)
+	b.a.Ldr(r, asm.Ptr(r, tBase))
+	b.a.Ldr(r, asm.Idx(r, x, 3))
+	l = b.trapLabel(TrapNullFunc)
+	b.a.Cbz(r, l)
+	want := m.types[ty].canon
+	b.a.Ldr(asm.W17, asm.Ptr(r, fSig))
+	bad := b.trapLabel(TrapSignature)
+	t := gr(b.alloc(tI32), tI32)
+	b.a.MovImm(t, uint64(want))
+	b.a.Cmp(asm.W17, t)
+	if m.types[ty].final {
+		b.a.Bcond(asm.NE, bad)
+		return d
+	}
+	// A subtype will do. The answer needs a call, before which everything
+	// is saved on both paths.
+	ok := b.a.NewLabel()
+	b.pins &= 1 << d
+	for i := range len(b.s) {
+		if b.s[i].loc == lReg {
+			b.toMem(i)
+		}
+	}
+	b.a.Bcond(asm.EQ, ok)
+	b.a.Mov(asm.W0, asm.W17)
+	b.a.MovImm(asm.W1, uint64(want))
+	b.a.CallAbs(asm.FuncAddr(unsafe.FuncOf(rtIsSub)))
+	b.a.Cbz(asm.W0, bad)
+	b.a.Bind(ok)
+	return d
+}
+
+func (b *baseline) call(m *const Module, sig *const FuncType, kind callKind, target int, ref uint8, tail bool) {
+	n := len(sig.Params)
+	args := assignLocs(sig.Params[:], &b.locs)
+	// A callee with more arguments on the stack than the caller made room for
+	// is called, not jumped to: a chain of such calls uses stack.
+	if tail && args <= b.incoming {
+		b.place(n, asm.X29, 16)
+		b.leave()
+		b.target(m, kind, target, ref, true)
+		b.die(m)
+		return
+	}
+	b.beforeCall(n)
+	area := max(args, assignLocs(sig.Results[:], &b.locs))
+	_ = assignLocs(sig.Params[:], &b.locs)
+	if area > 0 {
+		b.a.SubI(asm.SP, asm.SP, int64(area))
+		b.adj += area
+	}
+	b.place(n, asm.SP, 0)
+	b.target(m, kind, target, ref, false)
+	b.callSite()
+	for range n {
+		_ = b.popSlot()
+	}
+	if kind != callDirect || m.tailsOut.Load() {
+		b.reload()
+	}
+	_ = assignLocs(sig.Results[:], &b.locs)
+	for i, t := range sig.Results {
+		l := b.locs[i]
+		k := codeOf(t)
+		if l.reg != regNone {
+			b.pushReg(k, l.reg)
+			continue
+		}
+		tmp, tk := rScratch, tI64
+		if k == tV128 {
+			tmp, tk = 63, tV128
+		}
+		b.loadReg(tmp, tk, l.off-b.adj)
+		b.pushSlot(vslot{kind: k, loc: lMem})
+		at := b.s[len(b.s)-1].off
+		b.storeReg(tmp, tk, at)
+		b.s[len(b.s)-1].mem = true
+	}
+	if area > 0 {
+		b.a.AddI(asm.SP, asm.SP, int64(area))
+		b.adj -= area
+	}
+	if tail {
+		b.ret(m)
+		b.die(m)
+	}
+}
+
+// target emits the call or jump itself.
+func (b *baseline) target(m *const Module, kind callKind, target int, ref uint8, tail bool) {
+	if kind == callDirect {
+		at := b.jumps + uintptr(target-m.impFuncs)*4
+		if tail {
+			b.a.JumpCode(at)
+		} else {
+			b.a.CallCode(at)
+		}
+		return
+	}
+	r := asm.X17
+	if kind == callImport {
+		b.a.Ldr(r, asm.Ptr(asm.X28, int64(m.layout.imports+8*target)))
+	} else {
+		r = gr(ref, tI64)
+	}
+	b.a.Ldr(asm.X28, asm.Ptr(r, fCtx))
+	b.a.Ldr(asm.X17, asm.Ptr(r, fEntry))
+	// The callee expects base and instance to go together. A host function has
+	// no use for the former, but something readable at its place.
+	b.a.Ldr(asm.X27, asm.Ptr(asm.X28, iMem0))
+	if tail {
+		b.a.Br(asm.X17)
+	} else {
+		b.a.Blr(asm.X17)
+	}
+}
+
+// helper calls a function of the runtime. The arguments are in x0 on; what
+// was in registers has been saved.
+func (b *baseline) helper(f uintptr) { b.a.CallAbs(f) }
+
+// checkStatus leaves the function if a helper returned a status other than OK.
+func (b *baseline) checkStatus() {
+	l := b.a.NewLabel()
+	b.ools = append(b.ools, ool{kind: oolUnwind, label: l, pos: int32(b.pos), try: b.try, inl: b.inl})
+	b.a.Cbnz(asm.W0, l)
+}
+
+// Exceptions.
+
+// saveForTry brings the state into the form that handlers start from.
+func (b *baseline) saveForTry() {
+	b.flush(false)
+	b.saveConsts()
+	for i := range b.locals {
+		b.s[i].loc = lMem
+	}
+}
+
+func (b *baseline) newTry(k int) {
+	id := int32(len(b.tries))
+	b.tries = append(b.tries, itry{parent: b.try, first: int32(len(b.clauses))})
+	b.ctl[k].try = id
+	b.try = id
+}
+
+// pad starts the code of a handler: the unwinder jumps here with the
+// exception in x0 and x29 as it was.
+func (b *baseline) pad() {
+	if b.adj != 0 {
+		panic("wasm: handler inside a call")
+	}
+	b.frameSP()
+	b.reload()
+}
+
+// payload pushes the values of the exception in x0.
+func (b *baseline) payload(m *const Module, tag int) {
+	off := int64(xData)
+	for _, t := range m.types[int(m.tags[tag])].sig.Params {
+		k := codeOf(t)
+		b.pushSlot(vslot{kind: k, loc: lMem})
+		at := b.s[len(b.s)-1].off
+		if k == tV128 {
+			b.a.LdrF(fr(63, k), asm.Ptr(asm.X0, off))
+			b.storeReg(63, k, at)
+			off += 16
+		} else {
+			b.a.Ldr(asm.X17, asm.Ptr(asm.X0, off))
+			b.storeReg(rScratch, tI64, at)
+			off += 8
+		}
+		b.s[len(b.s)-1].mem = true
+	}
+}
+
+func (b *baseline) addClause(id int, c iclause) {
+	at := int(b.tries[id].first + b.tries[id].count)
+	b.tries[id].count++
+	b.clauses.Insert(at, c)
+	for i := range len(b.tries) {
+		if i != id && int(b.tries[i].first) >= at && (b.tries[i].count > 0 || i > id) {
+			b.tries[i].first++
+		}
+	}
+}
+
+func (b *baseline) catchOp(m *const Module, op int) {
+	tag := -1
+	if op == opCatch {
+		tag = int(b.r.u32(""))
+	}
+	k := len(b.ctl) - 1
+	if !b.dead {
+		b.jump(m, k)
+	}
+	b.dead = false
+	if b.ctl[k].kind == cTry {
+		b.tries[int(b.ctl[k].try)].first = int32(len(b.clauses))
+	}
+	b.try = b.ctl[k].outer
+	b.restore(k)
+	at := int32(b.a.Pos() * 4)
+	b.pad()
+	b.addClause(int(b.ctl[k].try), iclause{tag: int32(tag), target: at})
+	b.ctl[k].hidden = int32(len(b.s))
+	b.pushReg(tRef, 0)
+	b.ctl[k].kind = cCatch
+	if op == opCatchAll {
+		b.ctl[k].kind = cCatchAll
+	} else {
+		b.payload(m, tag)
+	}
+}
+
+// restore makes the state saved at the start of a block the current one.
+func (b *baseline) restore(k int) {
+	b.s.Clear()
+	b.s = append(b.s, b.ctl[k].saved...)
+	b.adoptRegs()
+}
+
+func (b *baseline) tryTable(m *const Module) {
+	bt := b.r.blockType(m)
+	b.saveForTry()
+	k := b.enter(m, cTryTable, bt)
+	b.ctl[k].saved = b.copyState()
+	keep := b.locals + int(b.ctl[k].base)
+	b.ctl[k].saved.Truncate(keep)
+	b.newTry(k)
+	id := int(b.ctl[k].try)
+	for range int(b.r.u32("")) {
+		kind := b.r.u8()
+		tag := int32(-1)
+		if kind < 2 {
+			tag = int32(b.r.u32(""))
+		}
+		label := int32(b.r.u32(""))
+		b.addClause(id, iclause{tag: tag, ref: kind&1 != 0, target: label})
+	}
+}
+
+// endTryTable makes the pads, which branch to the labels of the clauses.
+func (b *baseline) endTryTable(m *const Module) {
+	k := len(b.ctl) - 1
+	id := int(b.ctl[k].try)
+	b.try = b.ctl[k].outer
+	n := int(b.tries[id].count)
+	if n == 0 {
+		return
+	}
+	if !b.dead {
+		b.jump(m, k)
+	}
+	for i := range n {
+		at := int(b.tries[id].first) + i
+		c := b.clauses[at]
+		b.restore(k)
+		b.clauses[at].target = int32(b.a.Pos() * 4)
+		b.pad()
+		if c.tag >= 0 {
+			b.payload(m, int(c.tag))
+		}
+		if c.ref {
+			b.pushReg(tRef, 0)
+		}
+		// The label counts from outside of the try_table.
+		b.jump(m, k-1-int(c.target))
+	}
+	b.dead = true
+}
+
+func (b *baseline) throwOp(m *const Module) {
+	tag := int(b.r.u32(""))
+	sig := &m.types[int(m.tags[tag])].sig
+	n := len(sig.Params)
+	b.beforeCall(n)
+	words := sig.ParamWords()
+	size := int32(words*8+15) &^ 15
+	if size > 0 {
+		b.a.SubI(asm.SP, asm.SP, int64(size))
+		b.adj += size
+	}
+	// All of them on the stack, one after the other.
+	b.locs.Clear()
+	off := int32(0)
+	for _, t := range sig.Params {
+		b.locs = append(b.locs, argLoc{kind: codeOf(t), reg: regNone, off: off})
+		off += slotSize(codeOf(t))
+	}
+	b.place(n, asm.SP, 0)
+	b.a.Mov(asm.X0, asm.X28)
+	b.a.MovImm(asm.W1, uint64(tag))
+	b.a.Mov(asm.X2, asm.SP)
+	b.helper(asm.FuncAddr(unsafe.FuncOf(rtThrow)))
+	b.a.CallCode(b.stubs.unwind)
+	b.callSite()
+	b.adj -= size
+	b.die(m)
+}
+
+// throwRef throws the exception in a register again.
+func (b *baseline) throwRef(m *const Module, r uint8) {
+	b.beforeCall(0)
+	b.a.Mov(asm.X1, gr(r, tI64))
+	b.a.Mov(asm.X0, asm.X28)
+	l := b.trapLabel(TrapNullExn)
+	b.a.Cbz(asm.X1, l)
+	b.helper(asm.FuncAddr(unsafe.FuncOf(rtThrowRef)))
+	b.a.CallCode(b.stubs.unwind)
+	b.callSite()
+	b.die(m)
+}
+
+// Blocks.
+
+// scanLoop looks at the body of a loop and counts in b.counts how often each
+// local is used. It returns false for a loop with a call or another loop
+// inside: it stops there, so that no code is scanned more than once.
+func (b *baseline) scanLoop(m *const Module) bool {
+	for i := range b.locals {
+		if i >= len(b.counts) {
+			b.counts = append(b.counts, 0)
+		}
+		b.counts[i] = 0
+	}
+	r := reader{base: b.r.base, pos: b.r.pos, end: b.r.end}
+	depth := 0
+	for r.more() {
+		op := r.opcode()
+		switch op {
+		case opBlock, opIf:
+			depth++
+		case opEnd:
+			depth--
+			if depth < 0 {
+				return true
+			}
+		case opLocalGet, opLocalSet, opLocalTee:
+			b.counts[int(r.u32(""))]++
+			continue
+		case opLoop, opCallFunction, opCallIndirect, opCallRef, opTry, opTryTable, opMemoryGrow, opMemoryCopy, opMemoryFill,
+			opThrow, opThrowRef, opTableGet, opTableSet:
+			return false
+		}
+		r.skipImm(op, len(m.types))
+	}
+	return false
+}
+
+// How many registers a loop may keep locals in; the rest are for its work.
+const (
+	loopGP = 14
+	loopFP = 20
+)
+
+// keepLocals puts the locals that a loop uses most into registers of their
+// own, where they are at each turn. The others are in their slots.
+func (b *baseline) keepLocals() {
+	gp, fp := loopGP, loopFP
+	for gp > 0 || fp > 0 {
+		best, at := int32(0), -1
+		for i := range b.locals {
+			room := gp
+			if isFP(b.s[i].kind) {
+				room = fp
+			}
+			if room > 0 && b.counts[i] > best {
+				best, at = b.counts[i], i
+			}
+		}
+		if at < 0 {
+			break
+		}
+		b.counts[at] = -1
+		if isFP(b.s[at].kind) {
+			fp--
+		} else {
+			gp--
+		}
+	}
+	// A register shared with something else is no good: free those first.
+	for i := range len(b.s) {
+		if b.s[i].loc == lReg && (i >= b.locals || b.counts[i] != -1 || b.uses[int(b.s[i].reg)] > 1) {
+			b.toMem(i)
+		}
+	}
+	for i := range b.locals {
+		v := b.s[i]
+		if b.counts[i] != -1 {
+			b.save(i)
+			b.s[i].loc = lMem
+			continue
+		}
+		if v.loc != lReg {
+			r := b.alloc(v.kind)
+			if v.loc == lConst {
+				b.loadConst(r, v.kind, v.c)
+			} else {
+				b.loadReg(r, v.kind, v.off)
+			}
+			b.hold(r)
+			b.s[i].loc = lReg
+			b.s[i].reg = r
+		}
+		b.s[i].mem = false
+	}
+}
+
+func (b *baseline) loopOp(m *const Module) {
+	bt := b.r.blockType(m)
+	n := bt.nParams(m)
+	keep := b.scanLoop(m)
+	if keep {
+		b.keepLocals()
+	} else {
+		b.flush(true)
+		for i := range b.locals {
+			b.s[i].loc = lMem
+		}
+	}
+	for i := len(b.s) - n; i < len(b.s); i++ {
+		b.toMem(i)
+	}
+	k := b.enter(m, cLoop, bt)
+	b.ctl[k].state = b.copyState()
+	b.ctl[k].set = true
+	l := b.ctl[k].label
+	b.a.Bind(l)
+	b.a.Ldr(asm.X17, asm.Ptr(asm.X28, iFlag))
+	b.a.Ldr(asm.W17, asm.Ptr(asm.X17, 0))
+	poll := b.a.NewLabel()
+	back := b.a.NewLabel()
+	first := int32(len(b.polls))
+	if keep {
+		for i := range b.locals {
+			if b.s[i].loc == lReg {
+				b.polls = append(b.polls, b.s[i])
+			}
+		}
+	}
+	b.ools = append(b.ools, ool{kind: oolPoll, label: poll, back: back, pos: int32(b.pos), try: b.try, inl: b.inl, from: first, to: int32(len(b.polls))})
+	b.a.Cbnz(asm.W17, poll)
+	b.a.Bind(back)
+	b.countDown(tierLoop)
+	b.osrCheck()
+}
+
+func (b *baseline) ifOp(m *const Module) {
+	bt := b.r.blockType(m)
+	c, fused := b.takeCond()
+	k := b.enter(m, cIf, bt)
+	other := b.a.NewLabel()
+	b.ctl[k].other = other
+	b.condJump(c, fused, false, other)
+	b.ctl[k].saved = b.copyState()
+}
+
+func (b *baseline) elseOp(m *const Module) {
+	k := len(b.ctl) - 1
+	if !b.dead {
+		b.jump(m, k)
+	}
+	l := b.ctl[k].other
+	b.a.Bind(l)
+	b.restore(k)
+	b.ctl[k].kind = cElse
+	b.dead = false
+}
+
+func (b *baseline) endOp(m *const Module) {
+	k := len(b.ctl) - 1
+	switch b.ctl[k].kind {
+	case cFunc:
+		if !b.dead {
+			b.ret(m)
+		}
+		_ = b.ctl.Pop()
+		return
+	case cIf:
+		b.elseOp(m) // parameters and results are the same
+	case cTryTable:
+		b.endTryTable(m)
+	case cTry:
+		b.try = b.ctl[k].outer
+	}
+	n := b.ctl[k].bt.nResults(m)
+	if b.ctl[k].kind == cLoop {
+		_ = b.ctl.Pop() // nothing branches to the end of a loop
+		b.after(m)
+		return
+	}
+	if b.ctl[k].hidden >= 0 && !b.dead && !b.ctl[k].set {
+		// The exception goes from under the results.
+		b.defineLabel(k, n)
+	}
+	if b.ctl[k].set {
+		if !b.dead {
+			b.mergeTo(k, n)
+		}
+		l := b.ctl[k].label
+		b.a.Bind(l)
+		b.s.Clear()
+		b.s = append(b.s, b.ctl[k].state...)
+		b.adoptRegs()
+		b.dead = false
+	}
+	_ = b.ctl.Pop()
+	b.after(m)
+}
+
+// after goes on behind a block; if that is not reached, neither is the rest
+// of the block around it.
+func (b *baseline) after(m *const Module) {
+	if b.dead {
+		b.die(m)
+	}
+}

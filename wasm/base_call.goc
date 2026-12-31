@@ -1,0 +1,40 @@
+package wasm
+
+// argLoc is where a value goes in a call.
+type argLoc struct {
+	kind uint8
+	reg  uint8 // regNone: on the stack
+	off  int32
+}
+
+// stubAddrs are where code goes when something is wrong. They are called with
+// CallCode: after CallAbs the return address may be before Pos, since a near
+// target makes it a BL followed by NOPs, and sites are found by it.
+type stubAddrs struct {
+	trap   uintptr
+	unwind uintptr
+	// See stubSet.
+	barrier, newCell, refIs, intern uintptr
+}
+
+// assignLocs places values by the calling convention and returns the bytes of
+// stack they take.
+func assignLocs(ts []const ValType, locs *Vec[argLoc]) int32 {
+	locs.Clear()
+	gp, fp, off := uint8(0), uint8(32), int32(0)
+	for _, t := range ts {
+		k := codeOf(t)
+		switch {
+		case isFP(k) && fp < 40:
+			*locs = append(*locs, argLoc{kind: k, reg: fp})
+			fp++
+		case !isFP(k) && gp < 8:
+			*locs = append(*locs, argLoc{kind: k, reg: gp})
+			gp++
+		default:
+			*locs = append(*locs, argLoc{kind: k, reg: regNone, off: off})
+			off += slotSize(k)
+		}
+	}
+	return (off + 15) &^ 15
+}

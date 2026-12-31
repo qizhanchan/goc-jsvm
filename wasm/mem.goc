@@ -1,0 +1,94 @@
+package wasm
+
+// Raw memory. The structures that compiled code reads (instances, tables,
+// memories, function references) are C memory with offsets named in
+// layout.goc; everything goes through these.
+
+func ld64(a uintptr) uint64    { return unsafe(unsafe.FromAddr[uint64](a).Load()) }
+func ld32(a uintptr) uint32    { return unsafe(unsafe.FromAddr[uint32](a).Load()) }
+func ld16(a uintptr) uint16    { return unsafe(unsafe.FromAddr[uint16](a).Load()) }
+func ld8(a uintptr) uint8      { return unsafe(unsafe.FromAddr[uint8](a).Load()) }
+func ldp(a uintptr) uintptr    { return unsafe(unsafe.FromAddr[uintptr](a).Load()) }
+func st64(a uintptr, v uint64) { unsafe(unsafe.FromAddr[uint64](a).Store(v)) }
+func st32(a uintptr, v uint32) { unsafe(unsafe.FromAddr[uint32](a).Store(v)) }
+func st16(a uintptr, v uint16) { unsafe(unsafe.FromAddr[uint16](a).Store(v)) }
+func st8(a uintptr, v uint8)   { unsafe(unsafe.FromAddr[uint8](a).Store(v)) }
+func stp(a, v uintptr)         { unsafe(unsafe.FromAddr[uintptr](a).Store(v)) }
+
+unsafe @extern("memcpy")
+unsafe func cMemcpy(dst, src uintptr, n uint64) uintptr
+
+unsafe @extern("memmove")
+unsafe func cMemmove(dst, src uintptr, n uint64) uintptr
+
+unsafe @extern("memset")
+unsafe func cMemset(dst uintptr, c int32, n uint64) uintptr
+
+unsafe @extern("memcmp")
+unsafe func cMemcmp(a, b uintptr, n uint64) int32
+
+unsafe @extern("calloc")
+unsafe func cCalloc(n, size uint64) uintptr
+
+unsafe @extern("realloc")
+unsafe func cRealloc(p uintptr, n uint64) uintptr
+
+unsafe @extern("free")
+unsafe func cFree(p uintptr)
+
+unsafe @extern("mmap")
+unsafe func cMmap(a uintptr, n uint64, prot, flags, fd int32, off int64) uintptr
+
+unsafe @extern("munmap")
+unsafe func cMunmap(a uintptr, n uint64) int32
+
+unsafe @extern("mprotect")
+unsafe func cMprotect(a uintptr, n uint64, prot int32) int32
+
+func copyMem(dst, src uintptr, n uint64) {
+	if n > 0 {
+		_ = unsafe(cMemcpy(dst, src, n))
+	}
+}
+
+func moveMem(dst, src uintptr, n uint64) {
+	if n > 0 {
+		_ = unsafe(cMemmove(dst, src, n))
+	}
+}
+
+func fillMem(dst uintptr, c uint8, n uint64) {
+	if n > 0 {
+		_ = unsafe(cMemset(dst, int32(c), n))
+	}
+}
+
+// alloc returns zeroed memory; it panics when there is none, like the runtime.
+func alloc(n int) uintptr {
+	p := unsafe(cCalloc(1, uint64(max(n, 8))))
+	if p == 0 {
+		panic("wasm: out of memory")
+	}
+	return p
+}
+
+func release(p uintptr) {
+	if p != 0 {
+		unsafe(cFree(p))
+	}
+}
+
+func addrOf(b []const byte) uintptr {
+	if len(b) == 0 {
+		return 0
+	}
+	return unsafe.Of(&b[0]).Addr()
+}
+
+// bytesAt views n bytes at a. The caller keeps them alive and unmoved.
+func bytesAt(a uintptr, n int) []const byte {
+	if n == 0 {
+		return []const byte{}
+	}
+	return unsafe(unsafe.FromAddr[[1 << 40]byte](a).Raw())[:n]
+}

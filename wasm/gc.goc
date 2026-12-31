@@ -1,0 +1,419 @@
+package wasm
+
+import "slices"
+
+// Collection. A store does not know what the embedder still uses, and the
+// embedder's collector does not see what wasm objects refer to; so the
+// embedder drives a mark phase over both:
+//
+//	s.BeginMark()
+//	for each root and each reached wrapper of a wasm object: s.Mark(obj, …)
+//	s.MarkWords(lo, hi, …) for the native stacks and saved registers
+//	s.Sweep(…)
+//
+// Mark calls ref for every value of the embedder (externref and below anyref) it finds and object for every
+// object it reaches the first time; the embedder's marking goes on from there
+// (the wrapper in User, what a host function calls) and may call Mark again.
+// Everything happens on the store's thread while no wasm code runs, except
+// for frames below on the stack.
+//
+// A collector that only wants to look at young objects can call VisitRefs
+// instead, which treats everything in the store as alive. There are no write
+// barriers: values stored into tables and globals by compiled code are found
+// only by looking again.
+
+// BeginMark starts a collection: nothing is marked. What runs is marked by the
+// caller through MarkWords; the interpreter's own stack is dealt with here.
+func (s Store) BeginMark(ref func(v uint64), object func(o Object)) {
+	d := s.data()
+	d.epoch++
+	d.work.Clear()
+	d.known.Clear()
+	d.ranges.Clear()
+	for _, o := range d.objects {
+		d.known[o] = true
+		if ld32(o+oKind) == koInstance {
+			n := inst(o).module().refCount
+			lo := ldp(o + iRefs)
+			d.ranges = append(d.ranges, refRange{lo: lo, hi: lo + uintptr(n*fSize), inst: o})
+		}
+	}
+	slices.SortFunc(d.ranges[:], func(a, b refRange) int {
+		if a.lo < b.lo {
+			return -1
+		}
+		if a.lo > b.lo {
+			return 1
+		}
+		return 0
+	})
+	for _, x := range d.exns {
+		d.known[x] = true
+	}
+	s.Mark(Object(d.hostTag), ref, object)
+	for _, x := range s.data().exns {
+		if ld32(x+xPins) != 0 {
+			s.Mark(Object(x), ref, object)
+		}
+	}
+	s.markWord(ldp(uintptr(s)+sExn), ref, object)
+	lo, hi := s.data().interp.used()
+	for p := lo; p < hi; p += 8 {
+		v := ld64(p)
+		s.markWord(uintptr(v), ref, object)
+		ref(v) // may be an externref; the embedder checks what it gets
+	}
+}
+
+func inst(o uintptr) Instance { return Instance(o) }
+
+// Mark marks an object and everything it refers to.
+func (s Store) Mark(o Object, ref func(v uint64), object func(o Object)) {
+	s.reach(uintptr(o), object)
+	for {
+		x := s.data().work.Pop()
+		if x == nil {
+			return
+		}
+		s.trace(x, ref, object)
+	}
+}
+
+func (s Store) reach(o uintptr, object func(o Object)) {
+	if o == 0 {
+		return
+	}
+	d := s.data()
+	if ld32(o+oMark) == d.epoch {
+		return
+	}
+	st32(o+oMark, d.epoch)
+	d.work = append(d.work, o)
+	object(Object(o))
+}
+
+// markWord marks the object a word points to, if it does.
+func (s Store) markWord(w uintptr, ref func(v uint64), object func(o Object)) {
+	if w == 0 || w&7 != 0 {
+		return
+	}
+	d := s.data()
+	if ok := d.known[w]; ok {
+		s.Mark(Object(w), ref, object)
+		return
+	}
+	lo, hi := 0, len(d.ranges)
+	for lo < hi {
+		m := (lo + hi) / 2
+		if d.ranges[m].hi <= w {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	if lo < len(d.ranges) && w >= d.ranges[lo].lo && (w-d.ranges[lo].lo)%fSize == 0 {
+		s.Mark(Object(w), ref, object)
+	}
+}
+
+// MarkWords marks every object that a word in [lo, hi) could refer to.
+func (s Store) MarkWords(lo, hi uintptr, ref func(v uint64), object func(o Object)) {
+	for p := (lo + 7) &^ 7; p+8 <= hi; p += 8 {
+		s.markWord(ldp(p), ref, object)
+	}
+}
+
+// value follows a value of a canonical or module type.
+func (s Store) value(t ValType, v uint64, ref func(v uint64), object func(o Object)) {
+	if v == 0 || !t.IsRef() {
+		return
+	}
+	if t.IsHeap() {
+		ref(v)
+	} else {
+		s.reach(uintptr(v), object)
+	}
+}
+
+func (s Store) trace(o uintptr, ref func(v uint64), object func(o Object)) {
+	switch ld32(o + oKind) {
+	case koFunc:
+		s.reach(ldp(o+fCtx), object)
+	case koTable:
+		t := ValType(ld32(o + tType))
+		p := ldp(o + tBase)
+		for i := range ld64(o + tLen) {
+			s.value(t, ld64(p+uintptr(i)*8), ref, object)
+		}
+	case koGlobal:
+		s.value(ValType(ld32(o+gType)), ld64(o+gCell), ref, object)
+	case koExn:
+		tag := ldp(o + xTag)
+		s.reach(tag, object)
+		at := o + xData
+		for _, t := range Tag(tag).Params() {
+			s.value(t, ld64(at), ref, object)
+			at += uintptr(8 * t.words())
+		}
+	case koInstance:
+		m := Instance(o).module()
+		l := m.layout
+		for i := range len(m.mems) {
+			s.reach(ldp(o+uintptr(l.mems+i*imSize+imObj)), object)
+		}
+		for i := range len(m.tables) {
+			s.reach(ldp(o+uintptr(l.tables+i*8)), object)
+		}
+		for i := range m.impFuncs {
+			s.reach(ldp(o+uintptr(l.imports+i*8)), object)
+		}
+		for i := range len(m.tags) {
+			s.reach(ldp(o+uintptr(l.tags+i*8)), object)
+		}
+		for i := range len(m.elems) {
+			s.reach(ldp(o+uintptr(l.segs+i*8)), object)
+		}
+		for i := range len(m.globals) {
+			g := m.globals[i]
+			v := ld64(o + uintptr(g.off))
+			if g.boxed {
+				if v != 0 {
+					s.reach(uintptr(v)-gCell, object)
+				}
+			} else {
+				s.value(canonizeType(m.types[:], g.t), v, ref, object)
+			}
+		}
+	}
+}
+
+// Sweep frees what was not marked. dead gets the User word of each object
+// that had one.
+func (s Store) Sweep(dead func(user uint64)) {
+	d := s.data()
+	epoch := d.epoch
+	n := 0
+	for i := range len(d.insts) {
+		if ld32(d.insts[i]+oMark) == epoch {
+			d.insts[n] = d.insts[i]
+			n++
+		}
+	}
+	d.insts.Truncate(n)
+	n = 0
+	// Instances last: others are freed with the help of nothing in them, but
+	// a function's memory belongs to its instance.
+	for i := range len(d.objects) {
+		o := d.objects[i]
+		if ld32(o+oMark) == epoch {
+			if ld32(o+oKind) == koInstance {
+				// Its functions live as long as it does, their wrappers need not.
+				lo := ldp(o + iRefs)
+				for k := range inst(o).module().refCount {
+					if f := lo + uintptr(k*fSize); ld64(f+oUser) != 0 && ld32(f+oMark) != epoch {
+						st64(f+oUser, 0)
+					}
+				}
+			}
+			d.objects[n] = o
+			n++
+			continue
+		}
+		if ld32(o+oKind) == koInstance {
+			lo := ldp(o + iRefs)
+			for k := range inst(o).module().refCount {
+				if u := ld64(lo + uintptr(k*fSize) + oUser); u != 0 {
+					dead(u)
+				}
+			}
+		}
+		if u := ld64(o + oUser); u != 0 {
+			dead(u)
+		}
+		freeObject(o)
+	}
+	d.objects.Truncate(n)
+	n = 0
+	for i := range len(d.exns) {
+		x := d.exns[i]
+		if ld32(x+oMark) == epoch {
+			d.exns[n] = x
+			n++
+			continue
+		}
+		if u := ld64(x + oUser); u != 0 {
+			dead(u)
+		}
+		release(x)
+	}
+	d.exns.Truncate(n)
+	d.exnLimit = max(1000, 2*n)
+	d.known.Clear()
+	d.ranges.Clear()
+}
+
+// VisitRefs calls ref with every value of the embedder that any object of the store holds,
+// null ones excepted, and with the words on the interpreter's stack. Compiled
+// code keeps its references on the native stack.
+func (s Store) VisitRefs(ref func(v uint64)) {
+	d := s.data()
+	for _, o := range d.objects {
+		s.visitObject(o, ref)
+	}
+	for _, x := range d.exns {
+		s.visitObject(x, ref)
+	}
+	lo, hi := d.interp.used()
+	for p := lo; p < hi; p += 8 {
+		ref(ld64(p))
+	}
+}
+
+func (s Store) visitObject(o uintptr, ref func(v uint64)) {
+	switch ld32(o + oKind) {
+	case koTable:
+		if ValType(ld32(o + tType)).IsHeap() {
+			p := ldp(o + tBase)
+			for i := range ld64(o + tLen) {
+				if v := ld64(p + uintptr(i)*8); v != 0 {
+					ref(v)
+				}
+			}
+		}
+	case koGlobal:
+		if v := ld64(o + gCell); v != 0 && ValType(ld32(o+gType)).IsHeap() {
+			ref(v)
+		}
+	case koExn:
+		at := o + xData
+		for _, t := range Tag(ldp(o + xTag)).Params() {
+			if v := ld64(at); v != 0 && t.IsHeap() {
+				ref(v)
+			}
+			at += uintptr(8 * t.words())
+		}
+	case koInstance:
+		m := Instance(o).module()
+		for i := range len(m.globals) {
+			g := m.globals[i]
+			if !g.boxed && canonizeType(m.types[:], g.t).IsHeap() {
+				if v := ld64(o + uintptr(g.off)); v != 0 {
+					ref(v)
+				}
+			}
+		}
+	}
+}
+
+// Footprint is about how many bytes the memories and tables of the store take.
+func (s Store) Footprint() int {
+	n := 0
+	for _, o := range s.data().objects {
+		switch ld32(o + oKind) {
+		case koMemory:
+			n += int(backingLen(ldp(o + mData)))
+		case koTable:
+			n += int(ld64(o+tCap)) * 8
+		}
+	}
+	return n
+}
+
+// InstancesOf counts the instances of the module with an ID.
+func (s Store) InstancesOf(id uint64) int {
+	n := 0
+	for _, o := range s.data().objects {
+		if ld32(o+oKind) == koInstance && inst(o).module().id == id {
+			n++
+		}
+	}
+	return n
+}
+
+// KeepExns leaves it to Sweep to free exceptions: the embedder has other stacks
+// with wasm frames, where the store does not find the exceptions in use.
+func (s Store) KeepExns(on bool) { s.data().keepExns = on }
+
+// sweepExns frees exceptions that nothing refers to, without the embedder:
+// it knows about the ones it holds by their pins. Programs that throw in a
+// loop would pile them up otherwise.
+func (s Store) sweepExns() {
+	d := s.data()
+	if d.keepExns || exnFields.Load() && !d.heap.Alloc.IsNil() {
+		d.exnLimit *= 2
+		return
+	}
+	live := map[uintptr]bool{}
+	var work Vec[uintptr]
+	known := map[uintptr]bool{}
+	for _, x := range d.exns {
+		known[x] = true
+		if ld32(x+xPins) != 0 || ld64(x+oUser) != 0 {
+			work = append(work, x)
+		}
+	}
+	work = append(work, ldp(uintptr(s)+sExn))
+	for _, o := range d.objects {
+		switch ld32(o + oKind) {
+		case koTable:
+			if ValType(ld32(o + tType)).IsExn() {
+				p := ldp(o + tBase)
+				for i := range ld64(o + tLen) {
+					work = append(work, ldp(p+uintptr(i)*8))
+				}
+			}
+		case koGlobal:
+			work = append(work, ldp(o+gCell))
+		case koInstance:
+			m := Instance(o).module()
+			for i := range len(m.globals) {
+				g := m.globals[i]
+				if !g.boxed && g.t.IsExn() {
+					work = append(work, ldp(o+uintptr(g.off)))
+				}
+			}
+		}
+	}
+	lo, hi := d.interp.used()
+	for p := lo; p < hi; p += 8 {
+		if known[ldp(p)] {
+			work = append(work, ldp(p))
+		}
+	}
+	if ldp(uintptr(s)+sEntry) != 0 {
+		// Compiled code is below on the stack: whatever looks like an
+		// exception there is one.
+		here := uint64(0)
+		_, top := stackBounds()
+		for p := unsafe.Of(&here).Addr() &^ 7; p+8 <= top; p += 8 {
+			if known[ldp(p)] {
+				work = append(work, ldp(p))
+			}
+		}
+	}
+	for {
+		x := work.Pop()
+		if x == nil {
+			break
+		}
+		if !known[x] || live[x] {
+			continue
+		}
+		live[x] = true
+		for i := range int(ld32(x + xLen)) {
+			work = append(work, ldp(x+xData+uintptr(i)*8))
+		}
+	}
+	n := 0
+	for i := range len(d.exns) {
+		x := d.exns[i]
+		if live[x] {
+			d.exns[n] = x
+			n++
+		} else {
+			release(x)
+		}
+	}
+	d.exns.Truncate(n)
+	d.exnLimit = max(1000, 2*n)
+}

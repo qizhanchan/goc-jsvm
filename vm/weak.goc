@@ -1,0 +1,422 @@
+package vm
+
+// Hash tables of Map and Set, weak collections, finalization.
+
+// KHash: 8 u32 live, u32 used; 16 u32 entries it has room for, u32 buckets;
+// 24 u32 the next sequence number, u32 0; the buckets (u32: entry+1); the
+// entries, in insertion order: key, value, u32 next in bucket (entry+1), u32
+// sequence number. A deleted entry has the key Empty. Iterators remember the
+// sequence number they have seen last, so they find their place again in a
+// table that replaced theirs.
+const (
+	hsLive    = 8
+	hsUsed    = 12
+	hsCap     = 16
+	hsBuckets = 20
+	hsSeq     = 24
+	hsHdr     = 32
+	hsEntry   = 24
+)
+
+func (vm VM) newHash(capacity uint32, seq uint32) uintptr {
+	b := uint32(4)
+	for b < capacity {
+		b *= 2
+	}
+	bb := (int(b)*4 + 7) &^ 7
+	c := vm.alloc(hsHdr+bb+int(capacity)*hsEntry, header(0, KHash, 0, 0))
+	st64(c+hsLive, 0)
+	st32(c+hsCap, capacity)
+	st32(c+hsBuckets, b)
+	st32(c+hsSeq, seq)
+	st32(c+hsSeq+4, 0)
+	if bb == 16 {
+		st64(c+hsHdr, 0)
+		st64(c+hsHdr+8, 0)
+	} else {
+		zeroMem(c+hsHdr, bb)
+	}
+	return c
+}
+
+func hsEntryAt(c uintptr, i uint32) uintptr {
+	return c + hsHdr + uintptr((ld32(c+hsBuckets)*4+7)&^7) + uintptr(i)*hsEntry
+}
+
+// hashKey is the normalized key and its hash (SameValueZero).
+func (vm VM) hashKey(v Value) (Value, uint32) {
+	h := uint64(v)
+	if v.isDbl() {
+		v = numV(v.dbl())
+		if v == negZero {
+			v = intV(0)
+		}
+		h = uint64(v)
+	} else if v.isStr() {
+		h = uint64(vm.strHash(Str(v)))
+	} else if v.isBig() {
+		h = 7
+		for i := 0; i < bigLen(v); i++ {
+			h = h*0x9E3779B97F4A7C15 ^ bigLimb(v, i)
+		}
+	} else if v.isCell() {
+		h >>= 4
+	}
+	h *= 0x9E3779B97F4A7C15
+	return v, uint32(h >> 32)
+}
+
+func (vm VM) hashFind(c uintptr, v Value) uintptr {
+	k, h := vm.hashKey(v)
+	i := ld32(c + hsHdr + uintptr(h&(ld32(c+hsBuckets)-1))*4)
+	str := k.isStr()
+	big := k.isBig()
+	for i != 0 {
+		e := hsEntryAt(c, i-1)
+		x := ldv(e)
+		if x == k || str && x.isStr() && vm.strEq(Str(x), Str(k)) || big && x.isBig() && bigEq(x, k) {
+			return e
+		}
+		i = ld32(e + 16)
+	}
+	return 0
+}
+
+func hashAppend(c uintptr, k Value, h uint32, v Value, seq uint32) {
+	i := ld32(c + hsUsed)
+	b := c + hsHdr + uintptr(h&(ld32(c+hsBuckets)-1))*4
+	e := hsEntryAt(c, i)
+	stv(e, k)
+	stv(e+8, v)
+	st32(e+16, ld32(b))
+	st32(e+20, seq)
+	st32(b, i+1)
+	st32(c+hsUsed, i+1)
+	st32(c+hsLive, ld32(c+hsLive)+1)
+}
+
+// hashPut sets a key in the table in field 0 of a Map or Set.
+func (vm VM) hashPut(m Obj, k, v Value) {
+	c := uintptr(m.f(0))
+	if e := vm.hashFind(c, k); e != 0 {
+		stv(e+8, v)
+		vm.barrier(c)
+		return
+	}
+	k, h := vm.hashKey(k)
+	if ld32(c+hsUsed) == ld32(c+hsCap) {
+		live := ld32(c + hsLive)
+		c = vm.rehashTable(m, max(4, live*2))
+	}
+	seq := ld32(c + hsSeq)
+	st32(c+hsSeq, seq+1)
+	hashAppend(c, k, h, v, seq)
+	vm.barrier(c)
+}
+
+func (vm VM) rehashTable(m Obj, capacity uint32) uintptr {
+	c := uintptr(m.f(0))
+	n := vm.newHash(capacity, ld32(c+hsSeq))
+	used := ld32(c + hsUsed)
+	for i := uint32(0); i < used; i++ {
+		e := hsEntryAt(c, i)
+		if k := ldv(e); k != Empty {
+			_, h := vm.hashKey(k)
+			hashAppend(n, k, h, ldv(e+8), ld32(e+20))
+		}
+	}
+	m.setF(vm, 0, Value(n))
+	return n
+}
+
+func (vm VM) hashDel(m Obj, k Value) bool {
+	c := uintptr(m.f(0))
+	e := vm.hashFind(c, k)
+	if e == 0 {
+		return false
+	}
+	stv(e, Empty)
+	stv(e+8, Undefined)
+	live := ld32(c+hsLive) - 1
+	st32(c+hsLive, live)
+	if ld32(c+hsCap) > 16 && live < ld32(c+hsCap)/4 {
+		_ = vm.rehashTable(m, max(4, live*2))
+	}
+	return true
+}
+
+func (vm VM) hashClear(m Obj) {
+	c := uintptr(m.f(0))
+	m.setF(vm, 0, Value(vm.newHash(4, ld32(c+hsSeq))))
+}
+
+// hashNext advances a cursor: pos and tab are where it is, seq the number of
+// the first entry not yet seen. It returns the entry, 0 at the end.
+type hashCursor struct {
+	tab uintptr
+	pos uint32
+	seq uint32
+}
+
+func (vm VM) hashNext(m Obj, it *hashCursor) uintptr {
+	c := uintptr(m.f(0))
+	used := ld32(c + hsUsed)
+	if c != it.tab {
+		lo, hi := uint32(0), used
+		for lo < hi {
+			x := (lo + hi) / 2
+			if ld32(hsEntryAt(c, x)+20) < it.seq {
+				lo = x + 1
+			} else {
+				hi = x
+			}
+		}
+		it.tab = c
+		it.pos = lo
+	}
+	for it.pos < used {
+		e := hsEntryAt(c, it.pos)
+		it.pos++
+		if ldv(e) != Empty {
+			it.seq = ld32(e+20) + 1
+			return e
+		}
+	}
+	return 0
+}
+
+func (vm VM) traceHash(c uintptr) {
+	n := ld32(c + hsUsed)
+	for i := uint32(0); i < n; i++ {
+		e := hsEntryAt(c, i)
+		vm.markV(ldv(e))
+		vm.markV(ldv(e + 8))
+	}
+}
+
+// --- weak tables ---
+
+// KEphemeron: 8 u32 used (with deleted ones), u32 cap (power of two); key,
+// value pairs, open addressing. An unused key is Empty, a deleted one Undefined.
+
+func (vm VM) newEphemeron(capacity uint32) uintptr {
+	c := vm.alloc(16+int(capacity)*16, header(0, KEphemeron, 0, 0))
+	st32(c+8, 0)
+	st32(c+12, capacity)
+	zeroMem(c+16, int(capacity)*16)
+	return c
+}
+
+func ptrHash(v Value) uint32 { return uint32(uint64(v) >> 4 * 0x9E3779B97F4A7C15 >> 32) }
+
+func ephFind(c uintptr, k Value) uintptr {
+	m := ld32(c+12) - 1
+	i := ptrHash(k) & m
+	for {
+		e := c + 16 + uintptr(i)*16
+		x := ldv(e)
+		if x == k {
+			return e
+		}
+		if x == Empty {
+			return 0
+		}
+		i = (i + 1) & m
+	}
+}
+
+func ephInsert(c uintptr, k, v Value) {
+	m := ld32(c+12) - 1
+	i := ptrHash(k) & m
+	for ldv(c+16+uintptr(i)*16) != Empty {
+		i = (i + 1) & m
+	}
+	stv(c+16+uintptr(i)*16, k)
+	stv(c+24+uintptr(i)*16, v)
+	st32(c+8, ld32(c+8)+1)
+}
+
+// ephPut sets a key in the table in field 0 of a WeakMap or WeakSet.
+func (vm VM) ephPut(o Obj, k, v Value) {
+	c := uintptr(o.f(0))
+	if e := ephFind(c, k); e != 0 {
+		stv(e+8, v)
+		vm.barrier(c)
+		return
+	}
+	if (ld32(c+8)+1)*4 > ld32(c+12)*3 {
+		live := uint32(0)
+		n := ld32(c + 12)
+		for i := uint32(0); i < n; i++ {
+			if ldv(c + 16 + uintptr(i)*16).isCell() {
+				live++
+			}
+		}
+		size := uint32(8)
+		for size < live*2+2 {
+			size *= 2
+		}
+		nc := vm.newEphemeron(size)
+		for i := uint32(0); i < n; i++ {
+			e := c + 16 + uintptr(i)*16
+			if ldv(e).isCell() {
+				ephInsert(nc, ldv(e), ldv(e+8))
+			}
+		}
+		o.setF(vm, 0, Value(nc))
+		c = nc
+	}
+	ephInsert(c, k, v)
+	vm.barrier(c)
+}
+
+func (vm VM) ephDel(o Obj, k Value) bool {
+	e := ephFind(uintptr(o.f(0)), k)
+	if e == 0 {
+		return false
+	}
+	stv(e, Undefined)
+	stv(e+8, Undefined)
+	return true
+}
+
+func (vm VM) isMarked(v Value) bool { return !v.isCell() || gcOf(uintptr(v)) == vm.s().color }
+
+// ephemerons marks the values whose keys are alive, until nothing changes, then
+// drops the entries with dead keys.
+func (vm VM) ephemerons() {
+	h := vm.h()
+	for {
+		more := false
+		// The list grows while values are traced.
+		for i := 0; i < len(h.weaks); i++ {
+			c := h.weaks[i]
+			if kindOf(c) != KEphemeron {
+				continue
+			}
+			n := ld32(c + 12)
+			for j := uint32(0); j < n; j++ {
+				e := c + 16 + uintptr(j)*16
+				if k := ldv(e); k.isCell() && vm.isMarked(k) && !vm.isMarked(ldv(e+8)) {
+					vm.markV(ldv(e + 8))
+					more = true
+				}
+			}
+			_ = vm.drain(maxWork)
+		}
+		if !more {
+			break
+		}
+	}
+	for i := 0; i < len(h.weaks); i++ {
+		c := h.weaks[i]
+		if kindOf(c) != KEphemeron {
+			continue
+		}
+		n := ld32(c + 12)
+		for j := uint32(0); j < n; j++ {
+			e := c + 16 + uintptr(j)*16
+			if k := ldv(e); k.isCell() && !vm.isMarked(k) {
+				stv(e, Undefined)
+				stv(e+8, Undefined)
+			}
+		}
+	}
+}
+
+// weakRefs clears WeakRefs of dead targets and queues what registries have to
+// clean up. Targets are raw values: the collector did not follow them.
+func (vm VM) weakRefs() {
+	h := vm.h()
+	color := vm.s().color
+	for i := 0; i < len(h.weaks); i++ {
+		o := Obj(h.weaks[i])
+		switch o.kind() {
+		case KWeakRef:
+			if t := rawP(o.f(0)); t != 0 && gcOf(t) != color {
+				stv(uintptr(o)+objFields, rawV(0))
+			}
+		case KFinReg:
+			// Field 1 is an array of target, held value, token.
+			l := uintptr(o.f(1))
+			n := valsLen(l)
+			out := 0
+			for j := 0; j+2 < n; j += 3 {
+				t := rawP(valsAt(l, j))
+				if t == 0 {
+					continue
+				}
+				if gcOf(t) != color {
+					vm.enqueueFinal(o, valsAt(l, j+1))
+					continue
+				}
+				tok := valsAt(l, j+2)
+				if k := rawP(tok); tok != Undefined && k != 0 && gcOf(k) != color {
+					tok = rawV(0)
+				}
+				stv(l+valsHdr+uintptr(out)*8, valsAt(l, j))
+				stv(l+valsHdr+uintptr(out+1)*8, valsAt(l, j+1))
+				stv(l+valsHdr+uintptr(out+2)*8, tok)
+				out += 3
+			}
+			st32(l+8, uint32(out))
+		case KBuffer, KShared:
+			vm.sweepViews(o)
+		default:
+		}
+	}
+}
+
+// enqueueFinal: the cleanup runs as a task of the host, not a microtask; it is
+// in a queue of its own until then.
+func (vm VM) enqueueFinal(reg Obj, held Value) {
+	x := &vm.x().extra
+	x.finals = append(x.finals, reg.v(), held)
+	vm.markV(held)
+}
+
+// runFinalizers calls the cleanup callbacks that are due.
+func (vm VM) runFinalizers() bool {
+	x := &vm.x().extra
+	if len(x.finals) == 0 {
+		return false
+	}
+	l := vm.newList()
+	defer l.drop()
+	for _, v := range x.finals {
+		l.add(v)
+	}
+	x.finals.Clear()
+	for i := 0; i+1 < l.len(); i += 2 {
+		if vm.call(Obj(l.at_(i)).f(0), Undefined, l.at_(i+1)) == Exc {
+			vm.jobError()
+		}
+		vm.RunJobs()
+	}
+	return true
+}
+
+func needsFinal(k uint8) bool {
+	return k == KInfo || k == KBuffer || k == KShared || k == KRegExp || k == KHost || k == KWasm || k == KIntl
+}
+
+func (vm VM) finalize(c uintptr) {
+	switch kindOf(c) {
+	case KInfo:
+		vm.finalizeInfo(c)
+	case KBuffer, KShared:
+		if p := rawP(Obj(c).f(bfStore)); p != 0 {
+			vm.h().ext -= storeAt(p).cost()
+			dropStore(p)
+		}
+	case KRegExp:
+		vm.finalizeRegExp(Obj(c))
+	case KHost:
+		vm.finalizeHost(Obj(c))
+	case KWasm:
+		vm.finalizeWasm(Obj(c))
+	case KIntl:
+		vm.finalizeIntl(Obj(c))
+	default:
+	}
+}

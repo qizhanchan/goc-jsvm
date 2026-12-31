@@ -1,0 +1,761 @@
+package wasm
+
+// The interpreter runs a translation of the function: 32-bit words, opcodes
+// followed by immediates, on a stack of 64-bit words. Opcodes are those of the
+// binary format where they need no change, and these.
+const (
+	xBr = 0x600 + iota // target, keep, drop
+	xBrIf
+	xBrIfNot
+	xBrTable // n; n+1 times target, keep, drop
+	xReturn
+	xLoop
+	xGet // local (word)
+	xSet
+	xTee
+	xGet2
+	xSet2
+	xTee2
+	xDrop
+	xDrop2
+	xSelect
+	xSelect2
+	xConst  // 32 bits
+	xConst8 // 64 bits
+	xConst16
+	xGlobalGet // offset, flags: 1 boxed, 2 v128
+	xGlobalSet
+	xCall         // function
+	xCallImport   // import
+	xCallIndirect // canonical type, table, final
+	xCallRef
+	xTail
+	xTailImport
+	xTailIndirect
+	xTailRef
+	xThrow   // tag, words
+	xRethrow // distance of the exception from the top of the stack
+	xBrNull  // target, keep, drop: pops the reference if it branches
+	xBrNonNull
+	xBrCast // canonical type, then as xBr: keeps the reference
+	xBrCastFail
+	xGC     // opcode, a, b, words taken, words left
+	xCount
+)
+
+// ifunc is the translation of one function.
+type ifunc struct {
+	code    Vec[uint32]
+	index   int
+	params  int // words
+	locals  int // words, parameters included
+	results int // words
+	top     int // the most operand words
+	regions Vec[iregion]
+	tries   Vec[itry]
+	clauses Vec[iclause]
+	lines   Vec[uint64] // code index and byte offset of what can trap
+}
+
+// iregion says which try the code from a place on is in.
+type iregion struct {
+	from int32
+	try  int32
+}
+
+type itry struct {
+	parent int32
+	first  int32
+	count  int32
+	height int32 // operand words to keep
+}
+
+type iclause struct {
+	tag    int32 // -1: any
+	ref    bool  // push the exception after the payload
+	hidden bool  // legacy: push the exception below the payload
+	target int32
+}
+
+type ictl struct {
+	kind   uint8
+	bt     blockType
+	height int32 // words, operands excluded
+	depth  int32 // values, operands excluded
+	start  int32 // loops: the target
+	patch  Vec[int32] // places to put the end's position
+	elseAt int32
+	try    int32 // the try it makes, or the one before
+	outer  int32 // the try around it
+	hidden int32 // height of the exception of a catch
+}
+
+type translator struct {
+	r    reader
+	f    ifunc
+	vals Vec[uint8] // type codes of the operands
+	h    int        // their words
+	lofs Vec[int32] // word offset of each local
+	lts  Vec[uint8]
+	ctl  Vec[ictl]
+	try  int32
+}
+
+func codeWords(c uint8) int {
+	if c == tV128 {
+		return 2
+	}
+	return 1
+}
+
+func translate(m *const Module, index int) ifunc {
+	t := translator{try: -1}
+	d := m.funcs[index]
+	t.r = reader{base: addrOf(m.bytes[:]), pos: int(d.start), end: int(d.end)}
+	t.f.index = index
+	sig := &m.types[int(d.typ)].sig
+	t.f.params = sig.ParamWords()
+	t.f.results = sig.ResultWords()
+	n := 0
+	for _, p := range sig.Params {
+		t.lofs = append(t.lofs, int32(n))
+		t.lts = append(t.lts, codeOf(p))
+		n += p.words()
+	}
+	for range int(t.r.u32("")) {
+		k := int(t.r.u32(""))
+		c := codeOf(t.r.valType(len(m.types)))
+		for range k {
+			t.lofs = append(t.lofs, int32(n))
+			t.lts = append(t.lts, c)
+			n += codeWords(c)
+		}
+	}
+	t.f.locals = n
+	t.f.regions = append(t.f.regions, iregion{from: 0, try: -1})
+	t.ctl = append(t.ctl, ictl{kind: cFunc, bt: blockType{sig: int32(d.typ)}, try: -1, outer: -1})
+	for len(t.ctl) > 0 {
+		t.step(m)
+	}
+	return move t.f
+}
+
+func (t *translator) emit(w uint32) { t.f.code = append(t.f.code, w) }
+
+func (t *translator) here() int32 { return int32(len(t.f.code)) }
+
+func (t *translator) push(c uint8) {
+	t.vals = append(t.vals, c)
+	t.h += codeWords(c)
+	t.f.top = max(t.f.top, t.h)
+}
+
+func (t *translator) pop() uint8 {
+	c := t.vals.Pop() ?? 0
+	t.h -= codeWords(c)
+	return c
+}
+
+func (t *translator) pushTypes(ts []const ValType) {
+	for _, x := range ts {
+		t.push(codeOf(x))
+	}
+}
+
+func (t *translator) popN(n int) {
+	for range n {
+		_ = t.pop()
+	}
+}
+
+func (t *translator) setTry(try int32) {
+	if t.try == try {
+		return
+	}
+	t.try = try
+	t.f.regions = append(t.f.regions, iregion{from: t.here(), try: try})
+}
+
+func (t *translator) resultWords(m *const Module, bt blockType) int {
+	n := 0
+	for i := range bt.nResults(m) {
+		n += bt.result(m, i).words()
+	}
+	return n
+}
+
+// branch emits target, keep and drop for a label.
+func (t *translator) branch(m *const Module, depth int) {
+	k := len(t.ctl) - 1 - depth
+	c := &t.ctl[k]
+	keep := 0
+	target := uint32(0)
+	if c.kind == cLoop {
+		if c.bt.sig >= 0 {
+			keep = m.types[int(c.bt.sig)].sig.ParamWords()
+		}
+		target = uint32(c.start)
+	} else {
+		c.patch = append(c.patch, int32(len(t.f.code)))
+		bt := c.bt
+		keep = t.resultWords(m, bt)
+	}
+	height := int(t.ctl[k].height)
+	t.emit(target)
+	t.emit(uint32(keep))
+	t.emit(uint32(t.h - keep - height))
+}
+
+func (t *translator) enter(m *const Module, kind uint8, bt blockType) {
+	n := bt.nParams(m)
+	w := 0
+	for i := range n {
+		w += bt.param(m, i).words()
+	}
+	t.ctl = append(t.ctl, ictl{kind: kind, bt: bt, height: int32(t.h - w), depth: int32(len(t.vals) - n), start: t.here(), elseAt: -1, try: t.try, outer: t.try})
+}
+
+// reset puts the operand stack at the start of a block.
+func (t *translator) reset(height, depth int32) {
+	t.vals.Truncate(int(depth))
+	t.h = int(height)
+}
+
+func (t *translator) skipDead(m *const Module) { t.r.skipDead(len(m.types)) }
+
+func (t *translator) endBlock(m *const Module) {
+	c := t.ctl.Pop() ?? panic("wasm: no block")
+	if c.kind == cFunc {
+		at := uint32(len(t.f.code))
+		for _, p := range c.patch {
+			t.f.code[int(p)] = at
+		}
+		t.emit(xReturn)
+		return
+	}
+	if c.kind == cIf {
+		t.f.code[int(c.elseAt)] = uint32(len(t.f.code))
+	}
+	at := uint32(len(t.f.code))
+	for _, p := range c.patch {
+		t.f.code[int(p)] = at
+	}
+	t.reset(c.height, c.depth)
+	for i := range c.bt.nResults(m) {
+		t.push(codeOf(c.bt.result(m, i)))
+	}
+}
+
+// jumpEnd leaves the block from its middle: from the end of a then branch or
+// of a try body.
+func (t *translator) jumpEnd(m *const Module) {
+	t.emit(xBr)
+	t.branch(m, 0)
+}
+
+func (t *translator) line(at int) {
+	t.f.lines = append(t.f.lines, uint64(len(t.f.code))<<32|uint64(at))
+}
+
+func (t *translator) call(sig *const FuncType, tail bool, m *const Module) {
+	t.popN(len(sig.Params))
+	if tail {
+		t.skipDead(m)
+		return
+	}
+	t.pushTypes(sig.Results[:])
+}
+
+func (t *translator) step(m *const Module) {
+	at := t.r.pos
+	op := t.r.opcode()
+	switch op {
+	case opNop:
+	case opUnreachable:
+		t.line(at)
+		t.emit(opUnreachable)
+		t.skipDead(m)
+	case opBlock:
+		bt := t.r.blockType(m)
+		t.enter(m, cBlock, bt)
+	case opLoop:
+		bt := t.r.blockType(m)
+		t.enter(m, cLoop, bt)
+		t.line(at)
+		t.emit(xLoop)
+	case opIf:
+		bt := t.r.blockType(m)
+		_ = t.pop()
+		t.enter(m, cIf, bt)
+		t.emit(xBrIfNot)
+		t.ctl[len(t.ctl)-1].elseAt = t.here()
+		t.emit(0)
+		t.emit(0)
+		t.emit(0)
+	case opElse:
+		// Dead or not, an extra jump does no harm; but the heights must be
+		// those of the end.
+		k := len(t.ctl) - 1
+		c := &t.ctl[k]
+		h, d, e, bt := c.height, c.depth, c.elseAt, c.bt
+		t.reset(h, d)
+		for i := range bt.nResults(m) {
+			t.push(codeOf(bt.result(m, i)))
+		}
+		t.jumpEnd(m)
+		t.f.code[int(e)] = uint32(len(t.f.code))
+		t.ctl[k].kind = cElse
+		t.reset(h, d)
+		for i := range bt.nParams(m) {
+			t.push(codeOf(bt.param(m, i)))
+		}
+	case opEnd:
+		if c := &t.ctl[len(t.ctl)-1]; c.kind == cTry || c.kind == cCatch || c.kind == cCatchAll || c.kind == cTryTable {
+			t.endTry(m)
+			return
+		}
+		t.endBlock(m)
+	case opBr:
+		d := int(t.r.u32(""))
+		t.emit(xBr)
+		t.branch(m, d)
+		t.skipDead(m)
+	case opBrIf:
+		d := int(t.r.u32(""))
+		_ = t.pop()
+		t.emit(xBrIf)
+		t.branch(m, d)
+	case opBrTable:
+		n := int(t.r.u32(""))
+		_ = t.pop()
+		t.emit(xBrTable)
+		t.emit(uint32(n))
+		for range n + 1 {
+			d := int(t.r.u32(""))
+			t.branch(m, d)
+		}
+		t.skipDead(m)
+	case opReturn:
+		t.emit(xReturn)
+		t.skipDead(m)
+	case opCallFunction, opReturnCall:
+		i := int(t.r.u32(""))
+		tail := op == opReturnCall
+		t.line(at)
+		if i < m.impFuncs {
+			t.emit(xCallImport + tailOf(tail))
+		} else {
+			t.emit(xCall + tailOf(tail))
+		}
+		t.emit(uint32(i))
+		t.call(m.sigOf(uint32(i)), tail, m)
+	case opCallIndirect, opReturnCallIndirect:
+		ty := int(t.r.u32(""))
+		tab := t.r.u32("")
+		_ = t.pop()
+		tail := op == opReturnCallIndirect
+		t.line(at)
+		t.emit(xCallIndirect + tailOf(tail))
+		t.emit(m.types[ty].canon)
+		t.emit(tab)
+		t.call(&m.types[ty].sig, tail, m)
+	case opCallRef, opReturnCallRef:
+		ty := int(t.r.u32(""))
+		_ = t.pop()
+		tail := op == opReturnCallRef
+		t.line(at)
+		t.emit(xCallRef + tailOf(tail))
+		t.call(&m.types[ty].sig, tail, m)
+	case opDrop:
+		if t.pop() == tV128 {
+			t.emit(xDrop2)
+		} else {
+			t.emit(xDrop)
+		}
+	case opSelect, opSelectWithType:
+		if op == opSelectWithType {
+			t.r.skipImm(op, len(m.types))
+		}
+		_ = t.pop()
+		if t.pop() == tV128 {
+			t.emit(xSelect2)
+		} else {
+			t.emit(xSelect)
+		}
+	case opLocalGet:
+		t.local(xGet, true, false)
+	case opLocalSet:
+		t.local(xSet, false, true)
+	case opLocalTee:
+		t.local(xTee, false, false)
+	case opGlobalGet, opGlobalSet:
+		g := m.globals[int(t.r.u32(""))]
+		flags := uint32(0)
+		if g.boxed {
+			flags |= 1
+		}
+		if g.t == V128 {
+			flags |= 2
+		}
+		if op == opGlobalGet {
+			t.emit(xGlobalGet)
+			t.push(codeOf(g.t))
+		} else {
+			t.emit(xGlobalSet)
+			_ = t.pop()
+		}
+		t.emit(g.off)
+		t.emit(flags)
+	case opI32Const:
+		t.emit(xConst)
+		imm := uint32(t.r.i32(""))
+		t.emit(imm)
+		t.push(tI32)
+	case opF32Const:
+		t.emit(xConst)
+		imm := t.r.fixed32()
+		t.emit(imm)
+		t.push(tF32)
+	case opI64Const:
+		imm := uint64(t.r.i64(""))
+		t.const64(imm)
+		t.push(tI64)
+	case opF64Const:
+		imm := t.r.fixed64()
+		t.const64(imm)
+		t.push(tF64)
+	case opS128Const:
+		t.emit(xConst16)
+		for range 4 {
+			imm := t.r.fixed32()
+			t.emit(imm)
+		}
+		t.push(tV128)
+	case opI8x16Shuffle:
+		t.emit(opI8x16Shuffle)
+		for range 4 {
+			imm := t.r.fixed32()
+			t.emit(imm)
+		}
+		_ = t.pop()
+	case opRefNull:
+		_ = t.r.heapType(len(m.types))
+		t.emit(xConst)
+		t.emit(0)
+		t.push(tRef)
+	case opRefIsNull:
+		t.emit(opRefIsNull)
+		_ = t.pop()
+		t.push(tI32)
+	case opRefFunc:
+		t.emit(opRefFunc)
+		imm := t.r.u32("")
+		t.emit(imm)
+		t.push(tRef)
+	case opRefAsNonNull:
+		t.line(at)
+		t.emit(opRefAsNonNull)
+	case opBrOnNull:
+		d := int(t.r.u32(""))
+		_ = t.pop()
+		t.emit(xBrNull)
+		t.branch(m, d)
+		t.push(tRef)
+	case opBrOnNonNull:
+		d := int(t.r.u32(""))
+		t.emit(xBrNonNull)
+		t.branch(m, d)
+		_ = t.pop()
+	case opThrow:
+		tag := int(t.r.u32(""))
+		t.line(at)
+		t.emit(xThrow)
+		t.emit(uint32(tag))
+		t.emit(uint32(m.types[int(m.tags[tag])].sig.ParamWords()))
+		t.skipDead(m)
+	case opThrowRef:
+		t.line(at)
+		t.emit(opThrowRef)
+		t.skipDead(m)
+	case opRethrow:
+		d := int(t.r.u32(""))
+		t.line(at)
+		t.emit(xRethrow)
+		t.emit(uint32(t.h - int(t.ctl[len(t.ctl)-1-d].hidden)))
+		t.skipDead(m)
+	case opTry:
+		bt := t.r.blockType(m)
+		t.enter(m, cTry, bt)
+		k := len(t.ctl) - 1
+		id := int32(len(t.f.tries))
+		t.f.tries = append(t.f.tries, itry{parent: t.try, height: t.ctl[k].height})
+		t.ctl[k].try = id
+		t.setTry(id)
+	case opCatch, opCatchAll:
+		t.catchOp(m, op)
+	case opDelegate:
+		d := int(t.r.u32(""))
+		k := len(t.ctl) - 1
+		// Exceptions of the body are as if thrown at the label.
+		c := &t.ctl[k-1-d]
+		up := c.try
+		if c.kind == cCatch || c.kind == cCatchAll || c.kind == cFunc {
+			up = c.outer
+		}
+		id := int(t.ctl[k].try)
+		t.f.tries[id].parent = up
+		t.setTry(t.ctl[k].outer)
+		t.endBlock(m)
+	case opTryTable:
+		t.tryTable(m)
+	case opMemorySize, opMemoryGrow, opDataDrop, opElemDrop, opTableSize, opTableGet, opTableSet, opMemoryFill, opTableGrow, opTableFill:
+		t.line(at)
+		t.emit(uint32(op))
+		i := int(t.r.u32(""))
+		t.emit(uint32(i))
+		switch op {
+		case opMemorySize:
+			t.push(codeOf(addrType(m.mems[i].lim.is64)))
+		case opMemoryGrow:
+			_ = t.pop()
+			t.push(codeOf(addrType(m.mems[i].lim.is64)))
+		case opTableSize:
+			t.push(codeOf(addrType(m.tables[i].lim.is64)))
+		case opTableGet:
+			_ = t.pop()
+			t.push(tRef)
+		case opTableSet:
+			t.popN(2)
+		case opMemoryFill, opTableFill:
+			t.popN(3)
+		case opTableGrow:
+			t.popN(2)
+			t.push(codeOf(addrType(m.tables[i].lim.is64)))
+		}
+	case opMemoryInit, opMemoryCopy, opTableInit, opTableCopy:
+		t.line(at)
+		t.emit(uint32(op))
+		for range 2 {
+			imm := t.r.u32("")
+			t.emit(imm)
+		}
+		t.popN(3)
+	case opRefEq:
+		t.emit(opI64Eq)
+		t.popN(2)
+		t.push(tI32)
+	case opBrOnCast, opBrOnCastFail:
+		d, to := t.r.castImm(m)
+		t.emit(xBrCast + uint32(op-opBrOnCast))
+		t.emit(uint32(to))
+		t.branch(m, d)
+	case opAtomicFence:
+		t.r.pos++
+	default:
+		if op >= baseGC {
+			a, b := t.r.gcImm(m, op)
+			n, res := m.gcEffect(op, a, b)
+			t.line(at)
+			t.emit(xGC)
+			t.emit(uint32(op))
+			t.emit(a)
+			t.emit(b)
+			t.emit(uint32(n))
+			words := 0
+			if res != Bottom {
+				words = res.words()
+			}
+			t.emit(uint32(words))
+			for n > 0 {
+				n -= codeWords(t.pop())
+			}
+			if res != Bottom {
+				t.push(codeOf(res))
+			}
+			return
+		}
+		t.byClass(op, at)
+	}
+}
+
+func tailOf(tail bool) uint32 {
+	if tail {
+		return xTail - xCall
+	}
+	return 0
+}
+
+func (t *translator) const64(v uint64) {
+	if v>>32 == 0 {
+		t.emit(xConst)
+		t.emit(uint32(v))
+		return
+	}
+	t.emit(xConst8)
+	t.emit(uint32(v))
+	t.emit(uint32(v >> 32))
+}
+
+func (t *translator) local(op uint32, get, set bool) {
+	i := int(t.r.u32(""))
+	c := t.lts[i]
+	if c == tV128 {
+		op += xGet2 - xGet
+	}
+	t.emit(op)
+	t.emit(uint32(t.lofs[i]))
+	if get {
+		t.push(c)
+	}
+	if set {
+		_ = t.pop()
+	}
+}
+
+func (t *translator) byClass(op, at int) {
+	x := opTab[op]
+	mem := false
+	lane := false
+	switch x.cls {
+	case clsSimple:
+	case clsExtract, clsReplace:
+		lane = true
+	case clsLoadLane, clsStoreLane:
+		mem, lane = true, true
+	default:
+		mem = true
+	}
+	t.line(at)
+	t.emit(uint32(op))
+	if mem {
+		i := t.r.memImm()
+		t.emit(uint32(i.mem))
+		t.emit(uint32(i.off))
+		t.emit(uint32(i.off >> 32))
+	}
+	if lane {
+		imm := uint32(t.r.u8())
+		t.emit(imm)
+	}
+	for s := x.sig >> 4; s != 0; s >>= 4 {
+		_ = t.pop()
+	}
+	if x.sig&15 != 0 {
+		t.push(uint8(x.sig & 15))
+	}
+}
+
+// Exceptions.
+
+func (t *translator) catchOp(m *const Module, op int) {
+	tag := -1
+	if op == opCatch {
+		tag = int(t.r.u32(""))
+	}
+	k := len(t.ctl) - 1
+	c := &t.ctl[k]
+	h, d, bt, id, outer, first := c.height, c.depth, c.bt, int(c.try), c.outer, c.kind == cTry
+	t.reset(h, d)
+	for i := range bt.nResults(m) {
+		t.push(codeOf(bt.result(m, i)))
+	}
+	t.jumpEnd(m)
+	t.setTry(outer)
+	if first {
+		t.f.tries[id].first = int32(len(t.f.clauses))
+	}
+	// Clauses of one try are next to each other: those of tries inside a
+	// catch body must not come between. They are chained by position instead.
+	t.reset(h, d)
+	t.ctl[k].hidden = int32(t.h)
+	t.push(tRef)
+	target := t.here()
+	t.addClause(id, iclause{tag: int32(tag), hidden: true, target: target})
+	t.ctl[k].kind = cCatch
+	if op == opCatchAll {
+		t.ctl[k].kind = cCatchAll
+	} else {
+		t.pushTypes(m.types[int(m.tags[tag])].sig.Params[:])
+	}
+}
+
+// addClause keeps the clauses of a try together, moving the others.
+func (t *translator) addClause(id int, c iclause) {
+	at := int(t.f.tries[id].first + t.f.tries[id].count)
+	t.f.tries[id].count++
+	t.f.clauses.Insert(at, c)
+	for i := range len(t.f.tries) {
+		if i != id && t.f.tries[i].count > 0 && int(t.f.tries[i].first) >= at {
+			t.f.tries[i].first++
+		}
+	}
+}
+
+func (t *translator) endTry(m *const Module) {
+	k := len(t.ctl) - 1
+	kind, try, bt := t.ctl[k].kind, t.ctl[k].try, t.ctl[k].bt
+	h, d := t.ctl[k].height, t.ctl[k].depth
+	outer := t.ctl[k].outer
+	if kind == cTry {
+		t.setTry(outer)
+	}
+	if kind != cTryTable {
+		if kind != cTry {
+			// The hidden exception goes from under the results.
+			t.reset(h, d)
+			t.push(tRef)
+			for i := range bt.nResults(m) {
+				t.push(codeOf(bt.result(m, i)))
+			}
+			t.jumpEnd(m)
+		}
+		t.endBlock(m)
+		return
+	}
+	id := int(try)
+	t.setTry(outer)
+	n := int(t.f.tries[id].count)
+	if n > 0 {
+		t.reset(h, d)
+		for i := range bt.nResults(m) {
+			t.push(codeOf(bt.result(m, i)))
+		}
+		t.jumpEnd(m)
+		first := int(t.f.tries[id].first)
+		for i := range n {
+			q := t.f.clauses[first+i]
+			tag, ref, label := int(q.tag), q.ref, int(q.target)
+			t.f.clauses[first+i].target = t.here()
+			t.reset(h, d)
+			if tag >= 0 {
+				t.pushTypes(m.types[int(m.tags[tag])].sig.Params[:])
+			}
+			if ref {
+				t.push(tRef)
+			}
+			t.emit(xBr)
+			t.branch(m, label+1)
+		}
+	}
+	t.endBlock(m)
+}
+
+func (t *translator) tryTable(m *const Module) {
+	bt := t.r.blockType(m)
+	t.enter(m, cTryTable, bt)
+	k := len(t.ctl) - 1
+	id := int32(len(t.f.tries))
+	t.f.tries = append(t.f.tries, itry{parent: t.try, first: int32(len(t.f.clauses)), height: t.ctl[k].height})
+	for range int(t.r.u32("")) {
+		kind := t.r.u8()
+		tag := int32(-1)
+		if kind < 2 {
+			tag = int32(t.r.u32(""))
+		}
+		// The label for now; the end makes the code that branches there.
+		label := int32(t.r.u32(""))
+		t.addClause(int(id), iclause{tag: tag, ref: kind&1 != 0, target: label})
+	}
+	t.ctl[k].try = id
+	t.setTry(id)
+}

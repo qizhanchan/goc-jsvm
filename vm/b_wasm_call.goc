@@ -1,0 +1,231 @@
+package vm
+
+import "github.com/qizhanchan/goc-jsvm/wasm"
+
+// Calls between JavaScript and wasm. These are the ways for every signature;
+// b_wasm_jit.goc has machine code for the common ones.
+//
+// Exceptions. JavaScript's own cross wasm with the tag WebAssembly.JSTag; a
+// WebAssembly.Exception is the exception of wasm itself. What wasm code must not
+// catch, the end of the script and errors that came from traps, crosses with
+// Store.Abort and stays in State.exc.
+
+// room reserves n words on the JS stack, which both collectors see; 0 if there
+// are none left. The caller restores s.sp.
+func (vm VM) room(n int) uintptr {
+	s := vm.s()
+	p := s.sp
+	if p+uintptr(n)*8 > s.spLimit || vm.stackLowNow() {
+		_ = vm.throwOverflow()
+		return 0
+	}
+	zeroMem(p, n*8)
+	s.sp = p + uintptr(n)*8
+	return p
+}
+
+// wasmNative is the code of exported functions.
+func wasmNative(vm VM, a Args) Value {
+	r := Obj(a.fn().f(fnFields))
+	g := wsigAt(rawP(r.f(wfAux)))
+	if g.bad {
+		return vm.throwWasmTypes()
+	}
+	s := vm.s()
+	sp := s.sp
+	p := vm.room(max(g.pw, g.rw, 1))
+	if p == 0 {
+		return Exc
+	}
+	for i := 0; i < len(g.params); i++ {
+		if !vm.wasmFromJS(g.params[i], a.at(i), p+uintptr(i)*8) {
+			s.sp = sp
+			return Exc
+		}
+	}
+	x := vm.wasmCall(wasm.Func(wasmPtr(r.v())), g, p)
+	s.sp = sp
+	return x
+}
+
+// wasmCall calls with the arguments at p, where the results go as well.
+func (vm VM) wasmCall(f wasm.Func, g *const wsig, p uintptr) Value {
+	if st := f.Call(p, p); st != wasm.OK {
+		return vm.wasmFailed(st)
+	}
+	return vm.wasmResults(g, p)
+}
+
+func (vm VM) wasmResults(g *const wsig, p uintptr) Value {
+	switch len(g.results) {
+	case 0:
+		return Undefined
+	case 1:
+		return vm.wasmToJS(g.results[0], ld64(p))
+	}
+	l := vm.newArray(len(g.results))
+	for i := 0; i < len(g.results); i++ {
+		vm.setElemRaw(l, uint32(i), vm.wasmToJS(g.results[i], ld64(p+uintptr(i)*8)))
+	}
+	return l.v()
+}
+
+// wasmFailed turns the end of a call into a pending exception.
+func (vm VM) wasmFailed(st wasm.Status) Value {
+	w := vm.ws()
+	switch st {
+	case wasm.Aborted:
+		return Exc // pending already
+	case wasm.Thrown:
+		x := w.store.Exn()
+		if x.Tag() == w.store.HostTag() {
+			if x.Word(0) == 0 {
+				return vm.throw(Null)
+			}
+			return vm.throw(Value(x.Word(0)))
+		}
+		return vm.throw(vm.wasmObj(wcExn, uintptr(x)))
+	}
+	if w.store.Trap() == wasm.TrapStackOverflow {
+		return vm.throwOverflow()
+	}
+	return vm.wasmTrap(rWasmRuntimeErrorProto, w.store.TrapMessage())
+}
+
+// wasmTrap throws the error of a trap, marked so that wasm code lets it pass.
+func (vm VM) wasmTrap(proto int, msg string) Value {
+	w := vm.ws()
+	w.trace = w.store.Trace()
+	w.trapped = true
+	e := vm.newError(proto, msg)
+	w.trapped = false
+	w.trace.Clear()
+	return vm.throwUncatchable(e)
+}
+
+// throwUncatchable throws an error that wasm code must not catch.
+func (vm VM) throwUncatchable(e Obj) Value {
+	vm.addProp(e, vm.s().lenRO, True, 0)
+	return vm.throw(e.v())
+}
+
+// ThrowStackOverflow throws what a stack overflow does.
+func (vm VM) ThrowStackOverflow() Value { return vm.throwOverflow() }
+
+func (vm VM) isTrapError(v Value) bool {
+	return v.isKind(KError) && Obj(v).shape(vm).find(vm.s().lenRO) >= 0
+}
+
+// wasmRaise hands the pending exception to wasm code: it returns what a function
+// that wasm called has to return.
+func (vm VM) wasmRaise() uint32 {
+	s := vm.s()
+	st := vm.store()
+	v := s.exc
+	if s.interrupt&intTerminate != 0 || v == vm.in(rTerminated) || vm.isTrapError(v) {
+		return st.Abort(0)
+	}
+	s.exc = Empty
+	if isWasm(v, wcExn) {
+		return st.Throw(wasm.Exn(wasmPtr(v)))
+	}
+	if v == Null {
+		v = 0
+	}
+	return st.ThrowValue(uint64(v))
+}
+
+// What Func.Extra has for an imported JavaScript function.
+const (
+	weVM  = 0
+	weSig = 8
+)
+
+// importFunc makes the function that wasm calls for a callable.
+func (vm VM) importFunc(m *const wasm.Module, n, index int, callable Value, suspends bool) wasm.Func {
+	st := vm.store()
+	code := unsafe.FuncOf(wasmImport)
+	if suspends {
+		code = unsafe.FuncOf(wasmSuspendImport)
+	}
+	f := st.NewImportFunc(m, n, code, 0, uint64(callable))
+	f.SetHost(uintptr(f), uint64(callable))
+	f.SetIndex(index)
+	g := vm.wasmSig(f.SigID())
+	x := f.Extra()
+	stp(x+weVM, uintptr(vm))
+	stp(x+weSig, g)
+	if suspends {
+		// Only goc frames can be left.
+	} else if e := vm.wasmStrStub(callable, f.SigID()); e != 0 {
+		f.SetEntry(e)
+	} else if e := vm.wasmHostStub(g, f.SigID()); e != 0 && callable.isKind(KFunc) {
+		f.SetEntry(e)
+	}
+	w := vm.ws()
+	w.fresh = append(w.fresh, callable)
+	return f
+}
+
+// wasmImport is what wasm code calls for an imported JavaScript function.
+func wasmImport(ctx uintptr, id uint64, args, results unsafe.Ptr[uint64]) uint32 {
+	x := wasm.Func(ctx).Extra()
+	vm := VM(ldp(x + weVM))
+	g := wsigAt(ldp(x + weSig))
+	r := vm.wasmCallJS(Value(id), g, args.Addr())
+	if r == Exc || !vm.wasmReturn(g, r, results.Addr()) {
+		return vm.wasmRaise()
+	}
+	return 0
+}
+
+// wasmCallJS calls a JavaScript function with arguments from wasm.
+func (vm VM) wasmCallJS(f Value, g *const wsig, args uintptr) Value {
+	if g.bad {
+		return vm.throwWasmTypes()
+	}
+	s := vm.s()
+	sp := s.sp
+	n := len(g.params)
+	base := vm.room(n + 2)
+	if base == 0 {
+		return Exc
+	}
+	stv(base, f)
+	stv(base+8, Undefined)
+	for i := 0; i < n; i++ {
+		stv(base+16+uintptr(i)*8, vm.wasmToJS(g.params[i], ld64(args+uintptr(i)*8)))
+	}
+	r := vm.invoke(base, n, Undefined)
+	s.sp = sp
+	return r
+}
+
+// wasmReturn converts what a JavaScript function returned to wasm; false if that
+// threw.
+func (vm VM) wasmReturn(g *const wsig, r Value, results uintptr) bool {
+	n := len(g.results)
+	switch n {
+	case 0:
+		return true
+	case 1:
+		return vm.wasmFromJS(g.results[0], r, results)
+	}
+	l := vm.newArray(0)
+	if !vm.iterate(r, func(v Value) bool {
+		vm.push(l, v)
+		return true
+	}) {
+		return false
+	}
+	if int(l.arrLen()) != n {
+		_ = vm.throwType("multi-return length mismatch")
+		return false
+	}
+	for i := 0; i < n; i++ {
+		if !vm.wasmFromJS(g.results[i], valsAt(l.elems(), i), results+uintptr(i)*8) {
+			return false
+		}
+	}
+	return true
+}

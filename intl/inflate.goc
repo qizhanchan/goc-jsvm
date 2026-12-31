@@ -1,0 +1,187 @@
+package intl
+
+// inflate undoes raw DEFLATE (RFC 1951) of data known to be good; n is the
+// size of the result.
+func inflate(src []const byte, n int) Vec[byte] {
+	r := bitReader{src: src}
+	out := make(Vec[byte], 0, n)
+	var lit, dist huff
+	for {
+		last := r.bits(1)
+		switch r.bits(2) {
+		case 0:
+			r.at -= int(r.n / 8) // whole bytes that were read ahead
+			r.acc = 0
+			r.n = 0
+			l := int(src[r.at]) | int(src[r.at+1])<<8
+			r.at += 4
+			out = append(out, src[r.at:r.at+l]...)
+			r.at += l
+		case 1:
+			var ls [320]uint8
+			for i := 0; i < 288; i++ {
+				ls[i] = 8
+				if i >= 144 && i < 256 {
+					ls[i] = 9
+				} else if i >= 256 && i < 280 {
+					ls[i] = 7
+				}
+			}
+			for i := 288; i < 318; i++ {
+				ls[i] = 5
+			}
+			lit.build(ls[:288])
+			dist.build(ls[288:318])
+			r.block(&out, &lit, &dist)
+		default:
+			nl := int(r.bits(5)) + 257
+			nd := int(r.bits(5)) + 1
+			nc := int(r.bits(4)) + 4
+			var cl [19]uint8
+			for i := 0; i < nc; i++ {
+				cl[clOrder[i]] = uint8(r.bits(3))
+			}
+			lit.build(cl[:])
+			var ls [320]uint8
+			for i := 0; i < nl+nd; {
+				s := lit.read(&r)
+				if s < 16 {
+					ls[i] = uint8(s)
+					i++
+					continue
+				}
+				v := uint8(0)
+				k := 0
+				if s == 16 {
+					v = ls[i-1]
+					k = 3 + int(r.bits(2))
+				} else if s == 17 {
+					k = 3 + int(r.bits(3))
+				} else {
+					k = 11 + int(r.bits(7))
+				}
+				for ; k > 0; k-- {
+					ls[i] = v
+					i++
+				}
+			}
+			lit.build(ls[:nl])
+			dist.build(ls[nl : nl+nd])
+			r.block(&out, &lit, &dist)
+		}
+		if last == 1 {
+			return out
+		}
+	}
+}
+
+var clOrder = [19]uint8{16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15}
+
+var lenBase = [29]uint16{3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258}
+var lenExtra = [29]uint8{0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0}
+var distBase = [30]uint16{1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577}
+
+type bitReader struct {
+	src []const byte
+	at  int
+	acc uint64
+	n   uint
+}
+
+func (r *bitReader) fill() {
+	for r.n <= 48 {
+		if r.at < len(r.src) {
+			r.acc |= uint64(r.src[r.at]) << r.n
+			r.at++
+		} else {
+			r.at++
+		}
+		r.n += 8
+	}
+}
+
+func (r *bitReader) bits(k uint) uint32 {
+	if r.n < k {
+		r.fill()
+	}
+	v := uint32(r.acc & (1<<k - 1))
+	r.acc >>= k
+	r.n -= k
+	return v
+}
+
+// huff decodes with one table of 2^15 at most, sized by the longest code:
+// symbol<<4 | length.
+type huff struct {
+	t   Vec[uint16]
+	max uint
+}
+
+func (h *huff) build(ls []const uint8) {
+	var count [16]int
+	for _, l := range ls {
+		count[l]++
+	}
+	count[0] = 0
+	h.max = 1
+	var next [16]int
+	code := 0
+	for i := 1; i < 16; i++ {
+		code = (code + count[i-1]) << 1
+		next[i] = code
+		if count[i] > 0 {
+			h.max = uint(i)
+		}
+	}
+	h.t = make(Vec[uint16], 1<<h.max)
+	for s, l := range ls {
+		if l == 0 {
+			continue
+		}
+		c := next[l]
+		next[l]++
+		rev := 0
+		for i := uint8(0); i < l; i++ {
+			rev = rev<<1 | c&1
+			c >>= 1
+		}
+		for ; rev < 1<<h.max; rev += 1 << l {
+			h.t[rev] = uint16(s)<<4 | uint16(l)
+		}
+	}
+}
+
+func (h *const huff) read(r *bitReader) int {
+	if r.n < 15 {
+		r.fill()
+	}
+	e := h.t[int(r.acc&(1<<h.max-1))]
+	r.acc >>= e & 15
+	r.n -= uint(e & 15)
+	return int(e >> 4)
+}
+
+func (r *bitReader) block(out *Vec[byte], lit, dist *const huff) {
+	for {
+		s := lit.read(r)
+		if s < 256 {
+			*out = append(*out, byte(s))
+			continue
+		}
+		if s == 256 {
+			return
+		}
+		s -= 257
+		l := int(lenBase[s]) + int(r.bits(uint(lenExtra[s])))
+		d := dist.read(r)
+		x := uint(0)
+		if d > 3 {
+			x = uint(d/2 - 1)
+		}
+		from := len(*out) - int(distBase[d]) - int(r.bits(x))
+		for ; l > 0; l-- {
+			*out = append(*out, (*out)[from])
+			from++
+		}
+	}
+}

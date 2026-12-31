@@ -1,0 +1,165 @@
+package intl
+
+import (
+	"testing"
+)
+
+func wide(s string) Vec[uint16] {
+	v := Vec[uint16]{}
+	for i := 0; i < len(s); {
+		r, n := decodeRune(s, i)
+		i += n
+		if r >= 0x10000 {
+			r -= 0x10000
+			v = append(v, uint16(0xd800+r>>10), uint16(0xdc00+r&0x3ff))
+		} else {
+			v = append(v, uint16(r))
+		}
+	}
+	return v
+}
+
+func locOf(s string) Loc {
+	return Resolve([]const string{s}, "en-US", []const string{}, []const ?string{}, func(l Loc, key, val string) bool { return true }).Loc
+}
+
+func TestCollation(t *testing.T) {
+	type tc struct {
+		loc, a, b string
+		o         CollOptions
+		want      int
+	}
+	num := CollOptions{Sensitivity: "variant", Numeric: true}
+	v := CollOptions{Sensitivity: "variant"}
+	for _, c := range []const tc{
+		{"en", "a", "B", v, -1},
+		{"en", "a", "A", v, -1},
+		{"en", "a", "á", v, -1},
+		{"en", "résumé", "resume", CollOptions{Sensitivity: "base"}, 0},
+		{"en", "a", "A", CollOptions{Sensitivity: "base"}, 0},
+		{"en", "a", "A", CollOptions{Sensitivity: "variant", CaseFirst: "upper"}, 1},
+		{"en", "a10", "a9", v, -1},
+		{"en", "a10", "a9", num, 1},
+		{"en", "a010", "a10", num, 0},
+		{"sv", "z", "ö", v, -1},
+		{"de", "z", "ö", v, 1},
+		{"es", "nz", "ñ", v, -1},
+		{"cs", "ch", "h", v, 1},
+		{"zh", "北", "上", v, -1},
+		{"en", "e\u0301", "é", v, 0},
+	} {
+		col := NewCollator(locOf(c.loc), c.o)
+		a, b := wide(c.a), wide(c.b)
+		if g := col.Compare(a[:], b[:]); g != c.want {
+			t.Errorf("%s %q %q: %d, want %d", c.loc, c.a, c.b, g, c.want)
+		}
+		if g := col.Compare(b[:], a[:]); g != -c.want {
+			t.Errorf("%s %q %q: %d, want %d", c.loc, c.b, c.a, g, -c.want)
+		}
+	}
+}
+
+func TestSegments(t *testing.T) {
+	type tc struct {
+		kind int
+		s    string
+		want string // the ends, in UTF-16 units
+	}
+	for _, c := range []const tc{
+		{0, "e\u0301👩‍👩‍👧🇫🇷🇩🇪\r\n한", "2 10 14 18 20 21"},
+		{1, "Hello, world! 3.14", "5 6 7 12 13 14 18"},
+		{1, "北京大学学习", "2 4 6"},
+		{1, "ภาษาไทย", "4 7"},
+		{2, "One. Two? Mr. x", "5 10 15"},
+	} {
+		b := NewBreaker(c.kind, false)
+		s := wide(c.s)
+		g := ""
+		for i := 0; i < len(s); {
+			i = b.Next(s[:], i)
+			if g != "" {
+				g += " "
+			}
+			g += itoa(i)
+		}
+		if g != c.want {
+			t.Errorf("%d %q: %s, want %s", c.kind, c.s, g, c.want)
+		}
+	}
+}
+
+func TestNumbers(t *testing.T) {
+	type tc struct {
+		loc  string
+		x    float64
+		want string
+	}
+	for _, c := range []const tc{
+		{"en-US", 1234567.891, "1,234,567.891"},
+		{"de", 1234567.891, "1.234.567,891"},
+		{"fr", 1234.5, "1\u202f234,5"},
+		{"hi", 1234567, "12,34,567"},
+		{"es", 1234, "1234"},
+		{"zh-CN", -0.0005, "-0.001"},
+	} {
+		l := locOf(c.loc)
+		o := NumOptions{Loc: l, NS: DefaultNS(l), MinInt: 1, MaxFrac: 3, Mode: RoundHalfExpand, Increment: 1}
+		if g := NewNumFmt(&o).Format(c.x); g != c.want {
+			t.Errorf("%s %v: %q, want %q", c.loc, c.x, g, c.want)
+		}
+	}
+}
+
+func TestZones(t *testing.T) {
+	type tc struct {
+		name, id string
+	}
+	for _, c := range []const tc{{"asia/shanghai", "Asia/Shanghai"}, {"UTC", "UTC"}, {"no/where", ""}, {"../../etc/passwd", ""}} {
+		if g := ZoneID(c.name); g != c.id {
+			t.Errorf("%s: %q, want %q", c.name, g, c.id)
+		}
+	}
+	for _, c := range []const [2]string{{"zh-cn", "zh-CN"}, {"iw", "he"}, {"EN-latn-us-U-NU-latn", "en-Latn-US-u-nu-latn"}, {"sl-ROZAJ-biske", "sl-biske-rozaj"}} {
+		g, ok := ParseTag(c[0])
+		if !ok || g.String() != c[1] {
+			t.Errorf("%s: %s, want %s", c[0], g.String(), c[1])
+		}
+	}
+	if _, ok := ParseTag("en_US"); ok {
+		t.Error("en_US is a tag")
+	}
+}
+
+func TestDuration(t *testing.T) {
+	l := locOf("en")
+	o := DurOptions{L: l, NS: "latn", Style: DurNumeric, Frac: -1}
+	for i := 0; i < DurCount; i++ {
+		switch {
+		case i < DurHours:
+			o.U[i] = DurUnit{DurShort, false}
+		case i == DurHours:
+			o.U[i] = DurUnit{DurNumeric, true}
+		case i <= DurSeconds:
+			o.U[i] = DurUnit{Dur2Digit, true}
+		default:
+			o.U[i] = DurUnit{DurFraction, false}
+		}
+	}
+	f := NewDurationFmt(o)
+	v := [DurCount]float64{0, 0, 0, 1, 2, 3, 4, 5, 6, 7}
+	g, p := f.Format(&v)
+	s := ""
+	for i := 0; i < len(p); i++ {
+		if p[i].Elem < 0 {
+			s += p[i].Text
+			continue
+		}
+		e := &g[p[i].Elem]
+		for j := 0; j < len(*e); j++ {
+			s += (*e)[j].Out.Text()
+		}
+	}
+	if s != "1 day, 2:03:04.005006007" {
+		t.Error(s)
+	}
+}

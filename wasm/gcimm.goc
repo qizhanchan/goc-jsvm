@@ -1,0 +1,25 @@
+package wasm
+
+// gcImm reads the immediates of an instruction that gcOp does, in its form.
+func (r *reader) gcImm(m *const Module, op int) (uint32, uint32) {
+	switch op {
+	case opStructNew, opStructNewDefault, opArrayNew, opArrayNewDefault, opArrayGet, opArrayGetS, opArrayGetU, opArraySet, opArrayFill:
+		return r.u32(""), 0
+	case opRefTest, opRefTestNull, opRefCast, opRefCastNull:
+		h := r.heapType(len(m.types))
+		return uint32(canonizeType(m.types[:], refType(h, op == opRefTestNull || op == opRefCastNull))), 0
+	case opStructGet, opStructGetS, opStructGetU, opStructSet, opArrayNewFixed, opArrayNewData, opArrayNewElem, opArrayCopy, opArrayInitData, opArrayInitElem:
+		a := r.u32("")
+		return a, r.u32("")
+	}
+	return 0, 0
+}
+
+// castImm reads those of br_on_cast: the label and the canonical type.
+func (r *reader) castImm(m *const Module) (int, ValType) {
+	flags := r.u8()
+	d := int(r.u32(""))
+	_ = r.heapType(len(m.types))
+	h := r.heapType(len(m.types))
+	return d, canonizeType(m.types[:], refType(h, flags&2 != 0))
+}

@@ -1,0 +1,160 @@
+package wasm
+
+// Classes of opcodes that are treated alike.
+const (
+	clsNone uint8 = iota // no such opcode
+	clsSpecial           // each its own case
+	clsSimple            // operands and result by signature only
+	clsLoad
+	clsStore
+	clsLoadLane
+	clsStoreLane
+	clsExtract
+	clsReplace
+	clsAtomicLoad
+	clsAtomicStore
+	clsAtomicRmw
+	clsAtomicCas
+	clsAtomicWait
+	clsAtomicNotify
+)
+
+type opMeta struct {
+	cls  uint8
+	size uint8  // log2 of the bytes accessed, or of the lane
+	sig  uint16 // type codes t…: result, operands
+}
+
+// Type codes, also the kinds of values in the compilers.
+const (
+	tNone uint8 = 0
+	tI32  uint8 = 1
+	tI64  uint8 = 2
+	tF32  uint8 = 3
+	tF64  uint8 = 4
+	tV128 uint8 = 5
+	tRef  uint8 = 6
+)
+
+var valOfCode = [8]ValType{Bottom, I32, I64, F32, F64, V128, Bottom, Bottom}
+
+func codeOf(t ValType) uint8 {
+	switch t {
+	case I32:
+		return tI32
+	case I64:
+		return tI64
+	case F32:
+		return tF32
+	case F64:
+		return tF64
+	case V128:
+		return tV128
+	}
+	return tRef
+}
+
+var opTab [opCount]opMeta = makeOpTab()
+
+func opName(op int) string {
+	for _, o := range opList {
+		if int(o.code) == op {
+			return o.name
+		}
+	}
+	return "unknown opcode"
+}
+
+func makeOpTab() [opCount]opMeta {
+	var t [opCount]opMeta
+	for _, o := range opList {
+		c := int(o.code)
+		m := opMeta{cls: clsSpecial}
+		if o.sig != 0xffff {
+			m = opMeta{cls: clsSimple, sig: o.sig}
+		}
+		t[c] = m
+	}
+	for i := 0xe0; i < 0x100; i++ {
+		t[i] = opMeta{} // encodings internal to V8
+	}
+	set := func(op int, cls, size uint8) {
+		t[op].cls = cls
+		t[op].size = size
+	}
+	// Opcode order: i32 i64 f32 f64, then 8s 8u 16s 16u of each width, 32s 32u.
+	sizes := [23]uint8{2, 3, 2, 3, 0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 2, 3, 2, 3, 0, 1, 0, 1, 2}
+	for i, s := range sizes {
+		if i < 14 {
+			set(opI32LoadMem+i, clsLoad, s)
+		} else {
+			set(opI32LoadMem+i, clsStore, s)
+		}
+	}
+	for _, op := range [8]int{opMemorySize, opMemoryGrow, opMemoryInit, opDataDrop, opMemoryCopy, opMemoryFill, opAtomicFence, opS128Const} {
+		set(op, clsSpecial, 0)
+	}
+	for op := opTableInit; op <= opTableFill; op++ {
+		set(op, clsSpecial, 0)
+	}
+	set(opI8x16Shuffle, clsSpecial, 0)
+	t[opI8x16Shuffle].sig = 0x555
+	t[opS128LoadMem] = opMeta{cls: clsLoad, size: 4, sig: 0x15}
+	for op := opS128Load8x8S; op <= opS128Load32x2U; op++ {
+		t[op] = opMeta{cls: clsLoad, size: 3, sig: 0x15}
+	}
+	for i := range 4 {
+		t[opS128Load8Splat+i] = opMeta{cls: clsLoad, size: uint8(i), sig: 0x15}
+		t[opS128Load8Lane+i] = opMeta{cls: clsLoadLane, size: uint8(i), sig: 0x515}
+		t[opS128Store8Lane+i] = opMeta{cls: clsStoreLane, size: uint8(i), sig: 0x510}
+	}
+	t[opS128Load32Zero] = opMeta{cls: clsLoad, size: 2, sig: 0x15}
+	t[opS128Load64Zero] = opMeta{cls: clsLoad, size: 3, sig: 0x15}
+	t[opS128StoreMem] = opMeta{cls: clsStore, size: 4, sig: 0x510}
+	lane := func(op int, size, v uint8, replace bool) {
+		if replace {
+			t[op] = opMeta{cls: clsReplace, size: size, sig: uint16(tV128) | uint16(tV128)<<4 | uint16(v)<<8}
+		} else {
+			t[op] = opMeta{cls: clsExtract, size: size, sig: uint16(v) | uint16(tV128)<<4}
+		}
+	}
+	lane(opI8x16ExtractLaneS, 0, tI32, false)
+	lane(opI8x16ExtractLaneU, 0, tI32, false)
+	lane(opI8x16ReplaceLane, 0, tI32, true)
+	lane(opI16x8ExtractLaneS, 1, tI32, false)
+	lane(opI16x8ExtractLaneU, 1, tI32, false)
+	lane(opI16x8ReplaceLane, 1, tI32, true)
+	lane(opI32x4ExtractLane, 2, tI32, false)
+	lane(opI32x4ReplaceLane, 2, tI32, true)
+	lane(opI64x2ExtractLane, 3, tI64, false)
+	lane(opI64x2ReplaceLane, 3, tI64, true)
+	lane(opF32x4ExtractLane, 2, tF32, false)
+	lane(opF32x4ReplaceLane, 2, tF32, true)
+	lane(opF64x2ExtractLane, 3, tF64, false)
+	lane(opF64x2ReplaceLane, 3, tF64, true)
+
+	// Atomics come in groups of i32 i64 i32.8 i32.16 i64.8 i64.16 i64.32.
+	asize := [7]uint8{2, 3, 0, 1, 0, 1, 2}
+	for i, s := range asize {
+		wide := i == 1 || i >= 4
+		r := uint16(tI32)
+		if wide {
+			r = uint16(tI64)
+		}
+		t[opI32AtomicLoad+i] = opMeta{cls: clsAtomicLoad, size: s, sig: r | 0x10}
+		t[opI32AtomicStore+i] = opMeta{cls: clsAtomicStore, size: s, sig: r<<8 | 0x10}
+		for g := range 6 {
+			t[opI32AtomicAdd+7*g+i] = opMeta{cls: clsAtomicRmw, size: s, sig: r | 0x10 | r<<8}
+		}
+		t[opI32AtomicCompareExchange+i] = opMeta{cls: clsAtomicCas, size: s, sig: r | 0x10 | r<<8 | r<<12}
+	}
+	t[opAtomicNotify] = opMeta{cls: clsAtomicNotify, size: 2, sig: 0x111}
+	t[opI32AtomicWait] = opMeta{cls: clsAtomicWait, size: 2, sig: 0x2111}
+	t[opI64AtomicWait] = opMeta{cls: clsAtomicWait, size: 3, sig: 0x2211}
+	return t
+}
+
+func isPrefix(b uint8) bool { return b >= 0xfb && b <= 0xfe }
+
+// prefixBase is indexed by the prefix byte minus 0xfb.
+var prefixBase = [4]int{baseGC, baseNumeric, baseSimd, baseAtomic}

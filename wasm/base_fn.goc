@@ -1,0 +1,656 @@
+package wasm
+
+import "github.com/qizhanchan/goc-jsvm/asm"
+
+func (b *baseline) finishState() {
+	b.s.Clear()
+	b.ctl.Clear()
+	b.tries.Clear()
+	b.clauses.Clear()
+	b.sites.Clear()
+	b.ools.Clear()
+	b.polls.Clear()
+	b.osr.Clear()
+	b.feeds.Clear()
+	b.frames.Clear()
+	b.a.Reset()
+	b.frame, b.adj, b.try, b.next = 0, 0, -1, 0
+	b.hasCond, b.dead = false, false
+	b.inl = -1
+	b.adoptRegs()
+}
+
+// function compiles one function; the code is in b.a afterwards.
+func (b *baseline) function(m *const Module, f int) {
+	b.finishState()
+	d := m.funcs[f]
+	b.index = f
+	b.r = reader{base: addrOf(m.bytes[:]), pos: int(d.start), end: int(d.end)}
+	b.pos = int(d.start)
+	b.memsAt = m.layout.mems
+	sig := m.sigOf(uint32(f))
+
+	b.a.Stp(asm.X29, asm.X30, asm.PreIdx(asm.SP, -16))
+	b.a.Mov(asm.X29, asm.SP)
+	b.a.Str(asm.X28, asm.Ptr(asm.X29, -8))
+	b.frameSP()
+	b.a.Ldr(asm.X17, asm.Ptr(asm.X28, iLimit))
+	b.a.Cmp(asm.SP, asm.X17)
+	l := b.trapLabel(TrapStackOverflow)
+	b.a.Bcond(asm.LO, l)
+	b.countDown(tierCall)
+
+	res := assignLocs(sig.Results[:], &b.locs)
+	b.incoming = max(res, assignLocs(sig.Params[:], &b.locs))
+	for i, t := range sig.Params {
+		k := codeOf(t)
+		if r := b.locs[i].reg; r != regNone {
+			b.pushReg(k, r)
+			continue
+		}
+		off := int64(16 + b.locs[i].off)
+		b.pushSlot(vslot{kind: k, loc: lMem})
+		at := b.s[len(b.s)-1].off
+		if k == tV128 {
+			b.a.LdrF(fr(63, k), asm.Ptr(asm.X29, off))
+			b.storeReg(63, k, at)
+		} else {
+			b.a.Ldr(asm.X17, asm.Ptr(asm.X29, off))
+			b.storeReg(rScratch, tI64, at)
+		}
+		b.s[len(b.s)-1].mem = true
+	}
+	for range int(b.r.u32("")) {
+		n := int(b.r.u32(""))
+		k := codeOf(b.r.valType(len(m.types)))
+		for range n {
+			b.pushConst(k, 0)
+		}
+	}
+	b.locals = len(b.s)
+	fl := b.a.NewLabel()
+	b.ctl = append(b.ctl, bctl{kind: cFunc, bt: blockType{sig: int32(d.typ)}, label: fl, try: -1, outer: -1, hidden: -1})
+	for len(b.ctl) > 0 {
+		b.pins = 0
+		b.pos = b.r.pos
+		b.step(m)
+	}
+	b.outOfLine()
+	size := (b.frame + 16 + 15) &^ 15
+	for k := range len(b.frames) {
+		at := b.frames[k]
+		b.setFrame(int(at), size)
+	}
+	b.a.Finish()
+	for i := range len(b.osr) {
+		b.osr[i].frame = size
+	}
+}
+
+// frameSP sets sp to the bottom of the frame, whose size is known at the end.
+func (b *baseline) frameSP() {
+	b.a.Contig(2)
+	b.frames = append(b.frames, int32(b.a.Pos()))
+	b.a.Emit(0)
+	b.a.Emit(0)
+}
+
+func (b *baseline) setFrame(at int, size int32) {
+	if size < 4096 {
+		b.a.Set(at, 0xd10003bf|uint32(size)<<10) // sub sp, x29, #size
+		b.a.Set(at+1, 0xd503201f)               // nop
+		return
+	}
+	// sub sp, x29, #hi, lsl 12; sub sp, sp, #lo
+	b.a.Set(at, 0xd14003bf|uint32(size>>12)<<10)
+	b.a.Set(at+1, 0xd10003ff|uint32(size&4095)<<10)
+}
+
+func (b *baseline) outOfLine() {
+	for i := range len(b.ools) {
+		o := b.ools[i]
+		b.pos, b.try, b.inl = int(o.pos), o.try, o.inl
+		b.a.Bind(o.label)
+		switch o.kind {
+		case oolTrap, oolTrapW0:
+			if o.kind == oolTrap {
+				b.a.MovImm(asm.W17, uint64(o.trap))
+			} else {
+				b.a.Mov(asm.W17, asm.W0)
+			}
+			b.a.CallCode(b.stubs.trap)
+			b.callSite()
+		case oolUnwind:
+			b.a.CallCode(b.stubs.unwind)
+			b.callSite()
+		case oolOSR:
+			for k := int(o.from); k < int(o.to); k++ {
+				v := b.polls[k]
+				if v.loc == lConst {
+					b.a.Mov(asm.X16, asm.X17)
+					b.storeConst(v.kind, v.c, v.off)
+					b.a.Mov(asm.X17, asm.X16)
+				} else {
+					b.storeReg(v.reg, v.kind, v.off)
+				}
+			}
+			b.a.Br(asm.X17)
+		case oolBarrier:
+			if o.from != int32(regNone) {
+				v := gr(uint8(o.from), tI64)
+				b.a.TstI(v, uint64(0xffff)<<48|3)
+				b.a.CcmpI(v, 0, 4, asm.EQ)
+				b.a.Bcond(asm.EQ, o.back)
+			}
+			b.a.Mov(asm.X17, gr(uint8(o.to), tI64))
+			b.a.CallCode(b.stubs.barrier)
+			b.a.B(o.back)
+		case oolNewCell:
+			b.a.LoadConst(asm.X17, uint64(o.from))
+			b.a.CallCode(b.stubs.newCell)
+			b.a.Mov(gr(uint8(o.to), tI64), asm.X17)
+			b.a.B(o.back)
+		case oolIntern:
+			b.a.Mov(asm.X17, gr(uint8(o.to), tI64))
+			b.a.CallCode(b.stubs.intern)
+			b.a.Mov(gr(uint8(o.to), tI64), asm.X17)
+			b.a.B(o.back)
+		case oolCallee:
+			// x16 is the entry; check slots 0..maxCalleeFeed-1, else mark overflow.
+			put := b.a.NewLabel()
+			for s := int64(0); s < maxCalleeFeed; s++ {
+				next := b.a.NewLabel()
+				b.feedWord(o.word, s*8)
+				if s > 0 {
+					b.a.Cmp(asm.X16, asm.X17)
+					b.a.Bcond(asm.EQ, o.back)
+				}
+				b.a.Cbnz(asm.X17, next)
+				b.a.LoadConst(asm.X17, uint64(o.word+uintptr(s)*8))
+				b.a.B(put)
+				b.a.Bind(next)
+			}
+			b.a.LoadConst(asm.X17, uint64(o.word+maxCalleeFeed*8))
+			b.a.Bind(put)
+			b.a.Str(asm.X16, asm.Ptr(asm.X17, 0))
+			b.a.B(o.back)
+		case oolTier:
+			b.a.MovImm(asm.W17, uint64(b.index))
+			b.a.CallAbs(theStubs().tier)
+			b.a.B(o.back)
+		case oolPollAll:
+			b.a.CallAbs(theStubs().poll)
+			b.a.Cbz(asm.W17, o.back)
+			b.a.Mov(asm.W0, asm.W17)
+			b.a.CallCode(b.stubs.unwind)
+			b.callSite()
+		case oolPoll:
+			for k := int(o.from); k < int(o.to); k++ {
+				v := b.polls[k]
+				b.storeReg(v.reg, v.kind, v.off)
+			}
+			b.a.Mov(asm.X0, asm.X28)
+			b.a.CallAbs(asm.FuncAddr(unsafe.FuncOf(rtPoll)))
+			ok := o.back
+			if o.from < o.to {
+				ok = b.a.NewLabel()
+			}
+			b.a.Cbz(asm.W0, ok)
+			b.a.CallCode(b.stubs.unwind)
+			b.callSite()
+			if o.from < o.to {
+				b.a.Bind(ok)
+				for k := int(o.from); k < int(o.to); k++ {
+					v := b.polls[k]
+					b.loadReg(v.reg, v.kind, v.off)
+				}
+				b.a.B(o.back)
+			}
+		}
+	}
+	// A return address behind the last call must still be in the function.
+	b.a.Udf(0)
+}
+
+func (b *baseline) step(m *const Module) {
+	op := b.r.opcode()
+	if b.dead {
+		switch op {
+		case opEnd, opElse, opCatch, opCatchAll, opDelegate:
+		default:
+			panic("wasm: dead code compiled")
+		}
+	}
+	switch op {
+	case opNop:
+	case opAtomicFence:
+		b.r.pos++
+		b.a.Dmb(asm.ISH)
+	case opUnreachable:
+		l := b.trapLabel(TrapUnreachable)
+		b.a.B(l)
+		b.die(m)
+	case opBlock:
+		bt := b.r.blockType(m)
+		b.saveConsts()
+		_ = b.enter(m, cBlock, bt)
+	case opLoop:
+		b.loopOp(m)
+	case opIf:
+		b.ifOp(m)
+	case opElse:
+		b.elseOp(m)
+	case opEnd:
+		b.endOp(m)
+	case opBr, opReturn:
+		k := 0
+		if op == opBr {
+			k = len(b.ctl) - 1 - int(b.r.u32(""))
+		}
+		b.jump(m, k)
+		b.die(m)
+	case opBrIf:
+		k := len(b.ctl) - 1 - int(b.r.u32(""))
+		c, fused := b.takeCond()
+		b.brIf(m, k, c, fused)
+	case opBrTable:
+		b.brTable(m)
+		b.die(m)
+	case opBrOnNull:
+		k := len(b.ctl) - 1 - int(b.r.u32(""))
+		r := b.popReg()
+		b.a.Cmp(gr(r, tI64), asm.XZR)
+		b.cond = asm.EQ
+		b.brIf(m, k, vslot{}, true)
+		b.pushReg(tRef, r)
+	case opBrOnNonNull:
+		k := len(b.ctl) - 1 - int(b.r.u32(""))
+		r := b.popReg()
+		b.a.Cmp(gr(r, tI64), asm.XZR)
+		b.cond = asm.NE
+		b.pushReg(tRef, r)
+		b.brIf(m, k, vslot{}, true)
+		_ = b.popSlot()
+	case opCallFunction, opReturnCall:
+		i := int(b.r.u32(""))
+		kind := callDirect
+		if i < m.impFuncs {
+			kind = callImport
+		}
+		b.call(m, m.sigOf(uint32(i)), kind, i, regNone, op == opReturnCall)
+	case opCallIndirect, opReturnCallIndirect:
+		at := b.r.pos
+		ty := int(b.r.u32(""))
+		b.r.pos = at
+		r := b.tableRef(m)
+		b.noteCallee(at, r)
+		b.call(m, &m.types[ty].sig, callRef, 0, r, op == opReturnCallIndirect)
+	case opCallRef, opReturnCallRef:
+		at := b.r.pos
+		ty := int(b.r.u32(""))
+		x := b.popReg()
+		d := b.allocIn(refMask)
+		b.a.Mov(gr(d, tI64), gr(x, tI64))
+		l := b.trapLabel(TrapNullRef)
+		b.a.Cbz(gr(d, tI64), l)
+		if op == opCallRef {
+			b.noteCallee(at, d)
+		}
+		b.call(m, &m.types[ty].sig, callRef, 0, d, op == opReturnCallRef)
+	case opDrop:
+		_ = b.popSlot()
+	case opSelect, opSelectWithType:
+		if op == opSelectWithType {
+			b.r.skipImm(op, len(m.types))
+		}
+		b.selectOp()
+	case opLocalGet:
+		i := int(b.r.u32(""))
+		b.localGet(i)
+	case opLocalSet, opLocalTee:
+		i := int(b.r.u32(""))
+		b.localSet(i, op == opLocalTee)
+	case opGlobalGet, opGlobalSet:
+		i := int(b.r.u32(""))
+		b.global(m, i, op == opGlobalSet)
+	case opI32Const:
+		v := uint64(uint32(b.r.i32("")))
+		b.pushConst(tI32, v)
+	case opF32Const:
+		v := uint64(b.r.fixed32())
+		b.pushConst(tF32, v)
+	case opI64Const:
+		v := uint64(b.r.i64(""))
+		b.pushConst(tI64, v)
+	case opF64Const:
+		v := b.r.fixed64()
+		b.pushConst(tF64, v)
+	case opS128Const:
+		lo := b.r.fixed64()
+		hi := b.r.fixed64()
+		if lo|hi == 0 {
+			b.pushConst(tV128, 0)
+			return
+		}
+		d := b.alloc(tV128)
+		b.a.LoadVec(fr(d, tV128), lo, hi)
+		b.pushReg(tV128, d)
+	case opRefNull:
+		_ = b.r.heapType(len(m.types))
+		b.pushConst(tRef, 0)
+	case opRefIsNull:
+		b.pushConst(tRef, 0)
+		b.compare(tRef, asm.EQ)
+	case opRefFunc:
+		f := int(b.r.u32(""))
+		d := b.alloc(tRef)
+		r := gr(d, tRef)
+		if f < m.impFuncs {
+			b.a.Ldr(r, asm.Ptr(asm.X28, int64(m.layout.imports+8*f)))
+		} else {
+			b.a.Ldr(r, asm.Ptr(asm.X28, iRefs))
+			b.a.AddI(r, r, int64(int(m.refs[f])*fSize))
+		}
+		b.pushReg(tRef, d)
+	case opRefAsNonNull:
+		r := b.popReg()
+		l := b.trapLabel(TrapNullRef)
+		b.a.Cbz(gr(r, tI64), l)
+		b.pushReg(tRef, r)
+	case opThrow:
+		b.throwOp(m)
+	case opThrowRef:
+		r := b.popReg()
+		b.throwRef(m, r)
+	case opRethrow:
+		k := len(b.ctl) - 1 - int(b.r.u32(""))
+		v := b.s[int(b.ctl[k].hidden)]
+		r := b.inReg(v)
+		b.throwRef(m, r)
+	case opTry:
+		bt := b.r.blockType(m)
+		b.saveForTry()
+		k := b.enter(m, cTry, bt)
+		b.ctl[k].saved = b.copyState()
+		b.ctl[k].saved.Truncate(b.locals + int(b.ctl[k].base))
+		b.newTry(k)
+	case opCatch, opCatchAll:
+		b.catchOp(m, op)
+	case opDelegate:
+		d := int(b.r.u32(""))
+		k := len(b.ctl) - 1
+		up := b.ctl[k-1-d].try
+		if x := b.ctl[k-1-d].kind; x == cCatch || x == cCatchAll || x == cFunc {
+			up = b.ctl[k-1-d].outer
+		}
+		b.tries[int(b.ctl[k].try)].parent = up
+		b.endOp(m)
+	case opTryTable:
+		b.tryTable(m)
+	case opMemorySize:
+		i := int(b.r.u32(""))
+		kind := codeOf(addrType(m.mems[i].lim.is64))
+		d := b.alloc(kind)
+		r := gr(d, tI64)
+		b.a.Ldr(r, asm.Ptr(asm.X28, int64(b.memsAt+i*imSize+imData)))
+		if m.mems[i].lim.shared {
+			b.a.AddI(r, r, bLen)
+			b.a.Ldar(asm.Dword, r, r)
+		} else {
+			b.a.Ldr(r, asm.Ptr(r, bLen))
+		}
+		b.a.LsrI(r, r, 16)
+		b.pushReg(kind, d)
+	case opMemoryGrow, opDataDrop, opElemDrop, opTableSize, opTableGet, opTableSet, opMemoryFill, opTableGrow, opTableFill,
+		opMemoryInit, opMemoryCopy, opTableInit, opTableCopy:
+		b.bulk(m, op)
+	case opRefEq:
+		b.compare(tRef, asm.EQ)
+	default:
+		if op >= baseGC {
+			b.gc(m, op)
+			return
+		}
+		if b.scalar(op) {
+			return
+		}
+		b.byClass(m, op)
+	}
+}
+
+func (b *baseline) byClass(m *const Module, op int) {
+	switch t := opTab[op]; t.cls {
+	case clsLoad, clsStore, clsAtomicLoad, clsAtomicStore, clsAtomicRmw, clsAtomicCas, clsLoadLane, clsStoreLane, clsAtomicWait, clsAtomicNotify:
+		im := b.r.memImm()
+		is64 := m.mems[int(im.mem)].lim.is64
+		switch {
+		case t.cls == clsAtomicWait || t.cls == clsAtomicNotify:
+			b.waitOp(op, im, is64)
+		case op >= baseAtomic:
+			b.atomic(op, im, is64)
+		case t.cls == clsLoadLane || t.cls == clsStoreLane:
+			b.laneMem(op, im, is64)
+		case t.cls == clsStore:
+			b.store(op, im, is64)
+		case op >= baseSimd && op != opS128LoadMem:
+			b.simdLoad(op, im, is64)
+		default:
+			b.load(op, im, is64)
+		}
+	default:
+		b.simd(op)
+	}
+}
+
+func (b *baseline) localGet(i int) {
+	v := b.s[i]
+	switch v.loc {
+	case lConst:
+		b.pushConst(v.kind, v.c)
+	case lReg:
+		b.pushReg(v.kind, v.reg)
+	default:
+		r := b.alloc(v.kind)
+		b.loadReg(r, v.kind, v.off)
+		b.s[i].loc = lReg
+		b.s[i].reg = r
+		b.hold(r)
+		b.pushReg(v.kind, r)
+	}
+}
+
+func (b *baseline) localSet(i int, tee bool) {
+	v := b.popSlot()
+	if v.loc == lMem {
+		r := b.inReg(v)
+		v.loc = lReg
+		v.reg = r
+	}
+	if v.loc == lReg {
+		b.hold(v.reg)
+	}
+	if b.s[i].loc == lReg {
+		b.drop(b.s[i].reg)
+	}
+	b.s[i].loc, b.s[i].reg, b.s[i].c, b.s[i].mem = v.loc, v.reg, v.c, false
+	if tee {
+		if v.loc == lReg {
+			b.pushReg(v.kind, v.reg)
+		} else {
+			b.pushConst(v.kind, v.c)
+		}
+	}
+}
+
+func (b *baseline) selectOp() {
+	c, fused := b.takeCond()
+	// Nothing here changes the flags.
+	y := b.popReg()
+	kind := b.s[len(b.s)-1].kind
+	x := b.popReg()
+	d := b.into(kind, x)
+	switch {
+	case kind == tV128:
+		if !fused {
+			b.a.CmpI(gr(c.reg, tI32), 0)
+			b.cond = asm.NE
+		}
+		// The result may be in the register of either.
+		skip := b.a.NewLabel()
+		if d == y {
+			panic("wasm: select")
+		}
+		if d != x {
+			b.moveReg(d, x)
+		}
+		b.a.Bcond(b.cond, skip)
+		b.moveReg(d, y)
+		b.a.Bind(skip)
+	default:
+		if !fused {
+			b.a.CmpI(gr(c.reg, tI32), 0)
+			b.cond = asm.NE
+		}
+		if isFP(kind) {
+			b.a.Fcsel(fr(d, kind), fr(x, kind), fr(y, kind), b.cond)
+		} else {
+			b.a.Csel(gr(d, kind), gr(x, kind), gr(y, kind), b.cond)
+		}
+	}
+	b.pushReg(kind, d)
+}
+
+func (b *baseline) global(m *const Module, i int, set bool) {
+	g := m.globals[i]
+	kind := codeOf(g.t)
+	r := regNone
+	if set {
+		r = b.popReg()
+	} else {
+		r = b.alloc(kind)
+	}
+	at := asm.Ptr(asm.X28, int64(g.off))
+	if g.boxed {
+		b.a.Ldr(asm.X17, at)
+		at = asm.Ptr(asm.X17, 0)
+	}
+	switch {
+	case set && isFP(kind):
+		b.a.StrF(fr(r, kind), at)
+	case set:
+		b.a.Str(gr(r, kind), at)
+	case isFP(kind):
+		b.a.LdrF(fr(r, kind), at)
+	default:
+		b.a.Ldr(gr(r, kind), at)
+	}
+	if !set {
+		b.pushReg(kind, r)
+	}
+}
+
+// bulk calls the runtime for instructions on whole memories and tables.
+func (b *baseline) bulk(m *const Module, op int) {
+	x := b.r.u32("")
+	y := uint32(0)
+	n, res := 3, tNone
+	switch op {
+	case opMemoryInit, opMemoryCopy, opTableInit, opTableCopy:
+		y = b.r.u32("")
+	case opMemoryGrow:
+		n, res = 1, codeOf(addrType(m.mems[int(x)].lim.is64))
+	case opDataDrop, opElemDrop:
+		n = 0
+	case opTableSize:
+		n, res = 0, codeOf(addrType(m.tables[int(x)].lim.is64))
+	case opTableGet:
+		n, res = 1, tRef
+	case opTableSet:
+		n = 2
+	case opTableGrow:
+		n, res = 2, codeOf(addrType(m.tables[int(x)].lim.is64))
+	}
+	b.beforeCall(n)
+	b.a.SubI(asm.SP, asm.SP, 32)
+	b.adj += 32
+	b.locs.Clear()
+	for i := range n {
+		b.locs = append(b.locs, argLoc{reg: regNone, off: int32(8 * i)})
+	}
+	b.place(n, asm.SP, 0)
+	for range n {
+		_ = b.popSlot()
+	}
+	b.a.Mov(asm.X0, asm.X28)
+	b.a.MovImm(asm.W1, uint64(op))
+	b.a.AddI(asm.X2, asm.SP, int64(8*n))
+	b.a.MovImm(asm.W3, uint64(x))
+	b.a.MovImm(asm.W4, uint64(y))
+	b.helper(asm.FuncAddr(unsafe.FuncOf(rtBulk)))
+	l := b.a.NewLabel()
+	b.ools = append(b.ools, ool{kind: oolTrapW0, label: l, pos: int32(b.pos), try: b.try, inl: b.inl})
+	b.a.Cbnz(asm.W0, l)
+	if res != tNone {
+		d := b.alloc(res)
+		b.a.Ldr(gr(d, res), asm.Ptr(asm.SP, 0))
+		b.pushReg(res, d)
+	}
+	b.a.AddI(asm.SP, asm.SP, 32)
+	b.adj -= 32
+}
+
+// waitOp is memory.atomic.wait and notify.
+func (b *baseline) waitOp(op int, im memImm, is64 bool) {
+	wait := opTab[op].cls == clsAtomicWait
+	x, y := regNone, b.popReg()
+	if wait {
+		x = b.popReg()
+	}
+	// The runtime reads the memory, so the guard pages are of no use.
+	guard := b.guard
+	b.guard = false
+	_ = b.address(im, is64, opTab[op].size, true, true)
+	b.guard = guard
+	for i := range len(b.s) {
+		if b.s[i].loc == lReg {
+			b.storeOnly(i)
+		}
+	}
+	b.moves.Clear()
+	if wait {
+		b.moves = append(b.moves, move2{dst: 2, src: x}, move2{dst: 3, src: y})
+	} else {
+		b.moves = append(b.moves, move2{dst: 1, src: y})
+	}
+	// The address is in x17, which a cycle would need; there is room in x5.
+	b.a.FmovFromGP(asm.DReg(31), asm.X17)
+	b.doMoves()
+	f := asm.FuncAddr(unsafe.FuncOf(rtNotify))
+	if wait {
+		b.a.FmovToGP(asm.X1, asm.DReg(31))
+		b.a.Mov(asm.X0, asm.X28)
+		b.a.MovImm(asm.W4, uint64(op))
+		b.a.MovImm(asm.W5, uint64(im.mem))
+		f = asm.FuncAddr(unsafe.FuncOf(rtWait))
+	} else {
+		b.a.FmovToGP(asm.X0, asm.DReg(31))
+	}
+	b.helper(f)
+	if wait {
+		// The third answer of three plus one is a trap.
+		l := b.trapLabel(TrapWait)
+		b.a.CmpI(asm.W0, 3)
+		b.a.Bcond(asm.EQ, l)
+	}
+	b.pushReg(tI32, 0)
+}
+
+// storeOnly is toMem for use between address and call: only stores.
+func (b *baseline) storeOnly(i int) {
+	if !b.s[i].mem {
+		b.storeReg(b.s[i].reg, b.s[i].kind, b.s[i].off)
+	}
+	b.s[i].mem = true
+	b.drop(b.s[i].reg)
+	b.s[i].loc = lMem
+}

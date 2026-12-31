@@ -1,0 +1,200 @@
+package shell
+
+import (
+	"queue"
+	"sync"
+	"thread"
+	"time"
+
+	"github.com/qizhanchan/goc-jsvm/vm"
+)
+
+// The agents of test262: $262.agent.start runs a script in a VM of its own on a
+// thread of its own. They share the memory that is broadcast and send back texts.
+
+type agent struct {
+	id   int
+	m    vm.VM // 0 until it runs
+	mail queue.Queue[uintptr] // stores of SharedArrayBuffers
+}
+
+type agents struct {
+	next    int
+	list    Vec[agent]
+	reports Vec[string]
+}
+
+var theAgents = sync.NewMutex(agents{})
+
+const agentStack = 4 << 20
+
+// StopAgents ends the agents that are still there.
+func StopAgents() {
+	for round := 0; ; round++ {
+		n := 0
+		theAgents.With(func(s *agents) {
+			n = len(s.list)
+			for i := 0; i < n; i++ {
+				if round == 0 {
+					s.list[i].mail.Close()
+				}
+				if s.list[i].m != 0 {
+					s.list[i].m.Terminate()
+				}
+			}
+			s.reports.Clear()
+		})
+		if n == 0 {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func agentStart(m vm.VM, a vm.Args) vm.Value {
+	script, ok := m.ToString(a.At(0))
+	if !ok {
+		return vm.Exc
+	}
+	id := 0
+	theAgents.With(func(s *agents) {
+		s.next++
+		id = s.next
+		s.list = append(s.list, agent{id: id, mail: queue.New[uintptr](8)})
+	})
+	h := thread.SpawnStack(agentStack, Box(move func() { runAgent(id, script) }))
+	h.Detach()
+	return vm.Undefined
+}
+
+func runAgent(id int, script string) {
+	m := vm.New(vm.Options{})
+	_ = m.NewRealm()
+	installAgent(m)
+	theAgents.With(func(s *agents) {
+		for i := 0; i < len(s.list); i++ {
+			if s.list[i].id == id {
+				s.list[i].m = m
+			}
+		}
+	})
+	if m.Run(vm.Source{Text: Vec[byte](script), URL: "agent"}) == vm.Exc {
+		_ = m.TakeException()
+	}
+	FinishJobs(m, 20000)
+	theAgents.With(func(s *agents) {
+		for i := 0; i < len(s.list); i++ {
+			if s.list[i].id == id {
+				_ = s.list.Remove(i)
+				break
+			}
+		}
+	})
+	m.Close()
+}
+
+// FinishJobs runs the microtasks and those that Atomics.waitAsync promises bring,
+// waiting up to ms milliseconds for each of these (ms < 0: while one has a
+// timeout).
+func FinishJobs(m vm.VM, ms int) {
+	m.RunJobs()
+	for m.PollWaits(ms) {
+		m.RunJobs()
+	}
+}
+
+func agentBroadcast(m vm.VM, a vm.Args) vm.Value {
+	theAgents.With(func(s *agents) {
+		for i := 0; i < len(s.list); i++ {
+			if p := m.ShareStore(a.At(0)); p != 0 {
+				if s.list[i].mail.TrySend(p) != nil {
+					vm.DropStore(p)
+				}
+			}
+		}
+	})
+	return vm.Undefined
+}
+
+func agentReceive(m vm.VM, a vm.Args) vm.Value {
+	var box ?queue.Queue[uintptr]
+	theAgents.With(func(s *agents) {
+		for i := 0; i < len(s.list); i++ {
+			if s.list[i].m == m {
+				box = s.list[i].mail
+			}
+		}
+	})
+	if box == nil {
+		return m.ThrowTypeError("not an agent")
+	}
+	p := box.Recv()
+	if p == nil {
+		return m.ThrowTypeError("the test is over")
+	}
+	return m.Call(a.At(0), vm.Undefined, m.NewSharedBuffer(p))
+}
+
+func agentReport(m vm.VM, a vm.Args) vm.Value {
+	t, ok := m.ToString(a.At(0))
+	if !ok {
+		return vm.Exc
+	}
+	theAgents.With(func(s *agents) { s.reports = append(s.reports, t) })
+	return vm.Undefined
+}
+
+func agentGetReport(m vm.VM, a vm.Args) vm.Value {
+	t := ""
+	got := false
+	theAgents.With(func(s *agents) {
+		if len(s.reports) > 0 {
+			t = s.reports.Remove(0)
+			got = true
+		}
+	})
+	if !got {
+		return vm.Null
+	}
+	return m.NewString(t)
+}
+
+func agentSleep(m vm.VM, a vm.Args) vm.Value {
+	if a.At(0).IsNumber() {
+		time.Sleep(time.Duration(a.At(0).Float() * 1e6))
+	}
+	return vm.Undefined
+}
+
+func agentNow(m vm.VM, a vm.Args) vm.Value {
+	return vm.Number(float64(time.Now().UnixNano()/1000) / 1000)
+}
+
+func agentLeaving(m vm.VM, a vm.Args) vm.Value { return vm.Undefined }
+
+func newAgentObject(m vm.VM) vm.Value {
+	o := m.NewObject()
+	_ = m.Set(o, "sleep", m.NewFunction("sleep", 1, agentSleep))
+	_ = m.Set(o, "monotonicNow", m.NewFunction("monotonicNow", 0, agentNow))
+	return o
+}
+
+// mainAgent is $262.agent of the VM that runs the test.
+func mainAgent(m vm.VM) vm.Value {
+	o := newAgentObject(m)
+	_ = m.Set(o, "start", m.NewFunction("start", 1, agentStart))
+	_ = m.Set(o, "broadcast", m.NewFunction("broadcast", 1, agentBroadcast))
+	_ = m.Set(o, "getReport", m.NewFunction("getReport", 0, agentGetReport))
+	return o
+}
+
+func installAgent(m vm.VM) {
+	o := newAgentObject(m)
+	_ = m.Set(o, "receiveBroadcast", m.NewFunction("receiveBroadcast", 1, agentReceive))
+	_ = m.Set(o, "report", m.NewFunction("report", 1, agentReport))
+	_ = m.Set(o, "leaving", m.NewFunction("leaving", 0, agentLeaving))
+	x := m.NewObject()
+	_ = m.Set(x, "agent", o)
+	_ = m.Set(m.Global(), "$262", x)
+	m.SetGlobalFunc("print", 0, print)
+}

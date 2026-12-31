@@ -1,0 +1,154 @@
+package wasm
+
+import "sync"
+
+// Waiting on addresses of shared memories, for memory.atomic.wait and notify
+// and for Atomics of the embedder, which must see the same waiters.
+
+unsafe @extern("pthread_mutex_init")
+unsafe func cMutexInit(m, attr uintptr) int32
+
+unsafe @extern("pthread_mutex_lock")
+unsafe func cMutexLock(m uintptr) int32
+
+unsafe @extern("pthread_mutex_unlock")
+unsafe func cMutexUnlock(m uintptr) int32
+
+unsafe @extern("pthread_cond_init")
+unsafe func cCondInit(c, attr uintptr) int32
+
+unsafe @extern("pthread_cond_destroy")
+unsafe func cCondDestroy(c uintptr) int32
+
+unsafe @extern("pthread_cond_wait")
+unsafe func cCondWait(c, m uintptr) int32
+
+unsafe @extern("pthread_cond_timedwait")
+unsafe func cCondTimedWait(c, m uintptr, until unsafe.Ptr[int64]) int32
+
+unsafe @extern("pthread_cond_signal")
+unsafe func cCondSignal(c uintptr) int32
+
+unsafe @extern("clock_gettime")
+unsafe func cClock(id int32, t unsafe.Ptr[int64]) int32
+
+// A waiter is C memory: next, address, woken, then the condition.
+const (
+	wNext  = 0
+	wAddr  = 8
+	wWoken = 16
+	wCond  = 24
+	wSize  = 24 + 64
+)
+
+// The list: its mutex, then first and last waiter.
+const (
+	wlFirst = 64
+	wlLast  = 72
+)
+
+var waitList sync.Lazy[uintptr]
+
+func waiters() uintptr {
+	return *waitList.Get(func() uintptr {
+		p := alloc(80)
+		_ = unsafe(cMutexInit(p, 0))
+		return p
+	})
+}
+
+// AtomicWait sleeps while the value at the address is the expected one, until
+// AtomicNotify or for so many nanoseconds, a negative number meaning for ever.
+// It returns 0 if woken, 1 if the value was another, 2 after the time.
+func AtomicWait(addr uintptr, expected uint64, wide bool, timeout int64) uint32 {
+	l := waiters()
+	_ = unsafe(cMutexLock(l))
+	have := uint64(0)
+	if wide {
+		have = atom64(addr).Load()
+	} else {
+		have = uint64(atom32(addr).Load())
+		expected = uint64(uint32(expected))
+	}
+	if have != expected {
+		_ = unsafe(cMutexUnlock(l))
+		return 1
+	}
+	w := alloc(wSize)
+	_ = unsafe(cCondInit(w+wCond, 0))
+	stp(w+wAddr, addr)
+	if ldp(l+wlLast) == 0 {
+		stp(l+wlFirst, w)
+	} else {
+		stp(ldp(l+wlLast)+wNext, w)
+	}
+	stp(l+wlLast, w)
+	var until [2]int64
+	if timeout >= 0 {
+		_ = unsafe(cClock(0, unsafe.Of(&until[0])))
+		// Far enough away is for ever; it must not overflow.
+		until[0] += min(timeout/1000000000, 1<<40)
+		until[1] += timeout % 1000000000
+		if until[1] >= 1000000000 {
+			until[0]++
+			until[1] -= 1000000000
+		}
+	}
+	r := uint32(0)
+	for ld64(w+wWoken) == 0 {
+		if timeout < 0 {
+			_ = unsafe(cCondWait(w+wCond, l))
+			continue
+		}
+		if unsafe(cCondTimedWait(w+wCond, l, unsafe.Of(&until[0]))) != 0 {
+			if ld64(w+wWoken) == 0 {
+				r = 2
+				unlinkWaiter(l, w)
+			}
+			break
+		}
+	}
+	_ = unsafe(cMutexUnlock(l))
+	_ = unsafe(cCondDestroy(w + wCond))
+	release(w)
+	return r
+}
+
+func unlinkWaiter(l, w uintptr) {
+	prev := uintptr(0)
+	x := ldp(l + wlFirst)
+	for x != w {
+		prev = x
+		x = ldp(x + wNext)
+	}
+	next := ldp(w + wNext)
+	if prev == 0 {
+		stp(l+wlFirst, next)
+	} else {
+		stp(prev+wNext, next)
+	}
+	if next == 0 {
+		stp(l+wlLast, prev)
+	}
+}
+
+// AtomicNotify wakes up to count waiters of the address, the longest waiting
+// first, and returns how many.
+func AtomicNotify(addr uintptr, count uint32) uint32 {
+	l := waiters()
+	_ = unsafe(cMutexLock(l))
+	n := uint32(0)
+	x := ldp(l + wlFirst)
+	for x != 0 && n < count {
+		next := ldp(x + wNext)
+		if ldp(x+wAddr) == addr {
+			unlinkWaiter(l, x)
+			st64(x+wWoken, 1)
+			_ = unsafe(cCondSignal(x + wCond))
+			n++
+		}
+		x = next
+	}
+	_ = unsafe(cMutexUnlock(l))
+	return n
+}

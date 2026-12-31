@@ -1,0 +1,650 @@
+package vm
+
+import (
+	"math/bits"
+	"mem"
+
+	"github.com/qizhanchan/goc-jsvm/asm"
+	"github.com/qizhanchan/goc-jsvm/regex"
+)
+
+// Shared machine code for common things the runtime would take longer for.
+// Those that return 0 leave the work to the runtime.
+
+func (j *jitState) moreStubs(vm VM) {
+	j.pushStub()
+	j.forNextStub()
+	j.getKeyStub(vm)
+	j.setKeyStub(vm)
+	j.addStub()
+	j.genStub(vm)
+	j.yieldStub()
+	j.genStartStub(vm)
+	j.awaitStub(vm)
+	j.awaitInStub(vm)
+	j.call1Stub()
+	j.promResolveStub(vm)
+	j.promThenStub(vm)
+	j.promSettleStub(vm)
+	j.collNextStub(false)
+	j.collNextStub(true)
+}
+
+// pushStub: X0 an array, X1 a value: append it; X0 the new length or 0.
+func (j *jitState) pushStub() {
+	a := asmAt(j.as)
+	no, old, full := a.NewLabel(), a.NewLabel(), a.NewLabel()
+	cell(a, asm.X0, no)
+	a.Ldr(asm.X9, asm.Ptr(asm.X0, 0))
+	a.Ubfx(asm.X9, asm.X9, 0, 48)
+	a.Ldr(asm.X10, asm.Ptr(xVM, osRealm))
+	a.Ldr(asm.X10, asm.Ptr(asm.X10, int64(valsHdr+rArrayShape*8)))
+	a.Ldr(asm.W10, asm.Ptr(asm.X10, 0))
+	a.Movk(asm.X10, uint32(KArray), 32)
+	a.Cmp(asm.X9, asm.X10)
+	a.Bcond(asm.NE, no)
+	a.Ldr(asm.W9, asm.Ptr(xVM, osProto))
+	a.Cbnz(asm.W9, no)
+	a.Ldp(asm.X9, asm.X10, asm.Ptr(asm.X0, objElems)) // elements, length
+	a.Ldp(asm.W11, asm.W12, asm.Ptr(asm.X9, 8))
+	a.Cmp(asm.W11, asm.W12)
+	a.Bcond(asm.HS, full)
+	a.Orr(asm.X13, asm.X11, xNum)
+	a.Cmp(asm.X13, asm.X10)
+	a.Bcond(asm.NE, no)
+	a.AddI(asm.X13, asm.X9, valsHdr)
+	a.Str(asm.X1, asm.Idx(asm.X13, asm.X11, 3))
+	a.AddI(asm.W11, asm.W11, 1)
+	a.Str(asm.W11, asm.Ptr(asm.X9, 8))
+	a.Orr(asm.X11, asm.X11, xNum)
+	a.Str(asm.X11, asm.Ptr(asm.X0, objFields))
+	a.Mov(asm.X0, asm.X11)
+	a.Ldrb(asm.W10, asm.Ptr(asm.X9, 6))
+	a.CmpI(asm.W10, 2)
+	a.Bcond(asm.HS, old)
+	a.Ret()
+	a.Bind(old)
+	noBar := a.NewLabel()
+	cell(a, asm.X1, noBar)
+	a.Stp(asm.FP, asm.LR, asm.PreIdx(asm.SP, -32))
+	a.Mov(asm.FP, asm.SP)
+	a.Str(asm.X0, asm.Ptr(asm.SP, 16))
+	a.Mov(asm.X1, asm.X9)
+	callGo(a, rawFn(jBarrier), 1)
+	a.Ldr(asm.X0, asm.Ptr(asm.SP, 16))
+	a.Ldp(asm.FP, asm.LR, asm.PostIdx(asm.SP, 32))
+	a.Bind(noBar)
+	a.Ret()
+	a.Bind(full)
+	a.Orr(asm.X13, asm.X11, xNum)
+	a.Cmp(asm.X13, asm.X10)
+	a.Bcond(asm.NE, no)
+	a.Mov(asm.X2, asm.X1)
+	a.Mov(asm.X1, asm.X0)
+	j.tail(rawFn(jPushMore), 2)
+	a.Bind(no)
+	a.MovImm(asm.X0, 0)
+	a.Ret()
+	j.push = j.install()
+}
+
+// strAdd continues numStub for +: X0 and X1 are not both numbers. With note
+// the profile learns of it; X2 is the pc then.
+func (j *jitState) strAdd(slow asm.Label, note bool) {
+	a := asmAt(j.as)
+	cell(a, asm.X0, slow)
+	cell(a, asm.X1, slow)
+	a.Ldrh(asm.W9, asm.Ptr(asm.X0, 4)) // kind, flags
+	a.Ldrh(asm.W10, asm.Ptr(asm.X1, 4))
+	a.Uxtb(asm.W11, asm.W9)
+	a.CmpI(asm.W11, int64(KStr))
+	a.Bcond(asm.NE, slow)
+	a.Uxtb(asm.W11, asm.W10)
+	a.CmpI(asm.W11, int64(KStr))
+	a.Bcond(asm.NE, slow)
+	if note {
+		j.profNote(pfOther)
+		a.Ldrh(asm.W10, asm.Ptr(asm.X1, 4))
+	}
+	second, first, short := a.NewLabel(), a.NewLabel(), a.NewLabel()
+	a.Orr(asm.W9, asm.W9, asm.W10)
+	a.Ldr(asm.W12, asm.Ptr(asm.X0, 8))
+	a.Ldr(asm.W13, asm.Ptr(asm.X1, 8))
+	a.Cbz(asm.W12, second)
+	a.Cbz(asm.W13, first)
+	a.Add(asm.W15, asm.W12, asm.W13)
+	a.SubsI(asm.W10, asm.W15, minRope)
+	a.Bcond(asm.LO, short)
+	// A rope.
+	a.MovImm(asm.W14, maxStrLen-minRope)
+	a.Cmp(asm.W10, asm.W14)
+	a.Bcond(asm.HI, slow)
+	cl := int64(osFree) + 1*8 // 32 bytes
+	a.Ldr(asm.X14, asm.Ptr(xVM, cl))
+	a.Cbz(asm.X14, slow)
+	a.Ldr(asm.X13, asm.Ptr(asm.X14, 8))
+	a.Str(asm.X13, asm.Ptr(xVM, cl))
+	a.AndI(asm.W9, asm.W9, uint64(SF2)<<8)
+	a.LoadConst(asm.X10, header(shpStr, KStr, SFRope, 0))
+	a.OrrSh(asm.X9, asm.X10, asm.X9, asm.LSL, 32)
+	a.Stp(asm.X9, asm.X15, asm.Ptr(asm.X14, 0))
+	a.Stp(asm.X0, asm.X1, asm.Ptr(asm.X14, 16))
+	a.Mov(asm.X0, asm.X14)
+	a.Ret()
+	// The characters of both, eight at a time: with room for seven more.
+	a.Bind(short)
+	a.TstI(asm.W9, uint64(SF2|SFRope|SFSlice)<<8)
+	a.Bcond(asm.NE, slow)
+	a.CmpI(asm.W15, 32-strData-7)
+	a.AddI(asm.X11, xVM, cl)
+	a.AddI(asm.X10, asm.X11, 8) // 48 bytes
+	a.Csel(asm.X11, asm.X11, asm.X10, asm.LS)
+	a.Ldr(asm.X14, asm.Ptr(asm.X11, 0))
+	a.Cbz(asm.X14, slow)
+	a.Ldr(asm.X10, asm.Ptr(asm.X14, 8))
+	a.Str(asm.X10, asm.Ptr(asm.X11, 0))
+	a.LoadConst(asm.X10, header(shpStr, KStr, 0, 0))
+	a.Stp(asm.X10, asm.X15, asm.Ptr(asm.X14, 0))
+	a.AddI(asm.X9, asm.X14, strData)
+	a.AddI(asm.X10, asm.X0, strData)
+	a.Mov(asm.X11, asm.X12)
+	one := a.Here()
+	a.Ldr(asm.X0, asm.PostIdx(asm.X10, 8))
+	a.Str(asm.X0, asm.PostIdx(asm.X9, 8))
+	a.SubsI(asm.W11, asm.W11, 8)
+	a.Bcond(asm.HI, one)
+	a.AddI(asm.X9, asm.X14, strData)
+	a.Add(asm.X9, asm.X9, asm.X12)
+	a.AddI(asm.X10, asm.X1, strData)
+	two := a.Here()
+	a.Ldr(asm.X0, asm.PostIdx(asm.X10, 8))
+	a.Str(asm.X0, asm.PostIdx(asm.X9, 8))
+	a.SubsI(asm.W13, asm.W13, 8)
+	a.Bcond(asm.HI, two)
+	a.Mov(asm.X0, asm.X14)
+	a.Ret()
+	a.Bind(second)
+	a.Mov(asm.X0, asm.X1)
+	a.Bind(first)
+	a.Ret()
+}
+
+// addStub: X0 + X1, most likely strings; X2 is the pc.
+func (j *jitState) addStub() {
+	a := asmAt(j.as)
+	no := a.NewLabel()
+	j.strAdd(no, false)
+	a.Bind(no)
+	_ = a.JumpCode(j.num[0])
+	j.add = j.install()
+}
+
+// forNextStub: X0 an enumerator: X0 the next key, NotFound at the end, or 0.
+func (j *jitState) forNextStub() {
+	a := asmAt(j.as)
+	no, end := a.NewLabel(), a.NewLabel()
+	a.Ldp(asm.X9, asm.X10, asm.Ptr(asm.X0, 8))  // object, keys
+	a.Ldp(asm.X11, asm.X12, asm.Ptr(asm.X0, 24)) // position, shape
+	a.Cbz(asm.W12, no)
+	a.Ldr(asm.W9, asm.Ptr(asm.X9, 0))
+	a.Cmp(asm.W9, asm.W12)
+	a.Bcond(asm.NE, no)
+	a.Ldp(asm.X13, asm.X14, asm.Ptr(asm.X10, objElems))
+	a.Cmp(asm.W11, asm.W14)
+	a.Bcond(asm.HS, end)
+	a.AddI(asm.X13, asm.X13, valsHdr)
+	a.Ldr(asm.X13, asm.IdxExt(asm.X13, asm.W11, asm.UXTW, 3))
+	a.Ldrb(asm.W9, asm.Ptr(asm.X13, 5))
+	a.AndI(asm.W9, asm.W9, uint64(SFAtom|SFNotIndex))
+	a.CmpI(asm.W9, int64(SFAtom|SFNotIndex))
+	a.Bcond(asm.NE, no)
+	a.AddI(asm.X11, asm.X11, 1)
+	a.Str(asm.X11, asm.Ptr(asm.X0, 24))
+	a.Mov(asm.X0, asm.X13)
+	a.Ret()
+	a.Bind(end)
+	a.MovImm(asm.X0, uint64(NotFound))
+	a.Ret()
+	a.Bind(no)
+	a.MovImm(asm.X0, 0)
+	a.Ret()
+	j.forNext = j.install()
+}
+
+// getKeyStub: X0 a value, X1 a key: what the shared cache knows of X0[X1], or
+// 0. It leaves X2 alone.
+func (j *jitState) getKeyStub(vm VM) {
+	a := asmAt(j.as)
+	no, slots, proto, inl, missing := a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel()
+	cell(a, asm.X0, no)
+	cell(a, asm.X1, no)
+	a.Ldrh(asm.W9, asm.Ptr(asm.X1, 4))
+	a.MovImm(asm.W10, uint64(KStr)|uint64(SFAtom|SFNotIndex)<<8)
+	a.MovImm(asm.W11, 0xff|uint64(SFAtom|SFNotIndex)<<8)
+	a.And(asm.W9, asm.W9, asm.W11)
+	a.Cmp(asm.W9, asm.W10)
+	a.Bcond(asm.NE, no)
+	a.Ldr(asm.W9, asm.Ptr(asm.X0, 0))
+	// stubSlot
+	a.LsrI(asm.X10, asm.X1, 4)
+	a.LoadConst(asm.X11, 0x9E3779B97F4A7C15)
+	a.Mul(asm.X10, asm.X10, asm.X11)
+	a.LsrI(asm.X10, asm.X10, 32)
+	a.MovImm(asm.W11, 0x9E3779B1)
+	a.Mul(asm.W11, asm.W9, asm.W11)
+	a.Eor(asm.W10, asm.W10, asm.W11)
+	a.Ubfx(asm.X10, asm.X10, 4, 12)
+	a.LoadConst(asm.X11, uint64(vm.s().stubCache))
+	a.AddSh(asm.X10, asm.X10, asm.X10, asm.LSL, 1)
+	a.AddSh(asm.X10, asm.X11, asm.X10, asm.LSL, 4) // · 48
+	a.Ldp(asm.X11, asm.X12, asm.Ptr(asm.X10, 0))
+	a.Cmp(asm.W9, asm.W11)
+	a.Bcond(asm.NE, no)
+	a.Cmp(asm.X12, asm.X1)
+	a.Bcond(asm.NE, no)
+	a.Ubfx(asm.X11, asm.X11, 32, 16) // the kind, and whether it is for setting
+	a.Ldrsw(asm.X13, asm.Ptr(asm.X10, oiOff))
+	a.CmpI(asm.W11, int64(icSlots))
+	a.Bcond(asm.EQ, slots)
+	a.Bcond(asm.HI, proto)
+	a.CmpI(asm.W11, int64(icInline))
+	a.Bcond(asm.NE, no)
+	a.Ldr(asm.X0, asm.Idx(asm.X0, asm.X13, 0))
+	a.Ret()
+	a.Bind(slots)
+	a.Ldr(asm.X0, asm.Ptr(asm.X0, objSlots))
+	a.Ldr(asm.X0, asm.Idx(asm.X0, asm.X13, 0))
+	a.Ret()
+	a.Bind(proto)
+	a.CmpI(asm.W11, int64(icMissing))
+	a.Bcond(asm.HI, no)
+	a.Ldr(asm.W14, asm.Ptr(asm.X10, oiEpoch))
+	a.Ldr(asm.W15, asm.Ptr(xVM, osEpoch))
+	a.Cmp(asm.W14, asm.W15)
+	a.Bcond(asm.NE, no)
+	a.CmpI(asm.W11, int64(icMissing))
+	a.Bcond(asm.EQ, missing)
+	a.Ldr(asm.X9, asm.Ptr(asm.X10, oiHolder))
+	a.CmpI(asm.W11, int64(icProtoInline))
+	a.Bcond(asm.EQ, inl)
+	a.Ldr(asm.X9, asm.Ptr(asm.X9, objSlots))
+	a.Bind(inl)
+	a.Ldr(asm.X0, asm.Idx(asm.X9, asm.X13, 0))
+	a.Ret()
+	a.Bind(missing)
+	a.MovImm(asm.X0, uint64(Undefined))
+	a.Ret()
+	a.Bind(no)
+	none := a.NewLabel()
+	a.Cmp(asm.X1, xNum)
+	a.Bcond(asm.LO, none)
+	cell(a, asm.X0, none)
+	a.Ldrh(asm.W9, asm.Ptr(asm.X0, 4))
+	a.Ubfx(asm.W10, asm.W9, 0, 8)
+	a.CmpI(asm.W10, int64(KObject))
+	a.Bcond(asm.LO, none)
+	a.TstI(asm.W9, uint64(OFExotic|OFSparse)<<8)
+	a.Bcond(asm.NE, none)
+	a.Ldr(asm.X9, asm.Ptr(asm.X0, objElems))
+	a.Ldr(asm.W10, asm.Ptr(asm.X9, 8))
+	a.Cmp(asm.W1, asm.W10)
+	a.Bcond(asm.HS, none)
+	a.AddI(asm.X9, asm.X9, valsHdr)
+	a.Ldr(asm.X0, asm.IdxExt(asm.X9, asm.W1, asm.UXTW, 3))
+	a.Ret() // 0 for a hole
+	a.Bind(none)
+	a.MovImm(asm.X0, 0)
+	a.Ret()
+	j.getKey = j.install()
+}
+
+// setKeyStub: X1 object, X2 key, X3 value: stores through the shared cache for
+// an atom property name, returning X0 = 1 on hit or 0 on miss (leaving X1-X3
+// alone on miss).
+func (j *jitState) setKeyStub(vm VM) {
+	a := asmAt(j.as)
+	no, slots, store, old, done := a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel()
+	cell(a, asm.X1, no)
+	cell(a, asm.X2, no)
+	a.Ldrh(asm.W9, asm.Ptr(asm.X2, 4))
+	a.MovImm(asm.W10, uint64(KStr)|uint64(SFAtom|SFNotIndex)<<8)
+	a.MovImm(asm.W11, 0xff|uint64(SFAtom|SFNotIndex)<<8)
+	a.And(asm.W9, asm.W9, asm.W11)
+	a.Cmp(asm.W9, asm.W10)
+	a.Bcond(asm.NE, no)
+	a.Ldr(asm.W9, asm.Ptr(asm.X1, 0))
+	// stubSlot(shape, key, set=1)
+	a.LsrI(asm.X10, asm.X2, 4)
+	a.LoadConst(asm.X11, 0x9E3779B97F4A7C15)
+	a.Mul(asm.X10, asm.X10, asm.X11)
+	a.LsrI(asm.X10, asm.X10, 32)
+	a.MovImm(asm.W11, 0x9E3779B1)
+	a.Mul(asm.W11, asm.W9, asm.W11)
+	a.Eor(asm.W10, asm.W10, asm.W11)
+	a.EorI(asm.W10, asm.W10, 1<<storeBit)
+	a.Ubfx(asm.X10, asm.X10, 4, 12)
+	a.LoadConst(asm.X11, uint64(vm.s().stubCache))
+	a.AddSh(asm.X10, asm.X10, asm.X10, asm.LSL, 1)
+	a.AddSh(asm.X10, asm.X11, asm.X10, asm.LSL, 4) // · 48
+	a.Ldp(asm.X11, asm.X12, asm.Ptr(asm.X10, 0))
+	a.Cmp(asm.W9, asm.W11)
+	a.Bcond(asm.NE, no)
+	a.Cmp(asm.X12, asm.X2)
+	a.Bcond(asm.NE, no)
+	a.Ubfx(asm.X11, asm.X11, 32, 16)
+	a.Ldrsw(asm.X13, asm.Ptr(asm.X10, oiOff))
+	a.CmpI(asm.W11, int64(icSlots)|1<<8)
+	a.Bcond(asm.EQ, slots)
+	a.CmpI(asm.W11, int64(icInline)|1<<8)
+	a.Bcond(asm.NE, no)
+	a.Mov(asm.X9, asm.X1)
+	a.B(store)
+	a.Bind(slots)
+	a.Ldr(asm.X9, asm.Ptr(asm.X1, objSlots))
+	a.Bind(store)
+	a.Str(asm.X3, asm.Idx(asm.X9, asm.X13, 0))
+	a.Ldrb(asm.W10, asm.Ptr(asm.X9, 6))
+	a.CmpI(asm.W10, 2)
+	a.Bcond(asm.HS, old)
+	a.Bind(done)
+	a.MovImm(asm.X0, 1)
+	a.Ret()
+	a.Bind(old)
+	cell(a, asm.X3, done)
+	a.Stp(asm.FP, asm.LR, asm.PreIdx(asm.SP, -16))
+	a.Mov(asm.FP, asm.SP)
+	a.Mov(asm.X1, asm.X9)
+	callGo(a, rawFn(jBarrier), 1)
+	a.Ldp(asm.FP, asm.LR, asm.PostIdx(asm.SP, 16))
+	a.MovImm(asm.X0, 1)
+	a.Ret()
+	a.Bind(no)
+	a.MovImm(asm.X0, 0)
+	a.Ret()
+	j.setKey = j.install()
+}
+
+func jNewSized(vm VM, shape uint32, room int) Value {
+	return vm.newObjShape(KObject, Shape(vm.shapeAt(shape)), room, 0).v()
+}
+
+func jPlainArgs(vm VM) Value { return vm.plainArgs(frameAt(vm.s().frame), curCode(vm)) }
+
+func jForIn(vm VM, v Value) Value { return vm.forInStart(v) }
+
+func jForNext(vm VM, it uintptr) Value { return vm.forInNext(it) }
+func jIntern(vm VM, s Str) Value       { return vm.intern(s).v() }
+
+func jClosure(vm VM, info uintptr, env Value) Value { return vm.makeFunc(info, env).v() }
+
+func jNewArrN(vm VM, n uint64) Value {
+	o := vm.newArray(0)
+	stp(uintptr(o)+objElems, vm.newVals(0, int(n), Empty))
+	vm.barrier(uintptr(o))
+	return o.v()
+}
+
+// jNewArrayOf is new Array(n).
+func jNewArrayOf(vm VM, n Value) Value {
+	o := vm.newArray(0)
+	vm.reserve(o, int64(n.int()))
+	return o.v()
+}
+
+// jNewArrayIn is the same for a subclass: s is the shape of its arrays.
+func jNewArrayIn(vm VM, n, s Value) Value {
+	o := vm.newObjShape(KArray, Shape(s), 1, 0)
+	stv(uintptr(o)+objFields, intV(0))
+	vm.reserve(o, int64(n.int()))
+	return o.v()
+}
+
+// jLocaleCompare is localeCompare without options. Two short words that differ in
+// a letter are the usual case.
+func jLocaleCompare(vm VM, a, b Str) Value {
+	if a == b {
+		return intV(0)
+	}
+	if t := vm.x().extra.intl.ranks; t != 0 && (a.flags()|b.flags())&(SF2|SFRope|SFSlice) == 0 {
+		n := uintptr(min(a.len(), b.len()))
+		p, q := uintptr(a)+strData, uintptr(b)+strData
+		i := uintptr(0)
+		// Cells are filled up to 8 bytes, so whole words can be read.
+		for i < n {
+			x := ld64(p + i)
+			d := x ^ ld64(q+i)
+			if hi := x & 0x8080808080808080; d|hi != 0 {
+				i += uintptr(bits.TrailingZeros64(d|hi)) / 8
+				break
+			}
+			i += 8
+		}
+		if i >= n && a.len() == b.len() {
+			return intV(0)
+		}
+		if i < n {
+			x, y := ld8(p+i), ld8(q+i)
+			// What follows must not be able to change what these two are.
+			if x|y < 128 && (i+1 >= uintptr(a.len()) || ld8(p+i+1) < 128) && (i+1 >= uintptr(b.len()) || ld8(q+i+1) < 128) {
+				if u, v := ld8(t+uintptr(x)), ld8(t+uintptr(y)); u != 0 && v != 0 && u != v {
+					if u < v {
+						return intV(-1)
+					}
+					return intV(1)
+				}
+			}
+		}
+	}
+	return vm.localeCompare(a, b, Undefined, Undefined)
+}
+
+// jPushMore is push for an array whose elements have no more room.
+func jPushMore(vm VM, o, v Value) Value {
+	n := Obj(o).arrLen()
+	if n >= maxDense {
+		if !vm.setElem(o, intV(int32(n)), v, true) {
+			return Exc
+		}
+		return numV(float64(n) + 1)
+	}
+	vm.push(Obj(o), v)
+	return intV(int32(n + 1))
+}
+
+// The built-ins for the receivers they are meant for; 0 for any other.
+func jMapGet(vm VM, m, k Value) Value {
+	if !m.isKind(KMap) {
+		return Empty
+	}
+	v := vm.mapLookup(Obj(m), k)
+	if v == NotFound {
+		return Undefined
+	}
+	return v
+}
+
+func jMapHas(vm VM, m, k Value) Value {
+	if !m.isKind(KMap) {
+		return Empty
+	}
+	return boolV(vm.hashFind(uintptr(Obj(m).f(0)), k) != 0)
+}
+
+func jSetHas(vm VM, m, k Value) Value {
+	if !m.isKind(KSet) {
+		return Empty
+	}
+	return boolV(vm.hashFind(uintptr(Obj(m).f(0)), k) != 0)
+}
+
+func jExec(vm VM, r, s Value) Value {
+	if !r.isKind(KRegExp) || !s.isStr() {
+		return Empty
+	}
+	return vm.execV(Obj(r), Str(s))
+}
+
+// jLower is toLowerCase of a string; Empty for anything else.
+func jLower(vm VM, s Value) Value {
+	if !s.isStr() {
+		return Empty
+	}
+	return vm.changeCase(Str(s), false)
+}
+
+// jCopyRe is what a literal gives once there is the one in the constants, m: a
+// copy, or with once (opRegExpOnce) m itself as long as reOnce would give it.
+func jCopyRe(vm VM, m Value, once uint64) Value {
+	if once != 0 && vm.pristine(Obj(m)) && vm.x().extra.testOK {
+		return m
+	}
+	return vm.copyRe(Obj(m)).v()
+}
+
+// jTest and jMatch are test and match where nothing but the pattern can be seen
+// to run; Empty if that is not so.
+func jTest(vm VM, r, s Value) Value {
+	if !s.isStr() || !r.isKind(KRegExp) || !vm.pristine(Obj(r)) {
+		return Empty
+	}
+	k := vm.quick(Obj(r), Str(s))
+	if k < 0 {
+		caps := mem.Take(&vm.x().extra.caps)
+		k = vm.builtinExec(Obj(r), Str(s), &caps)
+		vm.x().extra.caps = move caps
+	}
+	if k < 0 {
+		return Exc
+	}
+	return boolV(k > 0)
+}
+
+func jMatch(vm VM, s, r Value) Value {
+	if !s.isStr() || !r.isKind(KRegExp) || !vm.pristine(Obj(r)) || !vm.x().extra.reSymOK[0] || reDataOf(Obj(r)).flags&regex.Global != 0 {
+		return Empty
+	}
+	return vm.execV(Obj(r), Str(s))
+}
+
+func jCharCode(vm VM, s Str, i int32) Value {
+	if uint(uint32(i)) >= uint(s.len()) {
+		return nanValue
+	}
+	t := vm.textOf(s)
+	return intV(int32(t.at(int(i))))
+}
+
+func jCodePoint(vm VM, s Str, i int32) Value {
+	if uint(uint32(i)) >= uint(s.len()) {
+		return Undefined
+	}
+	t := vm.textOf(s)
+	r, _ := t.codePoint(int(i))
+	return intV(int32(r))
+}
+
+func jArrPush(vm VM, o, v Value) uint64 {
+	vm.push(Obj(o), v)
+	return 0
+}
+
+// closureShape is the shape of the closures of an info in the current realm.
+func (vm VM) closureShape(info uintptr) (Shape, uint8) {
+	f := infoFlags(info)
+	of := OFCallable
+	if f&ifCtor != 0 {
+		of |= OFCtor
+	}
+	p := rFuncShape
+	switch f & (ifAsync | ifGen) {
+	case 0:
+	case ifAsync:
+		p = rAsyncFuncShape
+	case ifGen:
+		p = rGenFuncShape
+	default:
+		p = rAsyncGenFuncShape
+	}
+	return Shape(vm.in(p)), of
+}
+
+// jRest is opRest: the arguments from from on.
+func jRest(vm VM, from Value) Value {
+	f := frameAt(vm.s().frame)
+	return vm.restArgs(f, int(from.int()))
+}
+
+func jIterPlain(vm VM, v Value) Value { return boolV(vm.arrayIterPlain(v)) }
+
+func jIn(vm VM, k, o Value) Value { return vm.opIn_(k, o) }
+
+// jCallArr is the slow way for callArrStub.
+func jCallArr(vm VM, base uintptr, apply, pre uint64) Value {
+	f, this, l := ldv(base), ldv(base+8), ldv(base+16+uintptr(pre)*8)
+	if apply != 0 {
+		return vm.applyTo(f, this, l)
+	}
+	if !isCallable(f) {
+		return vm.throwCallee(f, false)
+	}
+	a := vm.newArray(0)
+	for i := 0; i < int(pre); i++ {
+		_ = jArrPush(vm, a.v(), ldv(base+16+uintptr(i)*8))
+	}
+	if !vm.spreadInto(a, l) {
+		return Exc
+	}
+	return vm.callList(f, this, a, Undefined)
+}
+
+// callArrStub: X0 is the callee, this and an array of arguments on the stack:
+// the elements go where the array is, and it is called. Kind 2 has X3 arguments
+// before the array already.
+func (j *jitState) callArrStub(kind int) {
+	a := asmAt(j.as)
+	slow, hole := a.NewLabel(), a.NewLabel()
+	if kind != 2 {
+		a.MovImm(asm.X3, 0)
+	}
+	a.AddSh(asm.X15, asm.X0, asm.X3, asm.LSL, 3)
+	a.Ldr(asm.X9, asm.Ptr(asm.X15, 16))
+	cell(a, asm.X9, slow)
+	a.Ldrb(asm.W10, asm.Ptr(asm.X9, 4))
+	a.CmpI(asm.W10, int64(KArray))
+	a.Bcond(asm.NE, slow)
+	a.Ldrb(asm.W10, asm.Ptr(asm.X9, 5))
+	a.TstI(asm.W10, uint64(OFSparse|OFExotic))
+	a.Bcond(asm.NE, slow)
+	a.Ldr(asm.X10, asm.Ptr(asm.X9, objElems))
+	a.Ldr(asm.W1, asm.Ptr(asm.X10, 8))
+	a.Ldr(asm.W11, asm.Ptr(asm.X9, objFields))
+	a.Cmp(asm.W1, asm.W11)
+	a.Bcond(asm.NE, slow)
+	a.CmpI(asm.W1, 256)
+	a.Bcond(asm.HI, slow)
+	a.AddI(asm.X12, asm.X15, 16)
+	a.AddSh(asm.X13, asm.X12, asm.X1, asm.LSL, 3)
+	a.Ldr(asm.X14, asm.Ptr(xVM, osSPLim))
+	a.Cmp(asm.X13, asm.X14)
+	a.Bcond(asm.HI, slow)
+	a.AddI(asm.X10, asm.X10, valsHdr)
+	go_ := a.NewLabel()
+	top := a.Here()
+	a.Cmp(asm.X12, asm.X13)
+	a.Bcond(asm.HS, go_)
+	a.Ldr(asm.X11, asm.PostIdx(asm.X10, 8))
+	a.Cbz(asm.X11, hole)
+	a.Str(asm.X11, asm.PostIdx(asm.X12, 8))
+	a.B(top)
+	a.Bind(go_)
+	a.Add(asm.W1, asm.W1, asm.W3)
+	a.MovImm(asm.X2, 0)
+	a.JumpCode(j.call)
+	a.Bind(hole)
+	a.Str(asm.X9, asm.Ptr(asm.X15, 16))
+	a.Bind(slow)
+	a.Mov(asm.X1, asm.X0)
+	a.MovImm(asm.X2, uint64(b2i(kind == 1)))
+	j.tail(rawFn(jCallArr), 3)
+	j.callArr[kind] = j.install()
+}

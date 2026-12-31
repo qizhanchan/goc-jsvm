@@ -1,0 +1,193 @@
+package temporal
+
+import "github.com/qizhanchan/goc-jsvm/intl"
+
+// How a local time that is skipped or there twice is understood.
+const (
+	Compatible = iota
+	Earlier
+	Later
+	Reject
+)
+
+func secOf(ns Int) int64 {
+	q, _ := ns.FloorDiv(I(nsSec))
+	return q.Small()
+}
+
+// OffsetAt is the offset from UTC in seconds.
+func OffsetAt(z *const intl.Zone, ns Int) int64 { return int64(z.OffsetAt(secOf(ns))) }
+
+// Local is GetISODateTimeFor.
+func Local(z *const intl.Zone, ns Int) DateTime { return FromEpochNs(ns.Add(I(OffsetAt(z, ns)).MulI(nsSec))) }
+
+// Possible is GetPossibleEpochNanoseconds: at most two times, in order.
+func Possible(z *const intl.Zone, d DateTime) Vec[Int] {
+	o := Vec[Int]{}
+	u := d.EpochNs()
+	s := secOf(u)
+	add := func(off int32) {
+		if z.OffsetAt(s-int64(off)) != off {
+			return
+		}
+		n := u.Sub(I(int64(off)).MulI(nsSec))
+		for i := 0; i < len(o); i++ {
+			if o[i].Cmp(n) == 0 {
+				return
+			}
+		}
+		o = append(o, n)
+	}
+	t := s - 86400
+	add(z.OffsetAt(t))
+	for {
+		n, ok := z.Next(t)
+		if !ok || n > s+86400 {
+			break
+		}
+		add(z.OffsetAt(n))
+		t = n
+	}
+	if len(o) == 2 && o[0].Cmp(o[1]) > 0 {
+		o[0], o[1] = o[1], o[0]
+	}
+	return o
+}
+
+// gap finds the change that skips a local time in seconds: the offsets around
+// it and when it is.
+func gap(z *const intl.Zone, s int64) (before, after, at int64) {
+	t := s - 2*86400
+	before = int64(z.OffsetAt(t))
+	for {
+		n, ok := z.Next(t)
+		if !ok {
+			return before, before, t
+		}
+		after = int64(z.OffsetAt(n))
+		if n+before <= s && s < n+after {
+			return before, after, n
+		}
+		before = after
+		t = n
+	}
+}
+
+// EpochFor is GetEpochNanosecondsFor.
+func EpochFor(z *const intl.Zone, d DateTime, how int) (Int, bool) {
+	if n := d.Days(); n < -maxDays-1 || n > maxDays {
+		return Int{}, false
+	}
+	p := Possible(z, d)
+	var r Int
+	if len(p) == 1 {
+		r = p[0]
+	} else if how == Reject {
+		return Int{}, false
+	} else if len(p) > 1 {
+		r = p[0]
+		if how == Later {
+			r = p[len(p)-1]
+		}
+	} else {
+		u := d.EpochNs()
+		before, after, _ := gap(z, secOf(u))
+		if how == Earlier {
+			before = after
+		}
+		r = u.Sub(I(before).MulI(nsSec))
+	}
+	return r, ValidEpoch(r)
+}
+
+// StartOfDay is GetStartOfDay.
+func StartOfDay(z *const intl.Zone, d Date) (Int, bool) {
+	if n := d.Days(); n < -maxDays-1 || n > maxDays {
+		return Int{}, false
+	}
+	x := DateTime{d, Time{}}
+	p := Possible(z, x)
+	if len(p) > 0 {
+		return p[0], ValidEpoch(p[0])
+	}
+	_, _, at := gap(z, secOf(x.EpochNs()))
+	r := I(at).MulI(nsSec)
+	return r, ValidEpoch(r)
+}
+
+// What an offset in a string or among fields is for.
+const (
+	OffsetUse = iota
+	OffsetPrefer
+	OffsetIgnore
+	OffsetReject
+)
+
+// Interpret is InterpretISODateTimeOffset. The offset counts in nanoseconds; exact is
+// whether Z was there, minutes whether an offset without seconds matches one
+// with them.
+func Interpret(z *const intl.Zone, d DateTime, startOfDay, hasOffset, exact bool, offset int64, how, opt int, minutes bool) (Int, bool) {
+	if startOfDay {
+		return StartOfDay(z, d.Date)
+	}
+	if !exact && (!hasOffset || opt == OffsetIgnore) {
+		return EpochFor(z, d, how)
+	}
+	if exact || opt == OffsetUse {
+		if n := d.Days(); n < -maxDays-1 || n > maxDays+1 {
+			return Int{}, false
+		}
+		r := d.EpochNs().Sub(I(offset))
+		return r, ValidEpoch(r)
+	}
+	if n := d.Days(); n < -maxDays || n > maxDays {
+		return Int{}, false
+	}
+	u := d.EpochNs()
+	for _, c := range Possible(z, d) {
+		o := u.Sub(c).Small()
+		if o == offset {
+			return c, ValidEpoch(c)
+		}
+		if minutes && I(o).Round(I(60*nsSec), HalfExpand).Small() == offset {
+			return c, ValidEpoch(c)
+		}
+	}
+	if opt == OffsetReject {
+		return Int{}, false
+	}
+	return EpochFor(z, d, how)
+}
+
+// Transition is the change of the offset after or before a time.
+func Transition(z *const intl.Zone, ns Int, next bool) (Int, bool) {
+	t := secOf(ns)
+	if next {
+		for {
+			n, ok := z.Next(t)
+			if !ok {
+				return Int{}, false
+			}
+			if z.OffsetAt(n) != z.OffsetAt(n-1) {
+				r := I(n).MulI(nsSec)
+				return r, ValidEpoch(r)
+			}
+			t = n
+		}
+	}
+	// Before a time that has a fraction the second itself counts.
+	if I(t).MulI(nsSec).Cmp(ns) != 0 {
+		t++
+	}
+	for {
+		n, ok := z.Prev(t)
+		if !ok {
+			return Int{}, false
+		}
+		if z.OffsetAt(n) != z.OffsetAt(n-1) {
+			r := I(n).MulI(nsSec)
+			return r, ValidEpoch(r)
+		}
+		t = n
+	}
+}

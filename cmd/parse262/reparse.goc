@@ -1,0 +1,117 @@
+package main
+
+import (
+	"fmt"
+
+	"github.com/qizhanchan/goc-jsvm/syntax"
+)
+
+// reparse parses each function of a tree again on its own and compares. It
+// returns what is different, "" if nothing is.
+func reparse(src []const byte, t *const syntax.Tree, module bool) string {
+	for f := 2; f < len(t.Funcs); f++ {
+		fn := t.Funcs[f]
+		cx := contextOf(t, syntax.FuncID(f))
+		cx.Module = module
+		again, err := syntax.ParseFunction(src, fn.ParamsPos, fn.End, &cx)
+		if err != nil {
+			return fmt.Sprintf("function at %d: %s at %d", fn.ParamsPos, err.Msg, err.Pos)
+		}
+		if msg := compare(t, syntax.FuncID(f), &again); msg != "" {
+			return fmt.Sprintf("function at %d: %s", fn.ParamsPos, msg)
+		}
+	}
+	return ""
+}
+
+func contextOf(t *const syntax.Tree, f syntax.FuncID) syntax.Context {
+	fn := t.Funcs[f]
+	cx := syntax.Context{Flags: fn.Flags, Strict: t.Funcs[fn.Parent].Flags&syntax.FnStrict != 0}
+	if fn.NameScope != 0 {
+		cx.Name = t.Strs[fn.Name]
+	}
+	if fn.Flags&syntax.FnArrow == 0 {
+		return cx
+	}
+	p := fn.Parent
+	cx.InAsync = t.Funcs[p].Flags&syntax.FnAsync != 0
+	cx.InGenerator = t.Funcs[p].Flags&syntax.FnGenerator != 0
+	for p != 0 && t.Funcs[p].Flags&syntax.FnArrow != 0 {
+		p = t.Funcs[p].Parent
+	}
+	fl := t.Funcs[p].Flags
+	cx.InFunction = fl&syntax.FnProgram == 0
+	cx.InMethod = fl&(syntax.FnMethod|syntax.FnGetter|syntax.FnSetter|syntax.FnCtor|syntax.FnFieldInit|syntax.FnStaticBlock) != 0
+	cx.InDerived = fl&syntax.FnDerived != 0
+	return cx
+}
+
+// scopesOf lists the scopes of one function in order.
+func scopesOf(t *const syntax.Tree, f syntax.FuncID) Vec[syntax.ScopeID] {
+	out := Vec[syntax.ScopeID]{}
+	for s := 1; s < len(t.Scopes); s++ {
+		if t.Scopes[s].Func == f && t.Scopes[s].Kind != syntax.ScopeNone {
+			out = append(out, syntax.ScopeID(s))
+		}
+	}
+	return out
+}
+
+func inside(t *const syntax.Tree, f, root syntax.FuncID) bool {
+	p := f
+	for p != 0 && p != root {
+		p = t.Funcs[p].Parent
+	}
+	return p == root
+}
+
+func compare(a *const syntax.Tree, root syntax.FuncID, b *const syntax.Tree) string {
+	n := 0
+	for f := 1; f < len(a.Funcs); f++ {
+		if !inside(a, syntax.FuncID(f), root) {
+			continue
+		}
+		n++
+		fa := a.Funcs[f]
+		g := 1
+		for g < len(b.Funcs) && (b.Funcs[g].ParamsPos != fa.ParamsPos || (b.Funcs[g].Flags^fa.Flags)&syntax.FnArrow != 0 || (g == 1) != (syntax.FuncID(f) == root)) {
+			g++
+		}
+		if g == len(b.Funcs) {
+			return fmt.Sprintf("inner function at %d is missing", fa.ParamsPos)
+		}
+		fb := b.Funcs[g]
+		if fa.Flags != fb.Flags {
+			return fmt.Sprintf("flags of %d: %x, again %x", fa.ParamsPos, fa.Flags, fb.Flags)
+		}
+		if fa.Length != fb.Length || fa.NParams != fb.NParams || fa.NBody != fb.NBody {
+			return fmt.Sprintf("shape of %d", fa.ParamsPos)
+		}
+		if fa.NNodes != fb.NNodes {
+			return fmt.Sprintf("nodes of %d: %d, again %d", fa.ParamsPos, fa.NNodes, fb.NNodes)
+		}
+		sa := scopesOf(a, syntax.FuncID(f))
+		sb := scopesOf(b, syntax.FuncID(g))
+		if len(sa) != len(sb) {
+			return fmt.Sprintf("%d scopes of %d, again %d", len(sa), fa.ParamsPos, len(sb))
+		}
+		for i := range sa {
+			x, y := a.Scopes[sa[i]], b.Scopes[sb[i]]
+			const outside = syntax.SInWith
+			if x.Kind != y.Kind || x.Flags&^outside != y.Flags&^outside || x.N != y.N {
+				return fmt.Sprintf("scope %d of %d: kind %d flags %x vars %d, again %d %x %d", i, fa.ParamsPos, x.Kind, x.Flags, x.N, y.Kind, y.Flags, y.N)
+			}
+			for k := int32(0); k < x.N; k++ {
+				v, w := a.Vars[a.ScopeVars[x.L+k]], b.Vars[b.ScopeVars[y.L+k]]
+				if a.Strs[v.Name] != b.Strs[w.Name] || v.Kind != w.Kind || v.Flags != w.Flags || v.Pos != w.Pos && v.Kind != syntax.VarFuncName {
+					return fmt.Sprintf("variable %s: kind %d flags %x at %d, again %s %d %x %d", a.Strs[v.Name], v.Kind, v.Flags, v.Pos,
+						b.Strs[w.Name], w.Kind, w.Flags, w.Pos)
+				}
+			}
+		}
+	}
+	if n != len(b.Funcs)-1 {
+		return fmt.Sprintf("%d functions, again %d", n, len(b.Funcs)-1)
+	}
+	return ""
+}

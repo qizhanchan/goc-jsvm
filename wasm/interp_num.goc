@@ -1,0 +1,493 @@
+package wasm
+
+import (
+	"math"
+	"math/bits"
+)
+
+// The numeric instructions as functions on 64-bit words. i32 and f32 are in
+// the low half, the upper half is zero.
+
+func f32of(x uint64) float32  { return math.Float32frombits(uint32(x)) }
+func f64of(x uint64) float64  { return math.Float64frombits(x) }
+func bitsf(x float32) uint64  { return uint64(math.Float32bits(x)) }
+func bitsd(x float64) uint64  { return math.Float64bits(x) }
+
+func b2i(b bool) uint64 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+unsafe @extern("fmaf")
+func cFmaf(x, y, z float32) float32
+
+func fmin32(a, b float32) float32 {
+	if a != a || b != b {
+		return a + b
+	}
+	if a == b { // zeros of either sign
+		return math.Float32frombits(math.Float32bits(a) | math.Float32bits(b))
+	}
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func fmax32(a, b float32) float32 {
+	if a != a || b != b {
+		return a + b
+	}
+	if a == b {
+		return math.Float32frombits(math.Float32bits(a) & math.Float32bits(b))
+	}
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func fmin64(a, b float64) float64 {
+	if a != a || b != b {
+		return a + b
+	}
+	if a == b {
+		return math.Float64frombits(math.Float64bits(a) | math.Float64bits(b))
+	}
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func fmax64(a, b float64) float64 {
+	if a != a || b != b {
+		return a + b
+	}
+	if a == b {
+		return math.Float64frombits(math.Float64bits(a) & math.Float64bits(b))
+	}
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// Rounding of a float32 is exact in float64. Adding zero quiets a NaN.
+func round64(op int, x float64) float64 {
+	if x != x {
+		return x + x
+	}
+	switch op {
+	case opF64Ceil:
+		return math.Ceil(x)
+	case opF64Floor:
+		return math.Floor(x)
+	case opF64Trunc:
+		return math.Trunc(x)
+	}
+	return math.RoundToEven(x)
+}
+
+func round32(op int, x float32) float32 {
+	if x != x {
+		return x + x
+	}
+	return float32(round64(op-opF32Ceil+opF64Ceil, float64(x)))
+}
+
+// Conversions to integers that saturate; a NaN gives 0. (goc's own do that
+// as well, but not for the unsigned ones with a negative operand everywhere.)
+func satS32(x float64) uint64 {
+	if x != x {
+		return 0
+	}
+	if x <= -2147483648 {
+		return 0x80000000
+	}
+	if x >= 2147483647 {
+		return 0x7fffffff
+	}
+	return uint64(uint32(int32(x)))
+}
+
+func satU32(x float64) uint64 {
+	if !(x > 0) {
+		return 0
+	}
+	if x >= 4294967295 {
+		return 0xffffffff
+	}
+	return uint64(uint32(int64(x)))
+}
+
+func satS64(x float64) uint64 {
+	if x != x {
+		return 0
+	}
+	if x <= -9223372036854775808 {
+		return 1 << 63
+	}
+	if x >= 9223372036854775808 {
+		return 1<<63 - 1
+	}
+	return uint64(int64(x))
+}
+
+func satU64(x float64) uint64 {
+	if !(x > 0) {
+		return 0
+	}
+	if x >= 18446744073709551616.0 {
+		return ^uint64(0)
+	}
+	if x >= 9223372036854775808 {
+		return uint64(int64(x-9223372036854775808)) + 1<<63
+	}
+	return uint64(int64(x))
+}
+
+func u64ToF32(x uint64) float32 {
+	if int64(x) >= 0 {
+		return float32(int64(x))
+	}
+	// Halved with the lost bit kept sticky it rounds the same.
+	return float32(int64(x>>1|x&1)) * 2
+}
+
+func u64ToF64(x uint64) float64 {
+	if int64(x) >= 0 {
+		return float64(int64(x))
+	}
+	return float64(int64(x>>1|x&1)) * 2
+}
+
+func numeric1(op int, x uint64) (uint64, Trap) {
+	switch op {
+	case opI32Eqz:
+		return b2i(uint32(x) == 0), TrapNone
+	case opI64Eqz:
+		return b2i(x == 0), TrapNone
+	case opI32Clz:
+		return uint64(bits.LeadingZeros32(uint32(x))), TrapNone
+	case opI32Ctz:
+		return uint64(bits.TrailingZeros32(uint32(x))), TrapNone
+	case opI32Popcnt:
+		return uint64(bits.OnesCount32(uint32(x))), TrapNone
+	case opI64Clz:
+		return uint64(bits.LeadingZeros64(x)), TrapNone
+	case opI64Ctz:
+		return uint64(bits.TrailingZeros64(x)), TrapNone
+	case opI64Popcnt:
+		return uint64(bits.OnesCount64(x)), TrapNone
+	case opF32Abs:
+		return x &^ 0x80000000, TrapNone
+	case opF32Neg:
+		return x ^ 0x80000000, TrapNone
+	case opF64Abs:
+		return x &^ (1 << 63), TrapNone
+	case opF64Neg:
+		return x ^ 1<<63, TrapNone
+	case opF32Sqrt:
+		return bitsf(float32(math.Sqrt(float64(f32of(x))))), TrapNone
+	case opF64Sqrt:
+		return bitsd(math.Sqrt(f64of(x))), TrapNone
+	case opI32ConvertI64:
+		return uint64(uint32(x)), TrapNone
+	case opI64SConvertI32:
+		return uint64(int64(int32(uint32(x)))), TrapNone
+	case opI64UConvertI32:
+		return x, TrapNone
+	case opF32SConvertI32:
+		return bitsf(float32(int32(uint32(x)))), TrapNone
+	case opF32UConvertI32:
+		return bitsf(float32(int64(uint32(x)))), TrapNone
+	case opF32SConvertI64:
+		return bitsf(float32(int64(x))), TrapNone
+	case opF32UConvertI64:
+		return bitsf(u64ToF32(x)), TrapNone
+	case opF32ConvertF64:
+		return bitsf(float32(f64of(x))), TrapNone
+	case opF64SConvertI32:
+		return bitsd(float64(int32(uint32(x)))), TrapNone
+	case opF64UConvertI32:
+		return bitsd(float64(uint32(x))), TrapNone
+	case opF64SConvertI64:
+		return bitsd(float64(int64(x))), TrapNone
+	case opF64UConvertI64:
+		return bitsd(u64ToF64(x)), TrapNone
+	case opF64ConvertF32:
+		return bitsd(float64(f32of(x))), TrapNone
+	case opI32ReinterpretF32:
+		return x, TrapNone
+	case opI64ReinterpretF64:
+		return x, TrapNone
+	case opF32ReinterpretI32:
+		return x, TrapNone
+	case opF64ReinterpretI64:
+		return x, TrapNone
+	case opI32SExtendI8:
+		return uint64(uint32(int32(int8(uint8(x))))), TrapNone
+	case opI32SExtendI16:
+		return uint64(uint32(int32(int16(uint16(x))))), TrapNone
+	case opI64SExtendI8:
+		return uint64(int64(int8(uint8(x)))), TrapNone
+	case opI64SExtendI16:
+		return uint64(int64(int16(uint16(x)))), TrapNone
+	case opI64SExtendI32:
+		return uint64(int64(int32(uint32(x)))), TrapNone
+	case opI32SConvertSatF32:
+		return satS32(float64(f32of(x))), TrapNone
+	case opI32UConvertSatF32:
+		return satU32(float64(f32of(x))), TrapNone
+	case opI32SConvertSatF64:
+		return satS32(f64of(x)), TrapNone
+	case opI32UConvertSatF64:
+		return satU32(f64of(x)), TrapNone
+	case opI64SConvertSatF32:
+		return satS64(float64(f32of(x))), TrapNone
+	case opI64UConvertSatF32:
+		return satU64(float64(f32of(x))), TrapNone
+	case opI64SConvertSatF64:
+		return satS64(f64of(x)), TrapNone
+	case opI64UConvertSatF64:
+		return satU64(f64of(x)), TrapNone
+	case opF32Ceil, opF32Floor, opF32Trunc, opF32NearestInt:
+		return bitsf(round32(op, f32of(x))), TrapNone
+	case opF64Ceil, opF64Floor, opF64Trunc, opF64NearestInt:
+		return bitsd(round64(op, f64of(x))), TrapNone
+	case opI32SConvertF32, opI32SConvertF64:
+		d := f64of(x)
+		if op == opI32SConvertF32 {
+			d = float64(f32of(x))
+		}
+		if !(d > -2147483649.0 && d < 2147483648.0) {
+			return 0, TrapFloatToInt
+		}
+		return satS32(d), TrapNone
+	case opI32UConvertF32, opI32UConvertF64:
+		d := f64of(x)
+		if op == opI32UConvertF32 {
+			d = float64(f32of(x))
+		}
+		if !(d > -1.0 && d < 4294967296.0) {
+			return 0, TrapFloatToInt
+		}
+		return satU32(d), TrapNone
+	case opI64SConvertF32, opI64SConvertF64:
+		d := f64of(x)
+		if op == opI64SConvertF32 {
+			d = float64(f32of(x))
+		}
+		if !(d > -9223372036854777856.0 && d < 9223372036854775808.0) {
+			return 0, TrapFloatToInt
+		}
+		return satS64(d), TrapNone
+	case opI64UConvertF32, opI64UConvertF64:
+		d := f64of(x)
+		if op == opI64UConvertF32 {
+			d = float64(f32of(x))
+		}
+		if !(d > -1.0 && d < 18446744073709551616.0) {
+			return 0, TrapFloatToInt
+		}
+		return satU64(d), TrapNone
+	}
+	panic("wasm: numeric1")
+}
+
+func numeric2(op int, x, y uint64) (uint64, Trap) {
+	switch op {
+	case opI32Eq:
+		return b2i(uint32(x) == uint32(y)), TrapNone
+	case opI32Ne:
+		return b2i(uint32(x) != uint32(y)), TrapNone
+	case opI32LtS:
+		return b2i(int32(uint32(x)) < int32(uint32(y))), TrapNone
+	case opI32LtU:
+		return b2i(uint32(x) < uint32(y)), TrapNone
+	case opI32GtS:
+		return b2i(int32(uint32(x)) > int32(uint32(y))), TrapNone
+	case opI32GtU:
+		return b2i(uint32(x) > uint32(y)), TrapNone
+	case opI32LeS:
+		return b2i(int32(uint32(x)) <= int32(uint32(y))), TrapNone
+	case opI32LeU:
+		return b2i(uint32(x) <= uint32(y)), TrapNone
+	case opI32GeS:
+		return b2i(int32(uint32(x)) >= int32(uint32(y))), TrapNone
+	case opI32GeU:
+		return b2i(uint32(x) >= uint32(y)), TrapNone
+	case opI32Add:
+		return uint64(uint32(x) + uint32(y)), TrapNone
+	case opI32Sub:
+		return uint64(uint32(x) - uint32(y)), TrapNone
+	case opI32Mul:
+		return uint64(uint32(x) * uint32(y)), TrapNone
+	case opI32And:
+		return uint64(uint32(x) & uint32(y)), TrapNone
+	case opI32Ior:
+		return uint64(uint32(x) | uint32(y)), TrapNone
+	case opI32Xor:
+		return uint64(uint32(x) ^ uint32(y)), TrapNone
+	case opI32Shl:
+		return uint64(uint32(x) << (y & 31)), TrapNone
+	case opI32ShrS:
+		return uint64(uint32(int32(uint32(x)) >> (y & 31))), TrapNone
+	case opI32ShrU:
+		return uint64(uint32(x) >> (y & 31)), TrapNone
+	case opI32Rol:
+		return uint64(bits.RotateLeft32(uint32(x), int(y&31))), TrapNone
+	case opI32Ror:
+		return uint64(bits.RotateLeft32(uint32(x), -int(y&31))), TrapNone
+	case opI32DivS:
+		if uint32(y) == 0 {
+			return 0, TrapDivByZero
+		}
+		if int32(uint32(y)) == -1 && int32(uint32(x)) == -2147483648 {
+			return 0, TrapDivOverflow
+		}
+		return uint64(uint32(int32(uint32(x)) / int32(uint32(y)))), TrapNone
+	case opI32DivU:
+		if uint32(y) == 0 {
+			return 0, TrapDivByZero
+		}
+		return uint64(uint32(x) / uint32(y)), TrapNone
+	case opI32RemS:
+		if uint32(y) == 0 {
+			return 0, TrapRemByZero
+		}
+		if int32(uint32(y)) == -1 {
+			return 0, TrapNone
+		}
+		return uint64(uint32(int32(uint32(x)) % int32(uint32(y)))), TrapNone
+	case opI32RemU:
+		if uint32(y) == 0 {
+			return 0, TrapRemByZero
+		}
+		return uint64(uint32(x) % uint32(y)), TrapNone
+	case opI64Eq:
+		return b2i(x == y), TrapNone
+	case opI64Ne:
+		return b2i(x != y), TrapNone
+	case opI64LtS:
+		return b2i(int64(x) < int64(y)), TrapNone
+	case opI64LtU:
+		return b2i(x < y), TrapNone
+	case opI64GtS:
+		return b2i(int64(x) > int64(y)), TrapNone
+	case opI64GtU:
+		return b2i(x > y), TrapNone
+	case opI64LeS:
+		return b2i(int64(x) <= int64(y)), TrapNone
+	case opI64LeU:
+		return b2i(x <= y), TrapNone
+	case opI64GeS:
+		return b2i(int64(x) >= int64(y)), TrapNone
+	case opI64GeU:
+		return b2i(x >= y), TrapNone
+	case opI64Add:
+		return x + y, TrapNone
+	case opI64Sub:
+		return x - y, TrapNone
+	case opI64Mul:
+		return x * y, TrapNone
+	case opI64And:
+		return x & y, TrapNone
+	case opI64Ior:
+		return x | y, TrapNone
+	case opI64Xor:
+		return x ^ y, TrapNone
+	case opI64Shl:
+		return x << (y & 63), TrapNone
+	case opI64ShrS:
+		return uint64(int64(x) >> (y & 63)), TrapNone
+	case opI64ShrU:
+		return x >> (y & 63), TrapNone
+	case opI64Rol:
+		return bits.RotateLeft64(x, int(y&63)), TrapNone
+	case opI64Ror:
+		return bits.RotateLeft64(x, -int(y&63)), TrapNone
+	case opI64DivS:
+		if y == 0 {
+			return 0, TrapDivByZero
+		}
+		if int64(y) == -1 && int64(x) == -9223372036854775808 {
+			return 0, TrapDivOverflow
+		}
+		return uint64(int64(x) / int64(y)), TrapNone
+	case opI64DivU:
+		if y == 0 {
+			return 0, TrapDivByZero
+		}
+		return x / y, TrapNone
+	case opI64RemS:
+		if y == 0 {
+			return 0, TrapRemByZero
+		}
+		if int64(y) == -1 {
+			return 0, TrapNone
+		}
+		return uint64(int64(x) % int64(y)), TrapNone
+	case opI64RemU:
+		if y == 0 {
+			return 0, TrapRemByZero
+		}
+		return x % y, TrapNone
+	case opF32Eq:
+		return b2i(f32of(x) == f32of(y)), TrapNone
+	case opF32Ne:
+		return b2i(f32of(x) != f32of(y)), TrapNone
+	case opF32Lt:
+		return b2i(f32of(x) < f32of(y)), TrapNone
+	case opF32Gt:
+		return b2i(f32of(x) > f32of(y)), TrapNone
+	case opF32Le:
+		return b2i(f32of(x) <= f32of(y)), TrapNone
+	case opF32Ge:
+		return b2i(f32of(x) >= f32of(y)), TrapNone
+	case opF32Add:
+		return bitsf(f32of(x) + f32of(y)), TrapNone
+	case opF32Sub:
+		return bitsf(f32of(x) - f32of(y)), TrapNone
+	case opF32Mul:
+		return bitsf(f32of(x) * f32of(y)), TrapNone
+	case opF32Div:
+		return bitsf(f32of(x) / f32of(y)), TrapNone
+	case opF32Min:
+		return bitsf(fmin32(f32of(x), f32of(y))), TrapNone
+	case opF32Max:
+		return bitsf(fmax32(f32of(x), f32of(y))), TrapNone
+	case opF64Eq:
+		return b2i(f64of(x) == f64of(y)), TrapNone
+	case opF64Ne:
+		return b2i(f64of(x) != f64of(y)), TrapNone
+	case opF64Lt:
+		return b2i(f64of(x) < f64of(y)), TrapNone
+	case opF64Gt:
+		return b2i(f64of(x) > f64of(y)), TrapNone
+	case opF64Le:
+		return b2i(f64of(x) <= f64of(y)), TrapNone
+	case opF64Ge:
+		return b2i(f64of(x) >= f64of(y)), TrapNone
+	case opF64Add:
+		return bitsd(f64of(x) + f64of(y)), TrapNone
+	case opF64Sub:
+		return bitsd(f64of(x) - f64of(y)), TrapNone
+	case opF64Mul:
+		return bitsd(f64of(x) * f64of(y)), TrapNone
+	case opF64Div:
+		return bitsd(f64of(x) / f64of(y)), TrapNone
+	case opF64Min:
+		return bitsd(fmin64(f64of(x), f64of(y))), TrapNone
+	case opF64Max:
+		return bitsd(fmax64(f64of(x), f64of(y))), TrapNone
+	case opF32CopySign:
+		return x&^0x80000000 | y&0x80000000, TrapNone
+	case opF64CopySign:
+		return x&^(1<<63) | y&(1<<63), TrapNone
+	}
+	panic("wasm: numeric2")
+}

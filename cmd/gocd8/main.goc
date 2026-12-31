@@ -1,0 +1,82 @@
+// Command gocd8 runs scripts written for V8's shell d8, such as its tests: each
+// file is run by shell/testdata/d8.js, whose path is the first argument.
+package main
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+
+	"github.com/qizhanchan/goc-jsvm/shell"
+	"github.com/qizhanchan/goc-jsvm/vm"
+)
+
+func main() {
+	opts := vm.Options{}
+	if s := os.Getenv("GOCJS_STRESS"); s != "" {
+		n, _ := strconv.Atoi(s)
+		opts.Stress = n
+	}
+	opts.Verify = os.Getenv("GOCJS_VERIFY") != ""
+	opts.NoJIT = os.Getenv("GOCJS_JIT") == "0"
+	opts.Eager = os.Getenv("GOCJS_JIT") == "eager"
+	opts.BgOpt = os.Getenv("GOCJS_JIT") == "bg"
+	opts.EagerOpt = os.Getenv("GOCJS_JIT") == "opt" || opts.BgOpt
+	args := os.Args()
+	if len(args) < 3 {
+		fmt.Println("usage: gocd8 d8.js file.js…")
+		os.Exit(2)
+	}
+	m := vm.New(opts)
+	_ = m.NewRealm()
+	shell.Install(m)
+	shell.InstallD8(m)
+	m.SetHost(shell.NewD8Host())
+	stderr := os.Stderr()
+	b, err := os.ReadFile(args[1])
+	if err != nil {
+		fmt.Fprintln(&stderr, err)
+		os.Exit(1)
+	}
+	fail := func() {
+		e := m.TakeException()
+		t := m.Describe(e)
+		if d := m.Call(m.Get(m.Global(), "describe"), vm.Undefined, e); d.IsString() {
+			t, _ = m.ToString(d)
+		}
+		fmt.Fprintln(&stderr, "Uncaught "+t)
+		m.Close()
+		os.Exit(1)
+	}
+	if m.Run(vm.Source{Text: move b, URL: args[1]}) == vm.Exc {
+		fail()
+	}
+	for i := 2; i < len(args); i++ {
+		t := m.Call(m.Get(m.Global(), "prepare"), vm.Undefined, m.NewString(args[i]))
+		if t == vm.Exc {
+			fail()
+		}
+		text, _ := m.ToString(t)
+		if m.Run(vm.Source{Text: Vec[byte](text), URL: args[i]}) == vm.Exc {
+			fail()
+		}
+		m.RunJobs() // as d8 does between scripts
+	}
+	for {
+		shell.FinishJobs(m, -1)
+		if shell.TakeRejection(m) {
+			fail()
+		}
+		ran, ok := shell.RunTimer(m)
+		if !ok {
+			fail()
+		}
+		if !ran {
+			break
+		}
+	}
+	if m.Call(m.Get(m.Global(), "atEnd"), vm.Undefined) == vm.Exc {
+		fail()
+	}
+	m.Close()
+}

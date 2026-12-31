@@ -1,0 +1,147 @@
+package vm
+
+// A realm is a KVals of its intrinsics, indexed by the r… constants. Making one
+// calls the setup functions of the b_….goc files.
+
+func (vm VM) initNames() {
+	s := vm.s()
+	s.names = unsafe(cCalloc(uint64(nameCount+symCount), 8))
+	for i := 0; i < nameCount; i++ {
+		stp(s.names+uintptr(i)*8, uintptr(vm.atom(nameTexts[i])))
+	}
+	for i := 0; i < symCount; i++ {
+		stp(s.names+uintptr(nameCount+i)*8, uintptr(vm.newSymbol(vm.str(symTexts[i]).v(), symPlain)))
+	}
+}
+
+// NewRealm makes a global object with all built-ins and makes its realm the
+// current one. The result is the realm, a value for SetRealm.
+func (vm VM) NewRealm() Value {
+	s := vm.s()
+	s.gcOff++
+	r := vm.newVals(realmCount, realmCount, Undefined)
+	x := vm.x()
+	x.realms = append(x.realms, Value(r))
+	s.realm = r
+
+	op := vm.newObjShape(KObject, vm.rootShape(Null, 0, clsPlain), 0, 0)
+	vm.setIn(rObjectProto, op.v())
+	vm.markAsProto(op)
+	vm.setIn(rObjectShape, Value(vm.rootShape(op.v(), defaultInline, clsPlain)))
+	// Function.prototype is a function.
+	info := vm.allocInfo(s.empty.v(), ifNative, 0)
+	stp(info+inNative, rawFn(emptyFn))
+	fp := vm.newObjShape(KFunc, vm.rootShape(op.v(), 0, clsFunc), fnCount, OFCallable)
+	fp.setF(vm, fnInfo, Value(info))
+	vm.setIn(rFunctionProto, fp.v())
+	vm.setIn(rFuncShape, Value(vm.lazyShape(fp.v())))
+	vm.addProp(fp, vm.nm(nLength), intV(0), AC)
+	vm.addProp(fp, vm.nm(nName), s.empty.v(), AC)
+	ap := vm.newObjShape(KArray, vm.rootShape(op.v(), 0, clsArray), 1, 0)
+	stv(uintptr(ap)+objFields, intV(0))
+	vm.setIn(rArrayProto, ap.v())
+	vm.setIn(rArrayShape, Value(vm.rootShape(ap.v(), 0, clsArray)))
+
+	g := vm.newGlobal(op.v())
+	vm.setIn(rGlobal, g.v())
+	vm.setIn(rGlobalThis, g.v())
+	vm.setIn(rLexicals, vm.newObj(KObject, Null, 0).v())
+	vm.setIn(rTerminated, vm.newPlainProto(Null).v())
+
+	vm.setupAll()
+	// No shape may have these as its prototype for long, but primitives do.
+	vm.markAsProto(Obj(vm.in(rStringProto)))
+	vm.markAsProto(Obj(vm.in(rNumberProto)))
+	vm.markAsProto(Obj(vm.in(rBooleanProto)))
+	vm.markAsProto(Obj(vm.in(rSymbolProto)))
+	vm.markAsProto(Obj(vm.in(rBigIntProto)))
+	s.gcOff--
+	return Value(r)
+}
+
+func emptyFn(vm VM, a Args) Value { return Undefined }
+
+// SetRealm makes a realm the current one and returns the one before.
+func (vm VM) SetRealm(r Value) Value {
+	s := vm.s()
+	old := Value(s.realm)
+	s.realm = uintptr(r)
+	return old
+}
+
+// Global is the global object of the current realm.
+func (vm VM) Global() Value { return vm.in(rGlobalThis) }
+
+// lazyShape is the shape of functions whose length, name and prototype have not
+// been asked for.
+func (vm VM) lazyShape(proto Value) Shape {
+	vm.markAsProto(Obj(proto))
+	return vm.newShape(proto, 0, 0, SLazy, clsFunc)
+}
+
+// --- helpers of the setup functions ---
+
+// method defines a built-in method: writable, configurable.
+func (vm VM) fn(o Obj, name string, length int32, f NativeFn) Obj {
+	x := vm.native(name, length, f)
+	vm.putA(o, vm.keyOfText(name), x.v(), AWC)
+	return x
+}
+
+// fnSym defines a method whose key is a well-known symbol.
+func (vm VM) fnSym(o Obj, sym int, name string, length int32, f NativeFn) Obj {
+	x := vm.native(name, length, f)
+	vm.putA(o, vm.sy(sym), x.v(), AWC)
+	return x
+}
+
+func (vm VM) getter(o Obj, name string, f NativeFn) Obj {
+	x := vm.native("get "+name, 0, f)
+	vm.accessor(o, vm.keyOfText(name), x.v(), Undefined)
+	return x
+}
+
+func (vm VM) getterSym(o Obj, sym int, name string, f NativeFn) Obj {
+	x := vm.native("get "+name, 0, f)
+	vm.accessor(o, vm.sy(sym), x.v(), Undefined)
+	return x
+}
+
+func (vm VM) accessor(o Obj, k Key, get, set Value) {
+	d := Desc{Undefined, get, set, DGet | DSet | AE | AC, AC}
+	_, _ = vm.defineOwn(o, k, &d)
+}
+
+// tag sets Symbol.toStringTag.
+func (vm VM) tag(o Obj, name string) { vm.putA(o, vm.sy(syToStringTag), vm.atomValue(name), AC) }
+
+// global defines a property of the global object.
+func (vm VM) global(name string, v Value) { vm.putA(Obj(vm.in(rGlobal)), vm.keyOfText(name), v, AWC) }
+
+// ctor makes a constructor and its global binding; proto gets its constructor
+// property. It is not global if name is "".
+func (vm VM) ctor(name string, length int32, f NativeFn, proto Value) Obj {
+	x := vm.nativeV(vm.atomValue(name), length, f, ifCtor)
+	if x.shape(vm).flags()&SLazy != 0 {
+		vm.fillFunc(x)
+	}
+	if proto != Undefined {
+		vm.putA(x, vm.nm(nPrototype), proto, 0)
+		vm.putA(Obj(proto), vm.nm(nConstructor), x.v(), AWC)
+	}
+	return x
+}
+
+// ctorG is ctor with a global binding.
+func (vm VM) ctorG(name string, length int32, f NativeFn, proto Value) Obj {
+	x := vm.ctor(name, length, f, proto)
+	vm.global(name, x.v())
+	return x
+}
+
+// protoObj makes an ordinary prototype object and stores it as an intrinsic.
+func (vm VM) protoObj(slot int, parent Value) Obj {
+	o := vm.newObj(KObject, parent, 0)
+	vm.setIn(slot, o.v())
+	return o
+}

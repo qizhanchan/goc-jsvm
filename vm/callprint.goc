@@ -1,0 +1,665 @@
+package vm
+
+import (
+	"strconv"
+
+	"github.com/qizhanchan/goc-jsvm/syntax"
+)
+
+// The words of errors for a value that cannot be called, iterated or taken
+// apart: V8 prints the expression of the source, from its syntax tree
+// (CallPrinter of src/ast/prettyprinter.cc). So does this: the compiler notes
+// where the expression is, and it is parsed again when something is thrown.
+
+// errEntry says how to word an error of an instruction.
+type errEntry struct {
+	pc       uint32
+	kind     uint32
+	pos, end uint32 // the value; pos noText: end is one of vt…
+	key, kend uint32 // the property's key
+}
+
+const noText = ^uint32(0)
+
+const (
+	ekIter     uint32 = iota + 1 // V is not iterable
+	ekIterOf                     // V has a property that is not iterable
+	ekSpread                     // the last argument ...V
+	ekAsync                      // V is not async iterable
+	ekRead                       // Cannot read properties of x (reading 'key')
+	ekReadNone                   // Cannot read properties of x
+	ekProp                       // Cannot destructure property 'key' of 'V'
+	ekWhole                      // Cannot destructure 'V'
+)
+
+// What there is to say about a value without an expression.
+const (
+	vtValue uint32 = iota // by its type
+	vtThree
+	vtFor
+	vtCatch
+)
+
+// --- the compiler's part ---
+
+// Where the value of a pattern comes from.
+const (
+	psNone uint8 = iota
+	psDecl
+	psAssign
+	psParam
+	psParamDefault
+	psFor
+	psCatch
+	psProp    // a property of the value of an object pattern
+	psElem    // an element of an array pattern
+	psDefault // a default value
+)
+
+type patFrom struct {
+	kind  uint8
+	value syntax.NodeID
+	key   syntax.NodeID
+}
+
+func (c *fnc) noteErr(kind uint32, value, key syntax.NodeID, text uint32) {
+	e := errEntry{pc: uint32(len(c.ins)), kind: kind, pos: noText, end: text}
+	if value != 0 {
+		n := &c.t.Nodes[int(value)]
+		e.pos = n.Pos
+		e.end = n.End
+	}
+	if key != 0 {
+		n := &c.t.Nodes[int(key)]
+		e.key = n.Pos
+		e.kend = n.End
+	}
+	c.data.errs = append(c.data.errs, e)
+}
+
+func (f *const patFrom) text() uint32 {
+	switch f.kind {
+	case psParamDefault:
+		return vtThree
+	case psFor:
+		return vtFor
+	case psCatch:
+		return vtCatch
+	}
+	return vtValue
+}
+
+// noteObjectPattern comes before the check of the value of a pattern.
+func (c *fnc) noteObjectPattern(n *const syntax.Node, from patFrom) {
+	key := syntax.NodeID(0)
+	plain := true
+	if n.N > 0 {
+		x := c.node(c.kid(n, 0))
+		if x.Kind == syntax.KPropPattern && x.Flags&syntax.FComputed == 0 {
+			key = x.A
+			t := c.node(x.B)
+			plain = t.Kind != syntax.KDefault && t.Kind != syntax.KMember && t.Kind != syntax.KIndex && t.Kind != syntax.KPrivateMember
+		}
+	}
+	nested := from.kind == psProp || from.kind == psElem
+	switch {
+	case key != 0 && (nested || !plain):
+		c.noteErr(ekRead, 0, key, vtValue)
+	case key != 0:
+		c.noteErr(ekProp, from.value, key, from.text())
+	case from.kind == psProp:
+		c.noteErr(ekProp, from.value, from.key, from.text())
+	case from.kind == psElem:
+		c.noteErr(ekReadNone, 0, 0, vtValue)
+	default:
+		c.noteErr(ekWhole, from.value, 0, from.text())
+	}
+}
+
+// noteArrayPattern comes before the iterator of the value of a pattern is taken.
+func (c *fnc) noteArrayPattern(from patFrom) {
+	switch from.kind {
+	case psDecl:
+		// V8 finds the value if its position is where it starts.
+		v := c.node(from.value)
+		if v.Kind == syntax.KCall || v.Kind == syntax.KTagged {
+			v = c.node(v.A)
+			if v.Kind != syntax.KIdent {
+				return
+			}
+		}
+		switch v.Kind {
+		case syntax.KMember, syntax.KIndex, syntax.KPrivateMember, syntax.KBinary, syntax.KLogical, syntax.KSeq, syntax.KCond, syntax.KAssign, syntax.KOptChain, syntax.KUpdate:
+		default:
+			c.noteErr(ekIter, from.value, 0, vtValue)
+		}
+	case psProp:
+		c.noteErr(ekIterOf, from.value, 0, from.text())
+	case psFor:
+		c.noteErr(ekIter, 0, 0, vtFor)
+	}
+}
+
+// --- at run time ---
+
+// errHere is the note of the instruction that runs, and its script.
+func (vm VM) errHere(e *errEntry) uintptr {
+	f := frameAt(vm.s().frame)
+	if f.code == 0 {
+		return 0
+	}
+	c := unsafe(unsafe.FromAddr[Code](f.code).Raw())
+	at := uint32((f.pc-c.ins)/8) - 1
+	d := c.dataRef()
+	for i := 0; i < len(d.errs); i++ {
+		if d.errs[i].pc == at || d.errs[i].pc+1 == at {
+			*e = d.errs[i]
+			return c.info
+		}
+	}
+	return 0
+}
+
+// valueText is BuildDefaultCallSite.
+func (vm VM) valueText(v Value) string {
+	out := vm.goStr(Str(vm.typeOf(v)))
+	switch {
+	case v.isStr():
+		s := vm.goStr(Str(v))
+		if len(s) > 100 {
+			s = s[:100] + "<...>"
+		}
+		return out + " \"" + s + "\""
+	case v == Null, v == True, v == False, v.isNum():
+		return out + " " + vm.describe(v)
+	}
+	return out
+}
+
+func (vm VM) noteText(info uintptr, e *const errEntry, v Value, iter bool) (text string, call bool) {
+	if e.pos == noText {
+		switch e.end {
+		case vtThree:
+			return "(intermediate value)(intermediate value)(intermediate value)", false
+		case vtFor:
+			return ".for", false
+		case vtCatch:
+			return ".catch", false
+		}
+		return vm.valueText(v), false
+	}
+	s, call := vm.sourceText(info, e.pos, e.end, iter)
+	if s == "" {
+		return vm.valueText(v), false
+	}
+	return s, call
+}
+
+// sourceText prints an expression of a function's script; call tells that it is
+// a call, of which only the function is printed then if iter is set.
+func (vm VM) sourceText(info uintptr, pos, end uint32, iter bool) (text string, call bool) {
+	sc := vm.scriptOf(info)
+	tree, id := syntax.ParseExpr(sc.src, pos, end, vm.infoData(info).fnFlags)
+	if id == 0 {
+		return "(intermediate value)", false
+	}
+	p := callPrinter{iter: iter}
+	n := tree.Nodes[int(id)]
+	if iter && (n.Kind == syntax.KCall || n.Kind == syntax.KNew || n.Kind == syntax.KTagged) {
+		p.find(vm, &tree, n.A, true)
+		return string(p.out[:]), true
+	}
+	p.find(vm, &tree, id, true)
+	return string(p.out[:]), false
+}
+
+type callPrinter struct {
+	out    Vec[byte]
+	prints int
+	iter   bool // calls are printed without (...)
+	depth  int
+}
+
+func (p *callPrinter) put(s string) {
+	p.prints++
+	p.out = append(p.out, s...)
+}
+
+func (p *callPrinter) find(vm VM, t *const syntax.Tree, id syntax.NodeID, print bool) {
+	if print {
+		n := p.prints
+		if p.depth < 200 {
+			p.depth++
+			p.visit(vm, t, id)
+			p.depth--
+		}
+		if p.prints != n {
+			return
+		}
+	}
+	p.put("(intermediate value)")
+}
+
+func (p *callPrinter) literal(vm VM, t *const syntax.Tree, n *const syntax.Node) bool {
+	switch n.Kind {
+	case syntax.KNumber:
+		p.put(vm.goStr(vm.numToStr(n.Num)))
+	case syntax.KString:
+		p.put("\"" + t.Strs[int(n.Str)] + "\"")
+	case syntax.KNull:
+		p.put("null")
+	case syntax.KTrue:
+		p.put("true")
+	case syntax.KFalse:
+		p.put("false")
+	default:
+		return false
+	}
+	return true
+}
+
+// constant: the parser of V8 computes these.
+func constant(t *const syntax.Tree, id syntax.NodeID) (float64, bool) {
+	n := &t.Nodes[int(id)]
+	switch n.Kind {
+	case syntax.KNumber:
+		return n.Num, true
+	case syntax.KUnary:
+		if n.Op == syntax.TMinus || n.Op == syntax.TPlus {
+			x, ok := constant(t, n.A)
+			if n.Op == syntax.TMinus {
+				x = -x
+			}
+			return x, ok
+		}
+	case syntax.KBinary:
+		x, ok := constant(t, n.A)
+		if !ok {
+			return 0, false
+		}
+		y, ok := constant(t, n.B)
+		if !ok {
+			return 0, false
+		}
+		switch n.Op {
+		case syntax.TPlus:
+			return x + y, true
+		case syntax.TMinus:
+			return x - y, true
+		case syntax.TStar:
+			return x * y, true
+		case syntax.TSlash:
+			return x / y, true
+		}
+	}
+	return 0, false
+}
+
+func opText(op syntax.Op) string {
+	switch op {
+	case syntax.TPlus:
+		return "+"
+	case syntax.TMinus:
+		return "-"
+	case syntax.TStar:
+		return "*"
+	case syntax.TSlash:
+		return "/"
+	case syntax.TPercent:
+		return "%"
+	case syntax.TStarStar:
+		return "**"
+	case syntax.TAnd:
+		return "&"
+	case syntax.TOr:
+		return "|"
+	case syntax.TXor:
+		return "^"
+	case syntax.TShl:
+		return "<<"
+	case syntax.TSar:
+		return ">>"
+	case syntax.TShr:
+		return ">>>"
+	case syntax.TEq, syntax.TNe:
+		return "=="
+	case syntax.TEqStrict, syntax.TNeStrict:
+		return "==="
+	case syntax.TLt:
+		return "<"
+	case syntax.TGt:
+		return ">"
+	case syntax.TLe:
+		return "<="
+	case syntax.TGe:
+		return ">="
+	case syntax.TIn:
+		return "in"
+	case syntax.TInstanceof:
+		return "instanceof"
+	case syntax.TAndAnd:
+		return "&&"
+	case syntax.TOrOr:
+		return "||"
+	case syntax.TQuestQuest:
+		return "??"
+	case syntax.TNot:
+		return "!"
+	case syntax.TTilde:
+		return "~"
+	case syntax.TTypeof:
+		return "typeof"
+	case syntax.TVoid:
+		return "void"
+	case syntax.TDelete:
+		return "delete"
+	case syntax.TInc:
+		return "++"
+	case syntax.TDec:
+		return "--"
+	}
+	return "?"
+}
+
+func (p *callPrinter) operands(vm VM, t *const syntax.Tree, id syntax.NodeID, op syntax.Op, first bool) {
+	n := &t.Nodes[int(id)]
+	if (n.Kind == syntax.KBinary || n.Kind == syntax.KLogical) && n.Op == op && (first || n.Flags&syntax.FParen == 0) {
+		p.operands(vm, t, n.A, op, false)
+		p.put(" " + opText(op) + " ")
+		p.find(vm, t, n.B, true)
+		return
+	}
+	p.find(vm, t, id, true)
+}
+
+func (p *callPrinter) visit(vm VM, t *const syntax.Tree, id syntax.NodeID) {
+	if id == 0 {
+		p.put("")
+		return
+	}
+	n := &t.Nodes[int(id)]
+	if p.literal(vm, t, n) {
+		return
+	}
+	switch n.Kind {
+	case syntax.KIdent:
+		p.put(t.Strs[int(n.Str)])
+	case syntax.KRegExp:
+		p.put("/" + t.Strs[int(n.Str)] + "/" + t.Strs[int(n.A)])
+	case syntax.KTemplate:
+		if n.N == 1 {
+			p.put("\"" + t.Strs[int(t.Nodes[int(t.Lists[int(n.L)])].Str)] + "\"")
+			return
+		}
+		for i := 1; i < int(n.N); i += 2 {
+			p.find(vm, t, t.Lists[int(n.L)+i], true)
+		}
+	case syntax.KThis:
+		p.put("this")
+	case syntax.KSuper:
+		if n.A != 0 {
+			p.put("super")
+		}
+	case syntax.KNewTarget:
+		p.put(".new.target")
+	case syntax.KArray:
+		p.put("[")
+		for i := 0; i < int(n.N); i++ {
+			if i > 0 {
+				p.put(",")
+			}
+			p.find(vm, t, t.Lists[int(n.L)+i], true)
+		}
+		p.put("]")
+	case syntax.KObject:
+		p.put("{")
+		for i := 0; i < int(n.N); i++ {
+			p.put("(intermediate value)")
+		}
+		p.put("}")
+	case syntax.KUnary:
+		if x, ok := constant(t, id); ok {
+			p.put(vm.goStr(vm.numToStr(x)))
+			return
+		}
+		if a := &t.Nodes[int(n.A)]; n.Op == syntax.TNot {
+			switch a.Kind {
+			case syntax.KNumber:
+				p.put(boolText(a.Num == 0 || a.Num != a.Num))
+				return
+			case syntax.KTrue:
+				p.put("false")
+				return
+			case syntax.KFalse, syntax.KNull:
+				p.put("true")
+				return
+			case syntax.KString:
+				p.put(boolText(t.Strs[int(a.Str)] == ""))
+				return
+			}
+		}
+		p.put("(" + opText(n.Op))
+		if n.Op == syntax.TTypeof || n.Op == syntax.TVoid || n.Op == syntax.TDelete {
+			p.put(" ")
+		}
+		p.find(vm, t, n.A, true)
+		p.put(")")
+	case syntax.KUpdate:
+		p.put("(")
+		if n.Flags&syntax.FPrefix != 0 {
+			p.put(opText(n.Op))
+		}
+		p.find(vm, t, n.A, true)
+		if n.Flags&syntax.FPrefix == 0 {
+			p.put(opText(n.Op))
+		}
+		p.put(")")
+	case syntax.KBinary, syntax.KLogical:
+		if x, ok := constant(t, id); ok {
+			p.put(vm.goStr(vm.numToStr(x)))
+			return
+		}
+		not := n.Op == syntax.TNe || n.Op == syntax.TNeStrict
+		if not {
+			p.put("(!")
+		}
+		p.put("(")
+		p.operands(vm, t, id, n.Op, true)
+		p.put(")")
+		if not {
+			p.put(")")
+		}
+	case syntax.KSeq:
+		p.put("(")
+		for i := 0; i < int(n.N); i++ {
+			if i > 0 {
+				p.put(" , ")
+			}
+			p.find(vm, t, t.Lists[int(n.L)+i], true)
+		}
+		p.put(")")
+	case syntax.KAssign:
+		p.find(vm, t, n.A, true)
+	case syntax.KArrayPattern:
+		p.put("[")
+		for i := 0; i < int(n.N); i++ {
+			if i > 0 {
+				p.put(",")
+			}
+			p.find(vm, t, t.Lists[int(n.L)+i], true)
+		}
+		p.put("]")
+	case syntax.KObjectPattern:
+		p.put("{")
+		for i := 0; i < int(n.N); i++ {
+			p.put("(intermediate value)")
+		}
+		p.put("}")
+	case syntax.KDefault:
+		p.find(vm, t, n.A, true)
+	case syntax.KRest, syntax.KSpread:
+		p.put("(...")
+		p.find(vm, t, n.A, true)
+		p.put(")")
+	case syntax.KCond:
+		p.put("(intermediate value)(intermediate value)(intermediate value)")
+	case syntax.KYield, syntax.KAwait, syntax.KNew:
+		if p.iter && n.Kind == syntax.KNew {
+			p.find(vm, t, n.A, true)
+			return
+		}
+		p.put("(intermediate value)")
+	case syntax.KMember:
+		p.find(vm, t, n.A, true)
+		if n.Flags&syntax.FOptional != 0 {
+			p.put("?")
+		}
+		p.put("." + t.Strs[int(n.Str)])
+	case syntax.KIndex, syntax.KPrivateMember:
+		p.find(vm, t, n.A, true)
+		k := &t.Nodes[int(n.B)]
+		name := StrNone
+		if k.Kind == syntax.KString {
+			name = k.Str
+		} else if k.Kind == syntax.KTemplate && k.N == 1 {
+			name = t.Nodes[int(t.Lists[int(k.L)])].Str
+		}
+		if name != StrNone {
+			if n.Flags&syntax.FOptional != 0 {
+				p.put("?")
+			}
+			p.put("." + t.Strs[int(name)])
+			return
+		}
+		if n.Flags&syntax.FOptional != 0 {
+			p.put("?.")
+		}
+		p.put("[")
+		if n.Kind == syntax.KPrivateMember {
+			p.put("#" + t.Strs[int(k.Str)])
+		} else {
+			p.find(vm, t, n.B, true)
+		}
+		p.put("]")
+	case syntax.KCall, syntax.KTagged:
+		p.find(vm, t, n.A, true)
+		if !p.iter {
+			p.put("(...)")
+		}
+	case syntax.KOptChain:
+		p.visit(vm, t, n.A)
+	case syntax.KImportCall:
+		p.put("import(")
+		p.find(vm, t, n.A, true)
+		p.put(")")
+	}
+}
+
+const StrNone = syntax.StrID(-1)
+
+func boolText(b bool) string {
+	if b {
+		return "true"
+	}
+	return "false"
+}
+
+// throwCallee says what was called that is not a function, in the words of the
+// source.
+func (vm VM) throwCallee(v Value, ctor bool) Value {
+	f := frameAt(vm.s().frame)
+	what := ""
+	if f.code != 0 {
+		c := unsafe(unsafe.FromAddr[Code](f.code).Raw())
+		at := uint32((f.pc-c.ins)/8) - 1
+		d := c.dataRef()
+		for i := 0; i+1 < len(d.callText); i += 2 {
+			if d.callText[i].pc == at || d.callText[i].pc+1 == at {
+				what, _ = vm.sourceText(c.info, d.callText[i].pos, d.callText[i+1].pos, false)
+			}
+		}
+	}
+	if what == "" {
+		what = vm.valueText(v)
+	}
+	if ctor {
+		return vm.throwType(what + " is not a constructor")
+	}
+	return vm.throwType(what + " is not a function")
+}
+
+const iterProp = " is not iterable (cannot read property Symbol(Symbol.iterator))"
+
+// throwNotIterable is for a value without an iterator.
+func (vm VM) throwNotIterable(v Value) Value {
+	var e errEntry
+	info := vm.errHere(&e)
+	if info == 0 {
+		return vm.throwType(vm.valueText(v) + iterProp)
+	}
+	switch e.kind {
+	case ekSpread:
+		if !v.isNullish() {
+			return vm.throwType("Spread syntax requires ...iterable[Symbol.iterator] to be a function")
+		}
+		s, _ := vm.noteText(info, &e, v, true)
+		return vm.throwType(s + " is not iterable (cannot read property " + vm.describe(v) + ")")
+	case ekIterOf:
+		s, _ := vm.noteText(info, &e, v, false)
+		if v.isNullish() {
+			return vm.throwType("Cannot destructure property 'Symbol(Symbol.iterator)' of '" + s + "' as it is " + vm.describe(v) + ".")
+		}
+		return vm.throwType(s + iterProp)
+	case ekAsync:
+		if v.isNullish() {
+			return vm.throwReadOf(v, vm.sy(syAsyncIterator))
+		}
+		s, call := vm.noteText(info, &e, v, true)
+		if call {
+			return vm.throwType(s + " is not a function or its return value is not async iterable")
+		}
+		return vm.throwType(s + " is not async iterable")
+	case ekIter:
+		s, call := vm.noteText(info, &e, v, true)
+		if call {
+			return vm.throwType(s + " is not a function or its return value is not iterable")
+		}
+		return vm.throwType(s + " is not iterable")
+	}
+	return vm.throwType(vm.valueText(v) + iterProp)
+}
+
+// throwPattern is for a null or undefined value of an object pattern, and other
+// checks of one.
+func (vm VM) throwPattern(v Value) Value {
+	var e errEntry
+	info := vm.errHere(&e)
+	x := vm.describe(v)
+	key := ""
+	if info != 0 && e.kend != 0 {
+		sc := vm.scriptOf(info)
+		tree, id := syntax.ParseExpr(sc.src, e.key, e.kend, 0)
+		if id != 0 {
+			n := &tree.Nodes[int(id)]
+			if n.Kind == syntax.KNumber {
+				key = vm.goStr(vm.numToStr(n.Num))
+			} else if n.Kind == syntax.KIdent || n.Kind == syntax.KString {
+				key = tree.Strs[int(n.Str)]
+			}
+		}
+		if key == "" {
+			key = string(sc.src[int(e.key):int(e.kend)])
+		}
+	}
+	switch {
+	case info == 0, e.kind == ekReadNone:
+		return vm.throwType("Cannot read properties of " + x)
+	case e.kind == ekRead:
+		return vm.throwType("Cannot read properties of " + x + " (reading '" + key + "')")
+	}
+	s, _ := vm.noteText(info, &e, v, false)
+	if e.kind == ekProp {
+		return vm.throwType("Cannot destructure property '" + key + "' of '" + s + "' as it is " + x + ".")
+	}
+	return vm.throwType("Cannot destructure '" + s + "' as it is " + x + ".")
+}

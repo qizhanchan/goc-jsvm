@@ -1,0 +1,350 @@
+package wasm
+
+import "strconv"
+
+// reader reads the binary format. The first error sticks and moves the
+// position to the end, so that loops stop.
+type reader struct {
+	base   uintptr // of byte 0 of the module
+	pos    int
+	end    int
+	failed bool
+	errOff int
+	errMsg string
+}
+
+func (r *reader) fail(off int, msg string) {
+	if r.failed {
+		return
+	}
+	r.failed = true
+	r.errOff = off
+	r.errMsg = msg
+	r.pos = r.end
+}
+
+func (r *const reader) more() bool { return r.pos < r.end }
+
+func (r *const reader) at(pos int) uint8 { return ld8(r.base + uintptr(pos)) }
+
+func (r *reader) avail(n int) bool {
+	if n > r.end-r.pos {
+		r.fail(r.pos, "expected "+strconv.Itoa(n)+" bytes, fell off end")
+		return false
+	}
+	return true
+}
+
+func (r *reader) skip(n int) {
+	if r.avail(n) {
+		r.pos += n
+	}
+}
+
+func (r *reader) u8() uint8 {
+	if r.pos >= r.end {
+		_ = r.avail(1)
+		return 0
+	}
+	v := r.at(r.pos)
+	r.pos++
+	return v
+}
+
+func (r *reader) fixed32() uint32 {
+	if !r.avail(4) {
+		return 0
+	}
+	v := ld32(r.base + uintptr(r.pos))
+	r.pos += 4
+	return v
+}
+
+func (r *reader) fixed64() uint64 {
+	if !r.avail(8) {
+		return 0
+	}
+	v := ld64(r.base + uintptr(r.pos))
+	r.pos += 8
+	return v
+}
+
+func (r *reader) u32(name string) uint32 {
+	if r.pos < r.end {
+		if b := r.at(r.pos); b < 0x80 {
+			r.pos++
+			return uint32(b)
+		}
+	}
+	return uint32(r.leb(32, false, name))
+}
+
+func (r *reader) u64(name string) uint64 {
+	if r.pos < r.end {
+		if b := r.at(r.pos); b < 0x80 {
+			r.pos++
+			return uint64(b)
+		}
+	}
+	return r.leb(64, false, name)
+}
+
+func (r *reader) i32(name string) int32 {
+	if r.pos < r.end {
+		if b := r.at(r.pos); b < 0x80 {
+			r.pos++
+			return int32(uint32(b)<<25) >> 25
+		}
+	}
+	return int32(r.leb(32, true, name))
+}
+
+func (r *reader) i64(name string) int64 {
+	if r.pos < r.end {
+		if b := r.at(r.pos); b < 0x80 {
+			r.pos++
+			return int64(uint64(b)<<57) >> 57
+		}
+	}
+	return int64(r.leb(64, true, name))
+}
+
+func (r *reader) i33(name string) int64 {
+	if r.pos < r.end {
+		if b := r.at(r.pos); b < 0x80 {
+			r.pos++
+			return int64(uint64(b)<<57) >> 57
+		}
+	}
+	return int64(r.leb(33, true, name))
+}
+
+func (r *reader) leb(bits uint, signed bool, name string) uint64 {
+	var v uint64
+	shift := uint(0)
+	last := (bits+6)/7 - 1
+	p := r.pos
+	for i := uint(0); ; i++ {
+		if p >= r.end {
+			r.fail(p, "reached end while decoding "+name)
+			return 0
+		}
+		b := r.at(p)
+		v |= uint64(b&0x7f) << shift
+		if i == last {
+			if b&0x80 != 0 {
+				r.fail(p, "length overflow while decoding "+name)
+				return 0
+			}
+			used := bits - last*7
+			ok := false
+			if signed {
+				top := int8(b<<1) >> 1 // sign-extended payload
+				x := top >> (used - 1)
+				ok = x == 0 || x == -1
+			} else {
+				ok = b < 1<<used
+			}
+			if !ok {
+				r.fail(p, "extra bits in varint")
+				return 0
+			}
+		}
+		p++
+		shift += 7
+		if b&0x80 == 0 {
+			break
+		}
+	}
+	r.pos = p
+	if signed && shift < 64 {
+		v = uint64(int64(v<<(64-shift)) >> (64 - shift))
+	}
+	return v
+}
+
+// heapType reads a heap type; types is how many the module has so far.
+func (r *reader) heapType(types int) uint32 {
+	at := r.pos
+	v := r.i33("heap type")
+	if r.failed {
+		return hNone
+	}
+	if v >= 0 {
+		if v >= maxTypes {
+			r.fail(at, "Type index "+strconv.FormatInt(v, 10)+" is greater than the maximum number 1000000 of type definitions supported by V8")
+			return hNone
+		}
+		if int(v) >= types {
+			r.fail(at, "Type index "+strconv.FormatInt(v, 10)+" is out of bounds")
+			return hNone
+		}
+		return uint32(v)
+	}
+	if r.pos == at+1 {
+		c := uint32(v) & 0x7f
+		if c >= 0x69 && c <= 0x74 {
+			return hAbstract | c
+		}
+	}
+	r.fail(at, "Unknown heap type "+strconv.FormatInt(v, 10))
+	return hNone
+}
+
+func (r *reader) valType(types int) ValType {
+	at := r.pos
+	if at >= r.end {
+		r.fail(at, "value type opcode")
+		return Bottom
+	}
+	c := uint32(r.at(at))
+	r.pos++
+	switch {
+	case c >= 0x7b && c <= 0x7f:
+		return ValType(c)
+	case c >= 0x69 && c <= 0x74:
+		return ValType(kRefNull | (hAbstract|c)<<8)
+	case c == kRef || c == kRefNull:
+		h := r.heapType(types)
+		if r.failed {
+			return Bottom
+		}
+		return ValType(c | h<<8)
+	}
+	r.fail(at, "invalid value type 0x"+strconv.FormatUint(uint64(c), 16))
+	return Bottom
+}
+
+// skipImm goes over the immediates of an instruction whose opcode was read.
+// The code is known to be valid.
+func (r *reader) skipImm(op, types int) {
+	switch op {
+	case opBlock, opLoop, opIf, opTry:
+		r.skipBlockType(types)
+	case opTryTable:
+		r.skipBlockType(types)
+		for range int(r.u32("")) {
+			if k := r.u8(); k < 2 {
+				_ = r.u32("")
+			}
+			_ = r.u32("")
+		}
+	case opBr, opBrIf, opBrOnNull, opBrOnNonNull, opCatch, opDelegate, opRethrow, opThrow,
+		opCallFunction, opReturnCall, opCallRef, opReturnCallRef,
+		opLocalGet, opLocalSet, opLocalTee, opGlobalGet, opGlobalSet, opTableGet, opTableSet,
+		opMemorySize, opMemoryGrow, opRefFunc, opDataDrop, opMemoryFill, opElemDrop,
+		opTableGrow, opTableSize, opTableFill:
+		_ = r.u32("")
+	case opStructNew, opStructNewDefault, opArrayNew, opArrayNewDefault, opArrayGet, opArrayGetS, opArrayGetU, opArraySet, opArrayFill:
+		_ = r.u32("")
+	case opRefTest, opRefTestNull, opRefCast, opRefCastNull:
+		_ = r.heapType(types)
+	case opBrOnCast, opBrOnCastFail:
+		r.pos++
+		_ = r.u32("")
+		_ = r.heapType(types)
+		_ = r.heapType(types)
+	case opStructGet, opStructGetS, opStructGetU, opStructSet, opArrayNewFixed, opArrayNewData, opArrayNewElem, opArrayCopy, opArrayInitData, opArrayInitElem:
+		_ = r.u32("")
+		_ = r.u32("")
+	case opCallIndirect, opReturnCallIndirect, opMemoryInit, opMemoryCopy, opTableInit, opTableCopy:
+		_ = r.u32("")
+		_ = r.u32("")
+	case opBrTable:
+		for range int(r.u32("")) + 1 {
+			_ = r.u32("")
+		}
+	case opSelectWithType:
+		_ = r.u32("")
+		_ = r.valType(types)
+	case opRefNull:
+		_ = r.heapType(types)
+	case opI32Const:
+		_ = r.i32("")
+	case opI64Const:
+		_ = r.i64("")
+	case opF32Const:
+		r.pos += 4
+	case opF64Const:
+		r.pos += 8
+	case opS128Const, opI8x16Shuffle:
+		r.pos += 16
+	case opAtomicFence:
+		r.pos++
+	default:
+		switch opTab[op].cls {
+		case clsLoad, clsStore, clsAtomicLoad, clsAtomicStore, clsAtomicRmw, clsAtomicCas, clsAtomicWait, clsAtomicNotify:
+			_ = r.memImm()
+		case clsLoadLane, clsStoreLane:
+			_ = r.memImm()
+			r.pos++
+		case clsExtract, clsReplace:
+			r.pos++
+		}
+	}
+}
+
+func (r *reader) skipBlockType(types int) {
+	if b := r.at(r.pos); b == 0x40 {
+		r.pos++
+	} else if b == kRef || b == kRefNull {
+		_ = r.valType(types)
+	} else {
+		_ = r.i33("")
+	}
+}
+
+type memImm struct {
+	off uint64
+	mem int
+}
+
+func (r *reader) memImm() memImm {
+	a := r.u32("")
+	mem := 0
+	if a&0x40 != 0 {
+		mem = int(r.u32(""))
+	}
+	return memImm{off: r.u64(""), mem: mem}
+}
+
+// opcode reads an opcode of valid code.
+func (r *reader) opcode() int {
+	op := int(r.u8())
+	if op >= 0xfb && op <= 0xfe {
+		return prefixBase[op-0xfb] + int(r.u32(""))
+	}
+	return op
+}
+
+// skipDead goes to the next else, catch, delegate or end that belongs to the
+// current block, without reading it.
+func (r *reader) skipDead(types int) {
+	depth := 0
+	for {
+		at := r.pos
+		op := r.opcode()
+		switch op {
+		case opBlock, opLoop, opIf, opTry, opTryTable:
+			depth++
+		case opElse, opCatch, opCatchAll:
+			if depth == 0 {
+				r.pos = at
+				return
+			}
+		case opEnd:
+			if depth == 0 {
+				r.pos = at
+				return
+			}
+			depth--
+		case opDelegate:
+			if depth == 0 {
+				r.pos = at
+				return
+			}
+			depth--
+		}
+		r.skipImm(op, types)
+	}
+}

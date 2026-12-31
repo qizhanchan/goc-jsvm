@@ -1,0 +1,154 @@
+package asm
+
+import "math"
+
+// IsAddImm reports whether v or -v fits the immediate of ADD and SUB: 12 bits,
+// optionally shifted left by 12.
+func IsAddImm(v int64) bool {
+	u := uint64(v)
+	if v < 0 {
+		u = -u
+	}
+	return u < 1<<12 || u&0xfff == 0 && u < 1<<24
+}
+
+// IsLogicalImm reports whether v can be the immediate of AND, ORR, EOR and
+// ANDS at 64 bits, or at 32 bits (only the low half of v counts).
+func IsLogicalImm(v uint64, is64 bool) bool {
+	_, ok := logicalImm(v, is64)
+	return ok
+}
+
+func ones(n uint32) uint64 {
+	if n >= 64 {
+		return ^uint64(0)
+	}
+	return 1<<n - 1
+}
+
+// logicalImm encodes a bitmask immediate as N:immr:imms, placed at bit 10. The
+// encodable values are a run of ones, rotated, repeated over elements of 2 to
+// 64 bits.
+func logicalImm(v uint64, is64 bool) (uint32, bool) {
+	if !is64 {
+		v &= 0xffffffff
+		v |= v << 32
+	}
+	if v == 0 || v == ^uint64(0) {
+		return 0, false
+	}
+	size := uint32(64)
+	for size > 2 {
+		h := size / 2
+		if (v^v>>h)&ones(h) != 0 {
+			break
+		}
+		size = h
+	}
+	m := ones(size)
+	e := v & m
+	// rot is the right rotation that takes the run to bit 0.
+	rot := uint32(0)
+	if e&1 == 0 {
+		rot = trailingZeros(e)
+	} else {
+		top := uint32(0)
+		for e>>(size-1-top)&1 != 0 {
+			top++
+		}
+		rot = (size - top) % size
+	}
+	run := (e>>rot | e<<(size-rot)) & m
+	if run&(run+1) != 0 {
+		return 0, false
+	}
+	n := trailingZeros(^run)
+	immr := (size - rot) % size
+	imms := (^(size*2 - 1) & 0x3f) | (n - 1)
+	enc := immr<<6 | imms
+	if size == 64 {
+		enc = immr<<6 | (n - 1) | 1<<12
+	}
+	return enc << 10, true
+}
+
+// logicalImmValue decodes the N:immr:imms field of w; ok is false for a
+// reserved encoding.
+func logicalImmValue(w uint32, is64 bool) (uint64, bool) {
+	n := w >> 22 & 1
+	immr := w >> 16 & 63
+	imms := w >> 10 & 63
+	size := uint32(64)
+	if n == 0 {
+		size = 32
+		for size > 1 && imms&size != 0 {
+			size /= 2
+		}
+		if size < 2 {
+			return 0, false
+		}
+	} else if !is64 {
+		return 0, false
+	}
+	s := imms & (size - 1)
+	r := immr & (size - 1)
+	if s == size-1 {
+		return 0, false
+	}
+	e := ones(s + 1)
+	if r != 0 {
+		e = (e>>r | e<<(size-r)) & ones(size)
+	}
+	for size < 64 {
+		e |= e << size
+		size *= 2
+	}
+	if !is64 {
+		e &= 0xffffffff
+	}
+	return e, true
+}
+
+func trailingZeros(v uint64) uint32 {
+	n := uint32(0)
+	if v == 0 {
+		return 64
+	}
+	for v&0xff == 0 {
+		v >>= 8
+		n += 8
+	}
+	for v&1 == 0 {
+		v >>= 1
+		n++
+	}
+	return n
+}
+
+// IsFloatImm reports whether v can be the immediate of FMOV: plus or minus
+// n/16 * 2^e with 16 <= n <= 31 and -3 <= e <= 4.
+func IsFloatImm(v float64) bool {
+	_, ok := floatImm(v)
+	return ok
+}
+
+func floatImm(v float64) (uint32, bool) {
+	b := math.Float64bits(v)
+	if b<<16 != 0 {
+		return 0, false
+	}
+	// aBbbbbbb bbcdefgh: B is the inverse of b, repeated 8 times.
+	e := uint32(b>>54) & 0x1ff
+	if e != 0x100 && e != 0xff {
+		return 0, false
+	}
+	return uint32(b>>63)<<7 | (e&1)<<6 | uint32(b>>48)&0x3f, true
+}
+
+func floatImmValue(i uint32) float64 {
+	e := uint64(0x100)
+	if i&0x40 != 0 {
+		e = 0xff
+	}
+	return math.Float64frombits(uint64(i>>7&1)<<63 | e<<54 | uint64(i&0x3f)<<48)
+}

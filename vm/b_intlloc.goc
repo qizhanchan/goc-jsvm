@@ -1,0 +1,663 @@
+package vm
+
+import "github.com/qizhanchan/goc-jsvm/intl"
+
+// Intl.Locale, Intl.DisplayNames, Intl.ListFormat and Intl.RelativeTimeFormat.
+
+type localeState struct {
+	tag intl.Tag
+}
+
+type namesState struct {
+	f      intl.NameFmt
+	locale string
+}
+
+type listState struct {
+	f          intl.ListFmt
+	locale     string
+	typ, style int
+}
+
+type relState struct {
+	f          intl.RelFmt
+	locale, ns string
+}
+
+func (vm VM) setupIntlLocale(o Obj) {
+	_, p := vm.intlClass(o, "Locale", 1, localeCtor, rIntlLocaleProto)
+	_ = vm.fn(p, "toString", 0, locToString)
+	_ = vm.fn(p, "maximize", 0, locMaximize)
+	_ = vm.fn(p, "minimize", 0, locMinimize)
+	_ = vm.getter(p, "baseName", locBaseName)
+	_ = vm.getter(p, "language", locLanguage)
+	_ = vm.getter(p, "script", locScript)
+	_ = vm.getter(p, "region", locRegion)
+	_ = vm.getter(p, "variants", locVariants)
+	_ = vm.getter(p, "calendar", locCalendar)
+	_ = vm.getter(p, "caseFirst", locCaseFirst)
+	_ = vm.getter(p, "collation", locCollation)
+	_ = vm.getter(p, "firstDayOfWeek", locFirstDay)
+	_ = vm.getter(p, "hourCycle", locHourCycle)
+	_ = vm.getter(p, "numberingSystem", locNumbering)
+	_ = vm.getter(p, "numeric", locNumeric)
+	_ = vm.fn(p, "getCalendars", 0, locGetCalendars)
+	_ = vm.fn(p, "getCollations", 0, locGetCollations)
+	_ = vm.fn(p, "getHourCycles", 0, locGetHourCycles)
+	_ = vm.fn(p, "getNumberingSystems", 0, locGetNumbering)
+	_ = vm.fn(p, "getTextInfo", 0, locGetTextInfo)
+	_ = vm.fn(p, "getTimeZones", 0, locGetTimeZones)
+	_ = vm.fn(p, "getWeekInfo", 0, locGetWeekInfo)
+
+	c, p2 := vm.intlClass(o, "DisplayNames", 2, namesCtor, rIntlNamesProto)
+	_ = vm.fn(c, "supportedLocalesOf", 1, supportedLocales)
+	_ = vm.fn(p2, "of", 1, dnOf)
+	_ = vm.fn(p2, "resolvedOptions", 0, dnResolved)
+
+	c, p2 = vm.intlClass(o, "ListFormat", 0, listCtor, rIntlListProto)
+	_ = vm.fn(c, "supportedLocalesOf", 1, supportedLocales)
+	_ = vm.fn(p2, "format", 1, lfFormat)
+	_ = vm.fn(p2, "formatToParts", 1, lfFormatToParts)
+	_ = vm.fn(p2, "resolvedOptions", 0, lfResolved)
+
+	c, p2 = vm.intlClass(o, "RelativeTimeFormat", 0, relCtor, rIntlRelativeProto)
+	_ = vm.fn(c, "supportedLocalesOf", 1, supportedLocales)
+	_ = vm.fn(p2, "format", 2, rtFormat)
+	_ = vm.fn(p2, "formatToParts", 2, rtFormatToParts)
+	_ = vm.fn(p2, "resolvedOptions", 0, rtResolved)
+}
+
+// --- Locale ---
+
+func localeCtor(vm VM, a Args) Value {
+	if !a.isNew() {
+		return vm.throwType("Constructor Intl.Locale requires 'new'")
+	}
+	p := vm.intlProto(a, rIntlLocaleProto)
+	if p == Exc {
+		return Exc
+	}
+	v := a.at(0)
+	if !v.isStr() && !v.isObj() {
+		return vm.throwType("First argument to Intl.Locale constructor can't be empty or missing")
+	}
+	var t intl.Tag
+	if v.isKind(KIntl) && Obj(v).f(ixClass) == intV(icLocale) {
+		t = intlAt[localeState](Obj(v)).tag.Clone()
+	} else {
+		s := vm.toStr(v)
+		if s == Exc {
+			return Exc
+		}
+		ok := false
+		t, ok = intl.ParseTag(vm.goStr(Str(s)))
+		if !ok {
+			return vm.throwRange("Incorrect locale information provided")
+		}
+	}
+	o := vm.options(a.at(1), true)
+	bad := func(name string) Value {
+		return vm.throwRange("Incorrect locale information provided")
+	}
+	changed := false
+	if s := o.text("language"); s != nil {
+		if !intl.IsLanguage(s) {
+			return bad("language")
+		}
+		t.Lang = s
+		changed = true
+	}
+	if s := o.text("script"); s != nil {
+		if !intl.IsScript(s) {
+			return bad("script")
+		}
+		t.Script = s
+		changed = true
+	}
+	if s := o.text("region"); s != nil {
+		if !intl.IsRegion(s) {
+			return bad("region")
+		}
+		t.Region = s
+		changed = true
+	}
+	if s := o.text("variants"); s != nil {
+		if !t.SetVariants(s) {
+			return bad("variants")
+		}
+		changed = true
+	}
+	if o.bad {
+		return Exc
+	}
+	if changed {
+		ok := false
+		t, ok = intl.ParseTag(t.String())
+		if !ok {
+			return bad("")
+		}
+	}
+	o.keywordOf(&t, "ca", "calendar")
+	o.keywordOf(&t, "co", "collation")
+	if s := o.text("firstDayOfWeek"); s != nil {
+		d := intl.WeekdayType(s)
+		if !intl.IsType(d) {
+			_ = vm.throwRange("Invalid firstDayOfWeek : " + s)
+			return Exc
+		}
+		o.keyword(&t, "fw", d)
+	}
+	if s := o.str("hourCycle", "h11|h12|h23|h24", ""); s != "" {
+		o.keyword(&t, "hc", s)
+	}
+	if s := o.str("caseFirst", "upper|lower|false", ""); s != "" {
+		o.keyword(&t, "kf", s)
+	}
+	if n := o.boolean("numeric"); n == True {
+		o.keyword(&t, "kn", "true")
+	} else if n == False {
+		o.keyword(&t, "kn", "false")
+	}
+	o.keywordOf(&t, "nu", "numberingSystem")
+	if o.bad {
+		return Exc
+	}
+	return vm.newLocale(p, move t).v()
+}
+
+func (r *optReader) keywordOf(t *intl.Tag, k, name string) {
+	v := r.typed(name)
+	r.keyword(t, k, v)
+}
+
+func (r *optReader) keyword(t *intl.Tag, k string, v ?string) {
+	if v != nil && !r.bad {
+		t.Set(k, intl.CanonType(k, v))
+	}
+}
+
+func (vm VM) newLocale(proto Value, move t intl.Tag) Obj {
+	return vm.newIntl(proto, icLocale, unsafe.Leak(Box(localeState{move t})).Addr())
+}
+
+func (vm VM) thisLocale(a Args, name string) ?*intl.Tag {
+	o := vm.intlThis(a, icLocale, "Locale.prototype."+name)
+	if o == 0 {
+		return nil
+	}
+	return &intlAt[localeState](o).tag
+}
+
+func locToString(vm VM, a Args) Value {
+	t := vm.thisLocale(a, "toString")
+	if t == nil {
+		return Exc
+	}
+	return vm.str(t.String()).v()
+}
+
+func locMaximize(vm VM, a Args) Value {
+	t := vm.thisLocale(a, "maximize")
+	if t == nil {
+		return Exc
+	}
+	c := t.Clone()
+	c.Maximize()
+	return vm.newLocale(vm.in(rIntlLocaleProto), move c).v()
+}
+
+func locMinimize(vm VM, a Args) Value {
+	t := vm.thisLocale(a, "minimize")
+	if t == nil {
+		return Exc
+	}
+	c := t.Clone()
+	c.Minimize()
+	return vm.newLocale(vm.in(rIntlLocaleProto), move c).v()
+}
+
+func (vm VM) locKey(a Args, name, key string) Value {
+	t := vm.thisLocale(a, name)
+	if t == nil {
+		return Exc
+	}
+	v := t.Get(key)
+	if v == nil {
+		return Undefined
+	}
+	return vm.str(v).v()
+}
+
+func (vm VM) locPart(a Args, name string, get func(t *const intl.Tag) string) Value {
+	t := vm.thisLocale(a, name)
+	if t == nil {
+		return Exc
+	}
+	s := get(t)
+	if s == "" {
+		return Undefined
+	}
+	return vm.str(s).v()
+}
+
+func locBaseName(vm VM, a Args) Value {
+	return vm.locPart(a, "baseName", func(t *const intl.Tag) string { return t.Base() })
+}
+
+func locLanguage(vm VM, a Args) Value {
+	return vm.locPart(a, "language", func(t *const intl.Tag) string { return t.Lang })
+}
+
+func locScript(vm VM, a Args) Value {
+	return vm.locPart(a, "script", func(t *const intl.Tag) string { return t.Script })
+}
+
+func locRegion(vm VM, a Args) Value {
+	return vm.locPart(a, "region", func(t *const intl.Tag) string { return t.Region })
+}
+
+func locVariants(vm VM, a Args) Value {
+	return vm.locPart(a, "variants", func(t *const intl.Tag) string {
+		s := ""
+		for i, v := range t.Variants {
+			if i > 0 {
+				s += "-"
+			}
+			s += v
+		}
+		return s
+	})
+}
+
+func locCalendar(vm VM, a Args) Value  { return vm.locKey(a, "calendar", "ca") }
+func locCaseFirst(vm VM, a Args) Value { return vm.locKey(a, "caseFirst", "kf") }
+func locCollation(vm VM, a Args) Value { return vm.locKey(a, "collation", "co") }
+func locFirstDay(vm VM, a Args) Value  { return vm.locKey(a, "firstDayOfWeek", "fw") }
+func locHourCycle(vm VM, a Args) Value { return vm.locKey(a, "hourCycle", "hc") }
+func locNumbering(vm VM, a Args) Value { return vm.locKey(a, "numberingSystem", "nu") }
+
+func locNumeric(vm VM, a Args) Value {
+	t := vm.thisLocale(a, "numeric")
+	if t == nil {
+		return Exc
+	}
+	v := t.Get("kn")
+	return boolV(v != nil && v == "")
+}
+
+func locGetCalendars(vm VM, a Args) Value {
+	t := vm.thisLocale(a, "getCalendars")
+	if t == nil {
+		return Exc
+	}
+	if v := t.Get("ca"); v != nil {
+		return vm.stringArray([]const string{v})
+	}
+	return vm.stringArray(intl.CalendarsOf(t)[:])
+}
+
+func locGetCollations(vm VM, a Args) Value {
+	t := vm.thisLocale(a, "getCollations")
+	if t == nil {
+		return Exc
+	}
+	if v := t.Get("co"); v != nil {
+		return vm.stringArray([]const string{v})
+	}
+	return vm.stringArray(intl.CollationsOf(t)[:])
+}
+
+func locGetHourCycles(vm VM, a Args) Value {
+	t := vm.thisLocale(a, "getHourCycles")
+	if t == nil {
+		return Exc
+	}
+	if v := t.Get("hc"); v != nil {
+		return vm.stringArray([]const string{v})
+	}
+	return vm.stringArray([]const string{intl.HourCycleOf(t)})
+}
+
+func locGetNumbering(vm VM, a Args) Value {
+	t := vm.thisLocale(a, "getNumberingSystems")
+	if t == nil {
+		return Exc
+	}
+	if v := t.Get("nu"); v != nil {
+		return vm.stringArray([]const string{v})
+	}
+	_, l := intl.Available(t)
+	if l < 0 {
+		return vm.stringArray([]const string{"latn"})
+	}
+	return vm.stringArray([]const string{intl.DefaultNS(l)})
+}
+
+func locGetTextInfo(vm VM, a Args) Value {
+	t := vm.thisLocale(a, "getTextInfo")
+	if t == nil {
+		return Exc
+	}
+	r := vm.newPlain()
+	d := "ltr"
+	if intl.IsRTL(t) {
+		d = "rtl"
+	}
+	vm.setText(r, "direction", d)
+	return r.v()
+}
+
+func locGetTimeZones(vm VM, a Args) Value {
+	t := vm.thisLocale(a, "getTimeZones")
+	if t == nil {
+		return Exc
+	}
+	if t.Region == "" {
+		return Undefined
+	}
+	return vm.stringArray(intl.ZonesOf(t.Region)[:])
+}
+
+func locGetWeekInfo(vm VM, a Args) Value {
+	t := vm.thisLocale(a, "getWeekInfo")
+	if t == nil {
+		return Exc
+	}
+	first, from, to, _ := intl.WeekInfo(t)
+	r := vm.newPlain()
+	vm.setInt(r, "firstDay", first)
+	w := vm.newArray(0)
+	for d := 1; d <= 7; d++ {
+		if from <= to && d >= from && d <= to || from > to && (d >= from || d <= to) {
+			vm.push(w, intV(int32(d)))
+		}
+	}
+	vm.setProp(r, "weekend", w.v())
+	return r.v()
+}
+
+// --- DisplayNames ---
+
+const (
+	nameTypes  = "language|region|script|currency|calendar|dateTimeField"
+	nameStyles = "long|short|narrow"
+)
+
+func noKeys(l intl.Loc, key, val string) bool { return false }
+
+func namesCtor(vm VM, a Args) Value {
+	if !a.isNew() {
+		return vm.throwType("Constructor Intl.DisplayNames requires 'new'")
+	}
+	p := vm.intlProto(a, rIntlNamesProto)
+	if p == Exc {
+		return Exc
+	}
+	l, ok := vm.localeList(a.at(0))
+	if !ok {
+		return Exc
+	}
+	if a.at(1) == Undefined {
+		return vm.throwType("Required option \"type\" must not be undefined")
+	}
+	r := vm.options(a.at(1), false)
+	_ = r.str("localeMatcher", "lookup|best fit", "best fit")
+	st := namesState{}
+	st.f.Style = wordIndex(nameStyles, r.str("style", nameStyles, "long"))
+	st.f.Type = wordIndex(nameTypes, r.str("type", nameTypes, ""))
+	if st.f.Type < 0 && !r.bad {
+		return vm.throwType("Required option \"type\" must not be undefined")
+	}
+	st.f.Fallback = r.str("fallback", "code|none", "code") == "code"
+	st.f.Dialect = r.str("languageDisplay", "dialect|standard", "dialect") == "dialect"
+	if r.bad {
+		return Exc
+	}
+	res := intl.Resolve(l[:], vm.DefaultLocale(), []const string{}, []const ?string{}, noKeys)
+	st.locale = res.Locale
+	st.f.Loc = res.Loc
+	return vm.newIntl(p, icNames, unsafe.Leak(Box(st)).Addr()).v()
+}
+
+func dnOf(vm VM, a Args) Value {
+	o := vm.intlThis(a, icNames, "DisplayNames.prototype.of")
+	if o == 0 {
+		return Exc
+	}
+	s := vm.toStr(a.at(0))
+	if s == Exc {
+		return Exc
+	}
+	n, ok := intlAt[namesState](o).f.Of(vm.goStr(Str(s)))
+	if !ok {
+		return vm.throwRange("Invalid argument : " + vm.goStr(Str(s)))
+	}
+	if n == nil {
+		return Undefined
+	}
+	return vm.str(n).v()
+}
+
+func dnResolved(vm VM, a Args) Value {
+	o := vm.intlThis(a, icNames, "DisplayNames.prototype.resolvedOptions")
+	if o == 0 {
+		return Exc
+	}
+	st := intlAt[namesState](o)
+	r := vm.newPlain()
+	vm.setText(r, "locale", st.locale)
+	vm.setText(r, "style", wordAt(nameStyles, st.f.Style))
+	vm.setText(r, "type", wordAt(nameTypes, st.f.Type))
+	f := "none"
+	if st.f.Fallback {
+		f = "code"
+	}
+	vm.setText(r, "fallback", f)
+	if st.f.Type == intl.NameLanguage {
+		d := "standard"
+		if st.f.Dialect {
+			d = "dialect"
+		}
+		vm.setText(r, "languageDisplay", d)
+	}
+	return r.v()
+}
+
+// --- ListFormat ---
+
+const listTypes = "conjunction|disjunction|unit"
+
+func listCtor(vm VM, a Args) Value {
+	if !a.isNew() {
+		return vm.throwType("Constructor Intl.ListFormat requires 'new'")
+	}
+	p := vm.intlProto(a, rIntlListProto)
+	if p == Exc {
+		return Exc
+	}
+	l, ok := vm.localeList(a.at(0))
+	if !ok {
+		return Exc
+	}
+	r := vm.options(a.at(1), false)
+	_ = r.str("localeMatcher", "lookup|best fit", "best fit")
+	st := listState{}
+	st.typ = wordIndex(listTypes, r.str("type", listTypes, "conjunction"))
+	st.style = wordIndex(nameStyles, r.str("style", nameStyles, "long"))
+	if r.bad {
+		return Exc
+	}
+	res := intl.Resolve(l[:], vm.DefaultLocale(), []const string{}, []const ?string{}, noKeys)
+	st.locale = res.Locale
+	st.f = intl.NewListFmt(res.Loc, st.typ, st.style)
+	return vm.newIntl(p, icList, unsafe.Leak(Box(st)).Addr()).v()
+}
+
+// listLayout reads the strings of an iterable into an array and lays them out.
+func (vm VM) listLayout(a Args, name string) (Obj, Vec[intl.ListPiece], ?*listState) {
+	o := vm.intlThis(a, icList, "ListFormat.prototype."+name)
+	if o == 0 {
+		return 0, Vec[intl.ListPiece]{}, nil
+	}
+	l := vm.newArray(0)
+	if a.at(0) != Undefined {
+		ok := vm.iterate(a.at(0), func(v Value) bool {
+			if !v.isStr() {
+				_ = vm.throwTypeK("Iterable yielded %v which is not a string", 0, v)
+				return false
+			}
+			vm.push(l, v)
+			return true
+		})
+		if !ok {
+			return 0, Vec[intl.ListPiece]{}, nil
+		}
+	}
+	st := intlAt[listState](o)
+	n := int(l.arrLen())
+	last := ""
+	if n > 1 && st.f.NeedsText() {
+		last = vm.goStr(Str(valsAt(l.elems(), n-1)))
+	}
+	return l, st.f.Layout(n, last), st
+}
+
+func lfFormat(vm VM, a Args) Value {
+	l, p, st := vm.listLayout(a, "format")
+	if st == nil {
+		return Exc
+	}
+	var b strBuilder
+	for _, x := range p {
+		if x.Elem >= 0 {
+			b.str(vm, Str(valsAt(l.elems(), x.Elem)))
+		} else {
+			b.str(vm, vm.str(x.Text))
+		}
+	}
+	return b.done(vm)
+}
+
+func lfFormatToParts(vm VM, a Args) Value {
+	l, p, st := vm.listLayout(a, "formatToParts")
+	if st == nil {
+		return Exc
+	}
+	r := vm.newArray(0)
+	for _, x := range p {
+		o := vm.newPlain()
+		if x.Elem >= 0 {
+			vm.putN(o, nType, vm.atomValue("element"))
+			vm.putN(o, nValue, valsAt(l.elems(), x.Elem))
+		} else {
+			vm.putN(o, nType, vm.atomValue("literal"))
+			vm.putN(o, nValue, vm.str(x.Text).v())
+		}
+		vm.push(r, o.v())
+	}
+	return r.v()
+}
+
+func lfResolved(vm VM, a Args) Value {
+	o := vm.intlThis(a, icList, "ListFormat.prototype.resolvedOptions")
+	if o == 0 {
+		return Exc
+	}
+	st := intlAt[listState](o)
+	r := vm.newPlain()
+	vm.setText(r, "locale", st.locale)
+	vm.setText(r, "type", wordAt(listTypes, st.typ))
+	vm.setText(r, "style", wordAt(nameStyles, st.style))
+	return r.v()
+}
+
+// --- RelativeTimeFormat ---
+
+func relCtor(vm VM, a Args) Value {
+	if !a.isNew() {
+		return vm.throwType("Constructor Intl.RelativeTimeFormat requires 'new'")
+	}
+	p := vm.intlProto(a, rIntlRelativeProto)
+	if p == Exc {
+		return Exc
+	}
+	l, ok := vm.localeList(a.at(0))
+	if !ok {
+		return Exc
+	}
+	r := vm.options(a.at(1), true)
+	_ = r.str("localeMatcher", "lookup|best fit", "best fit")
+	nu := r.typed("numberingSystem")
+	style := wordIndex(nameStyles, r.str("style", nameStyles, "long"))
+	auto := r.str("numeric", "always|auto", "always") == "auto"
+	if r.bad {
+		return Exc
+	}
+	res := intl.Resolve(l[:], vm.DefaultLocale(), []const string{"nu"}, []const ?string{nu}, numbersValid)
+	ns := res.Vals[0]
+	if ns == "" {
+		ns = intl.DefaultNS(res.Loc)
+	}
+	st := relState{f: intl.NewRelFmt(res.Loc, ns, style, auto), locale: res.Locale, ns: ns}
+	return vm.newIntl(p, icRelative, unsafe.Leak(Box(move st)).Addr()).v()
+}
+
+func (vm VM) relFormat(a Args, name string, parts bool) Value {
+	o := vm.intlThis(a, icRelative, "RelativeTimeFormat.prototype."+name)
+	if o == 0 {
+		return Exc
+	}
+	x, ok := vm.toNum(a.at(0))
+	if !ok {
+		return Exc
+	}
+	u := vm.toStr(a.at(1))
+	if u == Exc {
+		return Exc
+	}
+	if !isFin(x) {
+		return vm.throwRange("Invalid time value")
+	}
+	unit := intl.RelUnit(vm.goStr(Str(u)))
+	if unit < 0 {
+		return vm.throwRange("Invalid unit argument for " + name + "() '" + vm.goStr(Str(u)) + "'")
+	}
+	out := intl.Out{Want: parts}
+	intlAt[relState](o).f.Append(&out, x, unit)
+	if !parts {
+		return vm.strUTF8(out.B[:]).v()
+	}
+	r := vm.newArray(0)
+	for i := 0; i < len(out.P); i++ {
+		p := out.P[i]
+		x := vm.newPlain()
+		vm.putN(x, nType, vm.atomValue(intl.PartName(p.Type)))
+		vm.putN(x, nValue, vm.strUTF8(out.B[int(p.Start):int(p.End)]).v())
+		if p.Tag == 1 {
+			vm.setText(x, "unit", intl.RelUnitName(unit))
+		}
+		vm.push(r, x.v())
+	}
+	return r.v()
+}
+
+func rtFormat(vm VM, a Args) Value        { return vm.relFormat(a, "format", false) }
+func rtFormatToParts(vm VM, a Args) Value { return vm.relFormat(a, "formatToParts", true) }
+
+func rtResolved(vm VM, a Args) Value {
+	o := vm.intlThis(a, icRelative, "RelativeTimeFormat.prototype.resolvedOptions")
+	if o == 0 {
+		return Exc
+	}
+	st := intlAt[relState](o)
+	r := vm.newPlain()
+	vm.setText(r, "locale", st.locale)
+	vm.setText(r, "style", wordAt(nameStyles, st.f.Style))
+	n := "always"
+	if st.f.Auto {
+		n = "auto"
+	}
+	vm.setText(r, "numeric", n)
+	vm.setText(r, "numberingSystem", st.ns)
+	return r.v()
+}

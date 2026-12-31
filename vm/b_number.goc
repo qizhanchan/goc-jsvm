@@ -1,0 +1,1256 @@
+package vm
+
+import (
+	"github.com/qizhanchan/goc-jsvm/crmath"
+	"math"
+	"math/big"
+	"math/bits"
+	"strconv"
+)
+
+// Number, BigInt, Math and the number functions of the global object.
+
+func (vm VM) setupNumber() {
+	op := vm.in(rObjectProto)
+	p := vm.newObj(KNumberObj, op, 1)
+	p.setF(vm, 0, intV(0))
+	vm.setIn(rNumberProto, p.v())
+	c := vm.ctorG("Number", 1, numberCtor, p.v())
+	_ = vm.fn(c, "isFinite", 1, numberIsFinite)
+	_ = vm.fn(c, "isInteger", 1, numberIsInteger)
+	_ = vm.fn(c, "isNaN", 1, numberIsNaN)
+	_ = vm.fn(c, "isSafeInteger", 1, numberIsSafe)
+	pf := vm.fn(Obj(vm.in(rGlobal)), "parseFloat", 1, globalParseFloat)
+	pi := vm.fn(Obj(vm.in(rGlobal)), "parseInt", 2, globalParseInt)
+	vm.putA(c, vm.atomKey("parseFloat"), pf.v(), AWC)
+	vm.putA(c, vm.atomKey("parseInt"), pi.v(), AWC)
+	con := func(o Obj, name string, f float64) { vm.putA(o, vm.atomKey(name), numV(f), 0) }
+	con(c, "MAX_VALUE", math.MaxFloat64)
+	con(c, "MIN_VALUE", 5e-324)
+	con(c, "NaN", math.NaN())
+	con(c, "NEGATIVE_INFINITY", -inf)
+	con(c, "POSITIVE_INFINITY", inf)
+	con(c, "MAX_SAFE_INTEGER", 9007199254740991)
+	con(c, "MIN_SAFE_INTEGER", -9007199254740991)
+	con(c, "EPSILON", 0x1p-52)
+	_ = vm.fn(p, "toExponential", 1, numToExponential)
+	_ = vm.fn(p, "toFixed", 1, numToFixed)
+	_ = vm.fn(p, "toPrecision", 1, numToPrecision)
+	_ = vm.fn(p, "toString", 1, numToString)
+	_ = vm.fn(p, "valueOf", 0, numValueOf)
+	_ = vm.fn(p, "toLocaleString", 0, numToLocale)
+
+	g := Obj(vm.in(rGlobal))
+	_ = vm.fn(g, "isFinite", 1, globalIsFinite)
+	_ = vm.fn(g, "isNaN", 1, globalIsNaN)
+
+	b := vm.protoObj(rBigIntProto, op)
+	d := vm.ctorG("BigInt", 1, bigIntCtor, b.v())
+	_ = vm.fn(d, "asUintN", 2, bigIntAsUintN)
+	_ = vm.fn(d, "asIntN", 2, bigIntAsIntN)
+	_ = vm.fn(b, "toLocaleString", 0, bigToLocale)
+	_ = vm.fn(b, "toString", 0, bigToString)
+	_ = vm.fn(b, "valueOf", 0, bigValueOf)
+	vm.tag(b, "BigInt")
+
+	m := vm.newObj(KObject, op, 0)
+	vm.global("Math", m.v())
+	_ = vm.fn(m, "abs", 1, mathAbs)
+	_ = vm.fn(m, "acos", 1, mathAcos)
+	_ = vm.fn(m, "acosh", 1, mathAcosh)
+	_ = vm.fn(m, "asin", 1, mathAsin)
+	_ = vm.fn(m, "asinh", 1, mathAsinh)
+	_ = vm.fn(m, "atan", 1, mathAtan)
+	_ = vm.fn(m, "atanh", 1, mathAtanh)
+	_ = vm.fn(m, "atan2", 2, mathAtan2)
+	_ = vm.fn(m, "ceil", 1, mathCeil)
+	_ = vm.fn(m, "cbrt", 1, mathCbrt)
+	_ = vm.fn(m, "expm1", 1, mathExpm1)
+	_ = vm.fn(m, "clz32", 1, mathClz32)
+	_ = vm.fn(m, "cos", 1, mathCos)
+	_ = vm.fn(m, "cosh", 1, mathCosh)
+	_ = vm.fn(m, "exp", 1, mathExp)
+	_ = vm.fn(m, "floor", 1, mathFloor)
+	_ = vm.fn(m, "fround", 1, mathFround)
+	_ = vm.fn(m, "f16round", 1, mathF16round)
+	_ = vm.fn(m, "hypot", 2, mathHypot)
+	_ = vm.fn(m, "imul", 2, mathImul)
+	_ = vm.fn(m, "log", 1, mathLog)
+	_ = vm.fn(m, "log1p", 1, mathLog1p)
+	_ = vm.fn(m, "log2", 1, mathLog2)
+	_ = vm.fn(m, "log10", 1, mathLog10)
+	_ = vm.fn(m, "max", 2, mathMax)
+	_ = vm.fn(m, "min", 2, mathMin)
+	_ = vm.fn(m, "pow", 2, mathPow)
+	_ = vm.fn(m, "random", 0, mathRandom)
+	_ = vm.fn(m, "round", 1, mathRound)
+	_ = vm.fn(m, "sign", 1, mathSign)
+	_ = vm.fn(m, "sin", 1, mathSin)
+	_ = vm.fn(m, "sinh", 1, mathSinh)
+	_ = vm.fn(m, "sqrt", 1, mathSqrt)
+	_ = vm.fn(m, "sumPrecise", 1, mathSumPrecise)
+	_ = vm.fn(m, "tan", 1, mathTan)
+	_ = vm.fn(m, "tanh", 1, mathTanh)
+	_ = vm.fn(m, "trunc", 1, mathTrunc)
+	con(m, "E", math.E)
+	con(m, "LN10", math.Ln10)
+	con(m, "LN2", math.Ln2)
+	con(m, "LOG10E", 0.4342944819032518)
+	con(m, "LOG2E", 1.4426950408889634)
+	con(m, "PI", math.Pi)
+	con(m, "SQRT1_2", 0.7071067811865476)
+	con(m, "SQRT2", 1.4142135623730951)
+	vm.tag(m, "Math")
+}
+
+func numberCtor(vm VM, a Args) Value {
+	v := intV(0)
+	if a.len() > 0 {
+		v = vm.toNumeric(a.at(0))
+		if v == Exc {
+			return Exc
+		}
+		if v.isBig() {
+			v = numV(bigToNum(v))
+		}
+	}
+	if !a.isNew() {
+		return v
+	}
+	p := vm.protoFrom(a.newTarget(), rNumberProto)
+	if p == Exc {
+		return Exc
+	}
+	o := vm.newObj(KNumberObj, p, 1)
+	o.setF(vm, 0, v)
+	return o.v()
+}
+
+func isFin(f float64) bool { return f-f == 0 }
+
+func numberIsFinite(vm VM, a Args) Value { return boolV(a.at(0).isNum() && isFin(a.at(0).num())) }
+func numberIsNaN(vm VM, a Args) Value    { return boolV(a.at(0).isNum() && a.at(0).num() != a.at(0).num()) }
+
+func numberIsInteger(vm VM, a Args) Value {
+	v := a.at(0)
+	return boolV(v.isNum() && isFin(v.num()) && math.Trunc(v.num()) == v.num())
+}
+
+func numberIsSafe(vm VM, a Args) Value {
+	v := a.at(0)
+	return boolV(v.isNum() && isFin(v.num()) && math.Trunc(v.num()) == v.num() && math.Abs(v.num()) <= 9007199254740991)
+}
+
+func globalIsFinite(vm VM, a Args) Value {
+	f, ok := vm.toNum(a.at(0))
+	if !ok {
+		return Exc
+	}
+	return boolV(isFin(f))
+}
+
+func globalIsNaN(vm VM, a Args) Value {
+	f, ok := vm.toNum(a.at(0))
+	if !ok {
+		return Exc
+	}
+	return boolV(f != f)
+}
+
+func globalParseFloat(vm VM, a Args) Value {
+	if a.at(0).isInt() {
+		return a.at(0)
+	}
+	s := vm.toStr(a.at(0))
+	if s == Exc {
+		return Exc
+	}
+	t := vm.textOf(Str(s))
+	u := t.trim(true, false)
+	f, _ := decPrefix(&u)
+	return numV(f)
+}
+
+func globalParseInt(vm VM, a Args) Value {
+	v, r := a.at(0), a.at(1)
+	if r == Undefined || r == intV(10) {
+		if v.isInt() {
+			return v
+		}
+		if v.isNum() {
+			// Without an exponent the digits before the point are the result.
+			f := v.dbl()
+			if g := math.Abs(f); g >= 1e-6 && g < 1e21 {
+				return numV(math.Trunc(f))
+			}
+		} else if v.isStr() && Str(v).flags()&(SF2|SFRope|SFSlice) == 0 {
+			// A few digits and nothing else.
+			p, n := uintptr(v)+strData, Str(v).len()
+			if n > 0 && n <= 9 {
+				x := int32(0)
+				i := 0
+				for ; i < n; i++ {
+					d := int32(ld8(p+uintptr(i))) - '0'
+					if d < 0 || d > 9 {
+						break
+					}
+					x = x*10 + d
+				}
+				if i == n {
+					return intV(x)
+				}
+			}
+		}
+	}
+	return parseIntSlow(vm, a)
+}
+
+func parseIntSlow(vm VM, a Args) Value {
+	s := vm.toStr(a.at(0))
+	if s == Exc {
+		return Exc
+	}
+	radix, ok := vm.toInt32(a.at(1))
+	if !ok {
+		return Exc
+	}
+	t := vm.textOf(Str(s))
+	u := t.trim(true, false)
+	neg := false
+	if u.n > 0 && (u.at(0) == '-' || u.at(0) == '+') {
+		neg = u.at(0) == '-'
+		u = u.sub(1, u.n)
+	}
+	strip := radix == 0 || radix == 16
+	if radix == 0 {
+		radix = 10
+	} else if radix < 2 || radix > 36 {
+		return nanValue
+	}
+	if strip && u.n >= 2 && u.at(0) == '0' && u.at(1)|32 == 'x' {
+		u = u.sub(2, u.n)
+		radix = 16
+	}
+	f, _ := digitsToNum(&u, int(radix))
+	if neg {
+		f = -f
+	}
+	return numV(f)
+}
+
+// --- Number.prototype ---
+
+func (vm VM) thisNum(a Args, name string) Value {
+	t := a.this()
+	if t.isNum() {
+		return t
+	}
+	if t.isKind(KNumberObj) {
+		return Obj(t).f(0)
+	}
+	return vm.throwType("Number.prototype." + name + " requires that 'this' be a Number")
+}
+
+func numValueOf(vm VM, a Args) Value { return vm.thisNum(a, "valueOf") }
+
+func numToString(vm VM, a Args) Value {
+	v := vm.thisNum(a, "toString")
+	if v == Exc {
+		return Exc
+	}
+	r := 10.0
+	if a.at(0) != Undefined {
+		ok := true
+		r, ok = vm.toInteger(a.at(0))
+		if !ok {
+			return Exc
+		}
+		if r < 2 || r > 36 {
+			return vm.throwRange("toString() radix argument must be between 2 and 36")
+		}
+	}
+	if r == 10 {
+		return vm.primStr(v)
+	}
+	return vm.str(radixStr(v.num(), int(r))).v()
+}
+
+const digitChars = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+// radixStr writes a number in a radix other than 10, the shortest fraction
+// that still tells it from its neighbours (V8's DoubleToRadixCString).
+func radixStr(f float64, radix int) string {
+	if f != f || f == inf || f == -inf {
+		return fmtNum(f)
+	}
+	if f == 0 {
+		return "0"
+	}
+	const half = 1100
+	var buf [half * 2]byte
+	ip, fp := half, half
+	neg := f < 0
+	if neg {
+		f = -f
+	}
+	r := float64(radix)
+	integer := math.Floor(f)
+	frac := f - integer
+	delta := max(0.5*(math.Nextafter(f, inf)-f), 5e-324)
+	if frac >= delta {
+		buf[fp] = '.'
+		fp++
+		for {
+			frac *= r
+			delta *= r
+			d := int(frac)
+			buf[fp] = digitChars[d]
+			fp++
+			frac -= float64(d)
+			if frac > 0.5 || frac == 0.5 && d&1 != 0 {
+				if frac+delta > 1 {
+					// Round up, which may carry.
+					for {
+						fp--
+						if fp == half {
+							integer++
+							break
+						}
+						c := digitVal(uint16(buf[fp]))
+						if c+1 < radix {
+							buf[fp] = digitChars[c+1]
+							fp++
+							break
+						}
+					}
+					break
+				}
+			}
+			if frac < delta {
+				break
+			}
+		}
+	}
+	for integer/r >= 0x1p53 {
+		integer /= r
+		ip--
+		buf[ip] = '0'
+	}
+	for {
+		m := math.Mod(integer, r)
+		ip--
+		buf[ip] = digitChars[int(m)]
+		integer = (integer - m) / r
+		if integer <= 0 {
+			break
+		}
+	}
+	if neg {
+		ip--
+		buf[ip] = '-'
+	}
+	return string(buf[ip:fp])
+}
+
+func fmtFloat(f float64, c byte, prec int) Vec[byte] {
+	return strconv.AppendFloat(Vec[byte]{}, f, c, prec, 64)
+}
+
+// expDigits returns n significant digits of f > 0 and the decimal exponent of
+// the first; of two equally near results it is the larger one.
+func expDigits(f float64, n int) (Vec[byte], int) {
+	split := func(s []const byte) (Vec[byte], int) {
+		var d Vec[byte]
+		i := 0
+		for ; s[i] != 'e'; i++ {
+			if s[i] != '.' {
+				d = append(d, s[i])
+			}
+		}
+		x, _ := strconv.Atoi(string(s[i+1:]))
+		return d, x
+	}
+	b := fmtFloat(f, 'e', n)
+	d, x := split(b[:])
+	if d[n] == '5' {
+		// A tie? Then all digits after it are 0.
+		e := fmtFloat(f, 'e', 800)
+		w, y := split(e[:])
+		tie := w[n] == '5'
+		for i := n + 1; i < len(w) && tie; i++ {
+			tie = w[i] == '0'
+		}
+		if tie {
+			w.Truncate(n)
+			i := n - 1
+			for i >= 0 && w[i] == '9' {
+				w[i] = '0'
+				i--
+			}
+			if i < 0 {
+				w[0] = '1'
+				y++
+			} else {
+				w[i]++
+			}
+			return w, y
+		}
+	}
+	c := fmtFloat(f, 'e', n-1)
+	return split(c[:])
+}
+
+func numToFixed(vm VM, a Args) Value {
+	v := vm.thisNum(a, "toFixed")
+	if v == Exc {
+		return Exc
+	}
+	n, ok := vm.toInteger(a.at(0))
+	if !ok {
+		return Exc
+	}
+	if n < 0 || n > 100 {
+		return vm.throwRange("toFixed() digits argument must be between 0 and 100")
+	}
+	return vm.str(fixedStr(v.num(), int(n))).v()
+}
+
+func fixedStr(x float64, n int) string {
+	if !isFin(x) || math.Abs(x) >= 1e21 {
+		return fmtNum(x)
+	}
+	neg := x < 0
+	x = math.Abs(x) // -0 has no sign here
+	b := fmtFloat(x, 'f', n)
+	c := fmtFloat(x, 'f', n+1)
+	if c[len(c)-1] == '5' {
+		e := fmtFloat(x, 'f', 1100)
+		// The digits after the wanted ones: exactly a half?
+		at := len(e) - 1100 + n
+		tie := e[at] == '5'
+		for i := at + 1; i < len(e) && tie; i++ {
+			tie = e[i] == '0'
+		}
+		if tie {
+			e.Truncate(at)
+			if n == 0 {
+				e.Truncate(at - 1)
+			}
+			i := len(e) - 1
+			for i >= 0 && (e[i] == '9' || e[i] == '.') {
+				if e[i] == '9' {
+					e[i] = '0'
+				}
+				i--
+			}
+			if i < 0 {
+				e.Insert(0, '1')
+			} else {
+				e[i]++
+			}
+			b = move e
+		}
+	}
+	s := string(b)
+	if neg {
+		return "-" + s
+	}
+	return s
+}
+
+func numToExponential(vm VM, a Args) Value {
+	v := vm.thisNum(a, "toExponential")
+	if v == Exc {
+		return Exc
+	}
+	n, ok := vm.toInteger(a.at(0))
+	if !ok {
+		return Exc
+	}
+	x := v.num()
+	if !isFin(x) {
+		return vm.str(fmtNum(x)).v()
+	}
+	if n < 0 || n > 100 {
+		return vm.throwRange("toExponential() argument must be between 0 and 100")
+	}
+	neg := x < 0
+	if neg {
+		x = -x
+	}
+	var d Vec[byte]
+	e := 0
+	if x == 0 {
+		d = append(d, '0')
+		for i := 0; i < int(n) && a.at(0) != Undefined; i++ {
+			d = append(d, '0')
+		}
+	} else if a.at(0) == Undefined {
+		s := fmtFloat(x, 'e', -1)
+		i := 0
+		for ; s[i] != 'e'; i++ {
+			if s[i] != '.' {
+				d = append(d, s[i])
+			}
+		}
+		e, _ = strconv.Atoi(string(s[i+1:]))
+	} else {
+		d, e = expDigits(x, int(n)+1)
+	}
+	return vm.str(expStr(neg, d[:], e)).v()
+}
+
+func expStr(neg bool, d []const byte, e int) string {
+	s := ""
+	if neg {
+		s = "-"
+	}
+	s += string(d[:1])
+	if len(d) > 1 {
+		s += "." + string(d[1:])
+	}
+	if e < 0 {
+		return s + "e-" + strconv.Itoa(-e)
+	}
+	return s + "e+" + strconv.Itoa(e)
+}
+
+func numToPrecision(vm VM, a Args) Value {
+	v := vm.thisNum(a, "toPrecision")
+	if v == Exc {
+		return Exc
+	}
+	if a.at(0) == Undefined {
+		return vm.primStr(v)
+	}
+	n, ok := vm.toInteger(a.at(0))
+	if !ok {
+		return Exc
+	}
+	x := v.num()
+	if !isFin(x) {
+		return vm.str(fmtNum(x)).v()
+	}
+	if n < 1 || n > 100 {
+		return vm.throwRange("toPrecision() argument must be between 1 and 100")
+	}
+	p := int(n)
+	neg := x < 0
+	if neg {
+		x = -x
+	}
+	var d Vec[byte]
+	e := 0
+	if x == 0 {
+		for i := 0; i < p; i++ {
+			d = append(d, '0')
+		}
+	} else {
+		d, e = expDigits(x, p)
+		if e < -6 || e >= p {
+			return vm.str(expStr(neg, d[:], e)).v()
+		}
+	}
+	s := ""
+	if neg {
+		s = "-"
+	}
+	if e == p-1 {
+		s += string(d)
+	} else if e >= 0 {
+		s += string(d[:e+1]) + "." + string(d[e+1:])
+	} else {
+		s += "0."
+		for i := e + 1; i < 0; i++ {
+			s += "0"
+		}
+		s += string(d)
+	}
+	return vm.str(s).v()
+}
+
+func numToLocale(vm VM, a Args) Value {
+	v := vm.thisNum(a, "toLocaleString")
+	if v == Exc {
+		return Exc
+	}
+	return vm.localeNumber(v, a.at(0), a.at(1))
+}
+
+// --- BigInt ---
+
+func bigIntCtor(vm VM, a Args) Value {
+	if a.isNew() {
+		return vm.throwType("BigInt is not a constructor")
+	}
+	v := vm.toPrim(a.at(0), hintNumber)
+	if v == Exc {
+		return Exc
+	}
+	if v.isNum() {
+		f := v.num()
+		if !isFin(f) || math.Trunc(f) != f {
+			return vm.throwRange("The number " + fmtNum(f) + " cannot be converted to a BigInt because it is not an integer")
+		}
+		return vm.numToBig(f)
+	}
+	return vm.toBig(v)
+}
+
+func (vm VM) thisBig(a Args, name string) Value {
+	t := a.this()
+	if t.isBig() {
+		return t
+	}
+	if t.isKind(KBigIntObj) {
+		return Obj(t).f(0)
+	}
+	return vm.throwType("BigInt.prototype." + name + " requires that 'this' be a BigInt")
+}
+
+func bigValueOf(vm VM, a Args) Value { return vm.thisBig(a, "valueOf") }
+
+func bigToString(vm VM, a Args) Value {
+	b := vm.thisBig(a, "toString")
+	if b == Exc {
+		return Exc
+	}
+	r := 10.0
+	if a.at(0) != Undefined {
+		ok := true
+		r, ok = vm.toInteger(a.at(0))
+		if !ok {
+			return Exc
+		}
+		if r < 2 || r > 36 {
+			return vm.throwRange("toString() radix argument must be between 2 and 36")
+		}
+	}
+	return vm.bigToStr(b, int(r)).v()
+}
+
+func bigToLocale(vm VM, a Args) Value {
+	b := vm.thisBig(a, "toLocaleString")
+	if b == Exc {
+		return Exc
+	}
+	return vm.localeNumber(b, a.at(0), a.at(1))
+}
+
+func (vm VM) asN(a Args, signed bool) Value {
+	f, ok := vm.toInteger(a.at(0))
+	if !ok {
+		return Exc
+	}
+	if f < 0 || f > maxSafe {
+		return vm.throwRange("Invalid value " + vm.primText(a.at(0)) + ": not (convertible to) a safe integer")
+	}
+	n := int64(f)
+	b := vm.toBig(a.at(1))
+	if b == Exc {
+		return Exc
+	}
+	if n == 0 {
+		return vm.newBig(0, false)
+	}
+	if n > int64(bigLen(b))*64+1 && !(bigNeg(b) && !signed) {
+		return b
+	}
+	if n > 1<<30 {
+		return vm.throwRange("Maximum BigInt size exceeded")
+	}
+	var one, mod, z big.Int
+	_ = one.SetInt64(1)
+	_ = mod.Lsh(one, uint(n))
+	_ = z.Mod(bigGo(b), mod)
+	if signed {
+		var half big.Int
+		_ = half.Lsh(one, uint(n-1))
+		if z.Cmp(half) >= 0 {
+			w := z.Clone()
+			_ = z.Sub(w, mod)
+		}
+	}
+	return vm.bigOf(&z)
+}
+
+func bigIntAsUintN(vm VM, a Args) Value { return vm.asN(a, false) }
+func bigIntAsIntN(vm VM, a Args) Value  { return vm.asN(a, true) }
+
+// --- Math ---
+
+// num1 is the first argument as a number.
+func (vm VM) num1(a Args) (float64, bool) {
+	v := a.at(0)
+	if v.isNum() {
+		return v.num(), true
+	}
+	return vm.toNum(v)
+}
+
+func mathAbs(vm VM, a Args) Value {
+	f, ok := vm.num1(a)
+	if !ok {
+		return Exc
+	}
+	return numV(math.Abs(f))
+}
+
+func mathCeil(vm VM, a Args) Value {
+	if a.at(0).isInt() {
+		return a.at(0)
+	}
+	f, ok := vm.num1(a)
+	if !ok {
+		return Exc
+	}
+	return numV(math.Ceil(f))
+}
+
+func mathFloor(vm VM, a Args) Value {
+	if a.at(0).isInt() {
+		return a.at(0)
+	}
+	f, ok := vm.num1(a)
+	if !ok {
+		return Exc
+	}
+	return numV(math.Floor(f))
+}
+
+func mathTrunc(vm VM, a Args) Value {
+	f, ok := vm.num1(a)
+	if !ok {
+		return Exc
+	}
+	return numV(math.Trunc(f))
+}
+
+func mathRound(vm VM, a Args) Value {
+	if a.at(0).isInt() {
+		return a.at(0)
+	}
+	f, ok := vm.num1(a)
+	if !ok {
+		return Exc
+	}
+	return numV(jsRound(f))
+}
+
+func jsRound(f float64) float64 {
+	c := math.Ceil(f)
+	if c-0.5 > f {
+		c--
+	}
+	return math.Copysign(c, f)
+}
+
+func mathSqrt(vm VM, a Args) Value {
+	f, ok := vm.num1(a)
+	if !ok {
+		return Exc
+	}
+	return numV(math.Sqrt(f))
+}
+
+func mathSign(vm VM, a Args) Value {
+	f, ok := vm.num1(a)
+	if !ok {
+		return Exc
+	}
+	if f > 0 {
+		return intV(1)
+	}
+	if f < 0 {
+		return intV(-1)
+	}
+	return numV(f)
+}
+
+func mathFround(vm VM, a Args) Value {
+	f, ok := vm.num1(a)
+	if !ok {
+		return Exc
+	}
+	return numV(float64(float32(f)))
+}
+
+func mathF16round(vm VM, a Args) Value {
+	f, ok := vm.num1(a)
+	if !ok {
+		return Exc
+	}
+	return numV(f16ToF64(f64ToF16(f)))
+}
+
+func mathSin(vm VM, a Args) Value {
+	f, ok := vm.num1(a)
+	if !ok {
+		return Exc
+	}
+	return numV(crmath.Sin(f))
+}
+
+func mathCos(vm VM, a Args) Value {
+	f, ok := vm.num1(a)
+	if !ok {
+		return Exc
+	}
+	return numV(crmath.Cos(f))
+}
+
+func mathTan(vm VM, a Args) Value {
+	f, ok := vm.num1(a)
+	if !ok {
+		return Exc
+	}
+	return numV(crmath.Tan(f))
+}
+
+func mathAsin(vm VM, a Args) Value {
+	f, ok := vm.num1(a)
+	if !ok {
+		return Exc
+	}
+	return numV(crmath.Asin(f))
+}
+
+func mathAcos(vm VM, a Args) Value {
+	f, ok := vm.num1(a)
+	if !ok {
+		return Exc
+	}
+	return numV(crmath.Acos(f))
+}
+
+func mathAtan(vm VM, a Args) Value {
+	f, ok := vm.num1(a)
+	if !ok {
+		return Exc
+	}
+	return numV(crmath.Atan(f))
+}
+
+func mathSinh(vm VM, a Args) Value {
+	f, ok := vm.num1(a)
+	if !ok {
+		return Exc
+	}
+	return numV(crmath.Sinh(f))
+}
+
+func mathCosh(vm VM, a Args) Value {
+	f, ok := vm.num1(a)
+	if !ok {
+		return Exc
+	}
+	return numV(crmath.Cosh(f))
+}
+
+func mathTanh(vm VM, a Args) Value {
+	f, ok := vm.num1(a)
+	if !ok {
+		return Exc
+	}
+	return numV(crmath.Tanh(f))
+}
+
+func mathAsinh(vm VM, a Args) Value {
+	f, ok := vm.num1(a)
+	if !ok {
+		return Exc
+	}
+	return numV(crmath.Asinh(f))
+}
+
+func mathAcosh(vm VM, a Args) Value {
+	f, ok := vm.num1(a)
+	if !ok {
+		return Exc
+	}
+	return numV(crmath.Acosh(f))
+}
+
+func mathAtanh(vm VM, a Args) Value {
+	f, ok := vm.num1(a)
+	if !ok {
+		return Exc
+	}
+	return numV(crmath.Atanh(f))
+}
+
+func mathExp(vm VM, a Args) Value {
+	f, ok := vm.num1(a)
+	if !ok {
+		return Exc
+	}
+	return numV(crmath.Exp(f))
+}
+
+func mathExpm1(vm VM, a Args) Value {
+	f, ok := vm.num1(a)
+	if !ok {
+		return Exc
+	}
+	return numV(crmath.Expm1(f))
+}
+
+func mathLog(vm VM, a Args) Value {
+	f, ok := vm.num1(a)
+	if !ok {
+		return Exc
+	}
+	return numV(crmath.Log(f))
+}
+
+func mathLog1p(vm VM, a Args) Value {
+	f, ok := vm.num1(a)
+	if !ok {
+		return Exc
+	}
+	return numV(crmath.Log1p(f))
+}
+
+func mathLog2(vm VM, a Args) Value {
+	f, ok := vm.num1(a)
+	if !ok {
+		return Exc
+	}
+	return numV(crmath.Log2(f))
+}
+
+func mathLog10(vm VM, a Args) Value {
+	f, ok := vm.num1(a)
+	if !ok {
+		return Exc
+	}
+	return numV(crmath.Log10(f))
+}
+
+func mathCbrt(vm VM, a Args) Value {
+	f, ok := vm.num1(a)
+	if !ok {
+		return Exc
+	}
+	return numV(crmath.Cbrt(f))
+}
+
+func mathAtan2(vm VM, a Args) Value {
+	y, ok := vm.num1(a)
+	if !ok {
+		return Exc
+	}
+	x, ok := vm.toNum(a.at(1))
+	if !ok {
+		return Exc
+	}
+	return numV(crmath.Atan2(y, x))
+}
+
+func mathPow(vm VM, a Args) Value {
+	x, ok := vm.num1(a)
+	if !ok {
+		return Exc
+	}
+	y, ok := vm.toNum(a.at(1))
+	if !ok {
+		return Exc
+	}
+	return numV(jsPow(x, y))
+}
+
+func mathClz32(vm VM, a Args) Value {
+	u, ok := vm.toUint32(a.at(0))
+	if !ok {
+		return Exc
+	}
+	return intV(int32(bits.LeadingZeros32(u)))
+}
+
+func mathImul(vm VM, a Args) Value {
+	x, ok := vm.toInt32(a.at(0))
+	if !ok {
+		return Exc
+	}
+	y, ok := vm.toInt32(a.at(1))
+	if !ok {
+		return Exc
+	}
+	return intV(x * y)
+}
+
+func mathHypot(vm VM, a Args) Value {
+	n := a.len()
+	big_ := 0.0
+	isInf, isNaN := false, false
+	// A few numbers stay on the stack.
+	var few [4]float64
+	var more Vec[float64]
+	for i := 0; i < n; i++ {
+		f, ok := vm.toNum(a.at(i))
+		if !ok {
+			return Exc
+		}
+		f = math.Abs(f)
+		isInf = isInf || f == inf
+		isNaN = isNaN || f != f
+		big_ = max(big_, f)
+		if n <= len(few) {
+			few[i] = f
+		} else {
+			more = append(more, f)
+		}
+	}
+	fs := more[:]
+	if n <= len(few) {
+		fs = few[:n]
+	}
+	if isInf {
+		return dblV(inf)
+	}
+	if isNaN {
+		return nanValue
+	}
+	if big_ == 0 {
+		return intV(0)
+	}
+	// Kahan's sum of the scaled squares, as V8 does it.
+	sum, comp := 0.0, 0.0
+	for _, f := range fs {
+		x := f / big_
+		s := x*x - comp
+		p := sum + s
+		comp = (p - sum) - s
+		sum = p
+	}
+	return numV(math.Sqrt(sum) * big_)
+}
+
+func (vm VM) minMax(a Args, isMax bool) Value {
+	n := a.len()
+	if n == 2 && a.at(0)&a.at(1) >= numTag {
+		x, y := a.at(0).int(), a.at(1).int()
+		if (x > y) == isMax {
+			return a.at(0)
+		}
+		return a.at(1)
+	}
+	r := inf
+	if isMax {
+		r = -inf
+	}
+	for i := 0; i < n; i++ {
+		f, ok := vm.toNum(a.at(i))
+		if !ok {
+			return Exc
+		}
+		if f != f || r != r {
+			r = math.NaN()
+			continue
+		}
+		if isMax && (f > r || f == 0 && r == 0 && !math.Signbit(f)) || !isMax && (f < r || f == 0 && r == 0 && math.Signbit(f)) {
+			r = f
+		}
+	}
+	return numV(r)
+}
+
+func mathMax(vm VM, a Args) Value { return vm.minMax(a, true) }
+func mathMin(vm VM, a Args) Value { return vm.minMax(a, false) }
+
+// mathRandom is xorshift128+.
+func mathRandom(vm VM, a Args) Value {
+	r := &vm.x().random
+	s1, s0 := r[0], r[1]
+	r[0] = s0
+	s1 ^= s1 << 23
+	s1 ^= s1 >> 17
+	s1 ^= s0
+	s1 ^= s0 >> 26
+	r[1] = s1
+	return numV(float64(r[0]>>11) * 0x1p-53)
+}
+
+// mathSumPrecise adds without rounding errors: Shewchuk's partials.
+func mathSumPrecise(vm VM, a Args) Value {
+	if a.at(0).isNullish() {
+		return vm.throwNotIterable(a.at(0))
+	}
+	var parts Vec[float64]
+	count := 0
+	over := 0.0 // multiples of 2^1024 set aside
+	pinf, ninf, nan, zero := false, false, false, true
+	ok := vm.iterate(a.at(0), func(v Value) bool {
+		if !v.isNum() {
+			_ = vm.throwType("Type of 'Iterator value' must be 'number', found '" + vm.goStr(Str(vm.typeOf(v))) + "'")
+			return false
+		}
+		count++
+		x := v.num()
+		if x != 0 || !math.Signbit(x) {
+			zero = false
+		}
+		if x != x {
+			nan = true
+			return true
+		}
+		if x == inf {
+			pinf = true
+			return true
+		}
+		if x == -inf {
+			ninf = true
+			return true
+		}
+		out := 0
+		for i := 0; i < len(parts); i++ {
+			y := parts[i]
+			if math.Abs(x) < math.Abs(y) {
+				t := x
+				x = y
+				y = t
+			}
+			hi := x + y
+			if !isFin(hi) {
+				s := math.Copysign(1, hi)
+				over += s
+				x = (x - s*0x1p1023) - s*0x1p1023
+				if math.Abs(x) < math.Abs(y) {
+					t := x
+					x = y
+					y = t
+				}
+				hi = x + y
+			}
+			lo := y - (hi - x)
+			if lo != 0 {
+				parts[out] = lo
+				out++
+			}
+			x = hi
+		}
+		parts.Truncate(out)
+		if x != 0 {
+			parts = append(parts, x)
+		}
+		return true
+	})
+	if !ok {
+		return Exc
+	}
+	if nan || pinf && ninf {
+		return nanValue
+	}
+	if pinf {
+		return dblV(inf)
+	}
+	if ninf {
+		return dblV(-inf)
+	}
+	if zero {
+		return dblV(math.Copysign(0, -1))
+	}
+	n := len(parts) - 1
+	hi, lo := 0.0, 0.0
+	if over != 0 {
+		next := 0.0
+		if n >= 0 {
+			next = parts[n]
+		}
+		n--
+		if math.Abs(over) > 1 || over > 0 && next > 0 || over < 0 && next < 0 {
+			return dblV(over * inf)
+		}
+		// Half of everything, to stay finite.
+		x, y := over*0x1p1023, next/2
+		hi = x + y
+		lo = (y - (hi - x)) * 2
+		if math.Abs(2*hi) == inf {
+			if hi == 0x1p1023 && lo == -0x1p970 && n >= 0 && parts[n] < 0 {
+				return dblV(math.MaxFloat64)
+			}
+			if hi == -0x1p1023 && lo == 0x1p970 && n >= 0 && parts[n] > 0 {
+				return dblV(-math.MaxFloat64)
+			}
+			return dblV(hi * inf)
+		}
+		if lo != 0 {
+			parts[n+1] = lo
+			n++
+			lo = 0
+		}
+		hi *= 2
+	} else if n >= 0 {
+		hi = parts[n]
+		n--
+	}
+	for n >= 0 {
+		x, y := hi, parts[n]
+		n--
+		hi = x + y
+		lo = y - (hi - x)
+		if lo != 0 {
+			break
+		}
+	}
+	// Half way: the next partial decides.
+	if n >= 0 && (lo < 0 && parts[n] < 0 || lo > 0 && parts[n] > 0) {
+		y := lo * 2
+		x := hi + y
+		if y == x-hi {
+			hi = x
+		}
+	}
+	return numV(hi)
+}
+
+// mathFn is the function of doubles that a method of Math is, and how many it
+// takes: optimized code calls it as it is. 0 if there is none.
+func mathFn(native uintptr) (uint64, int) {
+	switch native {
+	case rawFn(mathSin):
+		return uint64(rawFn(crmath.Sin)), 1
+	case rawFn(mathCos):
+		return uint64(rawFn(crmath.Cos)), 1
+	case rawFn(mathTan):
+		return uint64(rawFn(crmath.Tan)), 1
+	case rawFn(mathAsin):
+		return uint64(rawFn(crmath.Asin)), 1
+	case rawFn(mathAcos):
+		return uint64(rawFn(crmath.Acos)), 1
+	case rawFn(mathAtan):
+		return uint64(rawFn(crmath.Atan)), 1
+	case rawFn(mathSinh):
+		return uint64(rawFn(crmath.Sinh)), 1
+	case rawFn(mathCosh):
+		return uint64(rawFn(crmath.Cosh)), 1
+	case rawFn(mathTanh):
+		return uint64(rawFn(crmath.Tanh)), 1
+	case rawFn(mathAsinh):
+		return uint64(rawFn(crmath.Asinh)), 1
+	case rawFn(mathAcosh):
+		return uint64(rawFn(crmath.Acosh)), 1
+	case rawFn(mathAtanh):
+		return uint64(rawFn(crmath.Atanh)), 1
+	case rawFn(mathExp):
+		return uint64(rawFn(crmath.Exp)), 1
+	case rawFn(mathExpm1):
+		return uint64(rawFn(crmath.Expm1)), 1
+	case rawFn(mathLog):
+		return uint64(rawFn(crmath.Log)), 1
+	case rawFn(mathLog1p):
+		return uint64(rawFn(crmath.Log1p)), 1
+	case rawFn(mathLog2):
+		return uint64(rawFn(crmath.Log2)), 1
+	case rawFn(mathLog10):
+		return uint64(rawFn(crmath.Log10)), 1
+	case rawFn(mathCbrt):
+		return uint64(rawFn(crmath.Cbrt)), 1
+	case rawFn(mathAtan2):
+		return uint64(rawFn(crmath.Atan2)), 2
+	case rawFn(mathPow):
+		return uint64(rawFn(jsPow)), 2
+	default:
+		return 0, 0
+	}
+}

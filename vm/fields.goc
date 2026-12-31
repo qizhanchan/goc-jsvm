@@ -1,0 +1,569 @@
+package vm
+
+import (
+	"shared"
+
+	"github.com/qizhanchan/goc-jsvm/asm"
+)
+
+// Instance fields and private names.
+//
+// A class with instance fields or private methods has in fnFields a function
+// that defines them on this. Its code is made here, not from a syntax tree; the
+// keys and the functions of the initializers differ each time the class is
+// evaluated, so it finds them in its environment: three slots for each element,
+// kind, key, and value or function, as in the list the class's code makes. So
+// constructors only call a function, which the JIT compiles and inlines as any
+// other.
+
+// classElem is an instance element of a class.
+type classElem struct {
+	kind int
+	name Value // a constant name, or Empty
+	lit  Value // a constant value, or Empty: call the function if there is one
+	fn   bool
+}
+
+const fieldsName = "<instance_members_initializer>"
+
+// fieldInit makes the function for the elements of a class.
+func (vm VM) fieldInit(script *const shared.Ptr[Script], l []const classElem, pos uint32) uintptr {
+	c := fnc2{consts: vm.newArray(0)}
+	ics := Vec[icInit]{}
+	ic := func(ics *Vec[icInit], key Value) int32 {
+		*ics = append(*ics, icInit{key, 0})
+		return int32(len(*ics) - 1)
+	}
+	konst := func(c *fnc2, v Value) int32 {
+		vm.push(c.consts, v)
+		return int32(c.consts.arrLen()) - 1
+	}
+	c.ins = append(c.ins, ins(opThis, 0, 0, 0))
+	for i := 0; i < len(l); i++ {
+		e := &l[i]
+		at := i * 3
+		if e.kind == elPrivGet || e.kind == elPrivSet {
+			// The pair is one accessor, see setFields.
+			c.ins = append(c.ins, ins(opGetUp, 2, 0, at+2), ins(opJUndef, 2, 3, 0), ins(opGetUp, 1, 0, at+1),
+				ins(opDefPriv, 0, 1, 2), insBC(opExt, privPair, ic(&ics, Undefined)))
+			continue
+		}
+		switch {
+		case e.kind == elPrivMethod:
+			c.ins = append(c.ins, ins(opGetUp, 2, 0, at+2))
+		case e.lit != Empty:
+			k := konst(&c, e.lit)
+			c.ins = append(c.ins, insBC(opConst, 2, k))
+		case e.fn:
+			c.ins = append(c.ins, ins(opGetUp, 2, 0, at+2), ins(opMove, 3, 0, 0), ins(opCall, 2, 0, 2), insBC(opExt, 0, ic(&ics, Undefined)))
+		default:
+			c.ins = append(c.ins, ins(opUndef, 2, 0, 0))
+		}
+		if e.kind >= elPrivField {
+			c.ins = append(c.ins, ins(opGetUp, 1, 0, at+1), ins(opDefPriv, 0, 1, 2), insBC(opExt, e.kind-elPrivField, ic(&ics, Undefined)))
+		} else if e.name != Empty {
+			_ = konst(&c, e.name)
+			c.ins = append(c.ins, ins(opInitField, 0, 2, int(ic(&ics, e.name))))
+		} else {
+			c.ins = append(c.ins, ins(opGetUp, 1, 0, at+1), ins(opInitElem, 0, 1, 2), ins(opExt, e.kind, 0, 0))
+		}
+	}
+	c.ins = append(c.ins, ins(opRetUndef, 0, 0, 0))
+	name := vm.str(fieldsName).v()
+	i := vm.allocInfo(name, ifStrict|ifFields, 0)
+	d := infoData{script: *script, paramsPos: pos, pos: pos, end: pos}
+	stp(i+inData, unsafe.Leak(Box(move d)).Addr())
+	data := CodeData{thisReg: -1}
+	data.pos = append(data.pos, posEntry{0, pos})
+	vm.installCode(i, c.ins[:], c.consts, ics[:], 4, 0, cfStrict, move data)
+	return i
+}
+
+// setFields gives constructor f its elements: l has three values for each and
+// behind them the function's info.
+func (vm VM) setFields(f, l Obj) {
+	n := int(l.arrLen()) - 1
+	env := vm.newEnv(Undefined, n)
+	for i := 0; i < n; i++ {
+		stv(env+envHdr+uintptr(i)*8, valsAt(l.elems(), i))
+	}
+	vm.barrier(env)
+	at := func(i int) uintptr { return env + envHdr + uintptr(i)*8 }
+	for i := 0; i < n; i += 3 {
+		kind := int(ldv(at(i)).int())
+		if kind != elPrivGet && kind != elPrivSet || ldv(at(i+2)) == Undefined {
+			continue
+		}
+		g, s := ldv(at(i+2)), Undefined
+		if kind == elPrivSet {
+			g, s = s, g
+		}
+		for j := i + 3; j < n; j += 3 {
+			k2 := int(ldv(at(j)).int())
+			if k2 != elPrivGet && k2 != elPrivSet || ldv(at(j+1)) != ldv(at(i+1)) {
+				continue
+			}
+			if k2 == elPrivGet {
+				g = ldv(at(j + 2))
+			} else {
+				s = ldv(at(j + 2))
+			}
+			stv(at(j+2), Undefined)
+		}
+		a := vm.newAccessor(g, s)
+		stv(at(i+2), a)
+		vm.barrier(env)
+	}
+	x := vm.makeFunc(uintptr(valsAt(l.elems(), n)), Value(env))
+	f.setF(vm, fnFields, x.v())
+}
+
+// fieldsOf is the function that makes the fields of what constructor f
+// constructs, or undefined.
+func fieldsOf(f Value) Value {
+	if !f.isKind(KFunc) || ldp(Obj(f).info()+inNative) != 0 {
+		return Undefined
+	}
+	return Obj(f).f(fnFields)
+}
+
+// --- how many inline slots ---
+
+// inSlots has in its lower half how many inline slots the objects of a
+// constructor get, and above how many it needs itself, 0 if that is not known.
+func slotsOf(info uintptr) int { return int(ldv(info+inSlots).int()) & 0xffff }
+func ownSlots(info uintptr) int { return int(ldv(info+inSlots).int()) >> 16 }
+
+func needSlots(info uintptr, own int) {
+	own = min(own, 32)
+	if old := ownSlots(info); own > old {
+		n := own
+		if old != 0 {
+			n = max(n, slotsOf(info))
+		}
+		stv(info+inSlots, intV(int32(own<<16|n)))
+	}
+}
+
+// derivedSlots makes room for the properties the superclass's constructor adds.
+func derivedSlots(info uintptr, super Value) {
+	if !super.isKind(KFunc) || ldp(Obj(super).info()+inNative) != 0 {
+		return
+	}
+	own := ownSlots(info)
+	stv(info+inSlots, intV(int32(own<<16|min(own+slotsOf(Obj(super).info()), 32))))
+}
+
+// slotsFor is how many inline slots constructor f gives an object for
+// new.target nt.
+func slotsFor(f, nt Obj) int {
+	n := slotsOf(f.info())
+	if nt != f && infoFlags(nt.info())&ifDerived != 0 {
+		n = max(n, slotsOf(nt.info()))
+	}
+	return n
+}
+
+// --- private names ---
+
+// The key of a private name is a new symbol for each evaluation of the class, so
+// the cache of an access has the key it was for beside the shapes, and every
+// user compares it.
+
+// privFor makes the cache at p one for key k; false if the place sees too many.
+func (vm VM) privFor(p uintptr, k Key, info uintptr) bool {
+	ic := icAt(p)
+	if ic.key == Value(k) {
+		return true
+	}
+	if ic.epoch >= 8 {
+		return false
+	}
+	ic.epoch++ // here it counts these changes
+	vm.freeChain(p)
+	ic.kind = icNone
+	ic.shape = 0
+	ic.newShape = 0
+	ic.n = 0
+	ic.key = Value(k)
+	vm.barrier(info)
+	return true
+}
+
+func (vm VM) getPrivIC(o Value, k Key, p uintptr, info uintptr) Value {
+	icAt(p).seen = 1
+	if !o.isObj() || !vm.privFor(p, k, info) {
+		return vm.getPriv(o, k)
+	}
+	c := uintptr(o)
+	if q := vm.icFind(p, ld32(c)); q != 0 {
+		e := icAt(q)
+		switch e.kind {
+		case icInline:
+			return ldv(c + uintptr(e.off))
+		case icSlots:
+			return ldv(ldp(c+objSlots) + uintptr(e.off))
+		case icGetter:
+			return vm.call(Value(e.holder), o)
+		default:
+		}
+	}
+	s := Obj(o).shape(vm)
+	i := s.find(k)
+	if i < 0 {
+		return vm.getPriv(o, k)
+	}
+	t := s.props()
+	slot := prSlot(t, i)
+	v := Obj(o).slot(s, slot)
+	acc := prAttrs(t, i)&AA != 0
+	if acc && (accGet(v) == Undefined || s.isDict()) {
+		return vm.getPriv(o, k)
+	}
+	e := icAt(vm.icNew(p, s.id()))
+	e.shape = s.id()
+	e.newShape = 0
+	e.flag = 0
+	if acc {
+		// All objects that have the name have the same accessor.
+		g := accGet(v)
+		e.kind = icGetter
+		e.holder = uintptr(g)
+		vm.barrier(info)
+		return vm.call(g, o)
+	}
+	inl, off := slotPlace(s, slot)
+	e.off = off
+	e.holder = 0
+	e.kind = icSlots
+	if inl {
+		e.kind = icInline
+	}
+	return v
+}
+
+func (vm VM) setPrivIC(o Value, k Key, v Value, p uintptr, info uintptr) bool {
+	icAt(p).seen = 1
+	icAt(p).set = 1
+	if !o.isObj() || !vm.privFor(p, k, info) {
+		return vm.setPriv(o, k, v)
+	}
+	c := uintptr(o)
+	if q := vm.icFind(p, ld32(c)); q != 0 {
+		e := icAt(q)
+		if e.kind == icInline || e.kind == icSlots {
+			if e.kind == icSlots {
+				c = ldp(c + objSlots)
+			}
+			stv(c+uintptr(e.off), v)
+			if v.isCell() {
+				vm.barrier(c)
+			}
+			return true
+		}
+	}
+	s := Obj(o).shape(vm)
+	if i := s.find(k); i >= 0 && prAttrs(s.props(), i)&(AW|AA) == AW {
+		inl, off := slotPlace(s, prSlot(s.props(), i))
+		e := icAt(vm.icNew(p, s.id()))
+		e.shape = s.id()
+		e.newShape = 0
+		e.flag = 0
+		e.off = off
+		e.holder = 0
+		e.kind = icSlots
+		if inl {
+			e.kind = icInline
+		}
+	}
+	return vm.setPriv(o, k, v)
+}
+
+// addHit adds a property as the cache entry for the object's shape says.
+func (vm VM) addHit(p, c uintptr, v Value) bool {
+	q := vm.icFind(p, ld32(c))
+	if q == 0 || icAt(q).kind != icAddInline {
+		return false
+	}
+	e := icAt(q)
+	stv(c+uintptr(e.off), v)
+	st32(c, e.newShape)
+	vm.barrier(c)
+	return true
+}
+
+// addNote remembers that adding a property took object o from shape s to its
+// present one.
+func (vm VM) addNote(p uintptr, s Shape, o Obj) {
+	n := o.shape(vm)
+	if s.isDict() || n.isDict() || o.has(OFProto) || s.flags()&SLazy != 0 || n.slotsUsed() != s.slotsUsed()+1 {
+		return
+	}
+	inl, off := slotPlace(n, s.slotsUsed())
+	if !inl {
+		return
+	}
+	e := icAt(vm.icNew(p, s.id()))
+	e.shape = s.id()
+	e.newShape = n.id()
+	e.off = off
+	e.holder = 0
+	e.kind = icAddInline
+}
+
+func (vm VM) defPrivIC(o Obj, k Key, v Value, kind int, p uintptr, info uintptr) bool {
+	icAt(p).seen = 1
+	icAt(p).set = 2
+	if !vm.privFor(p, k, info) {
+		return vm.defPriv(o, k, v, kind)
+	}
+	if vm.addHit(p, uintptr(o), v) {
+		return true
+	}
+	s := o.shape(vm)
+	if !vm.defPriv(o, k, v, kind) {
+		return false
+	}
+	vm.addNote(p, s, o)
+	return true
+}
+
+// initField defines a field with a constant name.
+func (vm VM) initField(o Obj, v Value, p uintptr) bool {
+	icAt(p).seen = 1
+	icAt(p).set = 2
+	c := uintptr(o)
+	if vm.addHit(p, c, v) {
+		return true
+	}
+	k := Key(icAt(p).key)
+	s := o.shape(vm)
+	if o.has(OFExotic) && !vm.plainKey(o, k) || o.kind() == KArray || s.flags()&SLazy != 0 {
+		return vm.createDataProp(o, k, v)
+	}
+	i := s.find(k)
+	if i < 0 {
+		if !vm.createDataProp(o, k, v) {
+			return false
+		}
+		vm.addNote(p, s, o)
+		return true
+	}
+	if prAttrs(s.props(), i) == AttrAll && !o.has(OFProto) {
+		slot := prSlot(s.props(), i)
+		if inl, off := slotPlace(s, slot); inl && !s.isDict() {
+			e := icAt(vm.icNew(p, s.id()))
+			e.shape = s.id()
+			e.newShape = 0
+			e.off = off
+			e.holder = 0
+			e.kind = icInline
+		}
+		vm.setSlot(o, s, slot, v)
+		return true
+	}
+	return vm.createDataProp(o, k, v)
+}
+
+// --- the first tier ---
+
+// privEntry compares the object in X0 and the key in a register with the first
+// entry of the cache, whose address it leaves in X1 and offset in X13.
+func (c *jitc) privEntry(p uint64, kind, set uint8, key int, s asm.Label) {
+	a := asmAt(c.j.as)
+	a.LoadConst(asm.X1, p)
+	cell(a, asm.X0, s)
+	if key >= 0 {
+		c.ld(asm.X9, key)
+		a.Ldr(asm.X10, asm.Ptr(asm.X1, oiKey))
+		a.Cmp(asm.X9, asm.X10)
+		a.Bcond(asm.NE, s)
+	}
+	a.Ldr(asm.W9, asm.Ptr(asm.X0, 0))
+	a.Movk(asm.X9, uint32(kind)|uint32(set)<<8, 32)
+	a.Ldr(asm.X10, asm.Ptr(asm.X1, 0))
+	a.Cmp(asm.X9, asm.X10)
+	a.Bcond(asm.NE, s)
+	a.Ldrsw(asm.X13, asm.Ptr(asm.X1, oiOff))
+}
+
+func (c *jitc) getPriv(d, o, k, ic int) {
+	kind := icNone
+	if ic >= 0 {
+		kind = icAt(uintptr(c.icAddr(ic))).kind
+	}
+	if kind != icInline && kind != icSlots {
+		c.generic(false)
+		return
+	}
+	a := asmAt(c.j.as)
+	back := a.NewLabel()
+	s := c.later(jslow{kind: jkGen, back: back})
+	c.ld(asm.X0, o)
+	p := c.icAddr(ic)
+	c.privEntry(p, kind, 0, k, s)
+	if kind == icSlots {
+		a.Ldr(asm.X0, asm.Ptr(asm.X0, objSlots))
+	}
+	a.Ldr(asm.X0, asm.Idx(asm.X0, asm.X13, 0))
+	c.st(asm.X0, d)
+	a.Bind(back)
+}
+
+func (c *jitc) setPriv(o, k, v, ic int) {
+	kind := icNone
+	if ic >= 0 {
+		kind = icAt(uintptr(c.icAddr(ic))).kind
+	}
+	if kind != icInline && kind != icSlots {
+		c.generic(false)
+		return
+	}
+	a := asmAt(c.j.as)
+	back := a.NewLabel()
+	s := c.later(jslow{kind: jkGen, back: back})
+	c.ld(asm.X0, o)
+	p := c.icAddr(ic)
+	c.privEntry(p, kind, 1, k, s)
+	c.ld(asm.X3, v)
+	if kind == icSlots {
+		a.Ldr(asm.X0, asm.Ptr(asm.X0, objSlots))
+	}
+	a.Str(asm.X3, asm.Idx(asm.X0, asm.X13, 0))
+	c.barrier(asm.X0, asm.X3)
+	asmAt(c.j.as).Bind(back)
+}
+
+// addField is opInitField (k -1) and opDefPriv.
+func (c *jitc) addField(o, k, v, ic int) {
+	kind := icNone
+	if ic >= 0 {
+		kind = icAt(uintptr(c.icAddr(ic))).kind
+	}
+	if kind != icAddInline && (kind != icInline || k >= 0) {
+		c.generic(false)
+		return
+	}
+	a := asmAt(c.j.as)
+	back := a.NewLabel()
+	s := c.later(jslow{kind: jkGen, back: back})
+	c.ld(asm.X0, o)
+	p := c.icAddr(ic)
+	c.privEntry(p, kind, 2, k, s)
+	c.ld(asm.X3, v)
+	a.Str(asm.X3, asm.Idx(asm.X0, asm.X13, 0))
+	if kind == icAddInline {
+		a.Ldr(asm.W12, asm.Ptr(asm.X1, oiNew))
+		a.Str(asm.W12, asm.Ptr(asm.X0, 0))
+	}
+	c.barrier(asm.X0, asm.X3)
+	asmAt(c.j.as).Bind(back)
+}
+
+// --- the second tier ---
+
+// privEntry checks object and key for the cache's only entry.
+func (b *bld) privEntry(o int32, k, ic int) {
+	e := icAt(b.ic(ic))
+	key := b.get(k)
+	if n := b.o.at(key); n.op != oVal || Value(n.x) != e.key {
+		_ = b.guard(oCkVal, repNone, key, -1, uint64(e.key))
+	}
+	_ = b.guard(oCkShape, repNone, o, -1, uint64(e.shape))
+}
+
+func (b *bld) getPriv(u *const bcUse, d, r, k, ic int) {
+	if ic >= 0 {
+		e := icAt(b.ic(ic))
+		if e.seen == 0 {
+			b.deopt()
+			return
+		}
+		if e.next == 0 && (e.kind == icInline || e.kind == icSlots || e.kind == icGetter) {
+			o := b.get(r)
+			b.privEntry(o, k, ic)
+			b.getMono(d, o, e)
+			return
+		}
+		n, plain, get := 0, 0, 0
+		first := uintptr(0)
+		for q := b.ic(ic); q != 0; q = icAt(q).next {
+			switch x := icAt(q); x.kind {
+			case icNone:
+				continue
+			case icInline, icSlots:
+				plain++
+			case icGetter:
+				if first == 0 {
+					first = x.holder
+				}
+				if x.holder == first {
+					get++
+				}
+			default:
+			}
+			n++
+		}
+		if n > 0 && n <= 4 && (plain == n || get == n) {
+			o := b.get(r)
+			key := b.get(k)
+			if m := b.o.at(key); m.op != oVal || Value(m.x) != e.key {
+				_ = b.guard(oCkVal, repNone, key, -1, uint64(e.key))
+			}
+			v := b.poly(o, b.ic(ic))
+			if get == n {
+				b.getter(d, o, first)
+			} else {
+				b.set(d, v)
+			}
+			return
+		}
+	}
+	b.generic(u)
+}
+
+func (b *bld) setPriv(u *const bcUse, r, k, s, ic int) {
+	if ic >= 0 {
+		e := icAt(b.ic(ic))
+		if e.seen == 0 {
+			b.deopt()
+			return
+		}
+		if e.next == 0 && (e.kind == icInline || e.kind == icSlots) {
+			o := b.get(r)
+			v := b.get(s)
+			b.privEntry(o, k, ic)
+			if e.kind == icSlots {
+				o = b.ld(o, objSlots, mField)
+			}
+			b.st(o, int(e.off), v, mField)
+			return
+		}
+	}
+	b.generic(u)
+}
+
+func (b *bld) addField(u *const bcUse, r, k, s, ic int) {
+	if ic >= 0 {
+		e := icAt(b.ic(ic))
+		if e.seen == 0 {
+			b.deopt()
+			return
+		}
+		if e.next == 0 && (e.kind == icAddInline || e.kind == icInline && k < 0) {
+			o := b.get(r)
+			v := b.get(s)
+			if k >= 0 {
+				b.privEntry(o, k, ic)
+			} else {
+				_ = b.guard(oCkShape, repNone, o, -1, uint64(e.shape))
+			}
+			b.st(o, int(e.off), v, mField)
+			if e.kind == icAddInline {
+				_ = b.emit(oStShape, repNone, o, -1, -1, uint64(e.newShape))
+			}
+			return
+		}
+	}
+	b.generic(u)
+}

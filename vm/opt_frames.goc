@@ -1,0 +1,137 @@
+package vm
+
+// The frames of inlined functions are only written for calls, see cg.enter. What
+// they hold stays the same while the function is inlined at one place, so one
+// that an earlier call has written is still good, unless something at a lower
+// depth has run since: its frame went there. This finds which those are.
+
+// frState says what is in the frames above the function's own.
+type frState struct {
+	set bool // the block has been reached
+	id  [maxInline + 1]int32  // the number of the inlined function, or -1
+	pc  [maxInline + 1]uint64 // 0: not known
+}
+
+func noFrames() frState {
+	s := frState{set: true}
+	for d := 0; d <= maxInline; d++ {
+		s.id[d] = -1
+	}
+	return s
+}
+
+// meet keeps what both know; it tells whether s has changed.
+func (s *frState) meet(t *const frState) bool {
+	if !s.set {
+		*s = *t
+		return true
+	}
+	ch := false
+	for d := 0; d <= maxInline; d++ {
+		if s.id[d] != -1 && s.id[d] != t.id[d] {
+			s.id[d] = -1
+			ch = true
+		}
+		if s.pc[d] != 0 && s.pc[d] != t.pc[d] {
+			s.pc[d] = 0
+			ch = true
+		}
+	}
+	return ch
+}
+
+func (o og) pcOf(inl, pc int32) uint64 {
+	return uint64(unsafe(unsafe.FromAddr[Code](o.g().inl[int(inl)].code).Raw()).ins) + uint64(pc)*8
+}
+
+// frameUse marks the nodes frames hold that are no constants.
+func (o og) frameUse() Vec[bool] {
+	g := o.g()
+	u := make(Vec[bool], len(g.n))
+	for i := 1; i < len(g.inl); i++ {
+		l := &g.inl[i]
+		for _, v := range [3]int32{l.env, l.fn, l.nt} {
+			if v = o.real(v); v >= 0 && o.at(v).op != oVal {
+				u[int(v)] = true
+			}
+		}
+	}
+	return u
+}
+
+// after changes s to what holds after node id.
+func (o og) after(s *frState, used *const Vec[bool], id int32) {
+	g := o.g()
+	n := o.at(id)
+	if isCall(n.op) || n.op == oNewThis {
+		f := g.fs[int(n.fs)]
+		depth := int(g.inl[int(f.inl)].depth)
+		late := framesLate(n)
+		for d := depth + 1; d <= maxInline; d++ {
+			s.id[d], s.pc[d] = -1, 0
+		}
+		in, pc := f.inl, f.pc
+		for d := depth; d >= 0; d-- {
+			at := o.pcOf(in, pc)
+			if !late {
+				s.id[d], s.pc[d] = in, at
+			} else {
+				// Written or not.
+				if s.id[d] != in {
+					s.id[d] = -1
+				}
+				if s.pc[d] != at {
+					s.pc[d] = 0
+				}
+			}
+			if d == depth {
+				s.pc[d] = 0 // what is called may move it
+			}
+			if l := &g.inl[int(in)]; l.parent >= 0 {
+				p := g.fs[int(l.parentFs)]
+				in, pc = l.parent, p.pc
+			}
+		}
+	}
+	if used[int(id)] {
+		for d := 1; d <= maxInline; d++ {
+			if s.id[d] < 0 {
+				continue
+			}
+			l := &g.inl[int(s.id[d])]
+			if o.real(l.env) == id || o.real(l.fn) == id || o.real(l.nt) == id {
+				s.id[d] = -1
+			}
+		}
+	}
+}
+
+// frameFlow is what the frames hold at the start of every block.
+func (o og) frameFlow(used *const Vec[bool]) Vec[frState] {
+	g := o.g()
+	in := make(Vec[frState], len(g.b))
+	if len(g.inl) < 2 {
+		return in
+	}
+	in[int(g.order[0])] = noFrames()
+	for ch := true; ch; {
+		ch = false
+		for i := 0; i < len(g.order); i++ {
+			k := g.order[i]
+			if !in[int(k)].set {
+				continue
+			}
+			s := in[int(k)]
+			b := o.blk(k)
+			for z := 0; z < len(b.n); z++ {
+				o.after(&s, used, b.n[z])
+			}
+			for q := 0; q < 2; q++ {
+				if t := b.succ[q]; t >= 0 {
+					ch = in[int(t)].meet(&s) || ch
+				}
+			}
+		}
+	}
+	return in
+}

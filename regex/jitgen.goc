@@ -1,0 +1,1889 @@
+package regex
+
+import "github.com/qizhanchan/goc-jsvm/asm"
+
+// Code generation for arm64. A function takes a *jitCtx and returns a Result.
+// It uses only registers that a call may change, and the native stack only for
+// calls to goc functions, which are rare: when the backtrack stack is full and
+// for back references that ignore case.
+//
+// Frames of the backtrack stack are as Op describes them, except that a choice
+// has the position of its code, in words from the start, in place of the
+// instruction index, and that OpLazy without a limit pushes no note.
+
+const (
+	rCtx    = asm.X0
+	rS      = asm.X1 // the subject
+	rP      = asm.X2 // the position
+	rN      = asm.X3 // the length
+	rSP     = asm.X4 // the end of the backtrack stack
+	rLim    = asm.X5 // when rSP is above it, the stack has to grow
+	rRegs   = asm.X6
+	rBudget = asm.W7
+	rC      = asm.W8 // a unit
+	rT      = asm.X9 // rT and rU are free in every instruction, and used by the helpers
+	rA      = asm.X10
+	rB      = asm.X11
+	rHold   = asm.X12 // the position of a pending choice
+	rSticky = asm.W13
+	rStart  = asm.X14 // where the attempt started
+	rRunEnd = asm.X15 // the end of the units taken by the leading loop
+	rU      = asm.X17
+)
+
+// Room for the frames of one instruction is checked at once.
+const stackSlack = 16
+
+type stubKind uint8
+
+const (
+	stubPush stubKind = iota // push the choice (a, b), goto the instruction to
+	stubTake                 // undo what a pending choice (a, b) skipped, resume it
+	stubPop                  // pop the choice that resumes at a, which is on top
+	stubPoll                 // look at the interrupt flag, goto ret
+	stubGrow                 // grow the stack, goto ret
+	stubHigh                 // the unit reg, above 255, in the set a? goto to or ret
+)
+
+type stub struct {
+	kind   stubKind
+	want   bool
+	reg    asm.Reg
+	a, b   int32
+	to     int32
+	label  asm.Label
+	target asm.Label
+	ret    asm.Label
+}
+
+// offRef is a MOVZ that needs the position of an instruction's code.
+type offRef struct {
+	at int
+	pc int32
+}
+
+type pageRef struct {
+	label  asm.Label
+	id     int32
+	astral bool
+}
+
+type jumpTab struct {
+	label   asm.Label
+	targets Vec[asm.Label]
+}
+
+func (g *gen) label() asm.Label { return g.a.NewLabel() }
+
+// makeStub returns the label of an equal stub or a new one.
+func (g *gen) makeStub(s stub, unique bool) asm.Label {
+	if !unique {
+		n := len(g.stubs)
+		for i := n - 1; i >= 0 && i > n-64; i-- {
+			o := &g.stubs[i]
+			if o.kind == s.kind && o.a == s.a && o.b == s.b && o.to == s.to {
+				return o.label
+			}
+		}
+	}
+	s.label = g.a.NewLabel()
+	g.stubs = append(g.stubs, s)
+	return s.label
+}
+
+// ---- moving between instructions ---------------------------------------------
+
+// thread follows jumps from an instruction with a pending choice on, as long
+// as nothing else happens there.
+func (g *const gen) thread(to, pend, delta int32) (int32, int32, int32) {
+	for range 8 {
+		if g.settles(to, pend, delta) {
+			break
+		}
+		if _, ok := g.selfLoop[to]; ok {
+			break
+		}
+		if g.free(to) {
+			pend, delta = -1, 0
+		}
+		in := g.code[to]
+		if in.Op == OpForkTo && pend < 0 {
+			pend, delta = to+1, 0
+		} else if in.Op != OpJmp {
+			break
+		}
+		to = in.X
+	}
+	return to, pend, delta
+}
+
+func (g *const gen) settles(to int32, pend, delta int32) bool {
+	return pend >= 0 && !g.free(to) && (g.in[to].pend != pend || g.in[to].delta != delta)
+}
+
+// way returns a label that leads to an instruction with a pending choice.
+func (g *gen) way(to int32, pend, delta int32) asm.Label {
+	to, pend, delta = g.thread(to, pend, delta)
+	if !g.settles(to, pend, delta) {
+		return g.labels[to]
+	}
+	return g.makeStub(stub{kind: stubPush, a: pend, b: delta, to: to}, false)
+}
+
+// leave goes to an instruction at the end of the code of another; next is the
+// one whose code follows.
+func (g *gen) leave(to, next int32, pend, delta int32) {
+	if g.settles(to, pend, delta) {
+		g.pushChoice(pend, delta)
+	}
+	if to != next {
+		l := g.way(to, g.in[to].pend, g.in[to].delta)
+		g.a.B(l)
+	}
+}
+
+// fail returns the label to go to when a match fails in a state.
+func (g *gen) fail(st know) asm.Label {
+	switch {
+	case st.pend >= 0:
+		return g.makeStub(stub{kind: stubTake, a: st.pend, b: st.delta, to: -1}, false)
+	case st.clean:
+		return g.lFail
+	case st.top >= 0:
+		return g.makeStub(stub{kind: stubPop, a: st.top, to: -1}, false)
+	}
+	return g.lPop
+}
+
+// room makes sure that stackSlack frames can be pushed.
+func (g *gen) room() {
+	ret := g.a.Here()
+	grow := g.makeStub(stub{kind: stubGrow, ret: ret}, true)
+	g.a.Cmp(rSP, rLim)
+	g.a.Bcond(asm.HI, grow)
+}
+
+func (g *gen) codeOf(d asm.Reg, pc int32) {
+	at := g.a.Emit(0x52800000 | d.Num()) // movz, filled in by finish
+	g.offs = append(g.offs, offRef{at, pc})
+}
+
+func (g *gen) pushChoice(pc, delta int32) {
+	g.room()
+	g.codeOf(rT, pc)
+	pos := rP
+	if delta == held {
+		pos = rHold
+	} else if delta != 0 {
+		pos = rU
+		g.a.SubI(rU, rP, int64(delta))
+	}
+	g.a.OrrSh(rT, rT, pos, asm.LSL, 32)
+	g.a.Str(rT, asm.PostIdx(rSP, 8))
+}
+
+func regAt(r int32) asm.Mem { return asm.Ptr(rRegs, int64(r)*4) }
+
+func (g *gen) pushUndo(r int32) {
+	g.room()
+	g.a.Ldr(rU.W(), regAt(r))
+	g.a.MovImm(rT.W(), uint64(uint32(^r)))
+	g.a.OrrSh(rT, rT, rU, asm.LSL, 32)
+	g.a.Str(rT, asm.PostIdx(rSP, 8))
+}
+
+func (g *gen) saveOld(r int32, st know) {
+	if g.undo.has(r) && !st.clean {
+		g.pushUndo(r)
+	}
+}
+
+func (g *gen) count() {
+	ret := g.label()
+	poll := g.makeStub(stub{kind: stubPoll, ret: ret}, true)
+	g.a.SubsI(rBudget, rBudget, 1)
+	g.a.Bcond(asm.LE, poll)
+	g.a.Bind(ret)
+}
+
+// ---- units -----------------------------------------------------------------
+
+func (g *const gen) shift() uint {
+	if g.u16 {
+		return 1
+	}
+	return 0
+}
+
+// load loads the unit at pos+off.
+func (g *gen) load(d, pos asm.Reg, off int32) {
+	m := asm.Idx(rS, pos, g.shift())
+	if off != 0 {
+		g.a.AddSh(rT, rS, pos, asm.LSL, g.shift())
+		m = asm.Ptr(rT, int64(off)<<g.shift())
+	}
+	if g.u16 {
+		g.a.Ldrh(d, m)
+	} else {
+		g.a.Ldrb(d, m)
+	}
+}
+
+func (g *gen) loadNext(st *know) {
+	if !st.loaded {
+		g.load(rC, rP, 0)
+		st.loaded = true
+	}
+}
+
+// ensure fails unless m units follow.
+func (g *gen) ensure(st *know, m int32) {
+	if st.avail >= m {
+		return
+	}
+	fail := g.fail(*st)
+	if m == 1 {
+		g.a.Cmp(rP, rN)
+		g.a.Bcond(asm.HS, fail)
+	} else {
+		g.a.Sub(rT, rN, rP)
+		g.a.CmpI(rT, int64(m))
+		g.a.Bcond(asm.LO, fail)
+	}
+	st.avail = m
+	st.next.end = false
+}
+
+func lowest(w [4]uint64) int {
+	for u := range 256 {
+		if w[u>>6]>>(u&63)&1 != 0 {
+			return u
+		}
+	}
+	return 256
+}
+
+func highest(w [4]uint64) int {
+	for u := 255; u >= 0; u-- {
+		if w[u>>6]>>(u&63)&1 != 0 {
+			return u
+		}
+	}
+	return -1
+}
+
+func between(w [4]uint64, lo, hi int) bool {
+	for u := lo; u <= min(hi, 255); u++ {
+		if w[u>>6]>>(u&63)&1 != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func bitCount(w [4]uint64) int {
+	n := 0
+	for i := range 4 {
+		for x := w[i]; x != 0; x &= x - 1 {
+			n++
+		}
+	}
+	return n
+}
+
+// branchSet goes to to if the unit in c is in the set (or is not, if want is
+// false), and on otherwise. The unit is known to be one of k. Only rT and rU
+// change.
+func (g *gen) branchSet(c asm.Reg, s cls, k first, want bool, to asm.Label) {
+	in, out := and4(k.w, s.w), andNot4(k.w, s.w)
+	hi := k.hi && g.u16
+	hin, hout, some := hi && s.hi == hiAll, hi && s.hi == hiNone, hi && s.hi == hiSome
+	if isZero4(in) && !hin && !some {
+		if !want {
+			g.a.B(to)
+		}
+		return
+	}
+	if isZero4(out) && !hout && !some {
+		if want {
+			g.a.B(to)
+		}
+		return
+	}
+	if !some && (g.hull(c, in, hin, out, hout, want, to) || g.hull(c, out, hout, in, hin, !want, to)) {
+		return
+	}
+	done := g.label()
+	if hi {
+		g.a.CmpI(c, 255)
+		if some {
+			high := g.makeStub(stub{kind: stubHigh, reg: c, a: s.id, want: want, target: to, ret: done}, true)
+			g.a.Bcond(asm.HI, high)
+		} else if hin == want {
+			g.a.Bcond(asm.HI, to)
+		} else {
+			g.a.Bcond(asm.HI, done)
+		}
+	}
+	if isZero4(in) || isZero4(out) {
+		if isZero4(out) == want {
+			g.a.B(to)
+		}
+	} else if !g.hull(c, in, false, out, false, want, to) && !g.hull(c, out, false, in, false, !want, to) {
+		tab, bit := g.classBit(s.w)
+		g.a.Adr(rT, tab)
+		g.a.Ldrb(rT.W(), asm.IdxExt(rT, c, asm.UXTW, 0))
+		if want {
+			g.a.Tbnz(rT.W(), bit, to)
+		} else {
+			g.a.Tbz(rT.W(), bit, to)
+		}
+	}
+	g.a.Bind(done)
+}
+
+// hull tests with one comparison if a range separates a from b.
+func (g *gen) hull(c asm.Reg, a [4]uint64, aHigh bool, b [4]uint64, bHigh bool, want bool, to asm.Label) bool {
+	lo, hi := lowest(a), highest(a)
+	cond := asm.EQ
+	switch {
+	case aHigh:
+		if between(b, lo, 255) || bHigh {
+			return false
+		}
+		g.a.CmpI(c, int64(lo))
+		cond = asm.HS
+	case lo > hi:
+		return false
+	case lo == hi:
+		g.a.CmpI(c, int64(lo))
+	case between(b, lo, hi):
+		d := lo ^ hi
+		if bitCount(a) != 2 || d&(d-1) != 0 {
+			return false
+		}
+		g.a.OrrI(rT.W(), c, uint64(d))
+		g.a.CmpI(rT.W(), int64(lo|hi))
+	case !between(b, 0, lo):
+		g.a.CmpI(c, int64(hi))
+		cond = asm.LS
+	case !between(b, hi, 255) && !bHigh:
+		g.a.CmpI(c, int64(lo))
+		cond = asm.HS
+	default:
+		g.a.SubI(rT.W(), c, int64(lo))
+		g.a.CmpI(rT.W(), int64(hi-lo))
+		cond = asm.LS
+	}
+	if !want {
+		cond = cond.Not()
+	}
+	g.a.Bcond(cond, to)
+	return true
+}
+
+// classBit returns a table of 256 bytes and the bit in it that tells the set.
+func (g *gen) classBit(w [4]uint64) (asm.Label, uint) {
+	i := 0
+	for i < len(g.classes) && g.classes[i] != w {
+		i++
+	}
+	if i == len(g.classes) {
+		g.classes = append(g.classes, w)
+		if i&7 == 0 {
+			g.classAt = append(g.classAt, g.a.NewLabel())
+		}
+	}
+	return g.classAt[i/8], uint(i & 7)
+}
+
+// ranges16 returns the part of a set between 256 and 0xffff.
+func (g *const gen) ranges16(id int32) Vec[uint32] {
+	out := Vec[uint32]{}
+	switch id {
+	case foldWord:
+		out = append(out, 0x17f, 0x17f, 0x212a, 0x212a)
+	case lineEndID:
+		out = append(out, 0x2028, 0x2029)
+	default:
+		if id >= unitID {
+			out = append(out, uint32(id-unitID), uint32(id-unitID))
+			break
+		}
+		s := &g.p.Sets[id]
+		out = append(out, g.p.Ranges[int(s.R16):int(s.R16)+2*int(s.N16)]...)
+	}
+	return out
+}
+
+// ranges32 returns the part above 0xffff, less 0x10000.
+func (g *const gen) ranges32(id int32) Vec[uint32] {
+	out := Vec[uint32]{}
+	s := &g.p.Sets[id]
+	for i := range 2 * int(s.N32) {
+		out = append(out, g.p.Ranges[int(s.R32)+i]-0x10000)
+	}
+	return out
+}
+
+// inRanges goes to yes if the number in c is in one of the ranges, on if not.
+// It changes rT, and rU or IP0, whichever is not c.
+func (g *gen) inRanges(c asm.Reg, r []const uint32, id int32, astral bool, yes asm.Label) {
+	if len(r) <= 8 {
+		for i := 0; i < len(r); i += 2 {
+			if r[i] == r[i+1] {
+				g.a.CmpI(c, int64(r[i]))
+				g.a.Bcond(asm.EQ, yes)
+				continue
+			}
+			g.a.SubI(rT.W(), c, int64(r[i]))
+			g.a.CmpI(rT.W(), int64(r[i+1]-r[i]))
+			g.a.Bcond(asm.LS, yes)
+		}
+		return
+	}
+	at := 0
+	for at < len(g.pages) && (g.pages[at].id != id || g.pages[at].astral != astral) {
+		at++
+	}
+	if at == len(g.pages) {
+		g.pages = append(g.pages, pageRef{g.a.NewLabel(), id, astral})
+	}
+	tmp := rU
+	if c.Same(rU) {
+		tmp = asm.IP0
+	}
+	index := int64(256)
+	if astral {
+		index = 4096
+	}
+	g.a.Adr(rT, g.pages[at].label)
+	g.a.LsrI(tmp.W(), c, 8)
+	g.a.Ldrb(tmp.W(), asm.IdxExt(rT, tmp.W(), asm.UXTW, 0))
+	g.a.AddI(rT, rT, index)
+	g.a.AddSh(rT, rT, tmp, asm.LSL, 5)
+	g.a.Ubfx(tmp.W(), c, 3, 5)
+	g.a.Ldrb(rT.W(), asm.IdxExt(rT, tmp.W(), asm.UXTW, 0))
+	g.a.AndI(tmp.W(), c, 7)
+	g.a.Lsr(rT.W(), rT.W(), tmp.W())
+	g.a.Tbnz(rT.W(), 0, yes)
+}
+
+// point takes the code point at rP, which is not the end, or goes to out.
+func (g *gen) point(in Inst, out asm.Label) {
+	unit, done, pair := g.label(), g.label(), g.label()
+	s := g.sets[in.X]
+	g.load(rC, rP, 0)
+	g.a.LsrI(rT.W(), rC, 10)
+	g.a.CmpI(rT.W(), 0xd800>>10)
+	g.a.Bcond(asm.NE, unit)
+	g.a.AddI(rU, rP, 1)
+	g.a.Cmp(rU, rN)
+	g.a.Bcond(asm.HS, unit)
+	g.a.Ldrh(rT.W(), asm.Idx(rS, rU, 1))
+	g.a.LsrI(rU.W(), rT.W(), 10)
+	g.a.CmpI(rU.W(), 0xdc00>>10)
+	g.a.Bcond(asm.NE, unit)
+	g.a.Ubfiz(rU.W(), rC, 10, 10)
+	g.a.Bfxil(rU.W(), rT.W(), 0, 10)
+	r := g.ranges32(in.X)
+	g.inRanges(rU.W(), r, in.X, true, pair)
+	g.a.B(out)
+	g.a.Bind(pair)
+	g.a.AddI(rP, rP, 2)
+	g.a.B(done)
+	g.a.Bind(unit)
+	any := g.all()
+	g.branchSet(rC, s, any, false, out)
+	g.a.AddI(rP, rP, 1)
+	g.a.Bind(done)
+}
+
+// pointBack moves rP back over a code point that starts at lo or later; lo is
+// ZR for the start of the subject. There is one.
+func (g *gen) pointBack(lo asm.Reg) {
+	one := g.label()
+	g.load(rU.W(), rP, -1)
+	g.a.LsrI(rU.W(), rU.W(), 10)
+	g.a.CmpI(rU.W(), 0xdc00>>10)
+	g.a.Bcond(asm.NE, one)
+	if lo == asm.XZR {
+		g.a.Mov(rT, rP)
+	} else {
+		g.a.Sub(rT, rP, lo)
+	}
+	g.a.CmpI(rT, 2)
+	g.a.Bcond(asm.LT, one)
+	g.load(rU.W(), rP, -2)
+	g.a.LsrI(rU.W(), rU.W(), 10)
+	g.a.CmpI(rU.W(), 0xd800>>10)
+	g.a.Bcond(asm.NE, one)
+	g.a.SubI(rP, rP, 1)
+	g.a.Bind(one)
+	g.a.SubI(rP, rP, 1)
+}
+
+// ---- instructions ------------------------------------------------------------
+
+func (g *gen) hold(delta int32) {
+	if delta == held {
+		return
+	}
+	if delta == 0 {
+		g.a.Mov(rHold, rP)
+	} else {
+		g.a.SubI(rHold, rP, int64(delta))
+	}
+}
+
+// enter emits what prepare stands for.
+func (g *gen) enter(pc int) know {
+	st := g.in[pc]
+	if d, ok := g.skipping(pc, st); ok {
+		if st.pend >= 0 {
+			g.hold(st.delta)
+		}
+		g.run(classOf(d), st.next)
+		st = g.afterSkip(d, st)
+	}
+	policy := g.policy(pc)
+	if st.pend >= 0 {
+		if policy == pendPush {
+			g.pushChoice(st.pend, st.delta)
+		} else if policy == pendHold {
+			g.hold(st.delta)
+		}
+	}
+	st.apply(policy)
+	return st
+}
+
+func units(f first) first {
+	f.end = false
+	return f
+}
+
+// inst emits an instruction; next is the one whose code comes after it.
+func (g *gen) inst(pc int, next int32) {
+	in := g.code[pc]
+	g.a.Bind(g.labels[pc])
+	st := g.enter(pc)
+	fail := g.lFail
+	switch in.Op {
+	case OpMatch, OpNoMatch, OpJmp, OpFork, OpForkTo, OpJmpNot, OpForkIf, OpSave, OpClear, OpZero, OpInc, OpJmpLess,
+		OpLook, OpLookEnd, OpLookNot, OpLoopRetry, OpLazyRetry:
+	default:
+		fail = g.fail(st)
+	}
+	after := int32(pc + 1)
+	ok := g.label()
+	switch in.Op {
+	case OpNoMatch:
+		g.a.B(g.lFail)
+	case OpMatch:
+		g.matched(ok)
+	case OpFail:
+		g.a.B(fail)
+	case OpJmp:
+		g.leave(in.X, next, st.pend, st.delta)
+	case OpFork:
+		g.leave(after, next, in.X, 0)
+	case OpForkTo:
+		g.leave(in.X, next, after, 0)
+	case OpJmpNot, OpForkIf:
+		c := g.sets[in.X]
+		yes, no := split(st.next, c, in.B != 0)
+		no.end = no.end && st.avail == 0
+		if yes.none() {
+			g.leave(in.Y, next, st.pend, st.delta)
+			break
+		}
+		pend, delta := st.pend, st.delta
+		if in.Op == OpForkIf {
+			pend, delta = in.Y, 0
+		}
+		if !no.none() {
+			away := g.way(in.Y, st.pend, st.delta)
+			if st.next.end {
+				g.a.Cmp(rP, rN)
+				if in.B != 0 {
+					g.a.Bcond(asm.HS, ok)
+				} else {
+					g.a.Bcond(asm.HS, away)
+				}
+			}
+			if undecided(st.next, c) {
+				g.loadNext(&st)
+				g.branchSet(rC, c, units(st.next), false, away)
+			} else if y := units(yes); y.none() {
+				g.a.B(away)
+			}
+		}
+		g.a.Bind(ok)
+		g.leave(after, next, pend, delta)
+	case OpSwitch:
+		g.switchTo(in, st, fail, next)
+	case OpSearch:
+		g.searchTo(in, st, fail)
+	case OpChar, OpMask, OpSet, OpAny:
+		c := g.unitClass(in)
+		if f := st.next.in(c); f.none() {
+			g.a.B(fail)
+			break
+		}
+		g.ensure(&st, g.need(pc))
+		if f := st.next.out(c); !f.none() || c.hi == hiSome && st.next.hi {
+			g.loadNext(&st)
+			switch in.Op {
+			case OpChar:
+				g.a.CmpI(rC, int64(in.X))
+				g.a.Bcond(asm.NE, fail)
+			case OpMask:
+				g.a.OrrI(rT.W(), rC, uint64(in.Y))
+				g.a.CmpI(rT.W(), int64(in.X))
+				g.a.Bcond(asm.NE, fail)
+			case OpSet:
+				g.branchSet(rC, c, units(st.next), false, fail)
+			}
+		}
+		g.a.AddI(rP, rP, 1)
+		g.leave(after, next, st.pend, st.delta+moved(st, 1))
+	case OpPoint:
+		if f := st.next.in(g.sets[in.X]); f.none() && !st.next.hi {
+			g.a.B(fail)
+			break
+		}
+		g.ensure(&st, g.need(pc))
+		g.point(in, fail)
+		g.leave(after, next, st.pend, st.delta)
+	case OpStr, OpStrMask:
+		if g.text(pc, in, &st, fail) {
+			g.leave(after, next, st.pend, st.delta+moved(st, in.Y))
+		}
+	case OpBack:
+		if st.prev.end || in.X > 1 {
+			g.a.CmpI(rP, int64(in.X))
+			g.a.Bcond(asm.LO, fail)
+		}
+		g.a.SubI(rP, rP, int64(in.X))
+		g.leave(after, next, st.pend, st.delta+moved(st, -in.X))
+	case OpBackPoint:
+		g.a.Cbz(rP, fail)
+		g.pointBack(asm.XZR)
+		g.leave(after, next, st.pend, st.delta)
+	case OpAtStart:
+		if u := units(st.prev); !u.none() {
+			g.a.Cbnz(rP, fail)
+		}
+		g.leave(after, next, st.pend, st.delta)
+	case OpAtEnd:
+		if !st.next.end {
+			g.a.B(fail)
+			break
+		}
+		if u := units(st.next); !u.none() {
+			g.a.Cmp(rP, rN)
+			g.a.Bcond(asm.LO, fail)
+		}
+		g.leave(after, next, st.pend, st.delta)
+	case OpLineStart, OpNotPrev:
+		g.side(&st, false, in, fail)
+		g.leave(after, next, st.pend, st.delta)
+	case OpLineEnd, OpNotNext:
+		g.side(&st, true, in, fail)
+		g.leave(after, next, st.pend, st.delta)
+	case OpWord, OpNotWord:
+		g.word(in, &st, fail)
+		g.leave(after, next, st.pend, st.delta)
+	case OpSave:
+		g.saveOld(in.X, st)
+		g.a.Str(rP.W(), regAt(in.X))
+		g.leave(after, next, st.pend, st.delta)
+	case OpZero:
+		g.saveOld(in.X, st)
+		g.a.Str(asm.WZR, regAt(in.X))
+		g.leave(after, next, st.pend, st.delta)
+	case OpInc:
+		g.saveOld(in.X, st)
+		g.a.Ldr(rT.W(), regAt(in.X))
+		g.a.AddI(rT.W(), rT.W(), 1)
+		g.a.Str(rT.W(), regAt(in.X))
+		// Loops of empty iterations do not backtrack.
+		g.count()
+		g.leave(after, next, st.pend, st.delta)
+	case OpClear:
+		for r := in.X; r < in.Y; r++ {
+			if g.undo.has(r) && !st.clean {
+				skip := g.label()
+				g.a.Ldr(rT.W(), regAt(r))
+				g.a.CmnI(rT.W(), 1)
+				g.a.Bcond(asm.EQ, skip)
+				g.pushUndo(r)
+				g.a.Bind(skip)
+			}
+			g.a.MovImm(rT.W(), 0xffffffff)
+			g.a.Str(rT.W(), regAt(r))
+		}
+		g.leave(after, next, st.pend, st.delta)
+	case OpJmpLess:
+		away := g.way(in.Z, st.pend, st.delta)
+		g.a.Ldr(rT.W(), regAt(in.X))
+		g.a.CmpI(rT.W(), int64(in.Y))
+		g.a.Bcond(asm.LT, away)
+		g.leave(after, next, st.pend, st.delta)
+	case OpEmpty:
+		g.a.Ldr(rT.W(), regAt(in.X))
+		g.a.Cmp(rT.W(), rP.W())
+		if in.Y >= 0 {
+			g.a.Bcond(asm.NE, ok)
+			g.a.Ldr(rT.W(), regAt(in.Y))
+			g.a.CmpI(rT.W(), int64(in.Z))
+			g.a.Bcond(asm.GT, fail)
+			g.a.Bind(ok)
+		} else {
+			g.a.Bcond(asm.EQ, fail)
+		}
+		g.leave(after, next, st.pend, st.delta)
+	case OpBackRef:
+		g.backRef(in, fail)
+		g.leave(after, next, st.pend, st.delta)
+	case OpLook:
+		g.saveOld(in.X, st)
+		g.saveOld(in.X+1, st)
+		g.a.Ldr(rT, asm.Ptr(rCtx, ctxBase))
+		g.a.Sub(rT, rSP, rT)
+		g.a.Str(rT.W(), regAt(in.X))
+		g.a.Str(rP.W(), regAt(in.X+1))
+		g.leave(after, next, st.pend, st.delta)
+	case OpLookEnd:
+		if !st.clean {
+			g.strip(in)
+		}
+		g.a.Ldr(rP.W(), regAt(in.X+1))
+		g.leave(after, next, -1, 0)
+	case OpLookNot:
+		g.unwind(in)
+		look := g.prepare(int(g.lookOf[int32(pc)]))
+		look.top = -1
+		away := g.fail(look)
+		g.a.B(away)
+	case OpLoop:
+		g.loop(pc, in, st, fail)
+		if fixedLoop(in) {
+			g.leave(after+1, next, st.pend, st.delta+moved(st, in.Y))
+		} else {
+			g.leave(after+1, next, st.pend, st.delta)
+		}
+	case OpLoopRetry:
+		g.loopRetry(pc, in, st)
+		g.leave(after, next, -1, 0)
+	case OpLazy:
+		if fixedLoop(in) {
+			g.loop(pc, in, st, fail)
+			g.leave(after+1, next, st.pend, st.delta+moved(st, in.Y))
+		} else {
+			g.lazy(pc, in, st, fail)
+			g.leave(after+1, next, st.pend, st.delta)
+		}
+	case OpLazyRetry:
+		g.lazyRetry(pc, in, st)
+		g.leave(after, next, -1, 0)
+	default:
+		g.tooHard = true
+	}
+	if !g.a.Bound(ok) {
+		g.a.Bind(ok)
+	}
+}
+
+// matched gives the captures to the caller.
+func (g *gen) matched(other asm.Label) {
+	n := 2 * (g.p.groups + 1)
+	g.a.Ldp(rA, rB, asm.Ptr(rCtx, ctxCaps))
+	g.a.CmpI(rB, int64(n))
+	g.a.Bcond(asm.NE, other)
+	g.a.Stp(rStart.W(), rP.W(), asm.Ptr(rA, 0))
+	i := 2
+	for ; i+4 <= n && i < 60; i += 4 {
+		g.a.Ldp(rT, rU, asm.Ptr(rRegs, int64(i)*4))
+		g.a.Stp(rT, rU, asm.Ptr(rA, int64(i)*4))
+	}
+	for ; i < n; i += 2 {
+		g.a.Ldr(rT, regAt(int32(i)))
+		g.a.Str(rT, asm.Ptr(rA, int64(i)*4))
+	}
+	g.a.MovImm(asm.W0, uint64(Match))
+	g.a.B(g.lExit)
+	g.a.Bind(other)
+	g.a.Stp(rStart.W(), rP.W(), asm.Ptr(rRegs, 0))
+	g.a.MovImm(asm.W0, matchInRegs)
+	g.a.B(g.lExit)
+}
+
+// moved is by how much the distance to a pending choice grows.
+func moved(st know, n int32) int32 {
+	if st.pend < 0 || st.delta == held {
+		return 0
+	}
+	return n
+}
+
+// text compares with a string. It returns false if it always fails.
+func (g *gen) text(pc int, in Inst, st *know, fail asm.Label) bool {
+	for i := range in.Y {
+		f := g.all()
+		if i == 0 {
+			f = st.next
+		}
+		if f = f.in(g.strUnit(in, i)); f.none() {
+			g.a.B(fail)
+			return false
+		}
+	}
+	g.ensure(st, g.need(pc))
+	size := 1 << g.shift()
+	val, mask := Vec[uint8]{}, Vec[uint8]{}
+	masked := false
+	for i := range in.Y {
+		v, m := g.p.Units[int(in.X+i)], uint16(0)
+		if in.Op == OpStrMask {
+			m = g.p.Units[int(in.X+in.Y+i)]
+		}
+		if !g.u16 && m > 255 {
+			v ^= m
+			m = 0
+		}
+		masked = masked || m != 0
+		val = append(val, uint8(v))
+		mask = append(mask, uint8(m))
+		if size == 2 {
+			val = append(val, uint8(v>>8))
+			mask = append(mask, uint8(m>>8))
+		}
+	}
+	n := len(val)
+	g.a.AddSh(rU, rS, rP, asm.LSL, g.shift())
+	for at, k := 0, 0; at < n; k++ {
+		w := 1
+		for w < 8 && w*2 <= n-at {
+			w *= 2
+		}
+		if n >= 8 {
+			w = 8
+		} else if n >= 4 {
+			w = 4
+		}
+		from := min(at, n-w)
+		v, m := uint64(0), uint64(0)
+		for i := range w {
+			v |= uint64(val[from+i]) << (8 * i)
+			m |= uint64(mask[from+i]) << (8 * i)
+		}
+		where := asm.Ptr(rU, int64(from))
+		switch w {
+		case 1:
+			g.a.Ldrb(rT.W(), where)
+		case 2:
+			g.a.Ldrh(rT.W(), where)
+		case 4:
+			g.a.Ldr(rT.W(), where)
+		case 8:
+			g.a.Ldr(rT, where)
+		}
+		if m != 0 {
+			g.a.LoadConst(rA, m)
+			g.a.Orr(rT, rT, rA)
+		}
+		g.a.LoadConst(rA, v)
+		if k&3 == 0 {
+			if k > 0 {
+				g.a.Bcond(asm.NE, fail)
+			}
+			g.a.Cmp(rT, rA)
+		} else {
+			g.a.Ccmp(rT, rA, 0, asm.EQ)
+		}
+		at = from + w
+	}
+	g.a.Bcond(asm.NE, fail)
+	g.a.AddI(rP, rP, int64(in.Y))
+	return true
+}
+
+// side tests the unit on one side of the position, for assertions that hold
+// at the end of the subject.
+func (g *gen) side(st *know, ahead bool, in Inst, fail asm.Label) {
+	f := st.prev
+	if ahead {
+		f = st.next
+	}
+	c, good := g.lineClass(), true
+	if in.Op == OpNotNext || in.Op == OpNotPrev {
+		c, good = g.sets[in.X], false
+	}
+	yes, no := f.in(c), f.out(c)
+	if good && no.none() || !good && yes.none() {
+		return
+	}
+	ok := g.label()
+	if f.end {
+		if ahead {
+			g.a.Cmp(rP, rN)
+			g.a.Bcond(asm.HS, ok)
+		} else {
+			g.a.Cbz(rP, ok)
+		}
+	}
+	if yes.none() || no.none() {
+		g.a.B(fail)
+	} else if ahead {
+		g.loadNext(st)
+		g.branchSet(rC, c, units(f), !good, fail)
+	} else {
+		g.load(rB.W(), rP, -1)
+		g.branchSet(rB.W(), c, units(f), !good, fail)
+	}
+	g.a.Bind(ok)
+}
+
+func (g *gen) word(in Inst, st *know, fail asm.Label) {
+	c := g.wordClass(in.B)
+	differ := in.Op == OpWord
+	a, an := split(st.prev, c, false)
+	b, bn := split(st.next, c, false)
+	prevKnown, nextKnown := a.none() || an.none(), b.none() || bn.none()
+	ok := g.label()
+	switch {
+	case prevKnown && nextKnown:
+		if (an.none() != bn.none()) != differ {
+			g.a.B(fail)
+		}
+	case prevKnown:
+		want := an.none() != differ // whether the next one has to be a word character
+		if st.next.end {
+			g.a.Cmp(rP, rN)
+			if want {
+				g.a.Bcond(asm.HS, fail)
+			} else {
+				g.a.Bcond(asm.HS, ok)
+			}
+		}
+		if undecided(st.next, c) {
+			g.loadNext(st)
+			g.branchSet(rC, c, units(st.next), !want, fail)
+		} else if !b.none() != want {
+			g.a.B(fail)
+		}
+	case nextKnown:
+		want := bn.none() != differ
+		if st.prev.end {
+			if want {
+				g.a.Cbz(rP, fail)
+			} else {
+				g.a.Cbz(rP, ok)
+			}
+		}
+		if undecided(st.prev, c) {
+			g.load(rB.W(), rP, -1)
+			g.branchSet(rB.W(), c, units(st.prev), !want, fail)
+		} else if !a.none() != want {
+			g.a.B(fail)
+		}
+	default:
+		g.a.MovImm(rA.W(), 0)
+		l := g.label()
+		if st.prev.end {
+			g.a.Cbz(rP, l)
+		}
+		g.load(rB.W(), rP, -1)
+		g.wordBit(rA.W(), rB.W(), c, l)
+		g.a.Bind(l)
+		l = g.label()
+		g.a.MovImm(rB.W(), 0)
+		if st.next.end {
+			g.a.Cmp(rP, rN)
+			g.a.Bcond(asm.HS, l)
+		}
+		g.loadNext(st)
+		g.wordBit(rB.W(), rC, c, l)
+		g.a.Bind(l)
+		g.a.Cmp(rA.W(), rB.W())
+		if differ {
+			g.a.Bcond(asm.EQ, fail)
+		} else {
+			g.a.Bcond(asm.NE, fail)
+		}
+	}
+	g.a.Bind(ok)
+}
+
+// wordBit sets d, which is 0, to 1 if c is a word character. It may go to no
+// if it is not.
+func (g *gen) wordBit(d, c asm.Reg, w cls, no asm.Label) {
+	if g.u16 {
+		any := g.all()
+		g.branchSet(c, w, any, false, no)
+		g.a.MovImm(d, 1)
+		return
+	}
+	tab, bit := g.classBit(w.w)
+	g.a.Adr(rT, tab)
+	g.a.Ldrb(rT.W(), asm.IdxExt(rT, c, asm.UXTW, 0))
+	g.a.Ubfx(d, rT.W(), bit, 1)
+}
+
+func (g *gen) switchTo(in Inst, st know, fail asm.Label, next int32) {
+	if st.next.end {
+		g.a.Cmp(rP, rN)
+		g.a.Bcond(asm.HS, fail)
+	}
+	targets := Vec[int32]{}
+	sets := Vec[first]{}
+	g.switchSets(in, st.next, &targets, &sets)
+	left := units(st.next)
+	for _, f := range sets {
+		left = left.out(classOf(f))
+	}
+	if len(targets) == 0 {
+		g.a.B(fail)
+		return
+	}
+	g.loadNext(&st)
+	if left.none() && len(targets) == 1 {
+		g.leave(targets[0], next, st.pend, st.delta)
+		return
+	}
+	if len(targets) <= 4 {
+		rest := units(st.next)
+		if !left.none() {
+			g.branchSet(rC, classOf(left), rest, true, fail)
+			rest = rest.out(classOf(left))
+		}
+		for i := range len(targets) - 1 {
+			to := g.way(targets[i], st.pend, st.delta)
+			g.branchSet(rC, classOf(sets[i]), rest, true, to)
+			rest = rest.out(classOf(sets[i]))
+		}
+		g.leave(targets[len(targets)-1], next, st.pend, st.delta)
+		return
+	}
+	tab := jumpTab{label: g.label()}
+	for u := range 257 {
+		l := fail
+		if u < 256 && st.next.w[u>>6]>>(u&63)&1 != 0 || u == 256 && st.next.hi {
+			if t := g.p.Tables[int(in.X)+u]; t >= 0 {
+				l = g.way(t, st.pend, st.delta)
+			}
+		}
+		tab.targets = append(tab.targets, l)
+	}
+	index := rC
+	if g.u16 {
+		index = rU.W()
+		g.a.MovImm(rU.W(), 256)
+		g.a.Cmp(rC, rU.W())
+		g.a.Csel(rU.W(), rC, rU.W(), asm.LO)
+	}
+	g.a.Adr(rT, tab.label)
+	g.a.Ldrh(rT.W(), asm.IdxExt(rT, index, asm.UXTW, 1))
+	g.a.Adr(rU, g.lStart)
+	g.a.AddSh(rU, rU, rT, asm.LSL, 2)
+	g.a.Br(rU)
+	g.jumps = append(g.jumps, move tab)
+}
+
+func (g *gen) searchTo(in Inst, st know, fail asm.Label) {
+	if st.next.end {
+		g.a.Cmp(rP, rN)
+		g.a.Bcond(asm.HS, fail)
+	}
+	g.loadNext(&st)
+	g.searchIn(in, st, fail, 0, int(in.Y))
+}
+
+func (g *gen) searchIn(in Inst, st know, fail asm.Label, lo, hi int) {
+	if hi-lo > 4 {
+		m := (lo + hi) / 2
+		below := g.label()
+		g.a.CmpI(rC, int64(g.p.Tables[int(in.X)+2*m]))
+		g.a.Bcond(asm.LO, below)
+		g.searchIn(in, st, fail, m, hi)
+		g.a.Bind(below)
+		g.searchIn(in, st, fail, lo, m)
+		return
+	}
+	for i := lo; i < hi; i++ {
+		u, t := g.p.Tables[int(in.X)+2*i], g.p.Tables[int(in.X)+2*i+1]
+		if u > 255 && !g.u16 {
+			continue
+		}
+		f := oneUnit(u)
+		f.intersect(st.next)
+		if f.none() {
+			continue
+		}
+		to := g.way(t, st.pend, st.delta)
+		g.a.CmpI(rC, int64(u))
+		g.a.Bcond(asm.EQ, to)
+	}
+	g.a.B(fail)
+}
+
+func (g *gen) backRef(in Inst, fail asm.Label) {
+	ok, loop := g.label(), g.label()
+	if in.B&1 != 0 || g.u16 && g.p.Unicode() {
+		g.a.Str(rP, asm.Ptr(rCtx, ctxPos))
+		g.a.MovImm(rT, uint64(in.X)<<8|uint64(in.B))
+		g.a.Str(rT, asm.Ptr(rCtx, ctxArg))
+		f := asm.FuncAddr(unsafe.FuncOf(jitRef8))
+		if g.u16 {
+			f = asm.FuncAddr(unsafe.FuncOf(jitRef16))
+		}
+		g.a.LoadConst(rU, uint64(f))
+		g.a.Bl(g.lCall)
+		g.a.Ldr(rT, asm.Ptr(rCtx, ctxRet))
+		g.a.Tbnz(rT, 63, fail)
+		g.a.Mov(rP, rT)
+		return
+	}
+	g.a.Ldr(rA.W(), regAt(2*in.X))
+	g.a.Ldr(rB.W(), regAt(2*in.X+1))
+	g.a.Tbnz(rA.W(), 31, ok)
+	g.a.Tbnz(rB.W(), 31, ok)
+	g.a.Subs(rB.W(), rB.W(), rA.W())
+	g.a.Bcond(asm.EQ, ok)
+	if in.B&2 != 0 {
+		g.a.Cmp(rP, rB)
+		g.a.Bcond(asm.LO, fail)
+		g.a.Sub(rP, rP, rB)
+	} else {
+		g.a.Sub(rT, rN, rP)
+		g.a.Cmp(rT, rB)
+		g.a.Bcond(asm.LO, fail)
+	}
+	// rA and rU run over the two texts.
+	size := int64(1) << g.shift()
+	g.a.AddSh(rA, rS, rA, asm.LSL, g.shift())
+	g.a.AddSh(rU, rS, rP, asm.LSL, g.shift())
+	if in.B&2 == 0 {
+		g.a.Add(rP, rP, rB)
+	}
+	g.a.Bind(loop)
+	if g.u16 {
+		g.a.Ldrh(rT.W(), asm.PostIdx(rA, size))
+		g.a.Ldrh(rC, asm.PostIdx(rU, size))
+	} else {
+		g.a.Ldrb(rT.W(), asm.PostIdx(rA, size))
+		g.a.Ldrb(rC, asm.PostIdx(rU, size))
+	}
+	g.a.Cmp(rT.W(), rC)
+	g.a.Bcond(asm.NE, fail)
+	g.a.SubsI(rB.W(), rB.W(), 1)
+	g.a.Bcond(asm.NE, loop)
+	g.a.Bind(ok)
+}
+
+// strip removes the choices above the height of an OpLook, for OpLookEnd.
+func (g *gen) strip(in Inst) {
+	g.a.Ldr(rT.W(), regAt(in.X))
+	g.a.Ldr(rA, asm.Ptr(rCtx, ctxBase))
+	g.a.Add(rT, rA, rT)
+	if g.undo == (regset{}) {
+		g.a.Mov(rSP, rT)
+		return
+	}
+	g.a.Mov(rA, rSP)
+	g.a.Mov(rSP, rT)
+	loop, done := g.a.Here(), g.label()
+	g.a.Cmp(rT, rA)
+	g.a.Bcond(asm.HS, done)
+	g.a.Ldr(rB, asm.PostIdx(rT, 8))
+	g.a.Tbz(rB, 31, loop)
+	g.a.MovImm(rU.W(), 0x80000000)
+	g.a.Cmp(rB.W(), rU.W())
+	g.a.Bcond(asm.EQ, loop)
+	g.a.Str(rB, asm.PostIdx(rSP, 8))
+	g.a.B(loop)
+	g.a.Bind(done)
+}
+
+// unwind pops to the height of an OpLook, for OpLookNot.
+func (g *gen) unwind(in Inst) {
+	g.a.Ldr(rT.W(), regAt(in.X))
+	g.a.Ldr(rA, asm.Ptr(rCtx, ctxBase))
+	g.a.Add(rT, rA, rT)
+	if g.undo == (regset{}) {
+		g.a.Mov(rSP, rT)
+		return
+	}
+	loop, done := g.a.Here(), g.label()
+	g.a.Cmp(rSP, rT)
+	g.a.Bcond(asm.LS, done)
+	g.a.Ldr(rB, asm.PreIdx(rSP, -8))
+	g.a.Tbz(rB, 31, loop)
+	g.a.MovImm(rU.W(), 0x80000000)
+	g.a.Cmp(rB.W(), rU.W())
+	g.a.Bcond(asm.EQ, loop)
+	g.a.Mvn(rU.W(), rB.W())
+	g.a.LsrI(rB, rB, 32)
+	g.a.Str(rB.W(), asm.IdxExt(rRegs, rU.W(), asm.UXTW, 2))
+	g.a.B(loop)
+	g.a.Bind(done)
+}
+
+// ---- loops over one character --------------------------------------------------
+
+func (g *gen) loop(pc int, in Inst, st know, fail asm.Label) {
+	c := g.loopClass(in)
+	if fixedLoop(in) {
+		g.exactly(pc, in, &st, fail)
+		return
+	}
+	wide := in.B&loopWide != 0
+	keepLow := in.B&loopAtomic == 0
+	sure := in.Y == 0
+	if wide {
+		if in.Y > 0 {
+			g.points(in, in.Y, fail)
+		}
+		g.a.Mov(rA, rP)
+		left := in.Z
+		if left > 0 {
+			left -= in.Y
+		}
+		g.manyPoints(in, left)
+		sure = true
+		keepLow = false
+	} else {
+		if in.Y == 1 && !st.next.end {
+			o := st.next.out(c)
+			sure = o.none() && (c.hi != hiSome || !st.next.hi)
+		}
+		if keepLow || !sure {
+			g.a.Mov(rA, rP)
+		}
+		switch {
+		case in.Z < 0 && in.B&loopAll != 0:
+			g.a.Mov(rP, rN)
+		case in.Z < 0:
+			g.run(c, st.next)
+		case in.Z == 1:
+			done := g.label()
+			if st.next.end {
+				g.a.Cmp(rP, rN)
+				g.a.Bcond(asm.HS, done)
+			}
+			if in.B&loopAll == 0 {
+				g.loadNext(&st)
+				g.branchSet(rC, c, units(st.next), false, done)
+			}
+			g.a.AddI(rP, rP, 1)
+			g.a.Bind(done)
+		default:
+			g.a.AddI(rB, rP, int64(in.Z))
+			g.a.Cmp(rB, rN)
+			g.a.Csel(rB, rB, rN, asm.LO)
+			if in.B&loopAll != 0 {
+				g.a.Mov(rP, rB)
+				break
+			}
+			top, done := g.a.Here(), g.label()
+			g.a.Cmp(rP, rB)
+			g.a.Bcond(asm.HS, done)
+			g.load(rC, rP, 0)
+			any := g.all()
+			g.branchSet(rC, c, any, false, done)
+			g.a.AddI(rP, rP, 1)
+			g.a.B(top)
+			g.a.Bind(done)
+		}
+	}
+	if int32(pc) == g.lead {
+		g.a.Mov(rRunEnd, rP)
+	}
+	if (keepLow || !sure) && in.Y > 0 {
+		g.a.AddI(rA, rA, int64(in.Y))
+	}
+	if !sure {
+		g.a.Cmp(rP, rA)
+		g.a.Bcond(asm.LO, fail)
+	}
+	if in.B&loopAtomic != 0 {
+		return
+	}
+	g.giveUp(g.code[pc+1], fail)
+	if in.B&loopNoPush != 0 {
+		return
+	}
+	g.room()
+	g.a.MovImm(rT, 0x80000000)
+	g.a.OrrSh(rT, rT, rA, asm.LSL, 32)
+	g.codeOf(rU, int32(pc+1))
+	g.a.OrrSh(rU, rU, rP, asm.LSL, 32)
+	g.a.Stp(rT, rU, asm.PostIdx(rSP, 16))
+}
+
+// exactly takes a fixed number of units.
+func (g *gen) exactly(pc int, in Inst, st *know, fail asm.Label) {
+	if in.Y == 0 {
+		return
+	}
+	c := g.loopClass(in)
+	g.ensure(st, g.need(pc))
+	any := g.all()
+	if in.B&loopAll == 0 {
+		if in.Y <= 8 {
+			for i := range in.Y {
+				k := any
+				if i == 0 {
+					g.loadNext(st)
+					k = units(st.next)
+				} else {
+					g.load(rC, rP, i)
+				}
+				g.branchSet(rC, c, k, false, fail)
+			}
+		} else {
+			g.a.AddI(rB, rP, int64(in.Y))
+			g.a.Mov(rA, rP)
+			top := g.a.Here()
+			g.load(rC, rA, 0)
+			g.branchSet(rC, c, any, false, fail)
+			g.a.AddI(rA, rA, 1)
+			g.a.Cmp(rA, rB)
+			g.a.Bcond(asm.LO, top)
+		}
+	}
+	g.a.AddI(rP, rP, int64(in.Y))
+}
+
+// points takes n code points or fails.
+func (g *gen) points(in Inst, n int32, fail asm.Label) {
+	if n > 1 {
+		g.a.MovImm(rB.W(), uint64(n))
+	}
+	top := g.a.Here()
+	g.a.Cmp(rP, rN)
+	g.a.Bcond(asm.HS, fail)
+	g.point(in, fail)
+	if n > 1 {
+		g.a.SubsI(rB.W(), rB.W(), 1)
+		g.a.Bcond(asm.NE, top)
+	}
+}
+
+// manyPoints takes code points while it can, at most limit unless negative.
+func (g *gen) manyPoints(in Inst, limit int32) {
+	if limit == 0 {
+		return
+	}
+	done := g.label()
+	if limit > 0 {
+		g.a.MovImm(rB.W(), uint64(limit))
+	} else {
+		// Units below 255 need no decoding.
+		c := g.sets[in.X]
+		c.hi = hiNone
+		c.w[3] &^= 1 << 63
+		any := g.all()
+		if !isZero4(c.w) {
+			g.vecRun(c, any)
+		}
+	}
+	top := g.a.Here()
+	g.a.Cmp(rP, rN)
+	g.a.Bcond(asm.HS, done)
+	g.point(in, done)
+	if limit > 0 {
+		g.a.SubsI(rB.W(), rB.W(), 1)
+		g.a.Bcond(asm.NE, top)
+	} else {
+		g.a.B(top)
+	}
+	g.a.Bind(done)
+}
+
+// giveUp moves rP back to where the filter of a loop passes, not below rA, or
+// fails. in is the retry instruction.
+func (g *gen) giveUp(in Inst, fail asm.Label) {
+	if in.B&(loopChar|loopFollow) == 0 {
+		return
+	}
+	done, top := g.label(), g.label()
+	if in.B&loopChar != 0 {
+		if in.Y > 255 && !g.u16 {
+			g.a.B(fail)
+			return
+		}
+		g.a.SubI(rT, rN, 1)
+		g.a.Cmp(rP, rT)
+		g.a.Csel(rP, rP, rT, asm.LT)
+		g.backTo(in.Y)
+		g.a.Bind(top)
+		g.a.Cmp(rP, rA)
+		g.a.Bcond(asm.LT, fail)
+		g.load(rC, rP, 0)
+		g.a.CmpI(rC, int64(in.Y))
+		g.a.Bcond(asm.EQ, done)
+		g.a.SubI(rP, rP, 1)
+		g.a.B(top)
+		g.a.Bind(done)
+		return
+	}
+	miss := g.label()
+	g.a.Bind(top)
+	g.a.Cmp(rP, rN)
+	if in.B&loopEnd != 0 {
+		g.a.Bcond(asm.HS, done)
+	} else {
+		g.a.Bcond(asm.HS, miss)
+	}
+	g.load(rC, rP, 0)
+	any := g.all()
+	g.branchSet(rC, g.sets[in.Y], any, true, done)
+	g.a.Bind(miss)
+	g.a.Cmp(rP, rA)
+	g.a.Bcond(asm.LS, fail)
+	if in.B&loopWide != 0 {
+		g.pointBack(rA)
+	} else {
+		g.a.SubI(rP, rP, 1)
+	}
+	g.a.B(top)
+	g.a.Bind(done)
+}
+
+func (g *gen) loopRetry(pc int, in Inst, st know) {
+	low := g.label()
+	over := g.label()
+	g.count()
+	g.a.Ldr(rA.W(), asm.Ptr(rSP, -4))
+	g.a.Cmp(rP, rA)
+	g.a.Bcond(asm.LS, low)
+	if in.B&loopWide != 0 {
+		g.pointBack(rA)
+	} else {
+		g.a.SubI(rP, rP, 1)
+	}
+	g.giveUp(in, low)
+	g.codeOf(rT, int32(pc))
+	g.a.OrrSh(rT, rT, rP, asm.LSL, 32)
+	g.a.Str(rT, asm.PostIdx(rSP, 8))
+	g.a.B(over)
+	g.a.Bind(low)
+	g.a.SubI(rSP, rSP, 8)
+	away := g.fail(st)
+	g.a.B(away)
+	g.a.Bind(over)
+}
+
+// lazyMore takes characters until the filter passes, at most rB if limited.
+func (g *gen) lazyMore(in Inst, limited bool, fail asm.Label) {
+	if in.B&(loopChar|loopFollow) == 0 {
+		return
+	}
+	c := g.loopClass(in)
+	any := g.all()
+	stop := cls{}
+	if in.B&loopChar != 0 {
+		stop = g.maskClass(uint32(in.Y), 0)
+	} else {
+		stop = g.sets[in.Y]
+	}
+	if !limited && in.B&loopWide == 0 && (stop.hi == hiNone || stop.hi == hiAll) {
+		d := cls{w: andNot4(c.w, stop.w), hi: c.hi, id: c.id}
+		if stop.hi == hiAll {
+			d.hi = hiNone
+		}
+		if !isZero4(d.w) || d.hi != hiNone {
+			g.run(d, any)
+		}
+	}
+	top, done, end := g.a.Here(), g.label(), g.label()
+	g.a.Cmp(rP, rN)
+	if in.B&loopEnd != 0 {
+		g.a.Bcond(asm.HS, done)
+	} else {
+		g.a.Bcond(asm.HS, fail)
+	}
+	g.load(rC, rP, 0)
+	if in.B&loopChar != 0 {
+		g.a.CmpI(rC, int64(in.Y))
+		g.a.Bcond(asm.EQ, done)
+	} else {
+		g.branchSet(rC, stop, any, true, done)
+	}
+	if limited {
+		g.a.Cbz(rB.W(), fail)
+		g.a.SubI(rB.W(), rB.W(), 1)
+	}
+	if in.B&loopWide != 0 {
+		g.point(in, fail)
+	} else {
+		if in.B&loopAll == 0 {
+			g.branchSet(rC, c, any, false, fail)
+		}
+		g.a.AddI(rP, rP, 1)
+	}
+	g.a.B(top)
+	g.a.Bind(end)
+	g.a.Bind(done)
+}
+
+func (g *gen) lazy(pc int, in Inst, st know, fail asm.Label) {
+	if in.Y > 0 {
+		if in.B&loopWide != 0 {
+			g.points(in, in.Y, fail)
+		} else {
+			g.exactly(pc, in, &st, fail)
+		}
+	}
+	limited := in.Z >= 0
+	if in.B&loopAtomic != 0 {
+		return
+	}
+	if limited {
+		g.a.MovImm(rB.W(), uint64(in.Z-in.Y))
+	}
+	g.lazyMore(g.code[pc+1], limited, fail)
+	if in.B&loopNoPush == 0 {
+		g.pushLazy(int32(pc+1), limited)
+	}
+}
+
+func (g *gen) pushLazy(retry int32, limited bool) {
+	done := g.label()
+	if limited {
+		g.a.Cbz(rB.W(), done)
+	}
+	g.room()
+	if limited {
+		g.a.MovImm(rT, 0x80000000)
+		g.a.OrrSh(rT, rT, rB, asm.LSL, 32)
+		g.a.Str(rT, asm.PostIdx(rSP, 8))
+	}
+	g.codeOf(rT, retry)
+	g.a.OrrSh(rT, rT, rP, asm.LSL, 32)
+	g.a.Str(rT, asm.PostIdx(rSP, 8))
+	g.a.Bind(done)
+}
+
+func (g *gen) lazyRetry(pc int, in Inst, st know) {
+	limited := in.Z >= 0
+	fail := g.fail(st)
+	g.count()
+	if limited {
+		g.a.Ldr(rB.W(), asm.Ptr(rSP, -4))
+		g.a.SubI(rSP, rSP, 8)
+		g.a.SubI(rB.W(), rB.W(), 1)
+	}
+	g.a.Cmp(rP, rN)
+	g.a.Bcond(asm.HS, fail)
+	if in.B&loopWide != 0 {
+		g.point(in, fail)
+	} else {
+		if in.B&loopAll == 0 {
+			g.load(rC, rP, 0)
+			any := g.all()
+			g.branchSet(rC, g.loopClass(in), any, false, fail)
+		}
+		g.a.AddI(rP, rP, 1)
+	}
+	g.lazyMore(in, limited, fail)
+	g.pushLazy(int32(pc), limited)
+}
+
+// ---- the whole -----------------------------------------------------------------
+
+func (g *gen) emitStubs() {
+	for ; g.done < len(g.stubs); g.done++ {
+		s := g.stubs[g.done]
+		g.a.Bind(s.label)
+		switch s.kind {
+		case stubPush:
+			g.pushChoice(s.a, s.b)
+			g.a.B(g.labels[s.to])
+		case stubTake:
+			if s.b == held {
+				g.a.Mov(rP, rHold)
+			} else if s.b != 0 {
+				g.a.SubI(rP, rP, int64(s.b))
+			}
+			g.a.B(g.labels[s.a])
+		case stubPop:
+			g.a.Ldr(rP.W(), asm.Ptr(rSP, -4))
+			g.a.SubI(rSP, rSP, 8)
+			g.a.B(g.labels[s.a])
+		case stubPoll:
+			g.a.Bl(g.lPoll)
+			g.a.B(s.ret)
+		case stubGrow:
+			g.a.Bl(g.lGrow)
+			g.a.B(s.ret)
+		case stubHigh:
+			yes := s.target
+			no := s.ret
+			if !s.want {
+				yes, no = no, yes
+			}
+			r := g.ranges16(s.a)
+			g.inRanges(s.reg, r, s.a, false, yes)
+			g.a.B(no)
+		}
+	}
+}
+
+func (g *gen) emitCommon() {
+	a := &g.a
+	// Pop frames up to a choice.
+	undo, again, ret := a.NewLabel(), a.NewLabel(), a.NewLabel()
+	poll := a.NewLabel()
+	a.Bind(g.lPop)
+	a.SubsI(rBudget, rBudget, 1)
+	a.Bcond(asm.LE, poll)
+	a.Bind(ret)
+	a.Bind(again)
+	a.Ldr(rT, asm.PreIdx(rSP, -8))
+	a.Tbnz(rT, 31, undo)
+	a.Adr(rU, g.lStart)
+	a.LsrI(rP, rT, 32)
+	a.AddExt(rU, rU, rT.W(), asm.UXTW, 2)
+	a.Br(rU)
+	a.Bind(undo)
+	a.Mvn(rU.W(), rT.W())
+	a.LsrI(rT, rT, 32)
+	a.Str(rT.W(), asm.IdxExt(rRegs, rU.W(), asm.UXTW, 2))
+	a.B(again)
+	a.Bind(poll)
+	a.Bl(g.lPoll)
+	a.B(ret)
+
+	// Look at the interrupt flag.
+	fine := a.NewLabel()
+	a.Bind(g.lPoll)
+	a.MovImm(rBudget, pollEvery)
+	a.Ldr(rT, asm.Ptr(rCtx, ctxInterrupt))
+	a.Cbz(rT, fine)
+	a.Ldar(asm.Word, rT.W(), rT)
+	a.Cbz(rT.W(), fine)
+	a.MovImm(asm.W0, uint64(Interrupted))
+	a.B(g.lExit)
+	a.Bind(fine)
+	a.Ret()
+
+	// Grow the backtrack stack.
+	deep := a.NewLabel()
+	a.Bind(g.lGrow)
+	a.Push(asm.X29, asm.X30)
+	a.Str(rSP, asm.Ptr(rCtx, ctxSP))
+	a.LoadConst(rU, uint64(asm.FuncAddr(unsafe.FuncOf(jitGrow))))
+	a.Bl(g.lCall)
+	a.Pop(asm.X29, asm.X30)
+	a.Ldr(rT, asm.Ptr(rCtx, ctxRet))
+	a.Cbz(rT, deep)
+	a.Ldr(rSP, asm.Ptr(rCtx, ctxSP))
+	a.Ldr(rLim, asm.Ptr(rCtx, ctxLim))
+	a.Ret()
+	a.Bind(deep)
+	a.MovImm(asm.W0, uint64(TooDeep))
+	a.B(g.lExit)
+
+	// Call the goc function at rU with the context, keeping all registers.
+	a.Bind(g.lCall)
+	a.Push(asm.X29, asm.X30)
+	a.Mov(asm.X29, asm.SP)
+	for i := 0; i < 16; i += 2 {
+		a.Push(asm.XReg(i), asm.XReg(i+1))
+	}
+	a.Blr(rU)
+	for i := 14; i >= 0; i -= 2 {
+		a.Pop(asm.XReg(i), asm.XReg(i+1))
+	}
+	a.Pop(asm.X29, asm.X30)
+	a.Ret()
+
+	// The result is in W0. No call is open but perhaps one to lPoll or lGrow.
+	a.Bind(g.lExit)
+	a.Mov(asm.SP, asm.X29)
+	a.Pop(asm.X29, asm.X30)
+	a.Ret()
+	a.Bind(g.lNo)
+	a.MovImm(asm.W0, uint64(NoMatch))
+	a.B(g.lExit)
+}
+
+func (g *gen) bytes(b []const uint8) {
+	for i := 0; i < len(b); i += 4 {
+		w := uint32(0)
+		for k := range 4 {
+			if i+k < len(b) {
+				w |= uint32(b[i+k]) << (8 * k)
+			}
+		}
+		g.a.Data32(w)
+	}
+}
+
+// emitData writes the tables behind the code.
+func (g *gen) emitData() {
+	g.a.FlushPool()
+	for t := range len(g.classAt) {
+		b := make(Vec[uint8], 256)
+		for k := range 8 {
+			if i := t*8 + k; i < len(g.classes) {
+				for u := range 256 {
+					b[u] |= uint8(g.classes[i][u>>6]>>(u&63)&1) << k
+				}
+			}
+		}
+		g.a.Contig(65)
+		g.a.Bind(g.classAt[t])
+		g.bytes(b)
+	}
+	for i := range len(g.jumps) {
+		b := Vec[uint8]{}
+		for k := range len(g.jumps[i].targets) {
+			off := g.a.Offset(g.jumps[i].targets[k]) / 4
+			b = append(b, uint8(off), uint8(off>>8))
+		}
+		g.a.Contig(130)
+		g.a.Bind(g.jumps[i].label)
+		g.bytes(b)
+	}
+	for i := range len(g.pages) {
+		pr := g.pages[i]
+		n := 256
+		r := Vec[uint32]{}
+		if pr.astral {
+			n = 4096
+			r = g.ranges32(pr.id)
+		} else {
+			r = g.ranges16(pr.id)
+		}
+		index := make(Vec[uint8], n)
+		pages := Vec[[32]uint8]{}
+		at, empty, full := 0, -1, -1
+		for p := range n {
+			var page [32]uint8
+			lo, hi := uint32(p)<<8, uint32(p)<<8|255
+			for at < len(r) && r[at+1] < lo {
+				at += 2
+			}
+			none := at >= len(r) || r[at] > hi
+			all := !none && r[at] <= lo && r[at+1] >= hi
+			if none && empty >= 0 {
+				index[p] = uint8(empty)
+				continue
+			}
+			if all && full >= 0 {
+				index[p] = uint8(full)
+				continue
+			}
+			for k := at; k < len(r) && r[k] <= hi; k += 2 {
+				for u := max(lo, r[k]); u <= min(hi, r[k+1]); u++ {
+					page[int(u&255)>>3] |= 1 << (u & 7)
+				}
+			}
+			k := 0
+			if !none && !all {
+				for k < len(pages) && pages[k] != page {
+					k++
+				}
+			} else {
+				k = len(pages)
+				if none {
+					empty = k
+				} else {
+					full = k
+				}
+			}
+			if k == len(pages) {
+				if k == 256 {
+					g.tooHard = true
+					return
+				}
+				pages = append(pages, page)
+			}
+			index[p] = uint8(k)
+		}
+		g.a.Contig(n/4 + len(pages)*8)
+		g.a.Bind(pr.label)
+		g.bytes(index)
+		for k := range len(pages) {
+			g.bytes(pages[k][:])
+		}
+	}
+}
+
+// Code positions in words have to fit the 16 bits of a frame.
+const maxJITSize = 1 << 18
+
+// compile generates the code; false means that the interpreter has to do.
+func (g *gen) compile() bool {
+	n := len(g.code)
+	if n > 8000 || g.p.NumReg > 256 {
+		return false
+	}
+	pl := g.plan()
+	if !g.analyze(pl.start) {
+		return false
+	}
+	for range n {
+		g.labels = append(g.labels, g.a.NewLabel())
+	}
+	for pc := range n {
+		if g.in[pc].seen && !g.in[pc].clean || g.code[pc].Op == OpLook {
+			g.stack = true
+		}
+	}
+	g.lFail = g.a.NewLabel()
+	g.lPop = g.a.NewLabel()
+	g.lNo = g.a.NewLabel()
+	g.lPoll = g.a.NewLabel()
+	g.lGrow = g.a.NewLabel()
+	g.lCall = g.a.NewLabel()
+	g.lExit = g.a.NewLabel()
+	g.lAttempt = g.a.NewLabel()
+	g.lStart = g.a.Here()
+	g.start(&pl)
+
+	order := Vec[int32]{}
+	for k := range 2 {
+		for pc := 1; pc < n; pc++ {
+			retry := g.code[pc].Op == OpLoopRetry || g.code[pc].Op == OpLazyRetry
+			if g.in[pc].seen && retry == (k == 1) {
+				order = append(order, int32(pc))
+			}
+		}
+	}
+	for i, pc := range order {
+		next := int32(-1)
+		if i+1 < len(order) {
+			next = order[i+1]
+		}
+		g.inst(int(pc), next)
+		if g.a.Size() > maxJITSize {
+			return false
+		}
+	}
+	g.a.Bind(g.labels[0])
+	g.failed(&pl)
+	g.emitStubs()
+	g.emitCommon()
+	// What is never reached.
+	for pc := range n {
+		if !g.a.Bound(g.labels[pc]) {
+			g.a.Bind(g.labels[pc])
+		}
+	}
+	g.a.Brk(1)
+	g.emitData()
+	if g.tooHard || g.a.Size() >= maxJITSize {
+		return false
+	}
+	for _, o := range g.offs {
+		w := 0x52800000 | uint32(g.a.Offset(g.labels[o.pc])/4)<<5 | g.a.Code()[o.at]&31
+		g.a.Set(o.at, w)
+	}
+	return true
+}

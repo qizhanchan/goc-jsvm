@@ -1,0 +1,109 @@
+package vm
+
+// The arguments and caller properties of old functions: what the innermost
+// active call of the function was given, and who made it.
+//
+// They look like read-only data. Within they are accessors with the two
+// functions here, which ownOrdinary hides. A call with more arguments than
+// parameters normally loses the others, and functions inlined by the second tier
+// have no arguments in memory; keepArgs, set when a text mentions one of the
+// names, keeps both.
+
+// frameProp: d is one of these properties; it becomes the data it stands for.
+func (vm VM) frameProp(o Obj, d *Desc) {
+	v := Null
+	if d.get == vm.funcRealmIn(o, rFuncArgsGet) {
+		v = vm.activeArgs(o)
+	} else if d.get == vm.funcRealmIn(o, rFuncCallerGet) {
+		v = vm.activeCaller(o)
+	} else {
+		return
+	}
+	*d = dataDesc(v, 0)
+}
+
+func (vm VM) funcRealmIn(o Obj, i int) Value { return valsAt(ldp(o.info()+inRealm), i) }
+
+// framePropOwner is the function the getter was found on.
+func (vm VM) framePropOwner(v Value, getter Obj) Obj {
+	for v.isObj() && Obj(v).kind() != KProxy {
+		o := Obj(v)
+		if o.kind() == KFunc && sloppyFunc(infoFlags(o.info())) {
+			return o
+		}
+		v = o.shape(vm).proto()
+	}
+	return 0
+}
+
+func funcArgsGet(vm VM, a Args) Value {
+	if o := vm.framePropOwner(a.this(), a.fn()); o != 0 {
+		return vm.activeArgs(o)
+	}
+	return Null
+}
+
+func funcCallerGet(vm VM, a Args) Value {
+	if o := vm.framePropOwner(a.this(), a.fn()); o != 0 {
+		return vm.activeCaller(o)
+	}
+	return Null
+}
+
+// activeFrame is the innermost frame of a function, 0 if it is not running.
+func (vm VM) activeFrame(o Obj) uintptr {
+	s := vm.s()
+	for p := s.frame; p > s.frames; p -= frameSize {
+		if frameAt(p).fn == uintptr(o) {
+			return p
+		}
+	}
+	return 0
+}
+
+func (vm VM) activeArgs(o Obj) Value {
+	p := vm.activeFrame(o)
+	if p == 0 {
+		return Null
+	}
+	f := frameAt(p)
+	code := unsafe(unsafe.FromAddr[Code](f.code).Raw())
+	if f.flags&frInlined != 0 {
+		return Null
+	}
+	x := *f
+	if x.regs == x.args && x.argc > int32(code.nparams) {
+		x.argc = int32(code.nparams)
+	}
+	r := vm.plainArgs(&x, code)
+	// A literal the second tier did not copy (regexps) is not to be seen as it is.
+	for i := 0; i < int(x.argc); i++ {
+		e := Obj(r).elems()
+		if v := valsAt(e, i); v.isKind(KRegExp) && flagsOf(Obj(v).slots())&vfShared != 0 {
+			vm.valsSet(e, i, vm.copyRe(Obj(v)).v())
+		}
+	}
+	return r
+}
+
+func (vm VM) activeCaller(o Obj) Value {
+	p := vm.activeFrame(o)
+	if p == 0 {
+		return Null
+	}
+	s := vm.s()
+	for p -= frameSize; p > s.frames; p -= frameSize {
+		f := frameAt(p)
+		if f.code == 0 {
+			return Null
+		}
+		if unsafe(unsafe.FromAddr[Code](f.code).Raw()).flags&cfProgram != 0 {
+			continue
+		}
+		if infoFlags(Obj(f.fn).info())&ifStrict != 0 || unsafe(unsafe.FromAddr[Code](f.code).Raw()).flags&(cfGenerator|cfAsync) != 0 {
+			return Null
+		}
+		return Value(f.fn)
+	}
+	return Null
+}

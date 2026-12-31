@@ -1,0 +1,126 @@
+package intl
+
+// Intl.ListFormat.
+
+type ListFmt struct {
+	two, start, mid, end string
+	lang                 string
+}
+
+// ListPiece is a part of a formatted list: an element, or text when Elem is -1.
+type ListPiece struct {
+	Elem int
+	Text string
+}
+
+// NewListFmt: typ is 0 conjunction, 1 disjunction, 2 unit; style 0 long, 1
+// short, 2 narrow.
+func NewListFmt(l Loc, typ, style int) ListFmt {
+	k := "l/standard"
+	if typ == 1 {
+		k = "l/or"
+	} else if typ == 2 {
+		k = "l/unit"
+	}
+	if style == 1 {
+		k += "-short"
+	} else if style == 2 {
+		k += "-narrow"
+	}
+	f := ListFmt{two: l.str(dMain, k+"/2"), start: l.str(dMain, k+"/start"), mid: l.str(dMain, k+"/middle"), end: l.str(dMain, k+"/end")}
+	n := l.Name()
+	if len(n) >= 2 && (len(n) == 2 || n[2] == '_') {
+		f.lang = n[:2]
+	}
+	return f
+}
+
+// NeedsText tells whether Layout looks at the last element.
+func (f *const ListFmt) NeedsText() bool { return f.lang == "es" || f.lang == "he" }
+
+func (f *const ListFmt) adapt(p, last string) string {
+	if last == "" {
+		return p
+	}
+	at := func(i int) byte {
+		if i < len(last) {
+			c := last[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 32
+			}
+			return c
+		}
+		return 0
+	}
+	if f.lang == "es" {
+		if p == "{0} y {1}" && (at(0) == 'i' || at(0) == 'h' && at(1) == 'i' && at(2) != 'a' && at(2) != 'e') {
+			return "{0} e {1}"
+		}
+		if p == "{0} o {1}" && (at(0) == 'o' || at(0) == '8' || at(0) == 'h' && at(1) == 'o' || at(0) == '1' && at(1) == '1' && (at(2) == 0 || at(2) == ' ')) {
+			return "{0} u {1}"
+		}
+	} else if f.lang == "he" && p == "{0} ו{1}" {
+		r, _ := decodeRune(last, 0)
+		if !(r >= 0x591 && r <= 0x5f4 || r >= 0xfb1d && r <= 0xfb4f) {
+			return "{0} ו-{1}"
+		}
+	}
+	return p
+}
+
+// Layout arranges n elements; last is the text of the last one.
+func (f *const ListFmt) Layout(n int, last string) Vec[ListPiece] {
+	o := Vec[ListPiece]{}
+	if n == 0 {
+		return o
+	}
+	if n == 1 {
+		return Vec[ListPiece]{ListPiece{0, ""}}
+	}
+	if n == 2 {
+		join(&o, f.adapt(f.two, last), 0, 1)
+		return o
+	}
+	join(&o, f.start, 0, 1)
+	for i := 2; i < n-1; i++ {
+		join(&o, f.mid, -1, i)
+	}
+	join(&o, f.adapt(f.end, last), -1, n-1)
+	return o
+}
+
+// join combines what is there, or element a, with element b.
+func join(o *Vec[ListPiece], p string, a, b int) {
+	x, y, z := cut2(p)
+	if index(p, "{1}") < index(p, "{0}") {
+		a, b = b, a
+	}
+	t := Vec[ListPiece]{}
+	lit(&t, x)
+	if a >= 0 {
+		t = append(t, ListPiece{a, ""})
+	} else {
+		for i := 0; i < len(o); i++ {
+			if (*o)[i].Elem >= 0 {
+				t = append(t, (*o)[i])
+			} else {
+				lit(&t, (*o)[i].Text)
+			}
+		}
+	}
+	lit(&t, y)
+	t = append(t, ListPiece{b, ""})
+	lit(&t, z)
+	*o = move t
+}
+
+func lit(o *Vec[ListPiece], s string) {
+	if s == "" {
+		return
+	}
+	if k := len(o) - 1; k >= 0 && (*o)[k].Elem < 0 {
+		(*o)[k].Text += s
+		return
+	}
+	*o = append(*o, ListPiece{-1, s})
+}

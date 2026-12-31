@@ -1,0 +1,39 @@
+package wasm
+
+import (
+	"os"
+	"testing"
+)
+
+// modes runs a test in every way that functions can run here; GOCJS_WASM and
+// GOCJS_WASM_BOUNDS choose a single one.
+func modes(t *testing.T, f func(t *testing.T)) {
+	if os.Getenv("GOCJS_WASM") != "" || os.Getenv("GOCJS_WASM_BOUNDS") != "" || !compiles() {
+		f(t)
+		return
+	}
+	was := theTier.Load()
+	bounds := guards()
+	theTier.Store(uint32(tierInterp))
+	t.Log("interpreter")
+	f(t)
+	theTier.Store(was)
+	if bounds {
+		t.Log("baseline and optimized when hot, guard pages")
+		f(t)
+		theTier.Store(uint32(tierOpt))
+		t.Log("optimized, guard pages")
+		f(t)
+		theTier.Store(was)
+	}
+	guardState.Store(2)
+	t.Log("baseline and optimized when hot, explicit bounds")
+	f(t)
+	theTier.Store(uint32(tierOpt))
+	t.Log("optimized, explicit bounds")
+	f(t)
+	theTier.Store(was)
+	if bounds {
+		guardState.Store(1)
+	}
+}

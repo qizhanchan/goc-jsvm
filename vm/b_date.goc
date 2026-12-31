@@ -1,0 +1,638 @@
+package vm
+
+import (
+	"math"
+	"time"
+)
+
+// Date (ECMA-262 §21.4). The time zone is the system's; its rules come from
+// package time.
+
+const (
+	msDay  = 86400000.0
+	msHour = 3600000.0
+	msMin  = 60000.0
+)
+
+func (vm VM) setupDate() {
+	p := vm.protoObj(rDateProto, vm.in(rObjectProto))
+	c := vm.ctorG("Date", 7, dateCtor, p.v())
+	_ = vm.fn(c, "now", 0, dateNow)
+	_ = vm.fn(c, "parse", 1, dateParse)
+	_ = vm.fn(c, "UTC", 7, dateUTC)
+	_ = vm.fn(p, "toString", 0, dtToString)
+	_ = vm.fn(p, "toDateString", 0, dtToDateString)
+	_ = vm.fn(p, "toTimeString", 0, dtToTimeString)
+	_ = vm.fn(p, "toISOString", 0, dtToISO)
+	u := vm.fn(p, "toUTCString", 0, dtToUTC)
+	vm.putA(p, vm.atomKey("toGMTString"), u.v(), AWC)
+	_ = vm.fn(p, "getDate", 0, dtGetDate)
+	_ = vm.fn(p, "setDate", 1, dtSetDate)
+	_ = vm.fn(p, "getDay", 0, dtGetDay)
+	_ = vm.fn(p, "getFullYear", 0, dtGetFullYear)
+	_ = vm.fn(p, "setFullYear", 3, dtSetFullYear)
+	_ = vm.fn(p, "getHours", 0, dtGetHours)
+	_ = vm.fn(p, "setHours", 4, dtSetHours)
+	_ = vm.fn(p, "getMilliseconds", 0, dtGetMs)
+	_ = vm.fn(p, "setMilliseconds", 1, dtSetMs)
+	_ = vm.fn(p, "getMinutes", 0, dtGetMinutes)
+	_ = vm.fn(p, "setMinutes", 3, dtSetMinutes)
+	_ = vm.fn(p, "getMonth", 0, dtGetMonth)
+	_ = vm.fn(p, "setMonth", 2, dtSetMonth)
+	_ = vm.fn(p, "getSeconds", 0, dtGetSeconds)
+	_ = vm.fn(p, "setSeconds", 2, dtSetSeconds)
+	_ = vm.fn(p, "getTime", 0, dtGetTime)
+	_ = vm.fn(p, "setTime", 1, dtSetTime)
+	_ = vm.fn(p, "getTimezoneOffset", 0, dtGetOffset)
+	_ = vm.fn(p, "getYear", 0, dtGetYear)
+	_ = vm.fn(p, "setYear", 1, dtSetYear)
+	_ = vm.fn(p, "getUTCDate", 0, dtGetUTCDate)
+	_ = vm.fn(p, "setUTCDate", 1, dtSetUTCDate)
+	_ = vm.fn(p, "getUTCDay", 0, dtGetUTCDay)
+	_ = vm.fn(p, "getUTCFullYear", 0, dtGetUTCFullYear)
+	_ = vm.fn(p, "setUTCFullYear", 3, dtSetUTCFullYear)
+	_ = vm.fn(p, "getUTCHours", 0, dtGetUTCHours)
+	_ = vm.fn(p, "setUTCHours", 4, dtSetUTCHours)
+	_ = vm.fn(p, "getUTCMilliseconds", 0, dtGetUTCMs)
+	_ = vm.fn(p, "setUTCMilliseconds", 1, dtSetUTCMs)
+	_ = vm.fn(p, "getUTCMinutes", 0, dtGetUTCMinutes)
+	_ = vm.fn(p, "setUTCMinutes", 3, dtSetUTCMinutes)
+	_ = vm.fn(p, "getUTCMonth", 0, dtGetUTCMonth)
+	_ = vm.fn(p, "setUTCMonth", 2, dtSetUTCMonth)
+	_ = vm.fn(p, "getUTCSeconds", 0, dtGetUTCSeconds)
+	_ = vm.fn(p, "setUTCSeconds", 2, dtSetUTCSeconds)
+	_ = vm.fn(p, "valueOf", 0, dtValueOf)
+	_ = vm.fn(p, "toJSON", 1, dtToJSON)
+	_ = vm.fn(p, "toLocaleString", 0, dtToLocale)
+	_ = vm.fn(p, "toLocaleDateString", 0, dtToLocaleDate)
+	_ = vm.fn(p, "toLocaleTimeString", 0, dtToLocaleTime)
+	_ = vm.fn(p, "toTemporalInstant", 0, dtToInstant)
+	x := vm.native("[Symbol.toPrimitive]", 1, dtToPrimitive)
+	vm.putA(p, vm.sy(syToPrimitive), x.v(), AC)
+}
+
+// --- calendar ---
+
+func floorDiv(a, b float64) float64 { return math.Floor(a / b) }
+
+func posMod(a, b float64) float64 {
+	m := math.Mod(a, b)
+	if m < 0 {
+		m += b
+	}
+	return m
+}
+
+// daysFrom is the day number of a date of the proleptic Gregorian calendar,
+// month from 0.
+func daysFrom(y int64, m int, d int64) int64 {
+	if m < 2 {
+		y--
+	}
+	era := y / 400
+	if y < 0 {
+		era = (y - 399) / 400
+	}
+	yoe := y - era*400
+	mp := int64((m + 10) % 12)
+	doy := (153*mp+2)/5 + d - 1
+	doe := yoe*365 + yoe/4 - yoe/100 + doy
+	return era*146097 + doe - 719468
+}
+
+func civil(z int64) (y int64, m int, d int) {
+	z += 719468
+	era := z / 146097
+	if z < 0 {
+		era = (z - 146096) / 146097
+	}
+	doe := z - era*146097
+	yoe := (doe - doe/1460 + doe/36524 - doe/146096) / 365
+	doy := doe - (365*yoe + yoe/4 - yoe/100)
+	mp := (5*doy + 2) / 153
+	d = int(doy - (153*mp+2)/5 + 1)
+	m = int((mp + 2) % 12)
+	y = yoe + era*400
+	if m < 2 {
+		y++
+	}
+	return y, m, d
+}
+
+// makeDay is MakeDay: NaN when a part is not finite or far out of range.
+func makeDay(y, m, d float64) float64 {
+	if !isFin(y) || !isFin(m) || !isFin(d) {
+		return math.NaN()
+	}
+	y, m, d = math.Trunc(y), math.Trunc(m), math.Trunc(d)
+	ym := y + floorDiv(m, 12)
+	if math.Abs(ym) > 400000 {
+		return math.NaN()
+	}
+	return float64(daysFrom(int64(ym), int(posMod(m, 12)), 1)) + d - 1
+}
+
+func makeTime(h, m, s, ms float64) float64 {
+	if !isFin(h) || !isFin(m) || !isFin(s) || !isFin(ms) {
+		return math.NaN()
+	}
+	return math.Trunc(h)*msHour + math.Trunc(m)*msMin + math.Trunc(s)*1000 + math.Trunc(ms)
+}
+
+func makeDate(day, t float64) float64 {
+	r := day*msDay + t
+	if !isFin(r) {
+		return math.NaN()
+	}
+	return r
+}
+
+func timeClip(t float64) float64 {
+	if !isFin(t) || math.Abs(t) > 8.64e15 {
+		return math.NaN()
+	}
+	return math.Trunc(t) + 0
+}
+
+type fields struct {
+	y          int64
+	mon, d     int
+	h, min, s  int
+	ms, wd     int
+}
+
+func split(t float64) fields {
+	day := floorDiv(t, msDay)
+	r := int(t - day*msDay)
+	y, m, d := civil(int64(day))
+	return fields{y, m, d, r / 3600000, r / 60000 % 60, r / 1000 % 60, r % 1000, int(posMod(day+4, 7))}
+}
+
+// zoneAt is the offset from UTC in ms at a UTC time.
+func (vm VM) zoneAt(t float64) float64 {
+	x := &vm.x().extra
+	// Rules change at whole quarters of an hour; the last one is remembered.
+	q := int64(math.Floor(t / 900000))
+	if x.tzOK && x.tzAt == q {
+		return x.tzOff
+	}
+	off := vm.zoneOffset(q * 900)
+	x.tzOK = true
+	x.tzAt = q
+	x.tzOff = float64(off) * 1000
+	return x.tzOff
+}
+
+func (vm VM) local(t float64) float64 { return t + vm.zoneAt(t) }
+
+// utc converts local time; skipped times take the offset before the change,
+// repeated ones the first.
+func (vm VM) utc(t float64) float64 {
+	if !isFin(t) || math.Abs(t) > 8.7e15 {
+		return math.NaN()
+	}
+	a := vm.zoneAt(t - msDay)
+	b := vm.zoneAt(t + msDay)
+	if a == b {
+		return t - a
+	}
+	if vm.zoneAt(t-a) == a {
+		return t - a
+	}
+	if vm.zoneAt(t-b) == b {
+		return t - b
+	}
+	return t - a
+}
+
+// ResetTimeZone makes the VM ask the system for the time zone again.
+func (vm VM) ResetTimeZone() {
+	x := &vm.x().extra
+	x.tzOK = false
+	if !x.intl.zoneSet && x.intl.zone != "" {
+		x.intl.zone = ""
+		vm.dropIntlCache()
+	}
+}
+
+// --- constructor ---
+
+func nowMs() float64 { return float64(time.Now().UnixMilli()) }
+
+func dateNow(vm VM, a Args) Value { return numV(nowMs()) }
+
+func (vm VM) dateParts(a Args) (float64, bool) {
+	p := [7]float64{0, 0, 1, 0, 0, 0, 0}
+	n := min(a.len(), 7)
+	p[0] = math.NaN()
+	for i := 0; i < n; i++ {
+		f, ok := vm.toNum(a.at(i))
+		if !ok {
+			return 0, false
+		}
+		p[i] = f
+	}
+	if y := math.Trunc(p[0]); y >= 0 && y <= 99 {
+		p[0] = 1900 + y
+	}
+	return makeDate(makeDay(p[0], p[1], p[2]), makeTime(p[3], p[4], p[5], p[6])), true
+}
+
+func dateUTC(vm VM, a Args) Value {
+	t, ok := vm.dateParts(a)
+	if !ok {
+		return Exc
+	}
+	return numV(timeClip(t))
+}
+
+func dateCtor(vm VM, a Args) Value {
+	if !a.isNew() {
+		return vm.str(vm.dateStr(nowMs(), 3)).v()
+	}
+	t := 0.0
+	switch a.len() {
+	case 0:
+		t = nowMs()
+	case 1:
+		v := a.at(0)
+		if v.isKind(KDate) {
+			t = Obj(v).f(0).num()
+			break
+		}
+		v = vm.toPrim(v, hintDefault)
+		if v == Exc {
+			return Exc
+		}
+		if v.isStr() {
+			t = vm.parseDate(Str(v))
+			break
+		}
+		f, ok := vm.toNum(v)
+		if !ok {
+			return Exc
+		}
+		t = timeClip(f)
+	default:
+		f, ok := vm.dateParts(a)
+		if !ok {
+			return Exc
+		}
+		t = timeClip(vm.utc(f))
+	}
+	p := vm.protoFrom(a.newTarget(), rDateProto)
+	if p == Exc {
+		return Exc
+	}
+	o := vm.newObj(KDate, p, 1)
+	o.setF(vm, 0, numV(t))
+	return o.v()
+}
+
+func dateParse(vm VM, a Args) Value {
+	s := vm.toStr(a.at(0))
+	if s == Exc {
+		return Exc
+	}
+	return numV(vm.parseDate(Str(s)))
+}
+
+// --- parsing ---
+
+var monthNames = [12]string{"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}
+var dayNames = [7]string{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"}
+
+// --- writing ---
+
+func pad(n, w int) string {
+	s := ""
+	for i := 0; i < w; i++ {
+		s = string(digitChars[n%10:n%10+1]) + s
+		n /= 10
+	}
+	return s
+}
+
+func yearStr(y int64) string {
+	if y < 0 {
+		s := pad(int(-y), 6)
+		for len(s) > 4 && s[0] == '0' {
+			s = s[1:]
+		}
+		return "-" + s
+	}
+	s := pad(int(y), 6)
+	for len(s) > 4 && s[0] == '0' {
+		s = s[1:]
+	}
+	return s
+}
+
+// dateStr writes a local time: bit 0 the date, bit 1 the time.
+func (vm VM) dateStr(t float64, what int) string {
+	if t != t {
+		return "Invalid Date"
+	}
+	f := split(vm.local(t))
+	s := ""
+	if what&1 != 0 {
+		s = dayNames[f.wd] + " " + monthNames[f.mon] + " " + pad(f.d, 2) + " " + yearStr(f.y)
+	}
+	if what&2 != 0 {
+		if s != "" {
+			s += " "
+		}
+		off := int(vm.zoneAt(t) / msMin)
+		sign := "+"
+		if off < 0 {
+			sign = "-"
+			off = -off
+		}
+		s += pad(f.h, 2) + ":" + pad(f.min, 2) + ":" + pad(f.s, 2) + " GMT" + sign + pad(off/60, 2) + pad(off%60, 2) + " (" + vm.zoneName(t) + ")"
+	}
+	return s
+}
+
+func (vm VM) thisTime(a Args, name string) (float64, bool) {
+	if a.this().isKind(KDate) {
+		return Obj(a.this()).f(0).num(), true
+	}
+	_ = vm.throwReceiver("Date.prototype."+vm.selfName(), a.this())
+	return 0, false
+}
+
+func (vm VM) dateText(a Args, what int) Value {
+	t, ok := vm.thisTime(a, "")
+	if !ok {
+		return Exc
+	}
+	return vm.str(vm.dateStr(t, what)).v()
+}
+
+func dtToString(vm VM, a Args) Value     { return vm.dateText(a, 3) }
+func dtToDateString(vm VM, a Args) Value { return vm.dateText(a, 1) }
+func dtToTimeString(vm VM, a Args) Value { return vm.dateText(a, 2) }
+
+func dtToUTC(vm VM, a Args) Value {
+	t, ok := vm.thisTime(a, "")
+	if !ok {
+		return Exc
+	}
+	if t != t {
+		return vm.str("Invalid Date").v()
+	}
+	f := split(t)
+	return vm.str(dayNames[f.wd] + ", " + pad(f.d, 2) + " " + monthNames[f.mon] + " " + yearStr(f.y) + " " + pad(f.h, 2) + ":" + pad(f.min, 2) + ":" + pad(f.s, 2) + " GMT").v()
+}
+
+func dtToISO(vm VM, a Args) Value {
+	t, ok := vm.thisTime(a, "")
+	if !ok {
+		return Exc
+	}
+	if t != t {
+		return vm.throwRange("Invalid time value")
+	}
+	f := split(t)
+	y := ""
+	if f.y >= 0 && f.y <= 9999 {
+		y = pad(int(f.y), 4)
+	} else if f.y < 0 {
+		y = "-" + pad(int(-f.y), 6)
+	} else {
+		y = "+" + pad(int(f.y), 6)
+	}
+	return vm.str(y + "-" + pad(f.mon+1, 2) + "-" + pad(f.d, 2) + "T" + pad(f.h, 2) + ":" + pad(f.min, 2) + ":" + pad(f.s, 2) + "." + pad(f.ms, 3) + "Z").v()
+}
+
+func dtToJSON(vm VM, a Args) Value {
+	o := vm.toObj(a.this())
+	if o == Exc {
+		return Exc
+	}
+	v := vm.toPrim(o, hintNumber)
+	if v == Exc {
+		return Exc
+	}
+	if v.isNum() && !isFin(v.num()) {
+		return Null
+	}
+	return vm.invokeN(o, nToISOString)
+}
+
+func dtToPrimitive(vm VM, a Args) Value {
+	if !a.this().isObj() {
+		return vm.throwReceiver("Date.prototype [ @@toPrimitive ]", a.this())
+	}
+	if h := a.at(0); h.isStr() {
+		switch vm.goStr(Str(h)) {
+		case "default", "string":
+			return vm.ordinaryToPrim(Obj(a.this()), hintString)
+		case "number":
+			return vm.ordinaryToPrim(Obj(a.this()), hintNumber)
+		default:
+		}
+	}
+	return vm.throwTypeK("Invalid hint: %v", 0, a.at(0))
+}
+
+func dtToLocale(vm VM, a Args) Value     { return vm.dateLocale(a, 3) }
+func dtToLocaleDate(vm VM, a Args) Value { return vm.dateLocale(a, 1) }
+func dtToLocaleTime(vm VM, a Args) Value { return vm.dateLocale(a, 2) }
+
+func (vm VM) dateLocale(a Args, what int) Value {
+	t, ok := vm.thisTime(a, "")
+	if !ok {
+		return Exc
+	}
+	return vm.localeDate(t, a.at(0), a.at(1), what)
+}
+
+// --- getters ---
+
+const (
+	dpDate = iota
+	dpDay
+	dpYear
+	dpHours
+	dpMs
+	dpMinutes
+	dpMonth
+	dpSeconds
+)
+
+func (vm VM) datePart(a Args, part int, utc bool) Value {
+	t, ok := vm.thisTime(a, "")
+	if !ok {
+		return Exc
+	}
+	if t != t {
+		return nanValue
+	}
+	if !utc {
+		t = vm.local(t)
+	}
+	f := split(t)
+	switch part {
+	case dpDate:
+		return intV(int32(f.d))
+	case dpDay:
+		return intV(int32(f.wd))
+	case dpYear:
+		return intV(int32(f.y))
+	case dpHours:
+		return intV(int32(f.h))
+	case dpMs:
+		return intV(int32(f.ms))
+	case dpMinutes:
+		return intV(int32(f.min))
+	case dpMonth:
+		return intV(int32(f.mon))
+	default:
+		return intV(int32(f.s))
+	}
+}
+
+func dtGetDate(vm VM, a Args) Value        { return vm.datePart(a, dpDate, false) }
+func dtGetDay(vm VM, a Args) Value         { return vm.datePart(a, dpDay, false) }
+func dtGetFullYear(vm VM, a Args) Value    { return vm.datePart(a, dpYear, false) }
+func dtGetHours(vm VM, a Args) Value       { return vm.datePart(a, dpHours, false) }
+func dtGetMs(vm VM, a Args) Value          { return vm.datePart(a, dpMs, false) }
+func dtGetMinutes(vm VM, a Args) Value     { return vm.datePart(a, dpMinutes, false) }
+func dtGetMonth(vm VM, a Args) Value       { return vm.datePart(a, dpMonth, false) }
+func dtGetSeconds(vm VM, a Args) Value     { return vm.datePart(a, dpSeconds, false) }
+func dtGetUTCDate(vm VM, a Args) Value     { return vm.datePart(a, dpDate, true) }
+func dtGetUTCDay(vm VM, a Args) Value      { return vm.datePart(a, dpDay, true) }
+func dtGetUTCFullYear(vm VM, a Args) Value { return vm.datePart(a, dpYear, true) }
+func dtGetUTCHours(vm VM, a Args) Value    { return vm.datePart(a, dpHours, true) }
+func dtGetUTCMs(vm VM, a Args) Value       { return vm.datePart(a, dpMs, true) }
+func dtGetUTCMinutes(vm VM, a Args) Value  { return vm.datePart(a, dpMinutes, true) }
+func dtGetUTCMonth(vm VM, a Args) Value    { return vm.datePart(a, dpMonth, true) }
+func dtGetUTCSeconds(vm VM, a Args) Value  { return vm.datePart(a, dpSeconds, true) }
+
+func dtGetTime(vm VM, a Args) Value {
+	t, ok := vm.thisTime(a, "")
+	if !ok {
+		return Exc
+	}
+	return numV(t)
+}
+
+func dtValueOf(vm VM, a Args) Value { return dtGetTime(vm, a) }
+
+func dtGetOffset(vm VM, a Args) Value {
+	t, ok := vm.thisTime(a, "")
+	if !ok {
+		return Exc
+	}
+	if t != t {
+		return nanValue
+	}
+	return numV(-vm.zoneAt(t)/msMin + 0)
+}
+
+func dtGetYear(vm VM, a Args) Value {
+	v := vm.datePart(a, dpYear, false)
+	if v.isInt() {
+		return intV(v.int() - 1900)
+	}
+	return v
+}
+
+// --- setters ---
+
+// setParts replaces up to four consecutive parts, from the one at index first
+// of year, month, date, hours, minutes, seconds, ms.
+func (vm VM) setParts(a Args, first, count int, utc bool) Value {
+	t, ok := vm.thisTime(a, "")
+	if !ok {
+		return Exc
+	}
+	var v [4]float64
+	n := min(a.len(), count)
+	v[0] = math.NaN()
+	for i := 0; i < max(n, 1); i++ {
+		f, ok := vm.toNum(a.at(i))
+		if !ok {
+			return Exc
+		}
+		v[i] = f
+	}
+	n = max(n, 1)
+	if t != t {
+		if first != 0 {
+			return nanValue
+		}
+		t = 0
+	} else if !utc {
+		t = vm.local(t)
+	}
+	f := split(t)
+	p := [7]float64{float64(f.y), float64(f.mon), float64(f.d), float64(f.h), float64(f.min), float64(f.s), float64(f.ms)}
+	for i := 0; i < n; i++ {
+		p[first+i] = v[i]
+	}
+	r := makeDate(makeDay(p[0], p[1], p[2]), makeTime(p[3], p[4], p[5], p[6]))
+	if !utc {
+		r = vm.utc(r)
+	}
+	x := numV(timeClip(r))
+	Obj(a.this()).setF(vm, 0, x)
+	return x
+}
+
+func dtSetFullYear(vm VM, a Args) Value    { return vm.setParts(a, 0, 3, false) }
+func dtSetMonth(vm VM, a Args) Value       { return vm.setParts(a, 1, 2, false) }
+func dtSetDate(vm VM, a Args) Value        { return vm.setParts(a, 2, 1, false) }
+func dtSetHours(vm VM, a Args) Value       { return vm.setParts(a, 3, 4, false) }
+func dtSetMinutes(vm VM, a Args) Value     { return vm.setParts(a, 4, 3, false) }
+func dtSetSeconds(vm VM, a Args) Value     { return vm.setParts(a, 5, 2, false) }
+func dtSetMs(vm VM, a Args) Value          { return vm.setParts(a, 6, 1, false) }
+func dtSetUTCFullYear(vm VM, a Args) Value { return vm.setParts(a, 0, 3, true) }
+func dtSetUTCMonth(vm VM, a Args) Value    { return vm.setParts(a, 1, 2, true) }
+func dtSetUTCDate(vm VM, a Args) Value     { return vm.setParts(a, 2, 1, true) }
+func dtSetUTCHours(vm VM, a Args) Value    { return vm.setParts(a, 3, 4, true) }
+func dtSetUTCMinutes(vm VM, a Args) Value  { return vm.setParts(a, 4, 3, true) }
+func dtSetUTCSeconds(vm VM, a Args) Value  { return vm.setParts(a, 5, 2, true) }
+func dtSetUTCMs(vm VM, a Args) Value       { return vm.setParts(a, 6, 1, true) }
+
+func dtSetTime(vm VM, a Args) Value {
+	if _, ok := vm.thisTime(a, ""); !ok {
+		return Exc
+	}
+	f, ok := vm.toNum(a.at(0))
+	if !ok {
+		return Exc
+	}
+	x := numV(timeClip(f))
+	Obj(a.this()).setF(vm, 0, x)
+	return x
+}
+
+func dtSetYear(vm VM, a Args) Value {
+	t, ok := vm.thisTime(a, "")
+	if !ok {
+		return Exc
+	}
+	y, ok := vm.toNum(a.at(0))
+	if !ok {
+		return Exc
+	}
+	r := math.NaN()
+	if y == y {
+		y = math.Trunc(y)
+		if y >= 0 && y <= 99 {
+			y += 1900
+		}
+		if t != t {
+			t = 0
+		} else {
+			t = vm.local(t)
+		}
+		f := split(t)
+		r = timeClip(vm.utc(makeDate(makeDay(y, float64(f.mon), float64(f.d)), makeTime(float64(f.h), float64(f.min), float64(f.s), float64(f.ms)))))
+	}
+	x := numV(r)
+	Obj(a.this()).setF(vm, 0, x)
+	return x
+}

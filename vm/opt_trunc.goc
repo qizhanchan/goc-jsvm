@@ -1,0 +1,344 @@
+package vm
+
+// Arithmetic of which only the lowest 32 bits matter, as in (31*h + c) | 0 or
+// (a*b & 0x3fff) << 14: it can wrap, without a check, and what would have been
+// a sum of doubles is one of int32. That takes knowing that the doubles would
+// have been exact, for which the ranges of the operands are followed.
+
+const maxExact = int64(1) << 53
+
+type truncs struct {
+	o     og
+	lo    Vec[int64]
+	hi    Vec[int64]
+	wok   Vec[bool] // an integer up to maxExact, as long as its operands are not cut
+	exact Vec[bool] // some use sees more than 32 bits, or needs the check
+	todo  Vec[int32]
+	depth int
+}
+
+func (o og) truncate() {
+	g := o.g()
+	n := len(g.n)
+	// What cannot leave had a state only for turning its operands into numbers.
+	for i := 0; i < n; i++ {
+		if m := &g.n[i]; nodeClass(m) == ekPure {
+			m.fs = -1
+		}
+	}
+	for i := 0; i < len(g.fs); i++ {
+		g.fs[i].seen = false
+	}
+	t := truncs{o: o}
+	for i := 0; i < n; i++ {
+		t.lo = append(t.lo, -1<<31)
+		t.hi = append(t.hi, 1<<31-1)
+		t.wok = append(t.wok, false)
+		t.exact = append(t.exact, false)
+	}
+	any := false
+	for i := 0; i < len(g.order); i++ {
+		b := &g.b[int(g.order[i])]
+		for z := 0; z < len(b.n); z++ {
+			if o.at(b.n[z]).fl&nfDead == 0 {
+				t.find(b.n[z])
+				any = any || t.wok[int(b.n[z])]
+				if n := o.at(b.n[z]); n.op == oTrunc {
+					v := o.at(o.real(n.a)).op
+					any = any || v == oW2D || v == oDshr || v == oI2D
+				}
+			}
+		}
+	}
+	if !any {
+		return
+	}
+	for i := 0; i < len(g.order); i++ {
+		b := &g.b[int(g.order[i])]
+		for z := 0; z < len(b.n); z++ {
+			u := o.at(b.n[z])
+			if u.fl&nfDead != 0 {
+				continue
+			}
+			for q := 0; q < len(u.in); q++ {
+				t.need(u.in[q])
+			}
+			for q := 0; q < 3; q++ {
+				if v := o.input(u, q); v >= 0 && !cuts(u, q) && !(t.wok[int(b.n[z])] || u.op == oI2D) {
+					t.need(v)
+				}
+			}
+			if u.fs >= 0 {
+				t.state(u.fs)
+			}
+		}
+		if b.out >= 0 {
+			t.state(b.out) // guards may move here
+		}
+	}
+	for i := 0; i < len(g.inl); i++ {
+		t.need(g.inl[i].fn)
+		t.need(g.inl[i].this)
+		t.need(g.inl[i].env)
+		t.need(g.inl[i].nt)
+	}
+	for len(t.todo) > 0 {
+		u := o.at(t.todo[len(t.todo)-1])
+		_ = t.todo.Pop()
+		if u.op == oI2D || wraps(u.op) != oNop {
+			t.need(u.a)
+			t.need(u.b)
+		}
+	}
+	for i := 0; i < len(g.order); i++ {
+		k := g.order[i]
+		old := o.takeNodes(k)
+		for _, id := range old {
+			n := o.at(id)
+			if n.fl&nfDead != 0 {
+				continue
+			}
+			if n.op == oTrunc {
+				if v := o.real(n.a); o.at(v).rep == repInt {
+					o.become(id, v)
+					continue
+				}
+				if t.easy(o.real(n.a)) {
+					x := t.asInt(o.real(n.a), k)
+					o.become(id, x)
+					continue
+				}
+			} else if t.wok[int(id)] && !t.exact[int(id)] {
+				x, y := o.real(n.a), o.real(n.b)
+				if n.rep == repDbl {
+					x = t.asInt(x, k)
+					y = t.asInt(y, k)
+				}
+				m := o.at(id)
+				m.op, m.rep, m.a, m.b, m.fs = wraps(m.op), repInt, x, y, -1
+			}
+			o.add(k, id)
+		}
+	}
+}
+
+func (o og) takeNodes(k int32) Vec[int32] {
+	b := o.blk(k)
+	old := Vec[int32]{}
+	old = append(old, b.n[:]...)
+	b.n.Clear()
+	return old
+}
+
+// wraps is the operation without a check, oNop if there is none.
+func wraps(op uint8) uint8 {
+	switch op {
+	case oIadd, oDadd:
+		return oWadd
+	case oIsub, oDsub:
+		return oWsub
+	case oImul, oDmul:
+		return oWmul
+	default:
+		return oNop
+	}
+}
+
+// cuts tells whether operand k of n is only looked at modulo 2^32.
+func cuts(n *const onode, k int) bool {
+	switch n.op {
+	case oTrunc, oIand, oIor, oIxor, oInot, oIshl, oIsar, oIshr, oDshr:
+		return true
+	case oTySet:
+		return k == 2 && int32(n.x) <= etU32 && int32(n.x) != etU8C
+	default:
+		return false
+	}
+}
+
+func (t *truncs) need(v int32) {
+	if v = t.o.real(v); v >= 0 && !t.exact[int(v)] {
+		t.exact[int(v)] = true
+		t.todo = append(t.todo, v)
+	}
+}
+
+func (t *truncs) state(f int32) {
+	g := t.o.g()
+	for f >= 0 {
+		s := g.fs[int(f)]
+		if s.seen {
+			return
+		}
+		g.fs[int(f)].seen = true
+		for q := 0; q < int(s.n); q++ {
+			t.need(g.regs[int(s.at)+q*2+1])
+		}
+		f = g.inl[int(s.inl)].parentFs
+	}
+}
+
+func (t *truncs) set(i int, lo, hi int64) {
+	t.lo[i] = lo
+	t.hi[i] = hi
+}
+
+// find sets the range of node id.
+func (t *truncs) find(id int32) {
+	o := t.o
+	n := o.at(id)
+	i := int(id)
+	a, b := o.real(n.a), o.real(n.b)
+	k, isK := int64(0), false
+	if b >= 0 && o.at(b).op == oInt {
+		k, isK = int64(int32(o.at(b).x)), true
+	}
+	switch n.op {
+	case oInt:
+		t.set(i, int64(int32(n.x)), int64(int32(n.x)))
+	case oIand:
+		if isK && k >= 0 {
+			t.set(i, 0, k)
+		} else if o.at(a).op == oInt && int32(o.at(a).x) >= 0 {
+			t.set(i, 0, int64(int32(o.at(a).x)))
+		} else if t.lo[int(a)] >= 0 && t.hi[int(a)] < 1<<31 {
+			t.set(i, 0, t.hi[int(a)])
+		}
+	case oIshr:
+		if isK && k&31 != 0 {
+			t.set(i, 0, 1<<uint(32-k&31)-1)
+		} else {
+			t.set(i, 0, 1<<31-1)
+		}
+	case oIsar:
+		if isK {
+			t.set(i, -1<<uint(31-k&31), 1<<uint(31-k&31)-1)
+		}
+	case oIshl:
+		if isK && t.lo[int(a)] >= 0 && t.hi[int(a)]<<uint(k&31) < 1<<31 && t.hi[int(a)] < 1<<31 {
+			t.set(i, 0, t.hi[int(a)]<<uint(k&31))
+		}
+	case oCharCode:
+		if n.x == 0 {
+			t.set(i, 0, 0xffff)
+		}
+	case oTyGet:
+		switch int32(n.x) {
+		case etU8, etU8C:
+			t.set(i, 0, 255)
+		case etI8:
+			t.set(i, -128, 127)
+		case etU16:
+			t.set(i, 0, 0xffff)
+		case etI16:
+			t.set(i, -0x8000, 0x7fff)
+		default:
+		}
+	case oLen, oLdInt, oTyLen:
+		t.set(i, 0, 1<<31-1)
+	case oI2D:
+		t.set(i, t.lo[int(a)], t.hi[int(a)])
+	case oW2D:
+		t.set(i, -1<<47, 1<<47)
+	case oDshr:
+		t.set(i, 0, 1<<32-1)
+		if isK {
+			t.set(i, 0, 1<<uint(32-k&31)-1)
+		}
+	case oIadd, oIsub, oImul, oDadd, oDsub, oDmul:
+		if n.fl&nfWrap != 0 || n.rep == repDbl && !(t.whole(a) && t.whole(b)) {
+			return
+		}
+		al, ah, bl, bh := t.lo[int(a)], t.hi[int(a)], t.lo[int(b)], t.hi[int(b)]
+		if o.at(a).op == oDbl {
+			al = int64(f64frombits(o.at(a).x))
+			ah = al
+		}
+		if o.at(b).op == oDbl {
+			bl = int64(f64frombits(o.at(b).x))
+			bh = bl
+		}
+		var lo, hi int64
+		switch wraps(n.op) {
+		case oWadd:
+			lo, hi = al+bl, ah+bh
+		case oWsub:
+			lo, hi = al-bh, ah-bl
+		default:
+			if max(-al, ah) > 1<<31 && max(-bl, bh) > 1<<31 || max(-al, ah) > 1<<53 || max(-bl, bh) > 1<<53 || float64(max(-al, ah))*float64(max(-bl, bh)) > float64(maxExact) {
+				lo, hi = -maxExact-1, maxExact+1
+			} else {
+				p, q, r, s := al*bl, al*bh, ah*bl, ah*bh
+				lo, hi = min(p, q, r, s), max(p, q, r, s)
+			}
+		}
+		if lo >= -maxExact && hi <= maxExact {
+			t.set(i, lo, hi)
+			t.wok[i] = true
+		}
+	default:
+	}
+}
+
+// whole tells whether double v is an integer that lo and hi are true of.
+func (t *const truncs) whole(v int32) bool {
+	n := t.o.at(v)
+	switch n.op {
+	case oI2D, oW2D, oDshr:
+		return true
+	case oDbl:
+		f := f64frombits(n.x)
+		return f > -(1<<31) && f < 1<<32 && f == float64(int64(f)) && n.x != 1<<63
+	default:
+		return t.wok[int(v)]
+	}
+}
+
+// easy tells whether the lowest bits of double v can be had without it.
+func (t *const truncs) easy(v int32) bool {
+	n := t.o.at(v)
+	switch n.op {
+	case oI2D, oW2D, oDshr, oDbl:
+		return n.op != oDbl || t.whole(v)
+	default:
+		return t.wok[int(v)] && n.rep == repDbl
+	}
+}
+
+// asInt is a node for the lowest 32 bits of double v, added to block k. A sum that is needed as a double as well, if
+// only by the state of a guard, is made a second time: what is worked out from it does not have to wait for the double.
+func (t *truncs) asInt(v, k int32) int32 {
+	o := t.o
+	n := o.at(v)
+	id := int32(-1)
+	switch {
+	case n.rep == repInt:
+		return v
+	case n.op == oI2D:
+		return o.real(n.a)
+	case n.op == oDbl:
+		x := uint64(uint32(int64(f64frombits(n.x))))
+		id = o.node(oInt, repInt, -1, -1, -1, x)
+	case n.op == oW2D:
+		id = o.node(oLow, repInt, o.real(n.a), -1, -1, 0)
+	case n.op == oDshr:
+		x, y := o.real(n.a), o.real(n.b)
+		if s := o.at(y); s.op == oInt && s.x&31 == 0 {
+			return x
+		}
+		id = o.node(oIshr, repInt, x, y, -1, 0)
+		o.at(id).fl |= nfWrap
+	case int(v) < len(t.wok) && t.wok[int(v)] && t.depth < 8:
+		op := wraps(n.op)
+		p, q := o.real(n.a), o.real(n.b)
+		t.depth++
+		x := t.asInt(p, k)
+		y := t.asInt(q, k)
+		t.depth--
+		id = o.node(op, repInt, x, y, -1, 0)
+	default:
+		id = o.node(oTrunc, repInt, v, -1, -1, 0)
+	}
+	o.add(k, id)
+	return id
+}

@@ -1,0 +1,21 @@
+#async function none(){}
+#async function one(){await 1; return 2}
+#async function two(a){await a; await a; return a}
+#const P=Promise.resolve(1);
+#const O={m(){return this},async q(tx){return undefined}};
+#async function tr(){try{await 1}catch(e){}return 2}
+#async function big(a,b){const x=a+1;const y=b+2;await 1;const z=x+y;await 2;return x+y+z}
+awaitint: for(let i=0;i<n;i++)await i
+awaitprom: for(let i=0;i<n;i++)await P
+callnone: for(let i=0;i<n;i++)none()
+awaitnone: for(let i=0;i<n;i++)await none()
+callone: for(let i=0;i<n;i++){one();if((i&63)==0)await 0}
+awaitone: for(let i=0;i<n;i++)await one()
+awaittwo: for(let i=0;i<n;i++)await two(i)
+awaitbig: for(let i=0;i<n;i++)await big(i,2)
+awaittry: for(let i=0;i<n;i++)await tr()
+awaitmeth: for(let i=0;i<n;i++)await O.m().q(1)
+newprom: for(let i=0;i<n;i++)await new Promise(r=>r(i))
+thenint: for(let i=0;i<n;i++)await P.then(x=>x)
+all3: for(let i=0;i<n;i++)await Promise.all([1,P,none()])
+awaitobj: for(let i=0;i<n;i++)await {a:i}

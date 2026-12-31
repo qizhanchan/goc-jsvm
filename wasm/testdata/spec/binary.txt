@@ -1,0 +1,78 @@
+1 module - AGFzbQEAAAA=
+2 module - AGFzbQEAAAA=
+3 module $M1 AGFzbQEAAAA=
+4 module $M2 AGFzbQEAAAA=
+6 malformed - unexpected end
+7 malformed AQ== unexpected end
+8 malformed AGFz unexpected end
+9 malformed YXNtAA== magic header not detected
+10 malformed bXNhAA== magic header not detected
+11 malformed bXNhAAEAAAA= magic header not detected
+12 malformed bXNhAAAAAAE= magic header not detected
+13 malformed YXNtAQAAAAA= magic header not detected
+14 malformed d2FzbQEAAAA= magic header not detected
+15 malformed f2FzbQEAAAA= magic header not detected
+16 malformed gGFzbQEAAAA= magic header not detected
+17 malformed gmFzbQEAAAA= magic header not detected
+18 malformed /2FzbQEAAAA= magic header not detected
+21 malformed AAAAAW1zYQA= magic header not detected
+24 malformed YQBtcwABAAA= magic header not detected
+25 malformed c20AYQAAAQA= magic header not detected
+28 malformed AEFTTQEAAAA= magic header not detected
+31 malformed AIGilAEAAAA= magic header not detected
+34 malformed 77u/AGFzbQEAAAA= magic header not detected
+37 malformed AGFzbQ== unexpected end
+38 malformed AGFzbQE= unexpected end
+39 malformed AGFzbQEAAA== unexpected end
+40 malformed AGFzbQAAAAA= unknown binary version
+41 malformed AGFzbQ0AAAA= unknown binary version
+42 malformed AGFzbQ4AAAA= unknown binary version
+43 malformed AGFzbQABAAA= unknown binary version
+44 malformed AGFzbQAAAQA= unknown binary version
+45 malformed AGFzbQAAAAE= unknown binary version
+50 malformed AGFzbQEAAAABBAFgAAADAgEABAQBcAAACgkBBwBBABEAAQs= zero flag expected
+69 malformed AGFzbQEAAAABBAFgAAADAgEABAQBcAAACgoBBwBBABEAgAAL zero flag expected
+88 malformed AGFzbQEAAAABBAFgAAADAgEABAQBcAAACgsBCABBABEAgIAACw== zero flag expected
+106 malformed AGFzbQEAAAABBAFgAAADAgEABAQBcAAACgwBCQBBABEAgICAAAs= zero flag expected
+124 malformed AGFzbQEAAAABBAFgAAADAgEABAQBcAAACg0BCgBBABEAgICAgAAL zero flag expected
+143 malformed AGFzbQEAAAABBAFgAAADAgEACgwBCgL/////D38Cfgs= too many locals
+159 module - AGFzbQEAAAABBAFgAAADAgEACgoBCAMAfwB+An0L
+175 malformed AGFzbQEAAAABBAFgAAADAwIAAA== function and code section have inconsistent lengths
+185 malformed AGFzbQEAAAAKBAECAAs= function and code section have inconsistent lengths
+194 malformed AGFzbQEAAAABBAFgAAADAwIAAAoEAQIACw== function and code section have inconsistent lengths
+205 malformed AGFzbQEAAAABBAFgAAADAgEACgcCAgALAgAL function and code section have inconsistent lengths
+215 module - AGFzbQEAAAADAQA=
+221 module - AGFzbQEAAAAKAQA=
+227 module - AGFzbQEAAAABAQA=
+234 malformed AGFzbQEAAAABBwJgAAA= unexpected end of section or function
+245 malformed AGFzbQEAAAABBwFgAABgAAA= section size mismatch
+255 module - AGFzbQEAAAABBQFgAX8AAgEA
+264 malformed AGFzbQEAAAABBQFgAX8AAhYCCHNwZWN0ZXN0CXByaW50X2kzMgAA unexpected end of section or function
+283 malformed AGFzbQEAAAABCQJgAX8AYAF9AAIrAQhzcGVjdGVzdAlwcmludF9pMzIAAAhzcGVjdGVzdAlwcmludF9mMzIAAQ== section size mismatch
+307 module - AGFzbQEAAAAEAQA=
+314 malformed AGFzbQEAAAAEAQE= unexpected end of section or function
+323 module - AGFzbQEAAAAFAQA=
+330 malformed AGFzbQEAAAAFAQE= unexpected end of section or function
+339 module - AGFzbQEAAAAGAQA=
+346 malformed AGFzbQEAAAAGBgJ/AEEACw== unexpected end of section or function
+357 malformed AGFzbQEAAAAGCwF/AEEAC38AQQAL section size mismatch
+367 module - AGFzbQEAAAABBAFgAAADAwIAAAcBAAoHAgIACwIACw==
+380 malformed AGFzbQEAAAABBAFgAAADAwIAAAcGAgJmMQAACgcCAgALAgAL unexpected end of section or function
+401 malformed AGFzbQEAAAABBAFgAAADAwIAAAcLAQJmMQAAAmYyAAEKBwICAAsCAAs= section size mismatch
+421 module - AGFzbQEAAAABBAFgAAADAgEABAQBcAABCQEACgQBAgAL
+435 malformed AGFzbQEAAAABBAFgAAADAgEABAQBcAABCQcCAEEACwEACgQBAgAL invalid value type
+453 malformed AGFzbQEAAAABBAFgAAADAgEABAQBcAABCQ0BAEEACwEAAEEACwEACgQBAgAL section size mismatch
+470 module - AGFzbQEAAAAFAwEAAQsBAA==
+479 malformed AGFzbQEAAAAFAwEAAQsHAgBBAAsBYQ== unexpected end of section or function
+492 malformed AGFzbQEAAAAFAwEAAQsNAQBBAAsBYQBBAQsBYg== section size mismatch
+505 malformed AGFzbQEAAAAFAwEAAQsMAQBBAwsHYWJjZGVm unexpected end of section or function
+519 malformed AGFzbQEAAAAFAwEAAQsMAQBBAAsFYWJjZGVm section size mismatch
+532 module - AGFzbQEAAAABBAFgAAADAgEAChEBDwACQEEBBEBBAQ4AAgsLCw==
+550 malformed AGFzbQEAAAABBAFgAAADAgEAChIBEAACQEEBBEBBAQ4CAAILCws= unexpected end of section or function
+572 malformed AGFzbQEAAAABBAFgAAADAgEAChIBEQACQEEBBEBBAQ4BAAECCwsL invalid value type
+593 module - AGFzbQEAAAABBAFgAAADAgEACAEACgQBAgAL
+607 malformed AGFzbQEAAAABBAFgAAADAgEACAEACAEACgQBAgAL junk after last section
+625 invalid AGFzbQEAAAABCgJgAAF/YAF/AX8DAgEACgwBCgBBCgIBIAAaCws= invalid local.get index
+644 invalid AGFzbQEAAAABCgJgAAF/YAF/AX8DAgEACg0BCwBBCgIBQWMhAAsL invalid local.set index
+663 invalid AGFzbQEAAAABCgJgAAF/YAF/AX8DAgEACg4BDABBCgIBQWMiABoLCw== invalid local.tee index
+684 invalid AGFzbQEAAAABCgJgAAF/YAF/AX8DAgEACg8BDQEBf0EKAgEgACEBCws= invalid local.set index

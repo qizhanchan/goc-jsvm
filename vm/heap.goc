@@ -1,0 +1,1187 @@
+package vm
+
+import (
+	"fmt"
+	"math/bits"
+	"mem"
+	"os"
+	"slices"
+)
+
+// The heap (docs/design.md §3): cells never move. Memory is a reserved range
+// of 64 KiB pages; a page holds cells of one size, or a large cell takes
+// several pages.
+//
+// The gc byte of a cell: 0 is new; State.color (2 or 3, they swap at each full
+// collection) is marked, hence old; 1 is an old cell in State.remembered,
+// written to since it was last traced.
+
+const (
+	pageShift  = 16
+	pageSize   = 1 << pageShift
+	pageHdr    = 64
+	maxSmall   = 8176
+	numClasses = 40
+)
+
+// The header of a page of small cells; a large cell has it too.
+const (
+	pgSize  = 0  // u32 cell size (large: 0)
+	pgCells = 4  // u32
+	pgClass = 8  // u32
+	pgFlags = 12 // u32
+	pgFree  = 16 // u32: free cells the last sweep found
+	pgLive  = 20 // u8: a cell was marked since the last full collection began
+	pgFinal = 21 // u8: there may be cells of finalKinds
+	pgBytes = 24 // u64: size of a large cell
+	pgHead  = 32 // the free cells of a page that is psReady
+	pgState = 40 // u32: whose the page is to sweep, see heap_sweep.goc
+	pgTodo  = 44 // u32: dead cells a psReady page still has, to finalize
+)
+
+const (
+	pfDirty uint32 = 1 << iota // cells were allocated here since the last collection
+	pfSweep                    // the garbage of the last collection is still in here
+	pfHoles                    // the system has parts of it, see releaseHoles
+)
+
+// What State.pages says of a page.
+const (
+	pageFree  uint32 = 0
+	pageSmall uint32 = 1
+	pageLarge uint32 = 2 // the first page of a large cell; larger numbers: 3 + the first page
+)
+
+var classSizes = [numClasses]uint32{16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256,
+	288, 320, 352, 384, 416, 448, 480, 512, 576, 640, 704, 768, 896, 1024, 1168, 1344, 1632, 2032, 2720, 3264, 4080, 5440, 6544, 8176}
+
+type sizeClass struct {
+	pages Vec[uint32]
+	next  int // the first page not looked at since the last collection
+}
+
+type pageRun struct{ start, n uint32 }
+
+type heap struct {
+	classes [numClasses]sizeClass
+	pages   Vec[uint32]
+	gone    Vec[bool]    // of a free page: the system has its memory
+	runs    Vec[pageRun] // free pages below top, sorted, coalesced
+	top     uint32
+	max     uint32
+	large   Vec[uint32]
+	marks   Vec[uintptr] // cells marked, not yet traced
+	marker  marker // of the script's thread, see heap_mark.goc
+	lone    int    // so many times the helpers are left out, see drainShared
+	loneRun int    // what lone was set to last
+	shared  bool   // others helped with the marking of this collection
+	marking  bool // between two pieces
+	weaks   Vec[uintptr] // weak cells met in this collection
+	remembered Vec[uintptr]
+	// Figures.
+	live      int // bytes marked
+	liveFull  int // live after the last full collection
+	ext       int // bytes outside the heap that cells keep alive
+	collections, fulls int
+	pause     int64
+	warm      int // about how many free pages the system still has to give nothing for
+	stress    int
+	stressN   int
+	classOf   [maxSmall/16 + 1]uint8
+	full      bool // this collection is a full one
+	budget0   int64   // State.budget after the last collection
+	tidied    int64   // State.budget when tidyStack cleared the stack last
+	grown     int     // bytes allocated since the last collection that count as alive, see collectAuto
+	dense     int     // so many full collections go without small ones, see collectAuto
+	denseRun  int     // what dense was set to last
+	sample    bool    // the next small collection comes when the budget is used up, free cells or not
+	sweeper   uintptr // what is shared with the sweeping thread, 0 before there is one
+	sweeping  bool    // pages were handed to it since finishSweep
+}
+
+const heapReserve = 32 << 30
+
+func (vm VM) heapInit(maxBytes int) {
+	s := vm.s()
+	base := unsafe(cMmap(0, heapReserve+pageSize, 3, mapReserve, -1, 0))
+	if base == ^uintptr(0) {
+		panic("goc-jsvm: cannot reserve address space for the heap")
+	}
+	s.heapBase = (base + pageSize - 1) &^ (pageSize - 1)
+	s.heapEnd = s.heapBase + heapReserve
+	s.heapMap = base
+	s.color = 2
+	h := vm.h()
+	h.max = uint32(maxBytes >> pageShift)
+	if h.max == 0 || h.max > heapReserve>>pageShift {
+		h.max = heapReserve >> pageShift
+	}
+	c := 0
+	for i := 0; i < len(h.classOf); i++ {
+		for int(classSizes[c]) < i*16 {
+			c++
+		}
+		h.classOf[i] = uint8(c)
+	}
+	s.budget = youngBudget
+}
+
+func (vm VM) heapFree() {
+	s := vm.s()
+	h := vm.h()
+	vm.sweepEnd()
+	vm.markEnd()
+	// Run what frees memory outside the heap.
+	for p := uint32(0); p < h.top; p++ {
+		if h.pages[p] != pageSmall {
+			continue
+		}
+		pg := s.heapBase + uintptr(p)<<pageShift
+		size := uintptr(ld32(pg + pgSize))
+		n := int(ld32(pg + pgCells))
+		for i := 0; i < n; i++ {
+			c := pg + pageHdr + uintptr(i)*size
+			if needsFinal(kindOf(c)) {
+				vm.finalize(c)
+			}
+		}
+	}
+	_ = unsafe(cMunmap(s.heapMap, heapReserve+pageSize))
+}
+
+const (
+	youngBudget = 16 << 20
+	maxBudget   = 48 << 20
+)
+
+// warmPages is how many free pages are kept without telling the system: as many
+// as are allocated until the next collection, or as are alive.
+func (h *const heap) warmPages() int {
+	return min(64<<20, max(youngBudget, int(h.budget0), h.live)) >> pageShift
+}
+
+// sparse reports a heap that is mostly holes after a small collection: what
+// filled them has grown old before it died, as when a script starts, and only a
+// full one frees it.
+func (vm VM) sparse() bool {
+	n := vm.heapBytes()
+	return n > 32<<20 && n > 4*vm.h().live && vm.h().liveFull != vm.h().live
+}
+
+func (vm VM) takePages(n uint32) uint32 {
+	h := vm.h()
+	for i := 0; i < len(h.runs); i++ {
+		if h.runs[i].n >= n {
+			h.warm = max(h.warm-int(n), 0)
+			p := h.runs[i].start
+			h.runs[i].start += n
+			h.runs[i].n -= n
+			if h.runs[i].n == 0 {
+				_ = h.runs.Remove(i)
+			}
+			back := false
+			for k := p; k < p+n; k++ {
+				back = back || h.gone[k]
+				h.gone[k] = false
+			}
+			if back {
+				reuseMem(vm.s().heapBase+uintptr(p)<<pageShift, int(n)<<pageShift)
+			}
+			return p
+		}
+	}
+	if h.top+n > h.max {
+		if h.max >= heapReserve>>pageShift || h.top+n > heapReserve>>pageShift {
+			panic("goc-jsvm: out of memory")
+		}
+		// Past the limit the script is stopped; until it is, give what it needs.
+		vm.heapLimitReached()
+	}
+	p := h.top
+	h.top += n
+	for i := uint32(0); i < n; i++ {
+		h.pages = append(h.pages, pageFree)
+		h.gone = append(h.gone, false)
+	}
+	return p
+}
+
+// freePages gives the system the memory of free pages.
+func (vm VM) freePages(p, n uint32) {
+	h := vm.h()
+	for i := p; i < p+n; i++ {
+		h.gone[i] = true
+	}
+	releaseMem(vm.s().heapBase+uintptr(p)<<pageShift, int(n)<<pageShift)
+}
+
+// releaseHoles gives the system what lies between the live cells of the pages
+// of small ones, in units of its own pages: the cells do not move, and a page
+// stays for one of them. It follows finishSweep. A free cell is one whose header
+// is 0, which it still is if the memory comes back cleared.
+func (vm VM) releaseHoles() {
+	const unit = 16 << 10
+	s := vm.s()
+	h := vm.h()
+	for c := 0; c < numClasses; c++ {
+		size := uintptr(classSizes[c])
+		for _, p := range h.classes[c].pages {
+			pg := s.heapBase + uintptr(p)<<pageShift
+			free := ld32(pg + pgFree)
+			if free == 0 || ld32(pg+pgFlags)&(pfSweep|pfHoles) != 0 || int(free)*int(size) < unit {
+				continue // its free cells are being allocated, or too few
+			}
+			used := [pageSize / unit]bool{0: true}
+			a := uintptr(pageHdr)
+			for n := ld32(pg + pgCells); n > 0; n-- {
+				if ld64(pg+a) != 0 {
+					used[a/unit] = true
+					used[(a+size-1)/unit] = true
+				}
+				a += size
+			}
+			some := false
+			for i := range used {
+				if !used[i] {
+					releaseMem(pg+uintptr(i)*unit, unit)
+					some = true
+				}
+			}
+			if some {
+				// The list of the free cells went through there: it is made
+				// again when the page is allocated from.
+				st32(pg+pgState, psMine)
+				stp(pg+pgHead, 0)
+				st32(pg+pgFlags, ld32(pg+pgFlags)|pfHoles)
+			}
+		}
+	}
+}
+
+// fillHoles tells the system that a page is about to be written to all over.
+func fillHoles(pg uintptr, flags uint32) uint32 {
+	if flags&pfHoles != 0 {
+		reuseMem(pg, pageSize)
+	}
+	return flags &^ pfHoles
+}
+
+func (vm VM) givePages(p, n uint32) {
+	h := vm.h()
+	for i := uint32(0); i < n; i++ {
+		h.pages[p+i] = pageFree
+	}
+	if h.warm+int(n) <= h.warmPages() {
+		h.warm += int(n)
+	} else {
+		vm.freePages(p, n)
+	}
+	lo, hi := 0, len(h.runs)
+	for lo < hi {
+		m := (lo + hi) / 2
+		if h.runs[m].start < p {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	h.runs.Insert(lo, pageRun{p, n})
+	if lo+1 < len(h.runs) && h.runs[lo].start+h.runs[lo].n == h.runs[lo+1].start {
+		h.runs[lo].n += h.runs[lo+1].n
+		_ = h.runs.Remove(lo + 1)
+	}
+	if lo > 0 && h.runs[lo-1].start+h.runs[lo-1].n == h.runs[lo].start {
+		h.runs[lo-1].n += h.runs[lo].n
+		_ = h.runs.Remove(lo)
+	}
+}
+
+// alloc returns a cell of at least size bytes with its header set and the rest
+// undefined. The caller fills it before it allocates again.
+func (vm VM) alloc(size int, hdr uint64) uintptr {
+	s := vm.s()
+	if size <= maxSmall {
+		c := int(vm.h().classOf[(size+15)>>4])
+		if p := s.free[c]; p != 0 {
+			s.free[c] = ldp(p + 8)
+			st64(p, hdr)
+			if (finalKinds&^(1<<(KRegExp&63)))>>(hdr>>32&63)&1 != 0 {
+				st8(p&^(pageSize-1)+pgFinal, 1)
+			}
+			return p
+		}
+	}
+	w := [2]uintptr{0, s.allocOut}
+	f := unsafe(unsafe.FromAddr[func(vm VM, size int, hdr uint64) uintptr](unsafe.Of(&w).Addr()).Raw())
+	return (*f)(vm, size, hdr)
+}
+
+func allocMore(vm VM, size int, hdr uint64) uintptr {
+	if size > maxSmall {
+		return vm.allocLarge(size, hdr)
+	}
+	s := vm.s()
+	c := int(vm.h().classOf[(size+15)>>4])
+	p := vm.allocSlow(c)
+	if (finalKinds&^(1<<(KRegExp&63)))>>(hdr>>32&63)&1 != 0 {
+		st8(p&^(pageSize-1)+pgFinal, 1)
+	}
+	s.free[c] = ldp(p + 8)
+	st64(p, hdr)
+	if vm.dbg().sampling {
+		vm.sampleAlloc(p, max(size, pageSize/4))
+	}
+	return p
+}
+
+// Dropping the first elements of a KVals of some size moves its header instead of the
+// elements: the new header, inside the cell, has vfInner; the cell's own then has
+// vfTrimmed, no elements, and the distance to the other in words as its shape.
+const (
+	vfTrimmed uint8 = 1
+	vfInner   uint8 = 2
+	vfRegs    uint8 = 4  // the registers of a coroutine: some words may be stale
+	vfShared  uint8 = 8  // lastIndex of a regular expression in the constants, see reOnce
+	vfHoley   uint8 = 16 // may contain Empty holes in 0..len-1
+)
+
+// trimFront drops the first k dense elements of o.
+func (vm VM) trimFront(o Obj, k int) {
+	e := o.elems()
+	n := valsLen(e)
+	if n-k < 32 {
+		if flagsOf(e)&vfInner != 0 {
+			// Let go of the big cell.
+			c := vm.rawVals(32)
+			if flagsOf(e)&vfHoley != 0 {
+				addFlags(c, vfHoley)
+			}
+			copyMem(c+valsHdr, e+valsHdr, n*8)
+			stp(uintptr(o)+objElems, c)
+			vm.barrier(uintptr(o))
+			e = c
+		}
+		moveMem(e+valsHdr, e+valsHdr+uintptr(k)*8, (n-k)*8)
+		st32(e+8, uint32(n-k))
+		return
+	}
+	base := vm.cellAt(e)
+	room := valsCap(e) - k
+	g := gcOf(e)
+	hfl := flagsOf(e) & vfHoley
+	c := e + uintptr(k)*8
+	st32(e+8, 0)
+	st64(c, header(0, KVals, vfInner|hfl, 0)|uint64(g)<<48)
+	st32(c+8, uint32(n-k))
+	st32(c+12, uint32(room))
+	st32(base, uint32((c-base)/8))
+	addFlags(base, vfTrimmed)
+	stp(uintptr(o)+objElems, c)
+	// Tracing o reaches the new header, whatever its colour.
+	vm.barrier(uintptr(o))
+}
+
+// allocObj is alloc for objects with n fields, the fields undefined.
+func (vm VM) allocSlow(c int) uintptr {
+	s := vm.s()
+	h := vm.h()
+	if h.stress > 0 {
+		h.stressN++
+		if h.stressN%h.stress == 0 {
+			switch n := h.stressN / h.stress; {
+			case h.marking:
+				vm.markPiece(64 << 10)
+			case n%8 == 0:
+				vm.collect(true)
+			case n%8 == 4:
+				vm.collect(false)
+				vm.startMarking()
+			default:
+				vm.collect(false)
+			}
+		}
+	}
+	if h.sweeping {
+		st32(h.sweeper+swHint, uint32(c))
+	}
+	if s.budget <= 0 && (h.marking || h.sample || h.dense > 0) && s.gcOff == 0 {
+		// These do not wait until a class has no free cells left: marking
+		// that falls behind the script finds ever less of what is alive
+		// before the pause at its end.
+		vm.collectAuto()
+	}
+	for {
+		cl := &h.classes[c]
+		for cl.next < len(cl.pages) {
+			pg := s.heapBase + uintptr(cl.pages[cl.next])<<pageShift
+			cl.next++
+			if st := atom32(pg + pgState); st.Load() != psMine && !st.CompareAndSwap(psPending, psMine) {
+				if st.Load() != psReady {
+					continue // the helper is in it: after the next collection
+				}
+				if head, n := vm.takeSwept(pg); n > 0 {
+					s.budget -= int64(n) * int64(classSizes[c])
+					return head
+				}
+				continue
+			}
+			if ld32(pg+pgFlags)&pfSweep == 0 && ld32(pg+pgFree) == 0 {
+				continue
+			}
+			if head, n := vm.sweepPage(pg, true); n > 0 {
+				s.budget -= int64(n) * int64(classSizes[c])
+				return head
+			}
+		}
+		if s.budget <= 0 && s.gcOff == 0 {
+			vm.collectAuto()
+			continue
+		}
+		break
+	}
+	size := classSizes[c]
+	p := vm.takePages(1)
+	h.pages[p] = pageSmall
+	pg := s.heapBase + uintptr(p)<<pageShift
+	n := (pageSize - pageHdr) / size
+	st32(pg+pgSize, size)
+	st32(pg+pgCells, n)
+	st32(pg+pgClass, uint32(c))
+	st32(pg+pgFlags, pfDirty)
+	st32(pg+pgFree, 0)
+	st32(pg+pgLive, 0)
+	stp(pg+pgHead, 0)
+	st32(pg+pgState, psMine)
+	h.classes[c].pages = append(h.classes[c].pages, p)
+	h.classes[c].next = len(h.classes[c].pages)
+	s.budget -= int64(n) * int64(size)
+	a := pg + pageHdr
+	for i := uint32(1); i < n; i++ {
+		b := a + uintptr(size)
+		st64(a, 0)
+		stp(a+8, b)
+		a = b
+	}
+	st64(a, 0)
+	stp(a+8, 0)
+	return pg + pageHdr
+}
+
+func (vm VM) allocLarge(size int, hdr uint64) uintptr {
+	s := vm.s()
+	h := vm.h()
+	s.budget -= int64(size)
+	if (s.budget <= 0 || h.stress > 0) && s.gcOff == 0 {
+		vm.collectAuto()
+	}
+	n := uint32((size + pageHdr + pageSize - 1) >> pageShift)
+	p := vm.takePages(n)
+	h.pages[p] = pageLarge
+	for i := uint32(1); i < n; i++ {
+		h.pages[p+i] = 3 + p
+	}
+	pg := s.heapBase + uintptr(p)<<pageShift
+	st32(pg+pgSize, 0)
+	st32(pg+pgCells, 1)
+	st32(pg+pgFlags, pfDirty)
+	st64(pg+pgBytes, uint64(size))
+	h.large = append(h.large, p)
+	c := pg + pageHdr
+	st64(c, hdr)
+	if vm.dbg().sampling {
+		vm.sampleAlloc(c, size)
+	}
+	return c
+}
+
+// sweepPage frees the garbage of a page. With take the free cells become the
+// allocation list, whose head it returns.
+func (vm VM) sweepPage(pg uintptr, take bool) (uintptr, int) {
+	size := uintptr(ld32(pg + pgSize))
+	n := int(ld32(pg + pgCells))
+	flags := fillHoles(pg, ld32(pg+pgFlags))
+	color := vm.s().color
+	sweep := flags&pfSweep != 0
+	if sweep && ld16(pg+pgLive) == 0 {
+		// Nothing in it lives and nothing needs to be told.
+		st32(pg+pgFlags, flags&^pfSweep|pfDirty)
+		st32(pg+pgFree, 0)
+		if !take {
+			return 0, n // it is given back
+		}
+		c := pg + pageHdr
+		for i := 1; i < n; i++ {
+			next := c + size
+			st64(c, 0)
+			stp(c+8, next)
+			c = next
+		}
+		st64(c, 0)
+		stp(c+8, 0)
+		return pg + pageHdr, n
+	}
+	if sweep && ld8(pg+pgFinal) == 0 {
+		// The usual case. Which cells live cannot be foreseen, so there is no
+		// branch for it: each dead one goes behind the last one of the list.
+		var first uintptr
+		last := unsafe.Of(&first).Addr() - 8
+		live := uint64(color)
+		dead := uint64(0)
+		if take {
+			for c := pg + pageHdr; n > 0; n-- {
+				w := ld64(c)
+				g := w >> 48 & 0xff
+				d := b2u(g != live) & b2u(g != 1)
+				st64(c, w&(d-1))
+				stp(last+8, c)
+				last ^= (last ^ c) & uintptr(-d)
+				dead += d
+				c += size
+			}
+			stp(last+8, 0)
+		} else {
+			for c := pg + pageHdr; n > 0; n-- {
+				w := ld64(c)
+				g := w >> 48 & 0xff
+				d := b2u(g != live) & b2u(g != 1)
+				st64(c, w&(d-1))
+				dead += d
+				c += size
+			}
+		}
+		free := int(dead)
+		flags &^= pfSweep
+		if free == int(ld32(pg+pgCells)) {
+			st16(pg+pgLive, 0) // and pgFinal
+		}
+		if take {
+			if free > 0 {
+				flags |= pfDirty
+			}
+			st32(pg+pgFree, 0)
+		} else {
+			st32(pg+pgFree, uint32(free))
+		}
+		st32(pg+pgFlags, flags)
+		return ldp(unsafe.Of(&first).Addr()), free
+	}
+	if take && sweep {
+		// The usual case, with little to do for a cell.
+		var first uintptr
+		last := unsafe.Of(&first).Addr() - 8
+		free := 0
+		for c := pg + pageHdr; n > 0; n-- {
+			w := ld64(c)
+			if g := uint8(w >> 48); w == 0 || g != color && g != 1 {
+				if w != 0 && finalKinds>>(uint8(w>>32)&63)&1 != 0 && needsFinal(uint8(w>>32)) {
+					vm.finalize(c)
+				}
+				st64(c, 0)
+				stp(last+8, c)
+				last = c
+				free++
+			}
+			c += size
+		}
+		stp(last+8, 0)
+		flags &^= pfSweep
+		if free == int(ld32(pg+pgCells)) {
+			st16(pg+pgLive, 0) // and pgFinal
+		}
+		if free > 0 {
+			flags |= pfDirty
+		}
+		st32(pg+pgFree, 0)
+		st32(pg+pgFlags, flags)
+		return ldp(unsafe.Of(&first).Addr()), free
+	}
+	free := 0
+	head := uintptr(0)
+	tail := uintptr(0)
+	c := pg + pageHdr
+	for i := 0; i < n; i++ {
+		w := ld64(c)
+		if g := uint8(w >> 48); sweep && g != color && g != 1 && w != 0 {
+			if needsFinal(uint8(w >> 32)) {
+				vm.finalize(c)
+			}
+			st64(c, 0)
+			w = 0
+		}
+		if w == 0 {
+			free++
+			if take {
+				if tail == 0 {
+					head = c
+				} else {
+					stp(tail+8, c)
+				}
+				tail = c
+			}
+		}
+		c += size
+	}
+	flags &^= pfSweep
+	if take && free > 0 {
+		stp(tail+8, 0)
+		flags |= pfDirty
+		st32(pg+pgFree, 0)
+	} else {
+		st32(pg+pgFree, uint32(free))
+	}
+	st32(pg+pgFlags, flags)
+	return head, free
+}
+
+// finishSweep frees all that the last collection found dead, so that the next
+// one never meets a dangling pointer.
+func (vm VM) finishSweep() {
+	s := vm.s()
+	h := vm.h()
+	vm.sweepJoin()
+	for c := 0; c < numClasses; c++ {
+		n := len(h.classes[c].pages)
+		out := 0
+		for i := 0; i < n; i++ {
+			p := h.classes[c].pages[i]
+			pg := s.heapBase + uintptr(p)<<pageShift
+			if ld32(pg+pgFlags)&pfSweep != 0 {
+				if _, free := vm.sweepPage(pg, false); free == int(ld32(pg+pgCells)) {
+					vm.givePages(p, 1)
+					continue
+				}
+			} else if ld32(pg+pgState) == psReady {
+				if ld32(pg+pgTodo) != 0 {
+					vm.sweepRest(pg)
+				}
+				if ld32(pg+pgFree) == ld32(pg+pgCells) {
+					st32(pg+pgState, psMine)
+					st16(pg+pgLive, 0) // and pgFinal
+					vm.givePages(p, 1)
+					continue
+				}
+			}
+			h.classes[c].pages[out] = p
+			out++
+		}
+		h.classes[c].pages.Truncate(out)
+	}
+}
+
+// cellSize is what a cell takes.
+func (vm VM) cellSize(c uintptr) int {
+	if kindOf(c) == KVals && flagsOf(c)&vfInner != 0 {
+		return 0
+	}
+	pg := c &^ (pageSize - 1)
+	if n := ld32(pg + pgSize); n != 0 {
+		return int(n)
+	}
+	return int(ld64(pg + pgBytes))
+}
+
+// cellAt finds the live cell a word points into, 0 if it does not.
+func (vm VM) cellAt(w uintptr) uintptr {
+	s := vm.s()
+	if w < s.heapBase || w >= s.heapEnd {
+		return 0
+	}
+	p := uint32((w - s.heapBase) >> pageShift)
+	h := vm.h()
+	if p >= h.top {
+		return 0
+	}
+	k := h.pages[p]
+	if k == pageFree {
+		return 0
+	}
+	if k != pageSmall {
+		if k != pageLarge {
+			p = k - 3
+		}
+		c := s.heapBase + uintptr(p)<<pageShift + pageHdr
+		if w < c || kindOf(c) == KFree {
+			return 0
+		}
+		return c
+	}
+	pg := s.heapBase + uintptr(p)<<pageShift
+	off := uint32(w - pg)
+	if off < pageHdr {
+		return 0
+	}
+	size := ld32(pg + pgSize)
+	i := (off - pageHdr) / size
+	if i >= ld32(pg+pgCells) {
+		return 0
+	}
+	c := pg + pageHdr + uintptr(i*size)
+	if kindOf(c) == KFree {
+		return 0
+	}
+	return c
+}
+
+// --- marking ---
+
+func (vm VM) mark(c uintptr) {
+	s := vm.s()
+	if gcOf(c) == s.color {
+		return
+	}
+	st8(c+6, s.color)
+	h := vm.h()
+	if n := vm.cellSize(c); n != 0 {
+		h.live += n
+		st8(c&^(pageSize-1)+pgLive, 1)
+	}
+	if !isLeaf(kindOf(c)) {
+		h.marks = append(h.marks, c)
+	} else if kindOf(c) == KStr && flagsOf(c)&(SFRope|SFSlice) != 0 {
+		h.marks = append(h.marks, c)
+	}
+}
+
+// markV marks what v refers to. A word that is not in the heap (a pointer from
+// malloc in an object's field) is ignored.
+func (vm VM) markV(v Value) {
+	if v&notCell == 0 && v != 0 {
+		s := vm.s()
+		if uintptr(v) >= s.heapBase && uintptr(v) < s.heapEnd {
+			vm.mark(uintptr(v))
+		}
+	}
+}
+
+func (vm VM) markWord(w uintptr) {
+	if c := vm.cellAt(w); c != 0 {
+		vm.mark(c)
+	}
+}
+
+func (vm VM) markRange(a uintptr, n int) {
+	for i := 0; i < n; i++ {
+		vm.markV(ldv(a + uintptr(i)*8))
+	}
+}
+
+func (vm VM) markWords(lo, hi uintptr) {
+	for a := lo &^ 7; a+8 <= hi; a += 8 {
+		vm.markWord(ldp(a))
+	}
+}
+
+func isLeaf(k uint8) bool { return k == KStr || k == KRaw || k == KBig }
+
+// trace marks what a cell refers to.
+func (vm VM) trace(c uintptr) {
+	k := kindOf(c)
+	if k == KWObj {
+		vm.traceWObj(c)
+		return
+	}
+	if k >= KObject {
+		o := Obj(c)
+		vm.mark(vm.shapeAt(ld32(c)))
+		if p := ldp(c + 8); p != 0 {
+			vm.mark(p)
+		}
+		vm.mark(ldp(c + 16))
+		vm.markRange(c+objFields, int(auxOf(c)))
+		switch k {
+		case KWeakRef, KFinReg, KBuffer, KShared:
+			h := vm.h()
+			h.weaks = append(h.weaks, c)
+		case KHost, KGlobal:
+			vm.traceHost(o)
+		case KWasm:
+			vm.traceWasm(o)
+		default:
+		}
+		return
+	}
+	switch k {
+	case KStr:
+		if flagsOf(c)&(SFRope|SFSlice) == 0 {
+			return // remembered: vm.getKey has the barrier for any receiver
+		}
+		vm.mark(ldp(c + 16))
+		if flagsOf(c)&SFRope != 0 {
+			vm.mark(ldp(c + 24))
+		}
+	case KVals:
+		if f := flagsOf(c); f&(vfRegs|vfInner|vfTrimmed) != 0 {
+			if f&vfRegs != 0 {
+				a := c + valsHdr
+				vm.markWords(a, a+uintptr(ld32(c+8))*8)
+				return
+			}
+			if f&vfInner != 0 {
+				vm.mark(vm.cellAt(c))
+			} else {
+				vm.mark(c + uintptr(ld32(c))*8)
+			}
+		}
+		vm.markRange(c+valsHdr, int(ld32(c+8)))
+	case KEnv:
+		vm.markV(ldv(c + 8))
+		vm.markRange(c+envHdr, int(ld32(c)))
+	case KRef, KSym:
+		vm.markV(ldv(c + 8))
+	case KAccessor:
+		vm.markV(ldv(c + 8))
+		vm.markV(ldv(c + 16))
+	case KCell:
+		vm.markRange(c+8, int(auxOf(c)))
+	case KShape:
+		vm.traceShape(c)
+	case KProps:
+		vm.traceProps(c)
+	case KInfo:
+		vm.traceInfo(c)
+	case KSparse:
+		vm.traceSparse(c)
+	case KHash:
+		vm.traceHash(c)
+	case KEphemeron:
+		h := vm.h()
+		h.weaks = append(h.weaks, c)
+	default:
+	}
+}
+
+// --- collection ---
+
+// barrierSlow remembers an old cell that is written to.
+func (vm VM) barrierSlow(c uintptr) {
+	st8(c+6, 1)
+	h := vm.h()
+	h.remembered = append(h.remembered, c)
+}
+
+// barrier must run after a reference is stored in the cell c, unless c was
+// allocated since the last allocation.
+func (vm VM) barrier(c uintptr) {
+	if gcOf(c) >= 2 {
+		vm.barrierSlow(c)
+	}
+}
+
+// collectAuto is called when the budget is used up. A small heap that needs a
+// full collection gets it at once. In a large one the marking goes on between
+// other work, a piece at a time: every store into a marked cell puts it in
+// h.remembered, as it does for old cells anyway, and what is there is traced
+// again at the end, with the roots.
+func (vm VM) collectAuto() {
+	s := vm.s()
+	h := vm.h()
+	if s.gcOff != 0 {
+		return
+	}
+	if h.marking {
+		vm.markPiece(markWork)
+		return
+	}
+	if h.dense > 0 && vm.heapBytes()+maxBudget < int(h.max)<<pageShift {
+		// Small collections do not pay now, see collect. What was allocated
+		// counts as alive, and the heap grows until it is time for a full
+		// collection, as it would with all of it marked.
+		h.grown += int(h.budget0 - s.budget)
+		if h.live+h.grown+h.ext > max(48<<20, 2*h.liveFull) {
+			vm.startMarking()
+			return
+		}
+		s.budget = youngBudget
+		h.budget0 = s.budget
+		vm.staleFrames()
+		return
+	}
+	need := h.live+h.ext > max(48<<20, 2*h.liveFull)
+	if need && h.live < 24<<20 {
+		vm.collect(true)
+		return
+	}
+	vm.collect(false)
+	if vm.sparse() {
+		vm.collect(true) // little is alive, and a script that is done allocates no more
+	} else if need {
+		vm.startMarking()
+	}
+}
+
+// denseFulls is how many full collections in a row go without a small one to
+// see whether most of the new cells still survive.
+const denseFulls = 4
+
+// jsonKeep is how much of the buffer of JSON.stringify stays for good.
+const jsonKeep = 4 << 20
+
+const (
+	markStep = 2 << 20  // so much is allocated between two pieces
+	markWork = 12 << 20 // and so much is marked in one
+)
+
+// staleFrames lets optimized code clear its frame again when it is entered
+// next, see cg.clearFrame: a dead cell an earlier call left there keeps alive
+// what it leads to, and in a list or a tree that changes this is more with
+// every cell that is taken out of it.
+func (vm VM) staleFrames() {
+	for _, info := range vm.x().codes {
+		if ldp(info+inCode) != 0 {
+			codeOf(info).cleared = 0
+		}
+	}
+}
+
+// clearStack clears the JS stack above what is in use, as far as something was
+// written there, or until quiet words are zero when not all of it is wanted.
+// The collector looks at a few words above State.sp, and optimized code at the
+// places of its registers before it has written them: a dead cell that a call
+// long ago left in such a word would keep alive what it leads to for as long
+// as nothing deeper is called from there, see staleFrames.
+func (vm VM) clearStack(quiet int) {
+	s := vm.s()
+	a := s.sp + stackSlack
+	end := s.jsStack + jsStackBytes
+	for zeros := 0; a < end && zeros < quiet; a += 8 {
+		zeros++
+		if ld64(a) != 0 {
+			st64(a, 0)
+			zeros = 0
+		}
+	}
+}
+
+// tidyStack is clearStack between two jobs, when nothing of the last one is in
+// use: once for every MB that is allocated, there are many small jobs.
+func (vm VM) tidyStack() {
+	s := vm.s()
+	h := vm.h()
+	if d := h.tidied - s.budget; d >= 0 && d < 1<<20 {
+		return
+	}
+	h.tidied = s.budget
+	vm.clearStack(64)
+}
+
+// stackSlack is how far above State.sp the collector looks.
+const stackSlack = 64
+
+// startMarking begins a full collection right after another one.
+func (vm VM) startMarking() {
+	s := vm.s()
+	h := vm.h()
+	if s.gcOff != 0 {
+		return
+	}
+	s.gcOff++
+	vm.finishSweep()
+	vm.flipColor()
+	h.marking = true
+	h.full = true
+	h.grown = 0
+	vm.clearStack(512)
+	vm.markRoots(true)
+	s.budget = markStep
+	s.gcOff--
+}
+
+func (vm VM) flipColor() {
+	s := vm.s()
+	h := vm.h()
+	h.fulls++
+	// A remembered cell that dies must look like the others.
+	for _, c := range h.remembered {
+		st8(c+6, s.color)
+	}
+	h.remembered.Clear()
+	s.color ^= 1
+	h.live = 0
+	for c := 0; c < numClasses; c++ {
+		for _, p := range h.classes[c].pages {
+			st8(s.heapBase+uintptr(p)<<pageShift+pgLive, 0)
+		}
+	}
+}
+
+func (vm VM) markPiece(work int) {
+	s := vm.s()
+	h := vm.h()
+	s.gcOff++
+	t0 := nanotime()
+	done := vm.drain(work)
+	s.budget = markStep
+	h.pause = nanotime() - t0
+	s.gcOff--
+	if done {
+		vm.collect(true)
+	}
+}
+
+func (vm VM) collect(full bool) {
+	s := vm.s()
+	if s.gcOff != 0 {
+		return
+	}
+	s.gcOff++
+	h := vm.h()
+	t0 := nanotime()
+	was := h.marking
+	if was {
+		full = true
+		h.marking = false
+	} else {
+		vm.finishSweep()
+	}
+	h.collections++
+	h.full = full
+	h.grown = 0
+	live0 := h.live
+	if full {
+		live0 = 0
+	}
+	for c := 0; c < numClasses; c++ {
+		s.free[c] = 0
+	}
+	if full && !was {
+		vm.flipColor()
+	} else {
+		rem := mem.Take(&h.remembered)
+		for _, c := range rem {
+			st8(c+6, s.color)
+			// It may not have been marked before: written to while the marking
+			// of a full collection was going on.
+			if vm.cellSize(c) != 0 {
+				st8(c&^(pageSize-1)+pgLive, 1)
+			}
+		}
+		vm.traceLater(rem[:])
+	}
+	t1 := nanotime()
+	vm.clearStack(512)
+	vm.markRoots(full)
+	if vm.dbg().wantRoots {
+		vm.noteRoots()
+	}
+	_ = vm.drain(maxWork)
+	t2 := nanotime()
+	vm.markHosts(full)
+	if was || h.shared {
+		// Traced twice, perhaps.
+		h.shared = false
+		slices.Sort(h.weaks[:])
+		h.weaks = slices.Compact(mem.Take(&h.weaks))
+	}
+	vm.finishWeak(full)
+	t3 := nanotime()
+	// What is not marked now is dead.
+	for c := 0; c < numClasses; c++ {
+		h.classes[c].next = 0
+		for _, p := range h.classes[c].pages {
+			pg := s.heapBase + uintptr(p)<<pageShift
+			f := ld32(pg + pgFlags)
+			if full || f&pfDirty != 0 {
+				_ = fillHoles(pg, f)
+				st32(pg+pgFlags, pfSweep)
+				st32(pg+pgState, psMine) // a list from before is no longer right
+			}
+		}
+	}
+	out := 0
+	for i := 0; i < len(h.large); i++ {
+		p := h.large[i]
+		pg := s.heapBase + uintptr(p)<<pageShift
+		c := pg + pageHdr
+		if gcOf(c) != s.color {
+			if needsFinal(kindOf(c)) {
+				vm.finalize(c)
+			}
+			size := int(ld64(pg + pgBytes))
+			vm.givePages(p, uint32((size+pageHdr+pageSize-1)>>pageShift))
+			continue
+		}
+		h.large[out] = p
+		out++
+	}
+	h.large.Truncate(out)
+	if full {
+		h.liveFull = h.live
+	}
+	if vm.x().opts.Verify {
+		vm.verify("gc")
+	}
+	h.sample = false
+	if full {
+		if h.dense > 0 {
+			h.dense--
+			h.sample = h.dense == 0
+		}
+	} else if used := int(h.budget0 - s.budget); used >= youngBudget {
+		// A small collection that frees less than half of what was allocated
+		// costs more marking than full collections alone would: the next ones
+		// are left out, for one full collection, then two, then four, with a
+		// small one after each of these to see whether it is still so.
+		if h.live-live0 > used/2 {
+			h.denseRun = min(max(2*h.denseRun, 1), denseFulls)
+			h.dense = h.denseRun
+		} else {
+			h.denseRun = 0
+		}
+	}
+	// Allocate a few times what survived, so that marking stays a small part.
+	s.budget = int64(min(maxBudget, max(youngBudget, h.live/3, 6*(h.live-live0))))
+	if h.sample {
+		// See soon whether most of the new cells still survive.
+		s.budget = youngBudget
+	}
+	h.budget0 = s.budget
+	s.gcOff--
+	h.pause = nanotime() - t0
+	if gcTrace {
+		vm.traceGC(full, was, t0, t1, t2, t3)
+	}
+	vm.x().methods = [256]methodMemo{}
+	vm.x().extra.genShapes = [32]genShape{}
+	if full && len(vm.x().extra.jsonBuf) > jsonKeep {
+		_ = mem.Take(&vm.x().extra.jsonBuf)
+	}
+	vm.x().extra.thenShape = 0 // its number may be given to another
+	vm.x().numStrs = [256]numStr{}
+	vm.x().assignShape = 0
+	vm.x().plainShape = 0
+	vm.x().spreadArr = 0
+	vm.x().rootMemo = [16]rootMemo{}
+	for i := 0; i < enumEntries; i++ {
+		vm.x().enums[i] = enumEntry{}
+	}
+	vm.ageTrees(full)
+	vm.afterCollect(full)
+	vm.staleFrames()
+	vm.sweepAsync()
+}
+
+// heapBytes is the memory the heap takes from the system.
+func (vm VM) heapBytes() int {
+	h := vm.h()
+	n := int(h.top)
+	for _, r := range h.runs {
+		n -= int(r.n)
+	}
+	return n << pageShift
+}
+
+func log2(n uint32) int { return 31 - bits.LeadingZeros32(n) }
+
+// finalKinds has a bit for every kind needsFinal is true of, by its low bits.
+// A KRegExp counts only when it holds a pattern of its own, see initRegExp.
+const finalKinds = uint64(1)<<(KInfo&63) | 1<<(KBuffer&63) | 1<<(KShared&63) | 1<<(KRegExp&63) | 1<<(KHost&63) | 1<<(KWasm&63) | 1<<(KIntl&63)
+
+// With GOCJS_GCTRACE every collection is reported on standard error.
+var gcTrace = os.Getenv("GOCJS_GCTRACE") != ""
+
+func (vm VM) traceGC(full, was bool, t0, t1, t2, t3 int64) {
+	h := vm.h()
+	e := os.Stderr()
+	t4 := nanotime()
+	fmt.Fprintln(&e, "gc", h.collections, "full", full, "pieces", was, "ms", float64((t4-t0)/1000)/1000, "= start", (t1-t0)/1000, "mark", (t2-t1)/1000, "weak", (t3-t2)/1000, "sweep", (t4-t3)/1000, "µs; live KB", h.live>>10, "heap KB", vm.heapBytes()>>10)
+}

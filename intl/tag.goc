@@ -1,0 +1,737 @@
+package intl
+
+// Unicode BCP 47 locale identifiers (UTS 35 §3), as ECMA-402 §6.2 uses them.
+
+// Keyword is a key of a -u- or -t- extension with its value.
+type Keyword struct {
+	Key, Value string
+}
+
+// Extension is an extension other than -u- and -t-.
+type Extension struct {
+	Singleton byte
+	Value     string
+}
+
+// Tag is a locale identifier. Lang is "und" when there is none.
+type Tag struct {
+	Lang, Script, Region string
+	Variants             Vec[string]
+	Attrs                Vec[string]
+	Keys                 Vec[Keyword]
+	TLang                string // canonical, in lower case
+	TFields              Vec[Keyword]
+	Other                Vec[Extension]
+	Private              string
+	hasT, hasU           bool
+}
+
+func (t *const Tag) clone() Tag {
+	return Tag{Lang: t.Lang, Script: t.Script, Region: t.Region,
+		Variants: append(Vec[string]{}, t.Variants...), Attrs: append(Vec[string]{}, t.Attrs...),
+		Keys: append(Vec[Keyword]{}, t.Keys...), TLang: t.TLang, TFields: append(Vec[Keyword]{}, t.TFields...),
+		Other: append(Vec[Extension]{}, t.Other...), Private: t.Private, hasT: t.hasT, hasU: t.hasU}
+}
+
+func (t *const Tag) Clone() Tag { return t.clone() }
+
+func isAlpha(c byte) bool { return c|32 >= 'a' && c|32 <= 'z' }
+func isDigit(c byte) bool { return c >= '0' && c <= '9' }
+
+func allAlpha(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if !isAlpha(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func allDigit(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if !isDigit(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func allAlnum(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if !isDigit(s[i]) && !isAlpha(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func lower(s string) string {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			b := make(Vec[byte], 0, len(s))
+			for j := 0; j < len(s); j++ {
+				c := s[j]
+				if c >= 'A' && c <= 'Z' {
+					c += 32
+				}
+				b = append(b, c)
+			}
+			return string(b)
+		}
+	}
+	return s
+}
+
+func upper(s string) string {
+	b := make(Vec[byte], 0, len(s))
+	for j := 0; j < len(s); j++ {
+		c := s[j]
+		if c >= 'a' && c <= 'z' {
+			c -= 32
+		}
+		b = append(b, c)
+	}
+	return string(b)
+}
+
+func title(s string) string {
+	if s == "" {
+		return s
+	}
+	return upper(s[:1]) + lower(s[1:])
+}
+
+// IsLanguage, IsScript, IsRegion, IsVariant: unicode_…_subtag.
+func IsLanguage(s string) bool { return (len(s) == 2 || len(s) == 3 || len(s) >= 5 && len(s) <= 8) && allAlpha(s) }
+func IsScript(s string) bool   { return len(s) == 4 && allAlpha(s) }
+func IsRegion(s string) bool   { return len(s) == 2 && allAlpha(s) || len(s) == 3 && allDigit(s) }
+func IsVariant(s string) bool {
+	return (len(s) >= 5 && len(s) <= 8 || len(s) == 4 && isDigit(s[0])) && allAlnum(s)
+}
+
+// IsType matches (3*8alphanum) *("-" (3*8alphanum)): the type of an option.
+func IsType(s string) bool {
+	for _, p := range split(s, '-') {
+		if len(p) < 3 || len(p) > 8 || !allAlnum(p) {
+			return false
+		}
+	}
+	return true
+}
+
+type tagReader struct {
+	p Vec[string]
+	i int
+}
+
+func (r *tagReader) peek() string {
+	if r.i < len(r.p) {
+		return r.p[r.i]
+	}
+	return ""
+}
+
+// langPart reads unicode_language_id.
+func (r *tagReader) langPart(t *Tag) bool {
+	if !IsLanguage(r.peek()) {
+		return false
+	}
+	t.Lang = r.peek()
+	r.i++
+	if IsScript(r.peek()) {
+		t.Script = title(r.peek())
+		r.i++
+	}
+	if IsRegion(r.peek()) {
+		t.Region = upper(r.peek())
+		r.i++
+	}
+	for IsVariant(r.peek()) {
+		v := r.peek()
+		for _, x := range t.Variants {
+			if x == v {
+				return false
+			}
+		}
+		t.Variants = append(t.Variants, v)
+		r.i++
+	}
+	return true
+}
+
+func isTKey(s string) bool { return len(s) == 2 && isAlpha(s[0]) && isDigit(s[1]) }
+func isUKey(s string) bool { return len(s) == 2 && allAlnum(s) && isAlpha(s[1]) }
+
+// ParseTag reads a locale identifier and brings it to its canonical form. ok
+// is false when it is not a structurally valid language tag.
+func ParseTag(s string) (Tag, bool) {
+	var t Tag
+	if len(s) < 2 {
+		return t, false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return t, false
+		}
+	}
+	r := tagReader{p: split(lower(s), '-')}
+	for _, p := range r.p {
+		if len(p) == 0 || len(p) > 8 || !allAlnum(p) {
+			return t, false
+		}
+	}
+	if !r.langPart(&t) {
+		return t, false
+	}
+	seen := [128]bool{}
+	for r.i < len(r.p) {
+		c := r.peek()
+		if len(c) != 1 || seen[c[0]] {
+			return t, false
+		}
+		seen[c[0]] = true
+		r.i++
+		start := r.i
+		switch c {
+		case "x":
+			for r.i < len(r.p) {
+				t.Private += "-" + r.peek()
+				r.i++
+			}
+		case "u":
+			t.hasU = true
+			for l := len(r.peek()); l > 2; l = len(r.peek()) {
+				t.addAttr(r.peek())
+				r.i++
+			}
+			for isUKey(r.peek()) {
+				k := r.peek()
+				r.i++
+				v := ""
+				for l := len(r.peek()); l > 2; l = len(r.peek()) {
+					if v != "" {
+						v += "-"
+					}
+					v += r.peek()
+					r.i++
+				}
+				if t.findKey(k) < 0 {
+					t.Keys = append(t.Keys, Keyword{k, v})
+				}
+			}
+		case "t":
+			t.hasT = true
+			var l Tag
+			if IsLanguage(r.peek()) {
+				if !r.langPart(&l) {
+					return t, false
+				}
+				l.canonLang()
+				t.TLang = lower(l.Base())
+			}
+			for isTKey(r.peek()) {
+				k := r.peek()
+				r.i++
+				v := ""
+				for l := len(r.peek()); l > 2; l = len(r.peek()) {
+					if v != "" {
+						v += "-"
+					}
+					v += r.peek()
+					r.i++
+				}
+				if v == "" {
+					return t, false
+				}
+				dup := false
+				for _, f := range t.TFields {
+					dup = dup || f.Key == k
+				}
+				if !dup {
+					t.TFields = append(t.TFields, Keyword{k, canonType(k, v)})
+				}
+			}
+		default:
+			v := ""
+			for l := len(r.peek()); l > 1; l = len(r.peek()) {
+				v += "-" + r.peek()
+				r.i++
+			}
+			t.Other = append(t.Other, Extension{c[0], v})
+		}
+		if r.i == start {
+			return t, false
+		}
+	}
+	t.canonLang()
+	for i := 0; i < len(t.Keys); i++ {
+		t.Keys[i].Value = canonType(t.Keys[i].Key, t.Keys[i].Value)
+	}
+	sortKeys(&t.Keys)
+	sortKeys(&t.TFields)
+	sortStrings(&t.Attrs)
+	for i := 1; i < len(t.Other); i++ {
+		for j := i; j > 0 && t.Other[j].Singleton < t.Other[j-1].Singleton; j-- {
+			t.Other[j], t.Other[j-1] = t.Other[j-1], t.Other[j]
+		}
+	}
+	return t, true
+}
+
+func (t *Tag) addAttr(s string) {
+	for _, x := range t.Attrs {
+		if x == s {
+			return
+		}
+	}
+	t.Attrs = append(t.Attrs, s)
+}
+
+func (t *const Tag) findKey(k string) int {
+	for i, x := range t.Keys {
+		if x.Key == k {
+			return i
+		}
+	}
+	return -1
+}
+
+// Get is the value of a -u- key: "" also stands for "true".
+func (t *const Tag) Get(k string) ?string {
+	if i := t.findKey(k); i >= 0 {
+		return t.Keys[i].Value
+	}
+	return nil
+}
+
+// Set sets a -u- key, keeping the order.
+func (t *Tag) Set(k, v string) {
+	if v == "true" {
+		v = ""
+	}
+	if i := t.findKey(k); i >= 0 {
+		t.Keys[i].Value = v
+		return
+	}
+	t.Keys = append(t.Keys, Keyword{k, v})
+	sortKeys(&t.Keys)
+}
+
+func (t *Tag) Delete(k string) {
+	if i := t.findKey(k); i >= 0 {
+		_ = t.Keys.Remove(i)
+	}
+}
+
+// ClearU drops the -u- extension.
+func (t *Tag) ClearU() {
+	t.Keys.Clear()
+	t.Attrs.Clear()
+	t.hasU = false
+}
+
+func sortKeys(v *Vec[Keyword]) {
+	for i := 1; i < len(v); i++ {
+		for j := i; j > 0 && v[j].Key < v[j-1].Key; j-- {
+			v[j], v[j-1] = v[j-1], v[j]
+		}
+	}
+}
+
+func sortStrings(v *Vec[string]) {
+	for i := 1; i < len(v); i++ {
+		for j := i; j > 0 && v[j] < v[j-1]; j-- {
+			v[j], v[j-1] = v[j-1], v[j]
+		}
+	}
+}
+
+// CanonType is the canonical form of the value of a -u- key.
+func CanonType(key, v string) string { return canonType(key, lower(v)) }
+
+func canonType(key, v string) string {
+	if key == "rg" || key == "sd" {
+		if r := supp("au/" + v); r != nil {
+			f := split(r, ' ')
+			if len(f[0]) == 2 || len(f[0]) == 3 && allDigit(f[0]) {
+				return lower(f[0]) + "zzzz"
+			}
+			return lower(f[0])
+		}
+		return v
+	}
+	if r := supp("kt/" + key + "/" + v); r != nil {
+		v = r
+	}
+	if v == "true" && isAlpha(key[1]) {
+		return ""
+	}
+	return v
+}
+
+func (t *Tag) dropVariant(v string) {
+	for i, x := range t.Variants {
+		if x == v {
+			_ = t.Variants.Remove(i)
+			return
+		}
+	}
+}
+
+// applyLang replaces the language by a rule's, whose other fields fill gaps.
+func (t *Tag) applyLang(r string) {
+	for i, p := range split(r, '_') {
+		if i == 0 {
+			if p != "und" {
+				t.Lang = p
+			}
+		} else if IsScript(p) {
+			if t.Script == "" {
+				t.Script = p
+			}
+		} else if IsRegion(p) {
+			if t.Region == "" {
+				t.Region = p
+			}
+		} else {
+			t.Variants = append(t.Variants, lower(p))
+		}
+	}
+}
+
+// CanonLang canonicalizes the language, script, region and variants.
+func (t *Tag) canonLang() {
+	for round := 0; round < 8; round++ {
+		again := false
+		for i := 0; i < len(t.Variants) && !again; i++ {
+			for j := 0; j < len(t.Variants); j++ {
+				v, w := t.Variants[i], t.Variants[j]
+				if i == j {
+					continue
+				}
+				if r := supp("al/und_" + v + "_" + w); r != nil {
+					t.dropVariant(v)
+					t.dropVariant(w)
+					t.applyLang(r)
+					again = true
+					break
+				}
+			}
+		}
+		for i := 0; i < len(t.Variants) && !again; i++ {
+			v := t.Variants[i]
+			r := supp("al/" + t.Lang + "_" + v) ?? supp("al/und_" + v)
+			if r != nil {
+				t.dropVariant(v)
+				t.applyLang(r)
+				again = true
+				break
+			}
+		}
+		if !again && t.Region != "" {
+			if r := supp("al/" + t.Lang + "_" + lower(t.Region)); r != nil {
+				t.Region = ""
+				t.applyLang(r)
+				again = true
+			}
+		}
+		if !again {
+			if r := supp("al/" + t.Lang); r != nil {
+				t.applyLang(r)
+				again = true
+			}
+		}
+		if !again {
+			break
+		}
+	}
+	if t.Script != "" {
+		if r := supp("as/" + lower(t.Script)); r != nil {
+			t.Script = r
+		}
+	}
+	if t.Region != "" {
+		if r := supp("at/" + lower(t.Region)); r != nil {
+			f := split(r, ' ')
+			best := f[0]
+			if len(f) > 1 {
+				_, _, g, _ := maximize(t.Lang, t.Script, "")
+				for _, x := range f {
+					if x == g {
+						best = x
+					}
+				}
+			}
+			t.Region = best
+		}
+	}
+	for i := 0; i < len(t.Variants); i++ {
+		if r := supp("av/" + t.Variants[i]); r != nil {
+			t.Variants[i] = r
+		}
+	}
+	sortStrings(&t.Variants)
+	for i := 1; i < len(t.Variants); {
+		if t.Variants[i] == t.Variants[i-1] {
+			_ = t.Variants.Remove(i)
+			continue
+		}
+		i++
+	}
+}
+
+// Base is the identifier without extensions.
+func (t *const Tag) Base() string {
+	s := t.Lang
+	if t.Script != "" {
+		s += "-" + t.Script
+	}
+	if t.Region != "" {
+		s += "-" + t.Region
+	}
+	for _, v := range t.Variants {
+		s += "-" + v
+	}
+	return s
+}
+
+// String is the canonical identifier.
+func (t *const Tag) String() string {
+	s := t.Base()
+	did := 0
+	for _, e := range t.Other {
+		if did == 0 && e.Singleton > 't' {
+			s += t.tString()
+			did = 1
+		}
+		if did == 1 && e.Singleton > 'u' {
+			s += t.uString()
+			did = 2
+		}
+		s += "-" + string([]const byte{e.Singleton}) + e.Value
+	}
+	if did == 0 {
+		s += t.tString()
+	}
+	if did < 2 {
+		s += t.uString()
+	}
+	if t.Private != "" {
+		s += "-x" + t.Private
+	}
+	return s
+}
+
+func (t *const Tag) tString() string {
+	if t.TLang == "" && len(t.TFields) == 0 {
+		return ""
+	}
+	s := "-t"
+	if t.TLang != "" {
+		s += "-" + t.TLang
+	}
+	for _, f := range t.TFields {
+		s += "-" + f.Key + "-" + f.Value
+	}
+	return s
+}
+
+func (t *const Tag) uString() string {
+	if len(t.Attrs) == 0 && len(t.Keys) == 0 {
+		return ""
+	}
+	s := "-u"
+	for _, a := range t.Attrs {
+		s += "-" + a
+	}
+	for _, k := range t.Keys {
+		s += "-" + k.Key
+		if k.Value != "" {
+			s += "-" + k.Value
+		}
+	}
+	return s
+}
+
+// --- likely subtags (ported from ICU's LikelySubtags::maximize) ---
+
+const (
+	lkNone  = iota // not in the trie
+	lkInner        // goes on
+	lkSkip         // the language decides without its script
+	lkFinal
+)
+
+func likelyNode(path string) (int, string) {
+	v := Loc(0).get(dLikely, "L/"+path)
+	if v == nil {
+		return lkNone, ""
+	}
+	if v == "0" {
+		return lkInner, ""
+	}
+	if v == "1" {
+		return lkSkip, ""
+	}
+	return lkFinal, v
+}
+
+func isMacro(region string) bool { return len(region) == 3 }
+
+// maximize adds likely subtags; ok is false when nothing matched.
+func maximize(lang0, script0, region0 string) (lang, script, region string, ok bool) {
+	lang, script, region = lang0, script0, region0
+	if lang == "und" {
+		lang = ""
+	}
+	if script == "Zzzz" {
+		script = ""
+	}
+	if region == "ZZ" {
+		region = ""
+	}
+	if a := Loc(0).get(dLikely, "LA/"+lang); a != nil && lang != "" {
+		lang = a
+	}
+	if a := Loc(0).get(dLikely, "RA/"+region); a != nil && region != "" {
+		region = a
+	}
+	if lang != "" && script != "" && region != "" {
+		return lang, script, region, true
+	}
+	keepL, keepS, keepR := false, false, false
+	path := lang
+	st, val := likelyNode(path)
+	matchL := st != lkNone
+	hasState := true
+	if matchL {
+		keepL = lang != ""
+	} else {
+		keepL = true
+		path = ""
+		hasState = false
+	}
+	matchS := matchL && script != ""
+	matchR := false
+	if st == lkSkip || st == lkFinal {
+		keepS = script != ""
+		if st == lkSkip {
+			st = lkInner
+		}
+	} else {
+		p := path
+		st, val = likelyNode(p + "/" + script)
+		if st != lkNone {
+			keepS = script != ""
+			path = p + "/" + script
+			hasState = true
+		} else {
+			keepS = true
+			path = p + "/"
+			st, val = likelyNode(path)
+		}
+	}
+	if st == lkFinal {
+		keepR = region != ""
+	} else {
+		p := path
+		st, val = likelyNode(p + "/" + region)
+		if st != lkNone {
+			if region != "" && !isMacro(region) {
+				keepR = true
+				matchR = true
+			}
+		} else {
+			keepR = true
+			if !hasState {
+				_, val = likelyNode("//")
+			} else {
+				st, val = likelyNode(p + "/")
+				if st == lkNone {
+					keepL = lang != ""
+					keepS = script != ""
+					keepR = region != ""
+					st, val = likelyNode("//" + region)
+					if st == lkNone {
+						_, val = likelyNode("//")
+					}
+				}
+			}
+		}
+	}
+	if !(matchL || matchS || matchR && lang == "") {
+		return "", "", "", false
+	}
+	f := split(val, ',')
+	if len(f) < 3 {
+		return "", "", "", false
+	}
+	if !keepL {
+		lang = f[0]
+	}
+	if !keepS {
+		script = f[1]
+	}
+	if !keepR {
+		region = f[2]
+	}
+	if lang == "" {
+		lang = "und"
+	}
+	return lang, script, region, true
+}
+
+func (t *Tag) Maximize() {
+	l, s, r, ok := maximize(t.Lang, t.Script, t.Region)
+	if ok {
+		t.Lang, t.Script, t.Region = l, s, r
+	}
+}
+
+func (t *Tag) Minimize() {
+	l, s, r, ok := maximize(t.Lang, t.Script, t.Region)
+	if !ok {
+		return
+	}
+	try := func(s1, r1 string) bool {
+		a, b, c, k := maximize(l, s1, r1)
+		return k && a == l && b == s && c == r
+	}
+	t.Lang = l
+	switch {
+	case try("", ""):
+		t.Script, t.Region = "", ""
+	case try("", r):
+		t.Script, t.Region = "", r
+	case try(s, ""):
+		t.Script, t.Region = s, ""
+	default:
+		t.Script, t.Region = s, r
+	}
+}
+
+// SetVariants replaces the variants by those of a list separated by hyphens;
+// false if one is not well formed or there twice.
+func (t *Tag) SetVariants(s string) bool {
+	t.Variants.Clear()
+	for _, v := range split(lower(s), '-') {
+		if !IsVariant(v) {
+			return false
+		}
+		for _, x := range t.Variants {
+			if x == v {
+				return false
+			}
+		}
+		t.Variants = append(t.Variants, v)
+	}
+	return true
+}
+
+// WeekdayType turns the days 0 to 7 into the types of -u-fw.
+func WeekdayType(s string) string {
+	if len(s) == 1 && s[0] >= '0' && s[0] <= '7' {
+		return []const string{"sun", "mon", "tue", "wed", "thu", "fri", "sat", "sun"}[int(s[0]-'0')]
+	}
+	return s
+}

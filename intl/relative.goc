@@ -1,0 +1,75 @@
+package intl
+
+import "math"
+
+// Intl.RelativeTimeFormat.
+
+// The units, in the order of relUnits.
+var relUnits = []const string{"second", "minute", "hour", "day", "week", "month", "quarter", "year"}
+
+// RelUnit finds a unit, singular or plural; -1 if there is none.
+func RelUnit(s string) int {
+	for i, u := range relUnits {
+		if s == u || s == u+"s" {
+			return i
+		}
+	}
+	return -1
+}
+
+func RelUnitName(i int) string { return relUnits[i] }
+
+type RelFmt struct {
+	Loc   Loc
+	Style int // 0 long, 1 short, 2 narrow
+	Auto  bool
+	num   NumFmt
+	rules PluralRules
+}
+
+func NewRelFmt(l Loc, ns string, style int, auto bool) RelFmt {
+	o := NumOptions{Loc: l, NS: ns, MinInt: 1, MaxFrac: 3, Mode: RoundHalfExpand, Increment: 1}
+	return RelFmt{Loc: l, Style: style, Auto: auto, num: NewNumFmt(&o), rules: NewPluralRules(l, false)}
+}
+
+// Append formats a value of a unit; the parts of the number have Tag 1.
+func (f *const RelFmt) Append(out *Out, x float64, unit int) {
+	k := "f/" + relUnits[unit]
+	if f.Style == 1 {
+		k += "-short"
+	} else if f.Style == 2 {
+		k += "-narrow"
+	}
+	// Like ICU: nearly whole numbers count as whole.
+	if h := math.Round(x * 100); f.Auto && h >= -200 && h <= 200 && math.Mod(h, 100) == 0 {
+		c := int(h) / 100
+		n := string([]const byte{'0' + byte(max(c, -c))})
+		if c < 0 {
+			n = "-" + n
+		}
+		if s := f.Loc.get(dMain, k+"/r/"+n); s != nil {
+			out.add(PtLiteral, s)
+			return
+		}
+	}
+	d := FromFloat(x)
+	dir_ := "/t/future/"
+	if d.Neg {
+		dir_ = "/t/past/"
+		d.Neg = false
+	}
+	s := f.num.prepare(&d)
+	ops := s.d.ops(s.minFrac, 0)
+	pl := f.rules.selectOps(&ops)
+	p := f.Loc.get(dMain, k+dir_+pluralNames[pl]) ?? f.Loc.str(dMain, k+dir_+"other")
+	i := index(p, "{0}")
+	if i < 0 {
+		out.add(PtLiteral, p)
+		return
+	}
+	out.add(PtLiteral, p[:i])
+	out.Tag = 1
+	f.num.Append(out, &d)
+	out.Tag = 0
+	out.add(PtLiteral, p[i+3:])
+}

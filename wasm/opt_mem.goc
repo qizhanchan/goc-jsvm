@@ -1,0 +1,208 @@
+package wasm
+
+// What is known of the fields and elements of objects while the graph is made:
+// a list of what was read and written on the way here, latest first. Lists share
+// their ends, so that blocks can keep the one they ended with.
+
+type gmem struct {
+	prev, depth int32
+	obj, idx    int32 // idx: -1 for a field
+	val         int32 // -1: written, but not known what
+	kind        uint8
+	imm         uint64 // packField, unsigned
+}
+
+const (
+	mRead uint8 = iota
+	mWrite
+	mFresh // of a new object
+	mAll   // anything was written
+	mGlobRead
+	mGlobWrite
+	mLinRead
+	mLinWrite
+)
+
+const (
+	memWalk  = 40
+	memMerge = 24
+)
+
+func (g *graph) remember(kind uint8, obj, idx, val int32, imm uint64) {
+	d := int32(0)
+	if g.mem >= 0 {
+		d = g.mems[int(g.mem)].depth + 1
+	}
+	g.mems = append(g.mems, gmem{prev: g.mem, depth: d, obj: obj, idx: idx, val: val, kind: kind, imm: imm})
+	g.mem = int32(len(g.mems) - 1)
+}
+
+func (g *graph) forget()       { g.remember(mAll, -1, -1, -1, 0) }
+func (g *graph) forgetLinear() { g.remember(mLinWrite, -3, 0, -1, 0) }
+
+// recall is the value of a field or element, -1 if it has to be read.
+func (g *const graph) recall(obj, idx int32, imm uint64) int32 {
+	at := g.mem
+	for range memWalk {
+		if at < 0 {
+			return -1
+		}
+		c := g.mems[int(at)]
+		switch c.kind {
+		case mAll:
+			return -1
+		case mGlobRead, mGlobWrite, mLinRead, mLinWrite:
+			at = c.prev
+			continue
+		}
+		if c.obj == obj && c.idx == idx && c.imm == imm {
+			return c.val
+		}
+		if c.kind == mWrite && g.mayAlias(c, obj, idx, imm) {
+			return -1
+		}
+		at = c.prev
+	}
+	return -1
+}
+
+// recallGlobal is the value of mutable global idx, -1 if it has to be read.
+func (g *const graph) recallGlobal(idx int32) int32 {
+	at := g.mem
+	for range memWalk {
+		if at < 0 {
+			return -1
+		}
+		c := g.mems[int(at)]
+		if c.kind == mAll {
+			return -1
+		}
+		if (c.kind == mGlobRead || c.kind == mGlobWrite) && c.idx == idx {
+			return c.val
+		}
+		at = c.prev
+	}
+	return -1
+}
+
+func linStoreMatchesLoad(storeOp, loadOp int) bool {
+	switch storeOp {
+	case opI32StoreMem:
+		return loadOp == opI32LoadMem
+	case opI64StoreMem:
+		return loadOp == opI64LoadMem
+	case opF32StoreMem:
+		return loadOp == opF32LoadMem
+	case opF64StoreMem:
+		return loadOp == opF64LoadMem
+	case opS128StoreMem:
+		return loadOp == opS128LoadMem
+	}
+	return false
+}
+
+func linMayAlias(c gmem, base int32, off, size uint64) bool {
+	if c.obj == -3 || c.obj != base {
+		return true
+	}
+	cSize := uint64(1) << opTab[int(c.idx)].size
+	if c.imm <= ^uint64(0)-cSize && off <= ^uint64(0)-size {
+		if c.imm+cSize <= off || off+size <= c.imm {
+			return false
+		}
+	}
+	return true
+}
+
+// recallLinear is the value of a linear-memory load at (base, off), -1 if it
+// has to be read.
+func (g *const graph) recallLinear(op int, base int32, off, size uint64) int32 {
+	at := g.mem
+	for range memWalk {
+		if at < 0 {
+			return -1
+		}
+		c := g.mems[int(at)]
+		switch c.kind {
+		case mAll:
+			return -1
+		case mLinRead:
+			if c.obj == base && c.imm == off && int(c.idx) == op {
+				return c.val
+			}
+		case mLinWrite:
+			if c.obj == base && c.imm == off && c.val >= 0 && linStoreMatchesLoad(int(c.idx), op) {
+				return c.val
+			}
+			if linMayAlias(c, base, off, size) {
+				return -1
+			}
+		}
+		at = c.prev
+	}
+	return -1
+}
+
+func (g *const graph) mayAlias(c gmem, obj, idx int32, imm uint64) bool {
+	if (c.idx < 0) != (idx < 0) || (c.imm^imm)&0x7fffffff != 0 {
+		return false // a field or an element, or another offset
+	}
+	t, u := ValType(uint32(c.imm>>32)), ValType(uint32(imm>>32))
+	if t != u && !(t.IsRef() && u.IsRef()) {
+		return false // mutable parts have the same type in all types of an object
+	}
+	if c.obj == obj {
+		return idx < 0 || !g.isConst(c.idx) || !g.isConst(idx) || g.value(c.idx) == g.value(idx)
+	}
+	// What was there before an object was made is another one.
+	x, y := g.nodes[int(c.obj)].op == nNew, g.nodes[int(obj)].op == nNew
+	return !(x && (y || obj < c.obj) || y && c.obj < obj)
+}
+
+// meet is what is known where edges meet: what was before the ways parted, less
+// what was written since.
+func (g *graph) meet(edges []const int32) {
+	first := g.blocks[int(g.edges[int(edges[0])].from)].mem
+	at := first
+	same := true
+	for _, e := range edges {
+		x := g.blocks[int(g.edges[int(e)].from)].mem
+		same = same && x == first
+		for at != x {
+			if at < 0 || x < 0 {
+				at = -1
+				break
+			}
+			if g.mems[int(at)].depth >= g.mems[int(x)].depth {
+				at = g.mems[int(at)].prev
+			} else {
+				x = g.mems[int(x)].prev
+			}
+		}
+	}
+	g.mem = at
+	if same || at < 0 {
+		return
+	}
+	n := 0
+	for _, e := range edges {
+		x := g.blocks[int(g.edges[int(e)].from)].mem
+		for x != at {
+			c := g.mems[int(x)]
+			n++
+			if c.kind == mAll || n > memMerge {
+				g.forget()
+				return
+			}
+			switch c.kind {
+			case mWrite:
+				g.remember(mWrite, c.obj, c.idx, -1, c.imm)
+			case mGlobWrite:
+				g.remember(mGlobWrite, -2, c.idx, -1, 0)
+			case mLinWrite:
+				g.remember(mLinWrite, c.obj, c.idx, -1, c.imm)
+			}
+			x = c.prev
+		}
+	}
+}

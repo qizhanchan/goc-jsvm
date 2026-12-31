@@ -1,0 +1,1168 @@
+package vm
+
+// Iterator and the iterator helpers (ECMA-262 §27.1), with Iterator.concat, zip,
+// zipKeyed, join and includes.
+
+// libReaction runs the continuations of the built-ins in the files b_array and
+// b_iterhelp, by the first value of their record.
+func (vm VM) libReaction(r uintptr, v Value, ok bool) {
+	switch recAt(r, 0).int() {
+	case ncArrayAsync:
+		vm.fromAsyncGo(r, v, ok)
+	default:
+	}
+}
+
+const (
+	ncArrayAsync = ncUser + iota
+)
+
+func (vm VM) setupIterHelpers() {
+	p := Obj(vm.in(rIteratorProto))
+	c := vm.ctorG("Iterator", 0, iteratorCtor, Undefined)
+	vm.putA(c, vm.nm(nPrototype), p.v(), 0)
+	vm.setIn(rIterator, c.v())
+	_ = vm.fn(c, "from", 1, iteratorFrom)
+	_ = vm.fn(c, "concat", 0, iteratorConcat)
+	_ = vm.fn(c, "zip", 1, iteratorZip)
+	_ = vm.fn(c, "zipKeyed", 1, iteratorZipKeyed)
+	vm.accessor(p, vm.nm(nConstructor), vm.native("get constructor", 0, iterGetCtor).v(), vm.native("set constructor", 1, iterSetCtor).v())
+	_ = vm.fn(p, "reduce", 1, iterReduce)
+	_ = vm.fn(p, "toArray", 0, iterToArray)
+	_ = vm.fn(p, "forEach", 1, iterForEach)
+	_ = vm.fn(p, "some", 1, iterSome)
+	_ = vm.fn(p, "every", 1, iterEvery)
+	_ = vm.fn(p, "find", 1, iterFind)
+	_ = vm.fn(p, "map", 1, iterMap)
+	_ = vm.fn(p, "filter", 1, iterFilter)
+	_ = vm.fn(p, "take", 1, iterTake)
+	_ = vm.fn(p, "drop", 1, iterDrop)
+	_ = vm.fn(p, "flatMap", 1, iterFlatMap)
+	_ = vm.fn(p, "join", 1, iterJoin)
+	_ = vm.fn(p, "includes", 1, iterIncludes)
+	vm.accessor(p, vm.sy(syToStringTag), vm.native("get [Symbol.toStringTag]", 0, iterGetTag).v(), vm.native("set [Symbol.toStringTag]", 1, iterSetTag).v())
+	_ = vm.fnSym(p, syDispose, "[Symbol.dispose]", 0, iterDispose)
+
+	h := vm.protoObj(rIterHelperProto, p.v())
+	vm.setIn(rIterHelperNext, vm.fn(h, "next", 0, helperNext).v())
+	_ = vm.fn(h, "return", 0, helperReturn)
+	vm.tag(h, "Iterator Helper")
+	w := vm.protoObj(rIterWrapProto, p.v())
+	_ = vm.fn(w, "next", 0, wrapNext)
+	_ = vm.fn(w, "return", 0, wrapReturn)
+}
+
+func iteratorCtor(vm VM, a Args) Value {
+	if !a.isNew() {
+		return vm.throwType("Constructor Iterator requires 'new'")
+	}
+	if a.newTarget() == a.fn().v() {
+		return vm.throwType("Abstract class Iterator not directly constructable")
+	}
+	p := vm.protoFrom(a.newTarget(), rIteratorProto)
+	if p == Exc {
+		return Exc
+	}
+	return vm.newPlainProto(p).v()
+}
+
+func iterGetCtor(vm VM, a Args) Value { return vm.in(rIterator) }
+func iterGetTag(vm VM, a Args) Value  { return vm.atomValue("Iterator") }
+
+// weirdSet is SetterThatIgnoresPrototypeProperties.
+func (vm VM) weirdSet(a Args, k Key) Value {
+	t := a.this()
+	if !t.isObj() {
+		return vm.throwTypeK("%v is not an object", 0, t)
+	}
+	if t == vm.in(rIteratorProto) {
+		return vm.throwTypeK("Cannot assign to read only property '%k' of object '%v'", k, t)
+	}
+	var d Desc
+	f, ok := vm.getOwn(Obj(t), k, &d)
+	if !ok {
+		return Exc
+	}
+	if f {
+		ok = vm.setOrThrow(Obj(t), k, a.at(0))
+	} else {
+		ok = vm.createDataProp(Obj(t), k, a.at(0))
+	}
+	if !ok {
+		return Exc
+	}
+	return Undefined
+}
+
+func iterSetCtor(vm VM, a Args) Value { return vm.weirdSet(a, vm.nm(nConstructor)) }
+func iterSetTag(vm VM, a Args) Value  { return vm.weirdSet(a, vm.sy(syToStringTag)) }
+
+func iterDispose(vm VM, a Args) Value {
+	m := vm.method(a.this(), vm.nm(nReturn))
+	if m == Exc || m != Undefined && vm.call(m, a.this()) == Exc {
+		return Exc
+	}
+	return Undefined
+}
+
+// --- stepping ---
+
+// quickNext steps an iterator (as iterNext has it) that is one of the engine's
+// own with its original next method, without making a result object; Empty if it
+// is not.
+func (vm VM) quickNext(it uintptr) Value {
+	o := ldv(it)
+	next := ldv(it + 8)
+	switch kindOf(uintptr(o)) {
+	case KArrayIter:
+		if next == vm.in(rArrayIterNext) {
+			return vm.arrIterStep(Obj(o))
+		}
+	case KSetIter:
+		if next == vm.in(rSetIterNext) {
+			return vm.collIterStep(Obj(o), true)
+		}
+	case KMapIter:
+		if next == vm.in(rMapIterNext) {
+			return vm.collIterStep(Obj(o), false)
+		}
+	case KGenerator:
+		if next == vm.in(rGenNext) {
+			return vm.genStep(Obj(o))
+		}
+	case KIterHelper:
+		if next == vm.in(rIterHelperNext) {
+			if vm.stackLowNow() {
+				return vm.throwOverflow()
+			}
+			return vm.helperStep(Obj(o))
+		}
+	default:
+	}
+	return Empty
+}
+
+// genStep is a call of next without the result object: the value, NotFound at
+// the end, Exc, or Empty if it has to be done by the book.
+func (vm VM) genStep(o Obj) Value {
+	if o.f(coPromise) != Undefined {
+		return Empty
+	}
+	st := o.f(coState).int()
+	if st == csRun {
+		return Empty
+	}
+	if st == csDone {
+		vm.x().genRet = Undefined
+		return NotFound
+	}
+	if st == csYield && vm.s().jitOn >= 0 {
+		if in := vm.innerGen(o); in != Undefined {
+			// It is in a yield*: the other one goes on, and this is only woken when
+			// that ends.
+			q := Obj(in)
+			stv(uintptr(o)+objFields+coState*8, intV(csRun))
+			q.setF(vm, coQueue, o.v())
+			r := vm.genStep(q)
+			stv(uintptr(q)+objFields+coQueue*8, Undefined)
+			stv(uintptr(o)+objFields+coState*8, intV(csYield))
+			return vm.genAfter(o, q, r)
+		}
+	}
+	return vm.genGo(o, 0)
+}
+
+// jGenInner is the same for genStub, which did the step of the inner one.
+func jGenInner(vm VM, o, q Obj, r Value) Value {
+	if r == genRawV {
+		r = jGenRaw(vm)
+	}
+	return vm.genAfter(o, q, r)
+}
+
+// genAfter goes on with generator o, stopped in a yield* of generator q, after
+// q made a step with the result r.
+func (vm VM) genAfter(o, q Obj, r Value) Value {
+	switch r {
+	case Exc:
+		return vm.genGo(o, 3)
+	case NotFound:
+		// The next step of o asks it again, and gets this.
+		q.setF(vm, coRegs, vm.x().genRet)
+		stv(uintptr(q)+objFields+coState*8, intV(csRet))
+		return vm.genGo(o, 0)
+	default:
+		return r
+	}
+}
+
+// genGo resumes o for genStep.
+func (vm VM) genGo(o Obj, mode int) Value {
+	if mode == 0 && vm.x().jit != 0 {
+		if r := vm.genFast(o); r == genRawV {
+			return jGenRaw(vm)
+		} else if r != Empty {
+			return r
+		}
+	}
+	r := vm.resume(o, Undefined, mode)
+	if r == Exc {
+		return Exc
+	}
+	if o.f(coState).int() == csDone {
+		vm.x().genRet = r
+		return NotFound
+	}
+	info := Obj(o.f(coFunc)).info()
+	w := ld64(codeOf(info).ins + uintptr(o.f(coPC).int()-1)*8)
+	if iC(w)&ycRaw == 0 {
+		return r
+	}
+	// yield* hands the result of the other iterator through.
+	d := vm.getN(Obj(r), nDone)
+	if d == Exc {
+		return Exc
+	}
+	if d != False && vm.truthy(d) {
+		vm.x().genRet = Undefined
+		return NotFound
+	}
+	return vm.getN(Obj(r), nValue)
+}
+
+// innerGen is the generator that generator o, which has stopped, hands on with
+// yield*, or undefined if it is not in one or that is something else.
+func (vm VM) innerGen(o Obj) Value {
+	code := codeOf(Obj(o.f(coFunc)).info())
+	w := ld64(code.ins + uintptr(o.f(coPC).int()-1)*8)
+	if iop(w) != opYield || iC(w)&ycRaw == 0 {
+		return Undefined
+	}
+	regs := uintptr(o.f(coRegs))
+	// yieldStar has the iterator right before the value.
+	at := valsLen(regs) - int(code.nregs) + iA(w) - 3
+	in := valsAt(regs, at)
+	if !in.isKind(KGenerator) || valsAt(regs, at+1) != vm.in(rGenNext) || Obj(in).f(coPromise) != Undefined || vm.stackLowNow() {
+		return Undefined
+	}
+	if st := Obj(in).f(coState).int(); st != csYield && st != csStart {
+		return Undefined
+	}
+	return in
+}
+
+// plainSet: v is a Set that iterates as the engine made it.
+func (vm VM) plainSet(v Value) bool {
+	if !v.isKind(KSet) {
+		return false
+	}
+	s := Obj(v).shape(vm)
+	p := vm.in(rSetProto)
+	return s.count() == 0 && s.proto() == p && vm.ownRaw(Obj(p), vm.sy(syIterator)) == vm.in(rSetValues) &&
+		vm.ownRaw(Obj(vm.in(rSetIterProto)), vm.nm(nNext)) == vm.in(rSetIterNext)
+}
+
+// stepOnly is IteratorStep: False at the end, True, or Exc. The value is not
+// looked at.
+func (vm VM) stepOnly(it uintptr) Value {
+	r := vm.call(ldv(it+8), ldv(it))
+	if r != Exc && !r.isObj() {
+		r = vm.throwTypeK("Iterator result %v is not an object", 0, r)
+	}
+	d := Exc
+	if r != Exc {
+		d = vm.getN(Obj(r), nDone)
+	}
+	if d == Exc || vm.truthy(d) {
+		stv(it+16, Null)
+		if d == Exc {
+			return Exc
+		}
+		return False
+	}
+	return True
+}
+
+// iterRecv starts a method of Iterator.prototype: it checks the receiver and, if
+// call is set, that the first argument is a function, and writes the iterator to
+// it.
+func (vm VM) iterRecv(a Args, it uintptr, name string, call bool) bool {
+	t := a.this()
+	if !t.isObj() {
+		_ = vm.throwType("Iterator.prototype." + name + " called on non-object")
+		return false
+	}
+	stv(it, t)
+	stv(it+8, Undefined)
+	stv(it+16, Undefined)
+	if call && !isCallable(a.at(0)) {
+		_ = vm.throwNotFunction(a.at(0))
+		return vm.stopIter(it)
+	}
+	return true
+}
+
+func (vm VM) iterGetNext(it uintptr) bool {
+	n := vm.getN(Obj(ldv(it)), nNext)
+	stv(it+8, n)
+	return n != Exc
+}
+
+// eachOf runs a method that consumes the iterator: f gets each value and its
+// number until it returns false. A pending exception then closes the iterator.
+func (vm VM) eachOf(p uintptr, f func(v Value, i int64) bool) bool {
+	for i := int64(0); ; i++ {
+		v := vm.iterNext(p)
+		if v == Exc {
+			return false
+		}
+		if v == NotFound {
+			return true
+		}
+		if !f(v, i) {
+			return vm.stopIter(p)
+		}
+	}
+}
+
+func iterReduce(vm VM, a Args) Value {
+	var it [3]Value
+	p := unsafe.Of(&it[0]).Addr()
+	if !vm.iterRecv(a, p, "reduce", true) || !vm.iterGetNext(p) {
+		return Exc
+	}
+	acc := Empty
+	if a.len() > 1 {
+		acc = a.at(1)
+	}
+	if !vm.eachOf(p, func(v Value, i int64) bool {
+		if acc == Empty {
+			acc = v
+			return true
+		}
+		acc = vm.call(a.at(0), Undefined, acc, v, numV(float64(i)))
+		return acc != Exc
+	}) {
+		return Exc
+	}
+	if acc == Empty {
+		return vm.throwType("Reduce of a done iterator with no initial value")
+	}
+	return acc
+}
+
+func iterToArray(vm VM, a Args) Value {
+	var it [3]Value
+	p := unsafe.Of(&it[0]).Addr()
+	if !vm.iterRecv(a, p, "toArray", false) || !vm.iterGetNext(p) {
+		return Exc
+	}
+	l := vm.newArray(0)
+	if !vm.eachOf(p, func(v Value, i int64) bool {
+		vm.push(l, v)
+		return true
+	}) {
+		return Exc
+	}
+	return l.v()
+}
+
+// iterEach is the part that forEach, some, every and find share: each gets the
+// value and what the callback returned.
+func (vm VM) iterEach(a Args, name string, each func(v, r Value) bool) bool {
+	var it [3]Value
+	p := unsafe.Of(&it[0]).Addr()
+	if !vm.iterRecv(a, p, name, true) || !vm.iterGetNext(p) {
+		return false
+	}
+	return vm.eachOf(p, func(v Value, i int64) bool {
+		r := vm.call(a.at(0), Undefined, v, numV(float64(i)))
+		return r != Exc && each(v, r)
+	})
+}
+
+func iterForEach(vm VM, a Args) Value {
+	if !vm.iterEach(a, "forEach", func(v, r Value) bool { return true }) {
+		return Exc
+	}
+	return Undefined
+}
+
+func iterSome(vm VM, a Args) Value {
+	res := False
+	if !vm.iterEach(a, "some", func(v, r Value) bool {
+		res = boolV(vm.truthy(r))
+		return res == False
+	}) {
+		return Exc
+	}
+	return res
+}
+
+func iterEvery(vm VM, a Args) Value {
+	res := True
+	if !vm.iterEach(a, "every", func(v, r Value) bool {
+		res = boolV(vm.truthy(r))
+		return res == True
+	}) {
+		return Exc
+	}
+	return res
+}
+
+func iterFind(vm VM, a Args) Value {
+	res := Undefined
+	if !vm.iterEach(a, "find", func(v, r Value) bool {
+		if vm.truthy(r) {
+			res = v
+			return false
+		}
+		return true
+	}) {
+		return Exc
+	}
+	return res
+}
+
+func iterIncludes(vm VM, a Args) Value {
+	var it [3]Value
+	p := unsafe.Of(&it[0]).Addr()
+	if !vm.iterRecv(a, p, "includes", false) {
+		return Exc
+	}
+	skip := 0.0
+	if s := a.at(1); s != Undefined {
+		if !s.isNum() || s.num() != s.num() || truncInt(s.num()) != s.num() {
+			_ = vm.throwTypeK("%v must be an integral number", 0, s)
+		} else if s.num() < 0 {
+			_ = vm.throwRange(vm.describe(s) + " must be positive")
+		} else if s.num() != inf && s.num() > maxSafe {
+			_ = vm.throwRange(vm.describe(s) + " is out of range")
+		}
+		if vm.threw() {
+			_ = vm.stopIter(p)
+			return Exc
+		}
+		skip = s.num()
+	}
+	if !vm.iterGetNext(p) {
+		return Exc
+	}
+	res := False
+	if !vm.eachOf(p, func(v Value, i int64) bool {
+		if float64(i) >= skip && sameValueZero(v, a.at(0)) {
+			res = True
+		}
+		return res == False
+	}) {
+		return Exc
+	}
+	return res
+}
+
+func iterJoin(vm VM, a Args) Value {
+	var it [3]Value
+	p := unsafe.Of(&it[0]).Addr()
+	if !vm.iterRecv(a, p, "join", false) {
+		return Exc
+	}
+	sep := vm.charStr(',').v()
+	if a.at(0) != Undefined {
+		sep = vm.toStr(a.at(0))
+		if sep == Exc {
+			_ = vm.stopIter(p)
+			return Exc
+		}
+	}
+	if !vm.iterGetNext(p) {
+		return Exc
+	}
+	var b strBuilder
+	if !vm.eachOf(p, func(v Value, i int64) bool {
+		if i > 0 {
+			b.str(vm, Str(sep))
+		}
+		if v.isNullish() {
+			return true
+		}
+		s := vm.toStr(v)
+		if s == Exc {
+			return false
+		}
+		b.str(vm, Str(s))
+		if b.len() > maxStrLen {
+			_ = vm.throwRange("Invalid string length")
+			return false
+		}
+		return true
+	}) {
+		return Exc
+	}
+	return b.done(vm)
+}
+
+// --- helpers ---
+
+// Fields of a KIterHelper.
+const (
+	ihKind  = iota
+	ihState // hs…
+	ihIter  // the underlying iterator, as iterNext takes it: three fields
+	ihNext
+	ihIterState
+	ihFunc  // the callback; zip: the padding; concat: iterables and methods
+	ihCount // the counter; take and drop: what remains
+	ihInner // the inner iterator of flatMap and concat; zip: the iterators
+	ihInnerNext
+	ihInnerState
+	ihMode // zip
+	ihKeys // zipKeyed
+	ihFields
+)
+
+const (
+	hsStart int32 = iota
+	hsYield
+	hsRunning
+	hsDone
+)
+
+const (
+	hkMap int32 = iota
+	hkFilter
+	hkTake
+	hkDrop
+	hkFlatMap
+	hkConcat
+	hkZip
+)
+
+const (
+	zmShortest int32 = iota
+	zmLongest
+	zmStrict
+)
+
+func (o Obj) fieldAt(i int) uintptr { return uintptr(o) + objFields + uintptr(i)*8 }
+
+func (vm VM) newHelper(kind int32) Obj {
+	o := vm.newObj(KIterHelper, vm.in(rIterHelperProto), ihFields)
+	stv(o.fieldAt(ihKind), intV(kind))
+	stv(o.fieldAt(ihState), intV(hsStart))
+	stv(o.fieldAt(ihCount), intV(0))
+	stv(o.fieldAt(ihInnerState), Null)
+	return o
+}
+
+// helperOn makes the helper for an iterator whose next method is still to be read.
+func (vm VM) helperOn(kind int32, it uintptr, f Value) Value {
+	if !vm.iterGetNext(it) {
+		return Exc
+	}
+	o := vm.newHelper(kind)
+	o.setF(vm, ihIter, ldv(it))
+	o.setF(vm, ihNext, ldv(it+8))
+	o.setF(vm, ihFunc, f)
+	return o.v()
+}
+
+func (vm VM) iterWith(a Args, name string, kind int32) Value {
+	var it [3]Value
+	p := unsafe.Of(&it[0]).Addr()
+	if !vm.iterRecv(a, p, name, true) {
+		return Exc
+	}
+	return vm.helperOn(kind, p, a.at(0))
+}
+
+func iterMap(vm VM, a Args) Value     { return vm.iterWith(a, "map", hkMap) }
+func iterFilter(vm VM, a Args) Value  { return vm.iterWith(a, "filter", hkFilter) }
+func iterFlatMap(vm VM, a Args) Value { return vm.iterWith(a, "flatMap", hkFlatMap) }
+
+func (vm VM) iterLimit(a Args, name string, kind int32) Value {
+	var it [3]Value
+	p := unsafe.Of(&it[0]).Addr()
+	if !vm.iterRecv(a, p, name, false) {
+		return Exc
+	}
+	f, ok := vm.toNum(a.at(0))
+	if ok && (f != f || truncInt(f) < 0) {
+		_ = vm.throwRange(vm.describe(a.at(0)) + " must be positive")
+		ok = false
+	} else if ok && f != inf && truncInt(f) > maxSafe {
+		_ = vm.throwRange(vm.describe(a.at(0)) + " is out of range")
+		ok = false
+	}
+	if !ok {
+		_ = vm.stopIter(p)
+		return Exc
+	}
+	r := vm.helperOn(kind, p, Undefined)
+	if r != Exc {
+		Obj(r).setF(vm, ihCount, numV(truncInt(f)))
+	}
+	return r
+}
+
+func iterTake(vm VM, a Args) Value { return vm.iterLimit(a, "take", hkTake) }
+func iterDrop(vm VM, a Args) Value { return vm.iterLimit(a, "drop", hkDrop) }
+
+func helperNext(vm VM, a Args) Value {
+	o := vm.recv(a, KIterHelper, "Iterator Helper.prototype.next")
+	if o == 0 {
+		return Exc
+	}
+	return vm.iterAnswer(vm.helperStep(o))
+}
+
+// helperStep is the next value, NotFound at the end.
+func (vm VM) helperStep(o Obj) Value {
+	switch o.f(ihState).int() {
+	case hsRunning:
+		return vm.throwType("Generator is already running")
+	case hsDone:
+		return NotFound
+	default:
+	}
+	stv(o.fieldAt(ihState), intV(hsRunning))
+	v := vm.helperRun(o)
+	st := hsYield
+	if v == Exc || v == NotFound {
+		st = hsDone
+	}
+	stv(o.fieldAt(ihState), intV(st))
+	return v
+}
+
+// ended closes the underlying iterator and passes on v or what that threw.
+func (vm VM) ended(o Obj, v Value) Value {
+	if !vm.stopIter(o.fieldAt(ihIter)) {
+		return Exc
+	}
+	return v
+}
+
+func (vm VM) bump(o Obj) Value {
+	n := o.f(ihCount)
+	stv(o.fieldAt(ihCount), numV(n.num()+1))
+	return n
+}
+
+func (vm VM) helperRun(o Obj) Value {
+	it := o.fieldAt(ihIter)
+	switch o.f(ihKind).int() {
+	case hkMap:
+		v := vm.iterNext(it)
+		if v == Exc || v == NotFound {
+			return v
+		}
+		v = vm.call(o.f(ihFunc), Undefined, v, vm.bump(o))
+		if v == Exc {
+			return vm.ended(o, Exc)
+		}
+		return v
+	case hkFilter:
+		for {
+			v := vm.iterNext(it)
+			if v == Exc || v == NotFound {
+				return v
+			}
+			r := vm.call(o.f(ihFunc), Undefined, v, vm.bump(o))
+			if r == Exc {
+				return vm.ended(o, Exc)
+			}
+			if vm.truthy(r) {
+				return v
+			}
+		}
+	case hkTake:
+		n := o.f(ihCount).num()
+		if n == 0 {
+			return vm.ended(o, NotFound)
+		}
+		stv(o.fieldAt(ihCount), numV(n-1))
+		return vm.iterNext(it)
+	case hkDrop:
+		for n := o.f(ihCount).num(); n > 0; n-- {
+			if v := vm.iterNext(it); v == Exc || v == NotFound {
+				return v
+			}
+		}
+		stv(o.fieldAt(ihCount), intV(0))
+		return vm.iterNext(it)
+	case hkFlatMap:
+		in := o.fieldAt(ihInner)
+		for {
+			if ldv(in+16) != Null {
+				v := vm.iterNext(in)
+				if v == Exc {
+					return vm.ended(o, Exc)
+				}
+				if v != NotFound {
+					return v
+				}
+			}
+			v := vm.iterNext(it)
+			if v == Exc || v == NotFound {
+				return v
+			}
+			v = vm.call(o.f(ihFunc), Undefined, v, vm.bump(o))
+			if v == Exc || !vm.flattenable(v, false, in) {
+				return vm.ended(o, Exc)
+			}
+			vm.barrier(uintptr(o))
+		}
+	case hkConcat:
+		in := o.fieldAt(ihInner)
+		l := Obj(o.f(ihFunc))
+		for {
+			if ldv(in+16) != Null {
+				v := vm.iterNext(in)
+				if v == Exc && vm.x().extra.likeChrome {
+					stv(in+16, Undefined) // not finished
+					_ = vm.stopIter(in)
+				}
+				if v != NotFound {
+					return v
+				}
+			}
+			i := o.f(ihCount).int()
+			if uint32(i) >= l.arrLen() {
+				return NotFound
+			}
+			stv(o.fieldAt(ihCount), intV(i+2))
+			x := vm.call(valsAt(l.elems(), int(i)+1), valsAt(l.elems(), int(i)))
+			if x == Exc {
+				return Exc
+			}
+			if !x.isObj() {
+				return vm.throwTypeK("%v is not an object", 0, x)
+			}
+			if !vm.directIter(x, in) {
+				return Exc
+			}
+			vm.barrier(uintptr(o))
+		}
+	default:
+		return vm.zipRun(o)
+	}
+}
+
+// directIter is GetIteratorDirect, written to out once it is complete.
+func (vm VM) directIter(x Value, out uintptr) bool {
+	n := vm.getN(Obj(x), nNext)
+	if n == Exc {
+		return false
+	}
+	stv(out, x)
+	stv(out+8, n)
+	stv(out+16, Undefined)
+	return true
+}
+
+// flattenable is GetIteratorFlattenable.
+func (vm VM) flattenable(v Value, strings bool, out uintptr) bool {
+	if !v.isObj() && !(strings && v.isStr()) {
+		_ = vm.throwTypeK("%v is not an object", 0, v)
+		return false
+	}
+	m := vm.method(v, vm.sy(syIterator))
+	if m == Exc {
+		return false
+	}
+	x := v
+	if m != Undefined {
+		x = vm.call(m, v)
+		if x == Exc {
+			return false
+		}
+	}
+	if !x.isObj() {
+		_ = vm.throwTypeK("%v is not an object", 0, x)
+		return false
+	}
+	return vm.directIter(x, out)
+}
+
+func helperReturn(vm VM, a Args) Value {
+	o := vm.recv(a, KIterHelper, "Iterator Helper.prototype.return")
+	if o == 0 {
+		return Exc
+	}
+	st := o.f(ihState).int()
+	switch st {
+	case hsRunning:
+		return vm.throwType("Generator is already running")
+	case hsDone:
+		return vm.iterResult(Undefined, true)
+	case hsStart:
+		stv(o.fieldAt(ihState), intV(hsDone))
+	default:
+		stv(o.fieldAt(ihState), intV(hsRunning))
+	}
+	ok := true
+	switch o.f(ihKind).int() {
+	case hkZip:
+		ok = vm.zipClose(o, -1)
+	case hkConcat:
+		if st != hsStart {
+			ok = vm.stopIter(o.fieldAt(ihInner))
+		}
+	case hkFlatMap:
+		if ldv(o.fieldAt(ihInnerState)) == Undefined {
+			_ = vm.stopIter(o.fieldAt(ihInner))
+		}
+		ok = vm.stopIter(o.fieldAt(ihIter))
+	default:
+		ok = vm.stopIter(o.fieldAt(ihIter))
+	}
+	stv(o.fieldAt(ihState), intV(hsDone))
+	if !ok {
+		return Exc
+	}
+	return vm.iterResult(Undefined, true)
+}
+
+// --- Iterator.from ---
+
+func iteratorFrom(vm VM, a Args) Value {
+	var it [3]Value
+	if !vm.flattenable(a.at(0), true, unsafe.Of(&it[0]).Addr()) {
+		return Exc
+	}
+	r := vm.ordinaryInstanceOf(it[0], vm.in(rIterator))
+	if r < 0 {
+		return Exc
+	}
+	if r > 0 {
+		return it[0]
+	}
+	o := vm.newObj(KIterWrap, vm.in(rIterWrapProto), 2)
+	o.setF(vm, 0, it[0])
+	o.setF(vm, 1, it[1])
+	return o.v()
+}
+
+func wrapNext(vm VM, a Args) Value {
+	o := vm.recv(a, KIterWrap, "%WrapForValidIteratorPrototype%.next")
+	if o == 0 {
+		return Exc
+	}
+	return vm.call(o.f(1), o.f(0))
+}
+
+func wrapReturn(vm VM, a Args) Value {
+	o := vm.recv(a, KIterWrap, "%WrapForValidIteratorPrototype%.return")
+	if o == 0 {
+		return Exc
+	}
+	m := vm.method(o.f(0), vm.nm(nReturn))
+	if m == Exc {
+		return Exc
+	}
+	if m == Undefined {
+		return vm.iterResult(Undefined, true)
+	}
+	return vm.call(m, o.f(0))
+}
+
+// --- concat and zip ---
+
+func iteratorConcat(vm VM, a Args) Value {
+	l := vm.newArray(0)
+	for i := 0; i < a.len(); i++ {
+		x := a.at(i)
+		if !x.isObj() {
+			return vm.throwType("Iterator.concat called on non-object")
+		}
+		m := vm.method(x, vm.sy(syIterator))
+		if m == Exc {
+			return Exc
+		}
+		if m == Undefined {
+			return vm.throwNotIterable(x)
+		}
+		vm.push(l, x)
+		vm.push(l, m)
+	}
+	o := vm.newHelper(hkConcat)
+	o.setF(vm, ihFunc, l.v())
+	return o.v()
+}
+
+// The iterators of a zip are in an engine array, three values each; the state
+// Null marks one that is closed or finished.
+
+func zipIter(l Obj, i int) uintptr { return l.elems() + valsHdr + uintptr(i)*24 }
+
+// closeAll is IteratorCloseAll for the iterators of l but except.
+func (vm VM) closeAll(l Obj, except int) bool {
+	ok := !vm.threw()
+	for i := int(l.arrLen())/3 - 1; i >= 0; i-- {
+		if i != except && ldv(zipIter(l, i)+16) == Undefined && !vm.stopIter(zipIter(l, i)) {
+			ok = false
+		}
+	}
+	return ok
+}
+
+func (vm VM) zipClose(o Obj, except int) bool { return vm.closeAll(Obj(o.f(ihInner)), except) }
+
+func (vm VM) zipOptions(v Value, mode *int32, padding *Value) bool {
+	*mode = zmShortest
+	*padding = Undefined
+	if v == Undefined {
+		return true
+	}
+	if !v.isObj() {
+		_ = vm.throwTypeK("%v is not an object", 0, v)
+		return false
+	}
+	m := vm.getN(Obj(v), nMode)
+	if m == Exc {
+		return false
+	}
+	if m != Undefined {
+		s := ""
+		if m.isStr() {
+			s = vm.goStr(Str(m))
+		}
+		switch s {
+		case "shortest":
+		case "longest":
+			*mode = zmLongest
+		case "strict":
+			*mode = zmStrict
+		default:
+			_ = vm.throwTypeK("%v is not a valid mode", 0, m)
+			return false
+		}
+	}
+	if *mode == zmLongest {
+		p := vm.getN(Obj(v), nPadding)
+		if p == Exc {
+			return false
+		}
+		if p != Undefined && !p.isObj() {
+			_ = vm.throwTypeK("%v is not an object", 0, p)
+			return false
+		}
+		*padding = p
+	}
+	return true
+}
+
+// zipAdd appends the iterator of v to l.
+func (vm VM) zipAdd(l Obj, v Value) bool {
+	var it [3]Value
+	if !vm.flattenable(v, false, unsafe.Of(&it[0]).Addr()) {
+		return false
+	}
+	vm.push(l, it[0])
+	vm.push(l, it[1])
+	vm.push(l, Undefined)
+	return true
+}
+
+func (vm VM) newZip(l Obj, mode int32, pad, keys Value) Value {
+	o := vm.newHelper(hkZip)
+	o.setF(vm, ihInner, l.v())
+	o.setF(vm, ihFunc, pad)
+	o.setF(vm, ihMode, intV(mode))
+	o.setF(vm, ihKeys, keys)
+	return o.v()
+}
+
+func iteratorZip(vm VM, a Args) Value {
+	x := a.at(0)
+	if !x.isObj() {
+		return vm.throwTypeK("%v is not an object", 0, x)
+	}
+	mode := int32(0)
+	padding := Undefined
+	if !vm.zipOptions(a.at(1), &mode, &padding) {
+		return Exc
+	}
+	l := vm.newArray(0)
+	pad := vm.newArray(0)
+	var it [3]Value
+	p := unsafe.Of(&it[0]).Addr()
+	if !vm.getIter(x, p, false) {
+		return Exc
+	}
+	for {
+		v := vm.iterNext(p)
+		if v == NotFound {
+			break
+		}
+		if v != Exc && !vm.zipAdd(l, v) {
+			v = Exc
+			_ = vm.closeAll(l, -1)
+			_ = vm.stopIter(p)
+			return Exc
+		}
+		if v == Exc {
+			_ = vm.closeAll(l, -1)
+			return Exc
+		}
+	}
+	n := int(l.arrLen()) / 3
+	if mode == zmLongest && padding != Undefined {
+		if !vm.getIter(padding, p, false) {
+			_ = vm.closeAll(l, -1)
+			return Exc
+		}
+		open := true
+		for i := 0; i < n && open; i++ {
+			v := vm.iterNext(p)
+			if v == Exc {
+				_ = vm.closeAll(l, -1)
+				return Exc
+			}
+			if v == NotFound {
+				open = false
+			} else {
+				vm.push(pad, v)
+			}
+		}
+		if open && !vm.stopIter(p) {
+			_ = vm.closeAll(l, -1)
+			return Exc
+		}
+	}
+	for int(pad.arrLen()) < n {
+		vm.push(pad, Undefined)
+	}
+	return vm.newZip(l, mode, pad.v(), Undefined)
+}
+
+func iteratorZipKeyed(vm VM, a Args) Value {
+	x := a.at(0)
+	if !x.isObj() {
+		return vm.throwTypeK("%v is not an object", 0, x)
+	}
+	mode := int32(0)
+	padding := Undefined
+	if !vm.zipOptions(a.at(1), &mode, &padding) {
+		return Exc
+	}
+	l := vm.newArray(0)
+	pad := vm.newArray(0)
+	keys := vm.newArray(0)
+	all := vm.newArray(0)
+	if !vm.ownKeys(Obj(x), all, kStrings|kSymbols) {
+		return Exc
+	}
+	for i := 0; i < int(all.arrLen()); i++ {
+		kv := valsAt(all.elems(), i)
+		k, _ := vm.toKey(kv)
+		var d Desc
+		f, ok := vm.getOwn(Obj(x), k, &d)
+		if ok && (!f || d.attrs&AE == 0) {
+			continue
+		}
+		v := Exc
+		if ok {
+			v = vm.get(Obj(x), k, x)
+		}
+		if v == Undefined {
+			continue
+		}
+		if v != Exc {
+			vm.push(keys, kv)
+		}
+		if v == Exc || !vm.zipAdd(l, v) {
+			_ = vm.closeAll(l, -1)
+			return Exc
+		}
+	}
+	for i := 0; i < int(keys.arrLen()); i++ {
+		v := Undefined
+		if padding != Undefined {
+			k, _ := vm.toKey(valsAt(keys.elems(), i))
+			v = vm.get(Obj(padding), k, padding)
+			if v == Exc {
+				_ = vm.closeAll(l, -1)
+				return Exc
+			}
+		}
+		vm.push(pad, v)
+	}
+	return vm.newZip(l, mode, pad.v(), keys.v())
+}
+
+// zipRun makes the next tuple of a zip.
+func (vm VM) zipRun(o Obj) Value {
+	l := Obj(o.f(ihInner))
+	n := int(l.arrLen()) / 3
+	mode := o.f(ihMode).int()
+	if n == 0 {
+		return NotFound
+	}
+	out := vm.newArray(0)
+	for i := 0; i < n; i++ {
+		it := zipIter(l, i)
+		v := NotFound
+		if ldv(it+16) == Undefined {
+			v = vm.iterNext(it)
+			if v == Exc {
+				_ = vm.closeAll(l, -1)
+				return Exc
+			}
+			if v == NotFound {
+				switch mode {
+				case zmShortest:
+					if !vm.closeAll(l, -1) {
+						return Exc
+					}
+					return NotFound
+				case zmStrict:
+					return vm.zipStrictEnd(l, i, n)
+				default:
+				}
+				open := false
+				for j := 0; j < n; j++ {
+					open = open || ldv(zipIter(l, j)+16) == Undefined
+				}
+				if !open {
+					return NotFound
+				}
+			}
+		}
+		if v == NotFound {
+			v = valsAt(Obj(o.f(ihFunc)).elems(), i)
+		}
+		vm.push(out, v)
+	}
+	if o.f(ihKeys) == Undefined {
+		return out.v()
+	}
+	r := vm.newPlainProto(Null)
+	keys := Obj(o.f(ihKeys))
+	for i := 0; i < n; i++ {
+		k, _ := vm.toKey(valsAt(keys.elems(), i))
+		vm.put(r, k, valsAt(out.elems(), i))
+	}
+	return r.v()
+}
+
+// zipStrictEnd: iterator i of a strict zip has ended; the others must too.
+func (vm VM) zipStrictEnd(l Obj, i, n int) Value {
+	same := i == 0
+	for k := 1; k < n && same; k++ {
+		switch vm.stepOnly(zipIter(l, k)) {
+		case Exc:
+			_ = vm.closeAll(l, -1)
+			return Exc
+		case True:
+			same = false
+		default:
+		}
+	}
+	if same {
+		return NotFound
+	}
+	_ = vm.throwType("Iterator.zip: the iterators have different lengths")
+	_ = vm.closeAll(l, -1)
+	return Exc
+}

@@ -1,0 +1,496 @@
+package wasm
+
+import (
+	"mem"
+	"strconv"
+)
+
+// Store is the world of one thread: instances and everything they are made
+// of. A Store and its objects may be used from the thread that made it only;
+// modules and the data of shared memories are what threads have in common.
+//
+// Objects (Instance, Func, Memory, Table, Global, Tag, Exn) are addresses and
+// can be copied freely. They live until the store is closed or a collection
+// finds them unreachable, see BeginMark; using one after that is a mistake
+// that nothing detects.
+type Store uintptr
+
+// Hooks are what a store calls back. Null functions are not called.
+type Hooks struct {
+	Ctx uintptr // passed to each
+
+	// MemoryGrown tells that memory.grow, or Memory.Grow, changed the length
+	// of a memory (or grew it by nothing): array buffers over it are to be
+	// detached. Not called for shared memories.
+	MemoryGrown unsafe.Ptr[func(ctx, memory uintptr)]
+
+	// Interrupt is called when a loop finds the interrupt word not zero.
+	// It returns OK to go on, having cleared the word, or what Store.Abort
+	// returned.
+	Interrupt unsafe.Ptr[func(ctx uintptr) uint32]
+
+	// Moment for a collection: called after tables, memories or exceptions
+	// took a lot of new memory. May do nothing.
+	Pressure unsafe.Ptr[func(ctx uintptr)]
+}
+
+// StoreConfig is what NewStore needs to know.
+type StoreConfig struct {
+	Hooks Hooks
+
+	// InterruptWord is the address of a uint32 that other threads set to a
+	// value other than zero to stop loops. 0: there is none.
+	InterruptWord uintptr
+
+	// StackLimit is the lowest address the native stack may reach in wasm
+	// code. Imports run below it, so it has to leave them room. 0: 256 KB
+	// above the end of the stack of the calling thread.
+	StackLimit uintptr
+
+	// CannotBlock makes memory.atomic.wait trap, as on a browser's main
+	// thread.
+	CannotBlock bool
+
+	// Heap is where structs and arrays come from. Without one they are kept until
+	// the store is closed.
+	Heap Heap
+}
+
+type storeData struct {
+	raw       uintptr
+	hooks     Hooks
+	heap      Heap
+	constTrap Trap // of a constant expression
+	keep      uint32       // see Heap.Alloc
+	cells     Vec[uintptr] // if there is no Heap
+	objects   Vec[uintptr]
+	insts     Vec[uintptr] // the instances in objects
+	exns      Vec[uintptr]
+	exnLimit  int
+	keepExns  bool // see KeepExns
+	epoch     uint32
+	noBlock   bool
+	zero      uintptr // an interrupt word that stays zero
+	hostTag   Tag
+	trapText  string // replaces the text of the trap, if not empty
+	trace     Vec[Frame]
+	ranges    Vec[refRange] // while marking
+	known     map[uintptr]bool
+	work      Vec[uintptr]
+	interp    interpState
+}
+
+type refRange struct{ lo, hi, inst uintptr }
+
+func storeOf(obj uintptr) Store { return Store(ldp(obj + oStore)) }
+
+func (s Store) data() *storeData {
+	return unsafe(unsafe.FromAddr[storeData](ldp(uintptr(s) + sSelf)).Raw())
+}
+
+// NewStore makes a store for the calling thread.
+func NewStore(c StoreConfig) Store {
+	raw := alloc(sSize)
+	d := storeData{raw: raw, hooks: c.Hooks, heap: c.Heap, noBlock: c.CannotBlock, exnLimit: 1000, keepExns: false, known: map[uintptr]bool{}, zero: alloc(8), hostTag: 0}
+	if c.InterruptWord == 0 {
+		c.InterruptWord = d.zero
+	}
+	if c.StackLimit == 0 {
+		lo, _ := stackBounds()
+		c.StackLimit = lo + 256<<10
+	}
+	stp(raw+sFlag, c.InterruptWord)
+	stp(raw+sLimit, c.StackLimit)
+	if c.Heap.Free == 0 {
+		c.Heap.Free = noCells
+	} else {
+		heapClasses.Store(uint64(c.Heap.Class))
+		heapSmall.Store(int64(c.Heap.MaxSmall))
+	}
+	stp(raw+sFree, c.Heap.Free)
+	st64(raw+sHeader, c.Heap.Header)
+	st64(raw+sWord, c.Heap.Word)
+	stp(raw+sSelf, unsafe.Leak(Box(move d)).Addr())
+	s := Store(raw)
+	s.data().hostTag = s.NewTag([]const ValType{ExternRef})
+	return s
+}
+
+// Close frees the store with everything in it. No wasm code of it may be
+// running, and none of its objects may be used afterwards.
+func (s Store) Close() {
+	d := s.data()
+	s.freeCells()
+	objects := mem.Take(&d.objects)
+	exns := mem.Take(&d.exns)
+	for _, o := range objects {
+		freeObject(o)
+	}
+	for _, x := range exns {
+		release(x)
+	}
+	release(d.zero)
+	p := unsafe.FromAddr[storeData](ldp(uintptr(s) + sSelf))
+	unsafe(p.Raw()).interp.free()
+	mem.Drop(unsafe(unsafe.Adopt(p)))
+	release(uintptr(s))
+}
+
+// SetStackLimit changes the limit, for a thread that runs wasm code on
+// several stacks.
+func (s Store) SetStackLimit(limit uintptr) {
+	stp(uintptr(s)+sLimit, limit)
+	for _, o := range s.data().insts {
+		stp(o+iLimit, limit)
+	}
+}
+
+// The innermost entry frame, for a thread with several stacks. When a stack that
+// runs wasm code is left, its entry frame is noted and the frame from before it
+// set again. When it is resumed, Relink puts its entry frame on top of the
+// current one.
+func (s Store) EntryFrame() uintptr      { return ldp(uintptr(s) + sEntry) }
+func (s Store) SetEntryFrame(e uintptr) { stp(uintptr(s)+sEntry, e) }
+func (s Store) Relink(e uintptr) {
+	stp(e+enPrev, s.EntryFrame())
+	s.SetEntryFrame(e)
+}
+
+func (s Store) newObject(kind uint32, size int) uintptr {
+	o := alloc(size)
+	stp(o+oStore, uintptr(s))
+	st32(o+oKind, kind)
+	d := s.data()
+	st32(o+oMark, 0)
+	d.objects = append(d.objects, o)
+	return o
+}
+
+func freeObject(o uintptr) {
+	switch ld32(o + oKind) {
+	case koInstance:
+		freeInstance(o)
+	case koMemory:
+		backingRelease(ldp(o + mData))
+	case koTable:
+		release(ldp(o + tBase))
+	}
+	release(o)
+}
+
+// Object is any object of a store.
+type Object uintptr
+
+// User is the word the embedder attached to the object, 0 at first: usually
+// the wrapper of it.
+func (o Object) User() uint64     { return ld64(uintptr(o) + oUser) }
+func (o Object) SetUser(v uint64) { st64(uintptr(o)+oUser, v) }
+
+// Kind tells what an exported or imported object is.
+func (o Object) Kind() ExternKind {
+	switch ld32(uintptr(o) + oKind) {
+	case koMemory:
+		return KindMemory
+	case koTable:
+		return KindTable
+	case koGlobal:
+		return KindGlobal
+	case koTag:
+		return KindTag
+	}
+	return KindFunc
+}
+
+// Tables.
+
+// Table is a WebAssembly.Table.
+type Table uintptr
+
+// NewTable makes a table filled with a value. The element type must not be an
+// indexed one.
+func (s Store) NewTable(t ExternType, init uint64) (Table, bool) {
+	return s.newTable(t.Val, limits{min: t.Min, max: t.Max, hasMax: t.HasMax, is64: t.Is64}, init)
+}
+
+func (s Store) newTable(elem ValType, l limits, init uint64) (Table, bool) {
+	if l.min > maxTableSize {
+		return 0, false
+	}
+	o := s.newObject(koTable, tSize)
+	n := int(l.min)
+	stp(o+tBase, alloc(n*8))
+	st64(o+tLen, uint64(n))
+	st64(o+tCap, uint64(n))
+	m := l.max
+	if !l.hasMax {
+		m = ^uint64(0)
+	}
+	st64(o+tMax, m)
+	st32(o+tType, uint32(elem))
+	if l.is64 {
+		st32(o+tIs64, 1)
+	}
+	if init != 0 {
+		tableFill(o, 0, init, uint64(n))
+	}
+	return Table(o), true
+}
+
+func tableFill(o uintptr, at, v, n uint64) {
+	p := ldp(o+tBase) + uintptr(at)*8
+	for i := range n {
+		st64(p+uintptr(i)*8, v)
+	}
+}
+
+func (t Table) Len() uint64 { return ld64(uintptr(t) + tLen) }
+
+// Get returns an element: a Func, 0 for null, or the embedder's value.
+func (t Table) Get(i uint64) (uint64, bool) {
+	if i >= t.Len() {
+		return 0, false
+	}
+	return ld64(ldp(uintptr(t)+tBase) + uintptr(i)*8), true
+}
+
+// Set stores a value the caller has checked against the type.
+func (t Table) Set(i, v uint64) bool {
+	if i >= t.Len() {
+		return false
+	}
+	st64(ldp(uintptr(t)+tBase)+uintptr(i)*8, v)
+	return true
+}
+
+// Grow adds elements and returns the old length, or false.
+func (t Table) Grow(n, init uint64) (uint64, bool) {
+	o := uintptr(t)
+	old := t.Len()
+	if n > maxTableSize || old+n > min(ld64(o+tMax), maxTableSize) {
+		return 0, false
+	}
+	if old+n > ld64(o+tCap) {
+		c := max(old+n, min(ld64(o+tCap)*2, maxTableSize))
+		p := unsafe(cRealloc(ldp(o+tBase), c*8))
+		if p == 0 {
+			return 0, false
+		}
+		stp(o+tBase, p)
+		st64(o+tCap, c)
+	}
+	st64(o+tLen, old+n)
+	tableFill(o, old, init, n)
+	return old, true
+}
+
+func (t Table) Type() ExternType {
+	o := uintptr(t)
+	var r ExternType
+	r.Val = ValType(ld32(o + tType))
+	r.Min = t.Len()
+	r.Max = ld64(o + tMax)
+	r.HasMax = r.Max != ^uint64(0)
+	r.Is64 = ld32(o+tIs64) != 0
+	return r
+}
+
+// Globals.
+
+// Global is a WebAssembly.Global.
+type Global uintptr
+
+// NewGlobal makes a global. hi is the upper half of a v128.
+func (s Store) NewGlobal(t ValType, mutable bool, lo, hi uint64) Global {
+	o := s.newObject(koGlobal, gSize)
+	st32(o+gType, uint32(t))
+	if mutable {
+		st32(o+gMut, 1)
+	}
+	st64(o+gCell, lo)
+	st64(o+gCell+8, hi)
+	return Global(o)
+}
+
+// Get returns the value in the representation of Func.Call.
+func (g Global) Get() uint64 { return ld64(uintptr(g) + gCell) }
+
+// Set stores a value the caller has checked against the type.
+func (g Global) Set(v uint64) { st64(uintptr(g)+gCell, v) }
+
+func (g Global) Type() ExternType {
+	var r ExternType
+	r.Val = ValType(ld32(uintptr(g) + gType))
+	r.Mutable = ld32(uintptr(g)+gMut) != 0
+	return r
+}
+
+// Memories.
+
+// NewMemory makes a memory; it fails if there is no address space or memory.
+func (s Store) NewMemory(t ExternType) (Memory, bool) {
+	m := t.Max
+	if !t.HasMax {
+		m = ^uint64(0)
+	}
+	return s.newMemory(limits{min: t.Min, max: m, hasMax: t.HasMax, shared: t.Shared, is64: t.Is64})
+}
+
+func (s Store) newMemory(l limits) (Memory, bool) {
+	b := newBacking(l)
+	if b == 0 {
+		return 0, false
+	}
+	return s.AdoptMemory(SharedMemory(b)), true
+}
+
+// AdoptMemory makes a memory of this store over data shared by another
+// thread. It takes the reference over.
+func (s Store) AdoptMemory(b SharedMemory) Memory {
+	o := s.newObject(koMemory, mSize)
+	stp(o+mData, uintptr(b))
+	return Memory(o)
+}
+
+// Tags and exceptions.
+
+// Tag is a WebAssembly.Tag; it is identified by its address.
+type Tag uintptr
+
+func (s Store) NewTag(params []const ValType) Tag {
+	var f FuncType
+	f.Params = append(f.Params, params...)
+	return s.newTag(canonFuncType(&f))
+}
+
+func (s Store) newTag(sig uint32) Tag {
+	o := s.newObject(koTag, tgSize)
+	st32(o+tgSig, sig)
+	return Tag(o)
+}
+
+// Params returns the types of the payload.
+func (t Tag) Params() Vec[ValType] {
+	f := canonFuncSig(ld32(uintptr(t) + tgSig))
+	return move f.Params
+}
+
+// HostTag is the tag of the embedder's own exceptions, with one externref as
+// payload: WebAssembly.JSTag.
+func (s Store) HostTag() Tag { return s.data().hostTag }
+
+// Exn is an exception: what an exnref points to.
+type Exn uintptr
+
+// NewExn makes an exception. The payload has one word per parameter of the
+// tag, two for a v128. It lives while something reachable refers to it, or
+// between Pin and Unpin.
+func (s Store) NewExn(tag Tag, payload []const uint64) Exn {
+	x := s.newExn(uintptr(tag), len(payload))
+	for i, w := range payload {
+		st64(x+xData+uintptr(i)*8, w)
+	}
+	return Exn(x)
+}
+
+func (s Store) newExn(tag uintptr, words int) uintptr {
+	d := s.data()
+	if len(d.exns) >= d.exnLimit {
+		s.sweepExns()
+	}
+	x := alloc(xData + words*8)
+	stp(x+oStore, uintptr(s))
+	st32(x+oKind, koExn)
+	stp(x+xTag, tag)
+	st32(x+xLen, uint32(words))
+	st32(x+oMark, 0)
+	e := s.data()
+	e.exns = append(e.exns, x)
+	return x
+}
+
+func (x Exn) Tag() Tag { return Tag(ldp(uintptr(x) + xTag)) }
+
+func (x Exn) Len() int { return int(ld32(uintptr(x) + xLen)) }
+
+// Word returns a word of the payload.
+func (x Exn) Word(i int) uint64 {
+	if uint(i) >= uint(x.Len()) {
+		panic("wasm: exception payload index out of range")
+	}
+	return ld64(uintptr(x) + xData + uintptr(i)*8)
+}
+
+// Pin keeps the exception alive until as many calls of Unpin.
+func (x Exn) Pin()   { st32(uintptr(x)+xPins, ld32(uintptr(x)+xPins)+1) }
+func (x Exn) Unpin() { st32(uintptr(x)+xPins, ld32(uintptr(x)+xPins)-1) }
+
+// What a call that did not end with OK left behind.
+
+// Trap tells which trap it was after Trapped.
+func (s Store) Trap() Trap { return Trap(ld32(uintptr(s) + sTrap)) }
+
+// TrapMessage is V8's text for the trap.
+func (s Store) TrapMessage() string {
+	if t := s.data().trapText; t != "" {
+		return t
+	}
+	return s.Trap().String()
+}
+
+// Exn is the exception after Thrown. If its tag is HostTag it is the
+// embedder's own, and word 0 of the payload is what was thrown.
+func (s Store) Exn() Exn { return Exn(ldp(uintptr(s) + sExn)) }
+
+// HostValue is the word given to Abort, after Aborted.
+func (s Store) HostValue() uint64 { return ld64(uintptr(s) + sHost) }
+
+// Throw, ThrowValue and Abort are for the functions the embedder provides:
+// they return what the function has to return. Throw throws an exception of
+// a tag, ThrowValue the embedder's own, catchable by catch_all and by
+// handlers of HostTag; Abort ends all wasm code up to the innermost Call.
+func (s Store) Throw(x Exn) uint32 {
+	stp(uintptr(s)+sExn, uintptr(x))
+	s.data().trace.Clear()
+	return uint32(Thrown)
+}
+
+func (s Store) ThrowValue(v uint64) uint32 {
+	return s.Throw(s.NewExn(s.HostTag(), []const uint64{v}))
+}
+
+func (s Store) Abort(v uint64) uint32 {
+	st64(uintptr(s)+sHost, v)
+	return uint32(Aborted)
+}
+
+func (s Store) trap(t Trap) Status {
+	st32(uintptr(s)+sTrap, uint32(t))
+	s.data().trapText = ""
+	return Trapped
+}
+
+// Frame is a wasm function on the stack.
+type Frame struct {
+	Inst   Instance
+	Func   int // index in the module
+	Offset int // of the instruction, in the bytes of the module
+}
+
+// Trace returns the wasm frames at the last trap, innermost first, up to the
+// entry from the embedder. It is empty after an exception.
+func (s Store) Trace() Vec[Frame] {
+	var r Vec[Frame]
+	r = append(r, s.data().trace...)
+	return r
+}
+
+// TraceText is the way V8 writes a frame.
+func (f Frame) String() string {
+	m := f.Inst.module()
+	name := m.FuncName(f.Func)
+	at := "wasm-function[" + strconv.Itoa(f.Func) + "]:0x" + strconv.FormatInt(int64(f.Offset), 16)
+	if name == "" {
+		return at
+	}
+	return name + " (" + at + ")"
+}

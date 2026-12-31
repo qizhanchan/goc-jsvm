@@ -1,0 +1,173 @@
+package regex
+
+// A Latin-1 subject has no character above 255. What needs one can be left out
+// of the program for such subjects, often all of it: that spares the search,
+// which may otherwise take very long.
+
+// high reports whether some character or set of the pattern has only characters
+// above 255.
+func (p *const parser) high() bool {
+	for i := 1; i < len(p.nodes); i++ {
+		if p.above(p.nodes[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *const parser) above(n node) bool {
+	switch n.kind {
+	case nChar:
+		return n.x > 255
+	case nSet:
+		rs := p.setRanges(n.x)
+		return len(rs) > 0 && rs[0].Lo > 255
+	}
+	return false
+}
+
+// prune removes what cannot match in Latin-1 from the tree under id; false:
+// nothing is left. A node keeps its place in lists.
+func (p *parser) prune(id int32) bool {
+	n := p.nodes[id]
+	switch n.kind {
+	case nChar, nSet:
+		return !p.above(n)
+	case nSeq:
+		lo, hi := int32(0), int32(0)
+		for a := n.child; a != 0; a = p.nodes[a].next {
+			if !p.prune(a) {
+				return false
+			}
+			lo = addLen(lo, p.nodes[a].minLen)
+			hi = addLen(hi, p.nodes[a].maxLen)
+		}
+		p.lengths(id, lo, hi)
+	case nAlt:
+		last := int32(0)
+		lo, hi := int32(infinity), int32(0)
+		for a := n.child; a != 0; a = p.nodes[a].next {
+			if !p.prune(a) {
+				continue
+			}
+			if last == 0 {
+				p.nodes[id].child = a
+			} else {
+				p.nodes[last].next = a
+			}
+			last = a
+			lo = min(lo, p.nodes[a].minLen)
+			hi = max(hi, p.nodes[a].maxLen)
+		}
+		if last == 0 {
+			return false
+		}
+		p.nodes[last].next = 0
+		p.lengths(id, lo, hi)
+		if p.nodes[id].child == last {
+			p.nodes[id].kind = nSeq
+		}
+	case nCapture:
+		if !p.prune(n.child) {
+			return false
+		}
+		p.lengths(id, p.nodes[n.child].minLen, p.nodes[n.child].maxLen)
+	case nLoop:
+		if !p.prune(n.child) {
+			p.nodes[id].kind = nEmpty
+			p.nodes[id].child = 0
+			p.lengths(id, 0, 0)
+			return n.x == 0
+		}
+		p.lengths(id, mulLen(p.nodes[n.child].minLen, n.x), mulLen(p.nodes[n.child].maxLen, n.y))
+	case nLook:
+		if !p.prune(n.child) {
+			p.nodes[id].kind = nEmpty
+			p.nodes[id].child = 0
+			return n.flags&fNeg != 0
+		}
+	}
+	return true
+}
+
+func (p *parser) lengths(id, lo, hi int32) {
+	p.nodes[id].minLen = lo
+	p.nodes[id].maxLen = hi
+}
+
+// V8 refuses to run a pattern in which more than maxRun characters follow each
+// other at fixed distances, with short loops written out.
+const (
+	maxRun     = 32766
+	maxCopies  = 6     // of a loop body in others
+	longSource = 20480 // longer ones have no loops written out
+)
+
+type runs struct {
+	p    *const parser
+	long bool // no loops written out
+	most int
+}
+
+// walk is how long the run is after node id, when it is at before it.
+func (r *runs) walk(id int32, at int, copies int32) int {
+	n := r.p.nodes[id]
+	switch n.kind {
+	case nChar, nSet:
+		at += int(n.minLen)
+		r.most = max(r.most, at)
+	case nSeq:
+		for a := n.child; a != 0; a = r.p.nodes[a].next {
+			at = r.walk(a, at, copies)
+		}
+	case nAlt:
+		for a := n.child; a != 0; a = r.p.nodes[a].next {
+			_ = r.walk(a, 0, copies)
+		}
+		return 0
+	case nCapture:
+		return r.walk(n.child, at, copies)
+	case nLook:
+		_ = r.walk(n.child, 0, copies)
+	case nLoop:
+		body := r.p.nodes[n.child]
+		lo, hi := n.x, n.y
+		plain := !r.long && body.minLen > 0 && n.cap1 == n.cap0
+		more := int32(0)
+		if lo != hi {
+			more = 1
+		}
+		if plain && lo > 0 && lo <= 3 && copies*(lo+more) <= maxCopies {
+			for i := int32(0); i < lo; i++ {
+				at = r.walk(n.child, at, copies*(lo+more))
+			}
+			if hi != infinity {
+				hi -= lo
+			}
+			lo = 0
+			if hi == 0 {
+				return at
+			}
+		}
+		if plain && lo == 0 && hi <= 3 && copies*hi <= maxCopies {
+			for i := int32(0); i < hi; i++ {
+				at = r.walk(n.child, at, copies*hi)
+			}
+			return 0
+		}
+		_ = r.walk(n.child, 0, copies)
+		return 0
+	case nBackRef:
+		return 0
+	}
+	return at
+}
+
+func (p *const parser) tooLong(root int32) bool {
+	if len(p.src)*maxCopies <= maxRun {
+		return false
+	}
+	r := runs{p: p, long: len(p.src) > longSource}
+	_ = r.walk(root, 0, 1)
+	return r.most > maxRun
+}

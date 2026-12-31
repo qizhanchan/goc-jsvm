@@ -1,0 +1,266 @@
+package intl
+
+import (
+	"math"
+	"math/bits"
+)
+
+// Intl.DurationFormat.
+
+// The units, in the order they are written.
+const (
+	DurYears = iota
+	DurMonths
+	DurWeeks
+	DurDays
+	DurHours
+	DurMinutes
+	DurSeconds
+	DurMilli
+	DurMicro
+	DurNano
+	DurCount
+)
+
+// The styles of a unit.
+const (
+	DurLong = iota
+	DurShort
+	DurNarrow
+	DurNumeric
+	Dur2Digit
+	DurFraction
+)
+
+var durUnits = [DurCount]string{"year", "month", "week", "day", "hour", "minute", "second", "millisecond", "microsecond", "nanosecond"}
+
+// DurUnitName is the name of a unit in the singular.
+func DurUnitName(u int) string { return durUnits[u] }
+
+type DurUnit struct {
+	Style  uint8
+	Always bool
+}
+
+type DurOptions struct {
+	L     Loc
+	NS    string
+	Style int // DurLong…DurNarrow, DurNumeric for digital
+	U     [DurCount]DurUnit
+	Frac  int // digits of the fraction, -1 for as many as there are
+}
+
+// DurPiece is a number with its unit, or a separator when Unit is -1.
+type DurPiece struct {
+	Unit int
+	Out  Out
+}
+
+type DurationFmt struct {
+	O    DurOptions
+	list ListFmt
+	sep  string
+	fmts Vec[NumFmt]
+	at   [DurCount * 4]int16 // 1 + index in fmts
+}
+
+func NewDurationFmt(o DurOptions) DurationFmt {
+	st := o.Style
+	if st == DurNumeric {
+		st = DurShort
+	}
+	sep := o.L.get(dMain, "n/"+o.NS+"/s/timeSeparator") ?? o.L.str(dMain, "n/latn/s/timeSeparator")
+	if sep != "." && sep != "：" && sep != "٫" {
+		sep = ":"
+	}
+	return DurationFmt{O: o, list: NewListFmt(o.L, 2, st), sep: sep}
+}
+
+// format finds the formatter of a unit, with a sign or without one.
+func (f *DurationFmt) format(u int, frac, sign bool) *const NumFmt {
+	k := u * 4
+	if frac {
+		k += 2
+	}
+	if sign {
+		k++
+	}
+	if f.at[k] == 0 {
+		o := NumOptions{Loc: f.O.L, NS: f.O.NS, MinInt: 1, MaxFrac: 3, Mode: RoundHalfExpand, Increment: 1, Sign: SignNever}
+		if sign {
+			o.Sign = SignAuto
+		}
+		switch s := f.O.U[u].Style; s {
+		case DurNumeric:
+			o.Grouping = GroupNever
+		case Dur2Digit:
+			o.Grouping = GroupNever
+			o.MinInt = 2
+		default:
+			o.Style = StyleUnit
+			o.Unit = durUnits[u]
+			o.UnitWidth = [3]uint8{UnitLong, UnitShort, UnitNarrow}[int(s)]
+		}
+		if frac {
+			o.MaxFrac = 9
+			o.Mode = RoundTrunc
+			if f.O.Frac >= 0 {
+				o.MinFrac = f.O.Frac
+				o.MaxFrac = f.O.Frac
+			}
+		}
+		f.fmts = append(f.fmts, NewNumFmt(&o))
+		f.at[k] = int16(len(f.fmts))
+	}
+	return &f.fmts[int(f.at[k]-1)]
+}
+
+type durWriter struct {
+	groups Vec[Vec[DurPiece]]
+	sign   bool // the sign is still to be shown
+	neg    bool
+}
+
+func (w *durWriter) put(f *DurationFmt, u int, d *Dec, frac, join bool) {
+	if w.sign && w.neg {
+		d.Neg = true
+	}
+	p := DurPiece{Unit: u, Out: Out{Want: true}}
+	f.format(u, frac, w.sign).Append(&p.Out, d)
+	w.sign = false
+	n := len(w.groups)
+	if join && n > 0 {
+		s := DurPiece{Unit: -1}
+		s.Out.add(PtLiteral, f.sep)
+		g := &w.groups[n-1]
+		*g = append(move *g, move s)
+		*g = append(move *g, move p)
+		return
+	}
+	g := Vec[DurPiece]{}
+	g = append(g, move p)
+	w.groups = append(w.groups, move g)
+}
+
+// split9 divides an integral number.
+func split9(x, by float64) (int64, int64) {
+	b := math.Float64bits(x)
+	e := int(b>>52&0x7ff) - 1075
+	m := b&(1<<52-1) | 1<<52
+	if x == 0 {
+		return 0, 0
+	}
+	hi := uint64(0)
+	if e < 0 {
+		m >>= uint(-e)
+	} else if e > 0 {
+		hi = m >> uint(64-e)
+		m <<= uint(e)
+	}
+	q, r := bits.Div64(hi, m, uint64(by))
+	return int64(q), int64(r)
+}
+
+// Format writes a duration: pieces in groups, and the text between groups. The
+// values are integral and of one sign.
+func (f *DurationFmt) Format(v *const [DurCount]float64) (Vec[Vec[DurPiece]], Vec[ListPiece]) {
+	w := durWriter{sign: true}
+	for _, x := range *v {
+		if x < 0 {
+			w.neg = true
+		}
+	}
+	u := &f.O.U
+	numeric := (*u)[DurHours].Style == DurNumeric || (*u)[DurHours].Style == Dur2Digit
+	need := numeric && ((*u)[DurHours].Always || (*v)[DurHours] != 0) &&
+		((*u)[DurSeconds].Always || (*v)[DurSeconds] != 0 || (*v)[DurMilli] != 0 || (*v)[DurMicro] != 0 || (*v)[DurNano] != 0)
+	chain := false // a number without a unit was written
+	for i := 0; i < DurCount; i++ {
+		st := f.O.U[i].Style
+		always := f.O.U[i].Always
+		if i >= DurSeconds && i < DurNano && f.O.U[i+1].Style == DurFraction {
+			d := smaller(v, i)
+			if d.IsZero() && !always {
+				break
+			}
+			w.put(f, i, &d, true, chain && (st == DurNumeric || st == Dur2Digit))
+			break
+		}
+		if (*v)[i] == 0 && !always && !(i == DurMinutes && need) {
+			continue
+		}
+		clock := i >= DurHours && i <= DurSeconds && (st == DurNumeric || st == Dur2Digit)
+		join := clock && chain
+		d := FromFloat(absF((*v)[i]))
+		w.put(f, i, &d, false, join)
+		chain = clock
+	}
+	last := ""
+	n := len(w.groups)
+	if n > 1 && f.list.NeedsText() {
+		last = w.groups[n-1][0].Out.Text()
+	}
+	l := f.list.Layout(n, last)
+	return move w.groups, l
+}
+
+func absF(x float64) float64 {
+	if x < 0 {
+		return -x
+	}
+	return x
+}
+
+// smaller is the value of a unit from seconds down with those below it as a
+// fraction.
+func smaller(v *const [DurCount]float64, u int) Dec {
+	// In whole units and thousand millionths of a second.
+	unit := [4]float64{1e9, 1e6, 1e3, 1}[u-DurSeconds]
+	whole := int64(absF((*v)[u]))
+	rest := int64(0)
+	for i := u + 1; i < DurCount; i++ {
+		k := [4]float64{1e9, 1e6, 1e3, 1}[i-DurSeconds]
+		a, b := split9(absF((*v)[i]), unit/k)
+		whole += a
+		rest += b * int64(k)
+	}
+	whole += rest / int64(unit)
+	rest %= int64(unit)
+	s := itoa(int(whole)) + "."
+	z := itoa(int(rest))
+	for i := len(z); i < [4]int{9, 6, 3, 0}[u-DurSeconds]; i++ {
+		s += "0"
+	}
+	return FromText(s + z)
+}
+
+// DurInRange tells whether the parts with a fixed length are less than 2**53
+// seconds together.
+func DurInRange(v *const [DurCount]float64) bool {
+	s := int64(0) // seconds
+	rest := int64(0)
+	for i := DurDays; i < DurCount; i++ {
+		x := absF((*v)[i])
+		if x > 1e25 {
+			return false
+		}
+		if i <= DurSeconds {
+			if x > 1<<53 {
+				return false
+			}
+			s += int64(x) * [4]int64{86400, 3600, 60, 1}[i-DurDays]
+		} else {
+			by := [3]float64{1e3, 1e6, 1e9}[i-DurMilli]
+			if x/by > 1<<54 {
+				return false
+			}
+			a, b := split9(x, by)
+			s += a
+			rest += b * [3]int64{1000000, 1000, 1}[i-DurMilli]
+		}
+		if s < 0 || s >= 1<<53 {
+			return false
+		}
+	}
+	return s+rest/1000000000 < 1<<53
+}

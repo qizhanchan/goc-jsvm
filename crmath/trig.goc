@@ -1,0 +1,455 @@
+package crmath
+
+import (
+	"math"
+	"math/bits"
+)
+
+// reduce gives x as n*pi/128 + r, n modulo 256.
+func reduce(x float64) (int, dd) {
+	if math.Abs(x) > 16384 {
+		return reduceLarge(x)
+	}
+	n := nearest(x * invPix)
+	r := two(x-n*pix1, -n*pix2)
+	p := n * pix3
+	return int(n) & 255, r.add(dd{-p, -(fma(n, pix3, -p) + n*pix4)})
+}
+
+// reduceLarge multiplies the needed part of 2/pi by x.
+func reduceLarge(x float64) (int, dd) {
+	b := math.Float64bits(math.Abs(x))
+	e := int(b>>52) - 1075
+	m := b&(1<<52-1) | 1<<52
+	// x*128/pi is m*2^(e+6) * 2/pi. Words of 2/pi that only add multiples of
+	// 256 are left out.
+	first := 0
+	if e >= 2 {
+		first = (e - 2) >> 6
+	}
+	const count = 5
+	var p [count + 1]uint64 // the lowest word first
+	carry := uint64(0)
+	for i := 0; i < count; i++ {
+		hi, lo := bits.Mul64(twoOverPi[first+count-i], m)
+		s, c := bits.Add64(lo, carry, 0)
+		p[i] = s
+		carry = hi + c
+	}
+	p[count] = carry
+	// The point is at bit at.
+	at := 64*(first+count) - e - 6
+	word, bit := at>>6, uint(at&63)
+	get := func(i int) uint64 { // the 64 bits below at+64*i
+		i += word
+		v := uint64(0)
+		if i-1 >= 0 && i-1 <= count {
+			v = p[i-1] >> bit
+		}
+		if i >= 0 && i <= count && bit > 0 {
+			v |= p[i] << (64 - bit)
+		}
+		return v
+	}
+	n := int(get(1) & 255)
+	f0, f1, f2 := get(0), get(-1), get(-2)
+	sign := 1.0
+	if f0>>63 != 0 { // one half or more: from above
+		n++
+		sign = -1
+		c := uint64(0)
+		f2, c = bits.Sub64(0, f2, 0)
+		f1, c = bits.Sub64(0, f1, c)
+		f0, _ = bits.Sub64(0, f0, c)
+	}
+	scale := 0x1p-64
+	if f0 == 0 {
+		f0, f1, f2 = f1, f2, 0
+		scale = 0x1p-128
+	}
+	if z := uint(bits.LeadingZeros64(f0)); z > 0 {
+		f0 = f0<<z | f1>>(64-z)
+		f1 = f1<<z | f2>>(64-z)
+		scale *= pow2(-int(z))
+	}
+	h := float64(f0 &^ 2047)
+	l := float64(f0&2047) + float64(f1)*0x1p-64
+	r := fast(h, l).by(scale * sign).mul(pi128)
+	if x < 0 {
+		return -n & 255, r.neg()
+	}
+	return n & 255, r
+}
+
+// reduceFast is reduce, not so exactly. It is not for all x.
+func reduceFast(x float64) (n int, r dd, ok bool) {
+	if math.Abs(x) > 16384 {
+		return 0, dd{0, 0}, false
+	}
+	f := nearest(x * invPix)
+	u := fma(-f, pixh, x) // exact
+	p := f * pixl
+	h := u - p
+	return int(f), dd{h, (u - h) - p}, math.Abs(u) > 0x1p-24
+}
+
+// sinFast is the sine of n*pi/128 + r.
+func sinFast(n int, r dd) dd {
+	j := n & 63
+	a, b := sinTab[j], sinTab[64-j]
+	f := 1.0
+	if n&64 != 0 {
+		a, b, f = b, a, -1
+	}
+	// a*cos(r) + b*sin(r)
+	q := r.h * r.h
+	c := fma(q, fma(q, -1.0/720, 1.0/24), -0.5) * q
+	s := fma(q, fma(q, -1.0/5040, 1.0/120), -1.0/6) * q
+	t := r.h * f
+	p := b.h * t
+	low := fma(b.h, t, -p) + fma(b.h*f, fma(s, r.h, r.l), b.l*t)
+	low += fma(a.h, c-r.h*r.l, a.l)
+	v := two(a.h, p)
+	v.l += low
+	if n&128 != 0 {
+		return v.neg()
+	}
+	return v
+}
+
+// sinCosSmall is sin(r) and cos(r)-1 for |r| <= pi/256.
+func sinCosSmall(r dd, fine bool) (s, c dd) {
+	if fine {
+		q := r.mul(r).neg()
+		// 1/3! - q/5! ... and 1/2! - q/4! ...
+		s, c = factTab[13], factTab[12]
+		for i := 11; i > 2; i -= 2 {
+			s = s.mul(q).add(factTab[i])
+			c = c.mul(q).add(factTab[i-1])
+		}
+		return r.add(r.mul(q).mul(s)), q.mul(c)
+	}
+	q := r.h * r.h
+	ql := fma(r.h, r.h, -q) + 2*r.h*r.l
+	p := fma(q, 1.0/362880, -1.0/5040)
+	p = fma(q, p, 1.0/120)
+	p = fma(q, p, -1.0/6)
+	s = fast(r.h, r.h*q*p+(r.l-0.5*q*r.l))
+	p = fma(q, -1.0/3628800, 1.0/40320)
+	p = fma(q, p, -1.0/720)
+	p = fma(q, p, 1.0/24)
+	return s, fast(-0.5*q, q*q*p-0.5*ql)
+}
+
+// turn is a*cos(r) + b*sin(r), where a is not small beside b*sin(r), or 0.
+func turn(a, b, s, c dd, fine bool) dd {
+	if a.h == 0 {
+		return b.mul(s)
+	}
+	p := b.mul(s)
+	q := a.mul(c)
+	if fine {
+		return a.add(p.add(q))
+	}
+	x := fast(a.h, p.h)
+	y := two(x.h, q.h)
+	return fast(y.h, y.l+(x.l+(a.l+p.l+q.l)))
+}
+
+// sinAt is the sine of n*pi/128 + r, given sin(r) and cos(r)-1.
+func sinAt(n int, s, c dd, fine bool) dd {
+	j := n & 63
+	var v dd
+	if n&64 == 0 {
+		v = turn(sinTab[j], sinTab[64-j], s, c, fine)
+	} else {
+		v = turn(sinTab[64-j], sinTab[j].neg(), s, c, fine)
+		if j == 0 {
+			v = dd{1, 0}.add(c)
+		}
+	}
+	if n&128 != 0 {
+		return v.neg()
+	}
+	return v
+}
+
+func sinCos(x float64, fine bool) (s, c dd) {
+	if !fine {
+		if n, r, ok := reduceFast(x); ok {
+			s, c = sinFast(n, r), sinFast(n+64, r)
+			return fast(s.h, s.l), fast(c.h, c.l)
+		}
+	}
+	n, r := reduce(x)
+	a, b := sinCosSmall(r, fine)
+	return sinAt(n, a, b, fine), sinAt(n+64, a, b, fine)
+}
+
+// Sin is the sine.
+func Sin(x float64) float64 {
+	a := math.Abs(x)
+	if a < 0x1p-27 || isNaN(x) {
+		return x
+	}
+	if a == math.Inf(1) {
+		return math.NaN()
+	}
+	if n, r, ok := reduceFast(x); ok {
+		if v, ok := sinFast(n, r).round(false); ok {
+			return v
+		}
+	}
+	n, r := reduce(x)
+	for _, fine := range ways {
+		s, c := sinCosSmall(r, fine)
+		if v, ok := sinAt(n, s, c, fine).round(fine); ok {
+			return v
+		}
+	}
+	return slowSin(x)
+}
+
+// Cos is the cosine.
+func Cos(x float64) float64 {
+	a := math.Abs(x)
+	if isNaN(x) {
+		return x
+	}
+	if a < 0x1p-27 {
+		return 1
+	}
+	if a == math.Inf(1) {
+		return math.NaN()
+	}
+	if n, r, ok := reduceFast(x); ok {
+		if v, ok := sinFast(n+64, r).round(false); ok {
+			return v
+		}
+	}
+	n, r := reduce(x)
+	for _, fine := range ways {
+		s, c := sinCosSmall(r, fine)
+		if v, ok := sinAt(n+64, s, c, fine).round(fine); ok {
+			return v
+		}
+	}
+	return slowCos(x)
+}
+
+// Tan is the tangent.
+func Tan(x float64) float64 {
+	a := math.Abs(x)
+	if a < 0x1p-27 || isNaN(x) {
+		return x
+	}
+	if a == math.Inf(1) {
+		return math.NaN()
+	}
+	for _, fine := range ways {
+		s, c := sinCos(x, fine)
+		if v, ok := s.div(c).round(fine); ok {
+			return v
+		}
+	}
+	return slowTan(x)
+}
+
+// For the inverse functions, the one of the C library is near enough that one
+// step of Newton's method gives all that is needed.
+
+var inf = math.Inf(1)
+
+unsafe @extern("asin")
+unsafe func cAsin(x float64) float64
+
+unsafe @extern("atan2")
+unsafe func cAtan2(y, x float64) float64
+
+// asinOf is the arc sine for |x| <= 0.5.
+func asinOf(x float64, fine bool) dd {
+	if math.Abs(x) < 0x1p-27 {
+		return dd{x, x * x * x / 6}
+	}
+	y := unsafe(cAsin(x))
+	s, c := sinCos(y, fine)
+	return fast(y, ((x-s.h)-s.l)/c.h)
+}
+
+// acosOf is the arc cosine for 0.5 < x < 1: twice the arc sine of the root of
+// (1-x)/2.
+func acosOf(x float64, fine bool) dd {
+	z := (1 - x) / 2
+	y := unsafe(cAsin(sqrt(z)))
+	s, c := sinCos(y, fine)
+	q := s.mul(s)
+	return fast(2*y, ((z-q.h)-q.l)/(s.h*c.h))
+}
+
+// Asin is the arc sine.
+func Asin(x float64) float64 {
+	a := math.Abs(x)
+	switch {
+	case isNaN(x) || a < 0x1p-27:
+		return x
+	case a > 1:
+		return math.NaN()
+	case a == 1:
+		return math.Copysign(pi2.h, x)
+	}
+	for _, fine := range ways {
+		r := dd{0, 0}
+		if a <= 0.5 {
+			r = asinOf(a, fine)
+		} else {
+			r = pi2.sub(acosOf(a, fine))
+		}
+		if v, ok := r.round(fine); ok {
+			return math.Copysign(v, x)
+		}
+	}
+	return slowAsin(x)
+}
+
+// Acos is the arc cosine.
+func Acos(x float64) float64 {
+	a := math.Abs(x)
+	switch {
+	case isNaN(x):
+		return x
+	case a > 1:
+		return math.NaN()
+	case x == 1:
+		return 0
+	case x == -1:
+		return pi.h
+	}
+	for _, fine := range ways {
+		r := dd{0, 0}
+		if a <= 0.5 {
+			r = pi2.sub(asinOf(x, fine))
+		} else {
+			r = acosOf(a, fine)
+			if x < 0 {
+				r = pi.sub(r)
+			}
+		}
+		if v, ok := r.round(fine); ok {
+			return v
+		}
+	}
+	return slowAcos(x)
+}
+
+// Atan2 is the angle of the point x, y.
+func Atan2(y, x float64) float64 {
+	if isNaN(x) || isNaN(y) {
+		return math.NaN()
+	}
+	n, d := math.Abs(y), math.Abs(x)
+	if x == 0 || y == 0 || n == math.Inf(1) || d == math.Inf(1) {
+		return unsafe(cAtan2(y, x))
+	}
+	left := math.Signbit(x)
+	sign := 1.0
+	if math.Signbit(y) {
+		sign = -1
+	}
+	// The angle is base+t or base-t, t that of d, n in the first eighth.
+	steep := n > d
+	var base dd
+	if steep {
+		n, d = d, n
+		base = pi2
+	} else if left {
+		base = pi
+	} else if sign < 0 {
+		base = dd{-1 / inf, -1 / inf} // V8 gives 0, not -0, if y/x is too small
+	}
+	if left != steep {
+		n = -n
+	}
+	small, large := math.Abs(n) < 0x1p-895, d > 0x1p895
+	if small {
+		n *= 0x1p64
+		if !large {
+			d *= 0x1p64
+		}
+	} else if large {
+		n *= 0x1p-64
+		d *= 0x1p-64
+	}
+	if int(math.Float64bits(d)>>52)-int(math.Float64bits(n)>>52&2047) > 54 {
+		return fma(sign, base.h, sign*(base.l+n/d))
+	}
+	t := unsafe(cAtan2(n, d))
+	for _, fine := range ways {
+		s, c := sinCos(t, fine)
+		// (n*c - d*s) / (d*c + n*s)
+		p, q := n*c.h, d*s.h
+		o := (p - q) + (fma(n, c.h, -p) - fma(d, s.h, -q)) + (n*c.l - d*s.l)
+		r := fast(t, o/(d*c.h+n*s.h))
+		if base.h != 0 {
+			r = base.add(r)
+		}
+		if v, ok := r.round(fine); ok {
+			return v * sign
+		}
+	}
+	return slowAtan2(n, d, base.h) * sign
+}
+
+// Atan is the arc tangent, by the method of llvm-libc (Apache License 2.0 with
+// LLVM exceptions), which V8 uses, step by step: the result is not always the
+// nearest double, but it has to be the same.
+func Atan(x float64) float64 {
+	a := math.Abs(x)
+	switch {
+	case isNaN(x) || x == 0:
+		return x
+	case a < 0x1p-26:
+		return fma(-0x1p-54, x, x)
+	case a >= 0x1p53:
+		return math.Copysign(pi2.h, x)
+	}
+	// atan(k/64) + atan(num/den) for a below 1, else less than pi/2.
+	var num, den dd
+	big := a >= 1
+	k := 0.0
+	if big {
+		k = nearest(64 * (1 / a))
+	} else {
+		k = nearest(64 * a)
+	}
+	i := int(k)
+	k /= 64
+	p := a * k
+	e := fma(a, k, -p)
+	if big {
+		den = fast(a, k)
+		num.h = fma(-a, k, 1)
+		num.l = ((1 - num.h) - p) - e
+	} else {
+		num.h = a - k
+		den.h = fma(a, k, 1)
+		den.l = ((1 - den.h) + p) + e
+	}
+	inv := 1 / den.h
+	h := num.h * inv
+	l := inv * (fma(den.h, -h, num.h) + fma(den.l, -h, num.l))
+	h2 := h * h
+	c0 := fma(h2, 0x1.999999999999ap-3, -0x1.5555555555555p-2)
+	c1 := fma(h2, 0x1.c71c71c71c71cp-4, -0x1.2492492492492p-3)
+	h3 := h2 * h
+	h4 := h2 * h2
+	d0 := fma(h4, c1, c0)
+	l = fma(h3, d0, fma(h4-h2, l, l))
+	t := atanTab[i]
+	if !big {
+		s := fast(t.h, h)
+		return math.Copysign(s.h+(s.l+(t.l+l)), x)
+	}
+	s := fast(-pi2.h, t.h)
+	u := fast(s.h, h)
+	return math.Copysign(u.h+(u.l+(s.l+l)+(t.l-pi2.l)), x)
+}

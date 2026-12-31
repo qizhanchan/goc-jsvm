@@ -1,0 +1,170 @@
+package main
+
+import (
+	"fmt"
+	"math"
+	"os"
+	"strconv"
+	"strings"
+
+	"github.com/qizhanchan/goc-jsvm/syntax"
+)
+
+// shapes prints the trees of the files listed in a file, one "module path" or
+// "script path" a line, in the form that compare.mjs makes of acorn's trees.
+func shapes(list string) {
+	text, err := os.ReadFileString(list)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	for _, line := range strings.Split(text, "\n") {
+		i := strings.IndexByte(line, ' ')
+		if i < 0 {
+			continue
+		}
+		src, err := os.ReadFileString(line[i+1:])
+		if err != nil {
+			fmt.Println(err)
+			return
+		}
+		sh := shaper{}
+		tree, e := parse([]const byte(src), line[:i] == "module")
+		if e != nil {
+			sh.sb.WriteString("error")
+		} else {
+			f := tree.Funcs[1]
+			sh.list(&tree, f.Body, f.NBody)
+		}
+		fmt.Println(sh.sb.String())
+	}
+}
+
+type shaper struct{ sb strings.Builder }
+
+func (sh *shaper) hex(t *const syntax.Tree, s int32) {
+	if s < 0 {
+		sh.sb.WriteString("bad")
+		return
+	}
+	const digits = "0123456789abcdef"
+	b := t.Strs[s]
+	plain := len(b) > 0
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '$') {
+			plain = false
+		}
+	}
+	if plain {
+		sh.sb.WriteString(b)
+		return
+	}
+	sh.sb.WriteByte('%')
+	for i := 0; i < len(b); i++ {
+		sh.sb.WriteByte(digits[b[i]>>4])
+		sh.sb.WriteByte(digits[b[i]&15])
+	}
+}
+
+func (sh *shaper) list(t *const syntax.Tree, l, n int32) {
+	sh.sb.WriteByte('[')
+	for i := l; i < l+n; i++ {
+		sh.node(t, t.Lists[i])
+	}
+	sh.sb.WriteByte(']')
+}
+
+func (sh *shaper) function(t *const syntax.Tree, id int32) {
+	f := t.Funcs[id]
+	sh.sb.WriteString("fn")
+	for i, c := range []const byte("ag") {
+		if f.Flags&([]const uint32{syntax.FnAsync, syntax.FnGenerator}[i]) != 0 {
+			sh.sb.WriteByte(c)
+		}
+	}
+	if f.Flags&syntax.FnArrow != 0 {
+		sh.sb.WriteByte('>')
+	}
+	if f.Flags&syntax.FnExprBody != 0 {
+		sh.sb.WriteByte('e')
+	}
+	sh.sb.WriteString(strconv.Itoa(int(f.Length)))
+	sh.sb.WriteByte('@')
+	sh.sb.WriteString(strconv.Itoa(int(f.Pos)))
+	sh.sb.WriteByte('-')
+	sh.sb.WriteString(strconv.Itoa(int(f.End)))
+	if f.NameScope != 0 {
+		sh.sb.WriteByte(':')
+		sh.hex(t, f.Name)
+	}
+	sh.list(t, f.Params, f.NParams)
+	sh.list(t, f.Body, f.NBody)
+}
+
+func (sh *shaper) node(t *const syntax.Tree, id int32) {
+	if id == 0 {
+		sh.sb.WriteString("-;")
+		return
+	}
+	n := t.Nodes[id]
+	switch n.Kind {
+	case syntax.KFunction:
+		sh.function(t, n.A)
+		sh.sb.WriteByte(';')
+		return
+	}
+	sh.sb.WriteString(syntax.KindName(n.Kind))
+	sh.sb.WriteByte('(')
+	switch n.Kind {
+	case syntax.KIdent:
+		sh.hex(t, n.Str)
+		sh.sb.WriteByte('@')
+		sh.sb.WriteString(strconv.Itoa(int(n.Pos)))
+	case syntax.KNumber:
+		sh.sb.WriteString(strconv.FormatUint(math.Float64bits(n.Num), 16))
+	case syntax.KString, syntax.KBigInt, syntax.KBreak, syntax.KContinue, syntax.KPrivateName:
+		sh.hex(t, n.Str)
+	case syntax.KRegExp, syntax.KTemplateStr:
+		sh.hex(t, n.Str)
+		sh.sb.WriteByte(',')
+		sh.hex(t, n.A)
+	case syntax.KFuncDecl:
+		sh.function(t, n.A)
+	case syntax.KClass:
+		if n.D != 0 {
+			sh.hex(t, n.Str)
+		}
+		sh.node(t, n.B)
+		if n.C != 0 {
+			sh.function(t, n.C)
+		}
+		sh.list(t, n.L, n.N)
+	case syntax.KSuper:
+	default:
+		if n.Op != 0 {
+			sh.sb.WriteString(syntax.OpName(n.Op))
+		}
+		const shown = syntax.FComputed | syntax.FStatic | syntax.FPrefix | syntax.FOptional | syntax.FDelegate | syntax.FAwait | syntax.FDirective
+		if n.Flags&shown != 0 {
+			sh.sb.WriteByte('!')
+			sh.sb.WriteString(strconv.Itoa(int(n.Flags & shown)))
+		}
+		if n.Str != 0 {
+			sh.sb.WriteByte('.')
+			sh.hex(t, n.Str)
+		}
+		if n.Kind == syntax.KCall {
+			n.B = 0
+		}
+		if n.Kind == syntax.KExportDefault {
+			n.B = 0
+		}
+		sh.node(t, n.A)
+		sh.node(t, n.B)
+		sh.node(t, n.C)
+		sh.node(t, n.D)
+		sh.list(t, n.L, n.N)
+	}
+	sh.sb.WriteString(")")
+}

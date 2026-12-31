@@ -1,0 +1,1351 @@
+package wasm
+
+import (
+	"github.com/qizhanchan/goc-jsvm/asm"
+	"mem"
+)
+
+// From wasm code to a graph.
+//
+// Every local and operand is a node at compile time. Where ways meet, those that
+// differ get a phi; at the start of a loop all locals do that are assigned in it.
+// A register with an i32 has its upper half clear, and all that takes an i32
+// but an address reads the lower half only: i64.extend_i32_u is no instruction,
+// and i32.wrap_i64 is none before arithmetic.
+
+// scan looks for what the compiler does not do and for the locals that loops
+// assign.
+func (g *graph) scan(m *const Module, f int, inline bool) bool {
+	d := m.funcs[f]
+	r := reader{base: addrOf(m.bytes[:]), pos: int(d.start), end: int(d.end)}
+	for range int(r.u32("")) {
+		_ = r.u32("")
+		_ = r.valType(len(m.types))
+	}
+	g.sets.Clear()
+	g.setAt = 0
+	var open Vec[int32] // -1: another block
+	for r.more() {
+		at := r.pos
+		op := r.opcode()
+		switch op {
+		case opDelegate:
+			return false
+		case opTry, opTryTable, opThrow, opThrowRef, opRethrow:
+			if inline {
+				return false
+			}
+			for _, o := range open {
+				if o >= 0 {
+					g.sets[int(o)].flat = false
+				}
+			}
+			if op == opTry || op == opTryTable {
+				open = append(open, -1)
+			}
+		case opReturnCall, opReturnCallIndirect, opReturnCallRef:
+			if inline {
+				return false
+			}
+		case opBlock, opIf:
+			open = append(open, -1)
+		case opLoop:
+			for _, o := range open {
+				if o >= 0 {
+					g.sets[int(o)].flat = false
+				}
+			}
+			g.sets = append(g.sets, loopSet{pos: at, end: 0, flat: true})
+			open = append(open, int32(len(g.sets)-1))
+		case opEnd:
+			x := open.Pop() ?? -1
+			if x >= 0 {
+				g.sets[int(x)].end = r.pos
+				// What it assigns the loop around it does too.
+				for k := len(open) - 1; k >= 0; k-- {
+					if o := open[k]; o >= 0 {
+						for i := 0; i < len(g.sets[int(x)].vars); i++ {
+							v := g.sets[int(x)].vars[i]
+							g.assign(int(o), v)
+						}
+						break
+					}
+				}
+			}
+		case opCallFunction, opCallIndirect, opCallRef, opMemoryGrow, opMemoryCopy, opMemoryFill:
+			for _, o := range open {
+				if o >= 0 {
+					g.sets[int(o)].flat = false
+				}
+			}
+		case opLocalSet, opLocalTee:
+			v := int32(r.u32(""))
+			for k := len(open) - 1; k >= 0; k-- {
+				if open[k] >= 0 {
+					g.assign(int(open[k]), v)
+					break
+				}
+			}
+			continue
+		}
+		r.skipImm(op, len(m.types))
+	}
+	return true
+}
+
+func (g *graph) assign(set int, v int32) {
+	for _, x := range g.sets[set].vars {
+		if x == v {
+			return
+		}
+	}
+	s := &g.sets[set].vars
+	*s = append(*s, v)
+}
+
+// build makes the graph of a function; false if it is not one for this compiler.
+func (g *graph) build(m *const Module, f int, guard bool, osr ?*const osrLoop) bool {
+	g.reset()
+	d := m.funcs[f]
+	if int(d.end-d.start) > optMaxBody || !g.scan(m, f, false) {
+		return false
+	}
+	g.guard = guard
+	g.fn, g.root = f, f
+	g.pos = int32(d.start)
+	_ = g.newBlock(-1)
+	if osr != nil {
+		g.enterLoop(m, f, osr)
+		return !g.bad
+	}
+	for i, t := range m.sigOf(uint32(f)).Params {
+		p := g.add(node{op: nParam, kind: codeOf(t), flag: refFlags(t), a: -1, b: -1, c: -1, imm: uint64(i)})
+		g.locals = append(g.locals, p)
+	}
+	g.body(m, f)
+	return !g.bad
+}
+
+// enterLoop starts in the middle of a function, at a loop: with its locals and
+// operands from their slots, and with the blocks around it open. What is before
+// the loop is not reached.
+func (g *graph) enterLoop(m *const Module, f int, l *const osrLoop) {
+	d := m.funcs[f]
+	g.r = reader{base: addrOf(m.bytes[:]), pos: int(l.pos), end: int(d.end)}
+	locals := len(m.sigOf(uint32(f)).Params)
+	r := reader{base: g.r.base, pos: int(d.start), end: int(d.end)}
+	for range int(r.u32("")) {
+		locals += int(r.u32(""))
+		_ = r.valType(len(m.types))
+	}
+	if locals > 2000 {
+		g.bad = true
+		return
+	}
+	for i, v := range l.values {
+		x := g.add(node{op: nSlot, kind: v.kind, a: -1, b: -1, c: -1, imm: uint64(int64(v.off - l.frame))})
+		if i < locals {
+			g.locals = append(g.locals, x)
+		} else {
+			g.push(x)
+		}
+	}
+	for _, x := range l.open {
+		// An if is in its first part: the other is not reached.
+		g.ctl = append(g.ctl, gctl{kind: x.kind, bt: x.bt, base: x.base, other: -1, loop: -1})
+	}
+	g.steps(m, 0)
+}
+
+// body compiles the code of a function whose arguments are in g.locals. Its
+// results are on the stack afterwards, or nothing is reached.
+func (g *graph) body(m *const Module, f int) {
+	d := m.funcs[f]
+	g.r = reader{base: addrOf(m.bytes[:]), pos: int(d.start), end: int(d.end)}
+	for range int(g.r.u32("")) {
+		n := int(g.r.u32(""))
+		k := codeOf(g.r.valType(len(m.types)))
+		if n+len(g.locals) > 2000 {
+			g.bad = true
+			return
+		}
+		for range n {
+			g.locals = append(g.locals, g.constant(k, 0))
+		}
+	}
+	depth := len(g.ctl)
+	g.ctl = append(g.ctl, gctl{kind: cFunc, bt: blockType{sig: int32(d.typ)}, base: int32(len(g.stack)), other: -1, loop: -1})
+	g.steps(m, depth)
+}
+
+func (g *graph) steps(m *const Module, depth int) {
+	for len(g.ctl) > depth && !g.bad {
+		g.pos = int32(g.r.pos)
+		g.step(m)
+		if len(g.nodes) > optMaxNodes || len(g.snaps) > optMaxSnaps {
+			g.bad = true
+		}
+	}
+}
+
+func (g *graph) die(m *const Module) {
+	g.cur = -1
+	g.r.skipDead(len(m.types))
+}
+
+// label reads a depth and returns the place in ctl.
+func (g *graph) label() int {
+	d := int(g.r.u32(""))
+	return g.depth(d)
+}
+
+// depth is the place in ctl of a label.
+func (g *graph) depth(d int) int {
+	k := len(g.ctl) - 1
+	for {
+		if !g.ctl[k].hidden {
+			if d == 0 {
+				return k
+			}
+			d--
+		}
+		k--
+	}
+}
+
+// arity is how many values a branch to a label takes.
+func (g *const graph) arity(m *const Module, k int) int {
+	if g.ctl[k].kind == cLoop {
+		return g.ctl[k].bt.nParams(m)
+	}
+	return g.ctl[k].bt.nResults(m)
+}
+
+// branch makes the edge to a label with the values on the stack.
+func (g *graph) branch(m *const Module, k int) int32 {
+	n := g.arity(m, k)
+	first := len(g.stack) - n
+	if g.ctl[k].kind == cLoop && g.ctl[k].copies == 0 {
+		at := int32(len(g.list))
+		for i := 0; i < len(g.ctl[k].vars); i++ {
+			g.list = append(g.list, g.locals[int(g.ctl[k].vars[i])])
+		}
+		for i := range n {
+			g.list = append(g.list, g.stack[first+i])
+		}
+		e := g.newEdge(at)
+		g.enterBlock(e, g.loops[int(g.ctl[k].loop)].head)
+		return e
+	}
+	at := int32(len(g.snaps))
+	g.snaps = append(g.snaps, g.locals...)
+	for i := range n {
+		g.snaps = append(g.snaps, g.stack[first+i])
+	}
+	e := g.newEdge(at)
+	p := &g.ctl[k].edges
+	*p = append(*p, e)
+	return e
+}
+
+// jump leaves for a label.
+func (g *graph) jump(m *const Module, k int) {
+	if g.ctl[k].kind == cFunc && g.level == 0 {
+		n := g.arity(m, k)
+		at := int32(len(g.list))
+		for i := range n {
+			g.list = append(g.list, g.stack[len(g.stack)-n+i])
+		}
+		g.end(node{op: nRet, a: at, b: int32(n), c: -1})
+		return
+	}
+	e := g.branch(m, k)
+	g.end(node{op: nJump, a: -1, b: e, c: -1})
+}
+
+// merge starts the block where the edges meet, and pushes n values.
+func (g *graph) merge(edges []const int32, n int) {
+	idom := g.edges[int(edges[0])].from
+	for _, e := range edges {
+		idom = g.common(idom, g.edges[int(e)].from)
+	}
+	b := g.newBlock(idom)
+	g.meet(edges)
+	for _, e := range edges {
+		g.enterBlock(e, b)
+	}
+	total := len(g.locals) + n
+	first := g.edges[int(edges[0])].vals
+	var differ Vec[int32]
+	for i := range total {
+		v := g.snaps[int(first)+i]
+		same := true
+		for _, e := range edges {
+			if g.snaps[int(g.edges[int(e)].vals)+i] != v {
+				same = false
+				break
+			}
+		}
+		if !same || v == g.caught {
+			kind := g.kindOf(v)
+			flag := fObject | fNonNull
+			for _, e := range edges {
+				ev := g.snaps[int(g.edges[int(e)].vals)+i]
+				if !g.isObject(ev) {
+					flag &^= fObject
+				}
+				if !g.isNonNull(ev) {
+					flag &^= fNonNull
+				}
+				// An i32 may stand for an i64.
+				kind = max(kind, g.kindOf(ev))
+			}
+			v = g.add(node{op: nPhi, kind: kind, flag: flag, a: -1, b: -1, c: -1, imm: uint64(len(differ))})
+			differ = append(differ, int32(i))
+		}
+		if i < len(g.locals) {
+			g.locals[i] = v
+		} else {
+			g.push(v)
+		}
+	}
+	g.blocks[int(b)].nphi = int32(len(differ))
+	for _, e := range edges {
+		from := g.edges[int(e)].vals
+		g.edges[int(e)].vals = int32(len(g.list))
+		for _, i := range differ {
+			g.list = append(g.list, g.snaps[int(from+i)])
+		}
+	}
+}
+
+func (g *graph) enter(m *const Module, kind uint8, bt blockType) int {
+	g.ctl = append(g.ctl, gctl{kind: kind, bt: bt, base: int32(len(g.stack) - bt.nParams(m)), other: -1, loop: -1})
+	return len(g.ctl) - 1
+}
+
+const unrollMax = 4 // copies of the body of a small loop
+
+func (g *graph) loopOp(m *const Module) {
+	at := int(g.pos)
+	bt := g.r.blockType(m)
+	n := bt.nParams(m)
+	copies := int32(0)
+	for g.sets[g.setAt].pos != at {
+		g.setAt++ // of dead code
+	}
+	if size := g.sets[g.setAt].end - at; g.sets[g.setAt].flat && size < 200 && size < g.budget {
+		copies = min(int32(200/size), unrollMax) - 1
+		g.budget -= size * int(copies)
+	}
+	if copies > 0 {
+		// Where the copies go at the end.
+		h := g.enter(m, cBlock, bt)
+		g.ctl[h].hidden = true
+	}
+	k := g.enter(m, cLoop, bt)
+	g.ctl[k].copies = copies
+	g.ctl[k].body = g.r.pos
+	g.ctl[k].unrolled = copies > 0
+	l := int32(len(g.loops))
+	g.loops = append(g.loops, gloop{parent: g.loop, pre: g.cur, head: int32(len(g.blocks)), end: 0})
+	g.ctl[k].loop = l
+	vars := mem.Take(&g.sets[g.setAt].vars)
+	from := int32(len(g.list))
+	for _, v := range vars {
+		g.list = append(g.list, g.locals[int(v)])
+	}
+	first := len(g.stack) - n
+	for i := range n {
+		g.list = append(g.list, g.stack[first+i])
+	}
+	e := g.newEdge(from)
+	pre := g.cur
+	g.end(node{op: nJump, a: -1, b: e, c: -1})
+	g.loop = l
+	b := g.newBlock(pre)
+	g.forget()
+	g.enterBlock(e, b)
+	for i, v := range vars {
+		// A local's kind is what it was declared as.
+		t := g.localType(m, int(v))
+		fl := refFlags(t)
+		if !g.isNonNull(g.locals[int(v)]) {
+			fl &^= fNonNull
+		}
+		g.locals[int(v)] = g.add(node{op: nPhi, kind: codeOf(t), flag: fl, a: -1, b: -1, c: -1, imm: uint64(i)})
+	}
+	for i := range n {
+		g.stack[first+i] = g.add(node{op: nPhi, kind: codeOf(bt.param(m, i)), flag: refFlags(bt.param(m, i)), a: -1, b: -1, c: -1, imm: uint64(len(vars) + i)})
+	}
+	g.blocks[int(b)].nphi = int32(len(vars) + n)
+	g.ctl[k].vars = move vars
+	flag := g.pure(nFlag, tI64, -1, -1, -1, 0, 0)
+	_ = g.add(node{op: nPoll, a: flag, b: -1, c: -1})
+}
+
+func (g *const graph) localType(m *const Module, i int) ValType {
+	sig := m.sigOf(uint32(g.fn))
+	if i < len(sig.Params) {
+		return sig.Params[i]
+	}
+	i -= len(sig.Params)
+	r := reader{base: addrOf(m.bytes[:]), pos: int(m.funcs[g.fn].start), end: int(m.funcs[g.fn].end)}
+	for range int(r.u32("")) {
+		n := int(r.u32(""))
+		k := r.valType(len(m.types))
+		if i < n {
+			return k
+		}
+		i -= n
+	}
+	panic("wasm: no such local")
+}
+
+func (g *graph) condBranch(cond, yes, no int32) {
+	cond = g.low(cond)
+	// The condition may be a comparison with zero.
+	for {
+		c := g.nodes[int(cond)]
+		if c.op == int16(opI32Eq) && g.isConst(c.b) && g.nodes[int(c.b)].imm == 0 {
+			cond = c.a
+			yes, no = no, yes
+		} else if c.op == int16(opI32Ne) && g.isConst(c.b) && g.nodes[int(c.b)].imm == 0 {
+			cond = c.a
+		} else {
+			break
+		}
+	}
+	g.end(node{op: nBr, a: cond, b: yes, c: no})
+}
+
+func (g *graph) snap() int32 {
+	at := int32(len(g.snaps))
+	g.snaps = append(g.snaps, g.locals...)
+	return at
+}
+
+func (g *graph) ifOp(m *const Module) {
+	bt := g.r.blockType(m)
+	cond := g.pop()
+	k := g.enter(m, cIf, bt)
+	g.fork(m, k, cond)
+}
+
+// fork starts the first part of an if.
+func (g *graph) fork(m *const Module, k int, cond int32) {
+	bt := g.ctl[k].bt
+	var saved Vec[int32]
+	saved = append(saved, g.locals...)
+	g.ctl[k].saved = move saved
+	for i := range bt.nParams(m) {
+		v := g.stack[int(g.ctl[k].base)+i]
+		s := &g.ctl[k].saved
+		*s = append(*s, v)
+	}
+	yes := g.newEdge(int32(len(g.list)))
+	no := g.newEdge(int32(len(g.list)))
+	from := g.cur
+	g.condBranch(cond, yes, no)
+	g.ctl[k].other = no
+	t0 := g.newBlock(from)
+	g.enterBlock(yes, t0)
+}
+
+func (g *graph) elseOp(m *const Module, end bool) {
+	k := len(g.ctl) - 1
+	if g.cur >= 0 {
+		g.jump(m, k)
+	}
+	no := g.ctl[k].other
+	if no < 0 {
+		// See enterLoop.
+		g.ctl[k].kind = cElse
+		if !end {
+			g.die(m)
+		}
+		return
+	}
+	t1 := g.newBlock(g.edges[int(no)].from)
+	g.enterBlock(no, t1)
+	g.stack.Truncate(int(g.ctl[k].base))
+	for i := 0; i < len(g.ctl[k].saved); i++ {
+		v := g.ctl[k].saved[i]
+		if i < len(g.locals) {
+			g.locals[i] = v
+		} else {
+			g.push(v)
+		}
+	}
+	g.ctl[k].kind = cElse
+}
+
+func (g *graph) endOp(m *const Module) {
+	k := len(g.ctl) - 1
+	kind := g.ctl[k].kind
+	switch kind {
+	case cIf:
+		g.elseOp(m, true)
+	case cTry:
+		g.try = g.ctl[k].outer
+	case cTryTable:
+		g.endTryTable(m)
+	}
+	if kind == cLoop && g.ctl[k].unrolled && g.cur >= 0 {
+		// The end of the loop is the end of the block around all copies.
+		g.jump(m, k-1)
+	}
+	if kind == cLoop && g.ctl[k].copies > 0 {
+		g.ctl[k].copies--
+		edges := mem.Take(&g.ctl[k].edges)
+		if len(edges) > 0 {
+			g.stack.Truncate(int(g.ctl[k].base))
+			g.merge(edges[:], g.ctl[k].bt.nParams(m))
+			g.r.pos = g.ctl[k].body
+			return
+		}
+	}
+	if kind == cLoop {
+		l := int(g.ctl[k].loop)
+		g.loops[l].end = int32(len(g.blocks))
+		if g.cur >= 0 {
+			// What follows is not part of the loop.
+			e := g.newEdge(0)
+			from := g.cur
+			g.end(node{op: nJump, a: -1, b: e, c: -1})
+			g.loop = g.loops[l].parent
+			t2 := g.newBlock(from)
+			g.enterBlock(e, t2)
+		}
+		g.loop = g.loops[l].parent
+		again := g.ctl[k].unrolled
+		_ = g.ctl.Pop()
+		if again {
+			g.endOp(m)
+			return
+		}
+		g.after(m)
+		return
+	}
+	n := g.ctl[k].bt.nResults(m)
+	if kind == cFunc && g.level == 0 {
+		if g.cur >= 0 {
+			g.jump(m, k)
+		}
+		_ = g.ctl.Pop()
+		return
+	}
+	if len(g.ctl[k].edges) == 0 {
+		// Only the end is a way here.
+		_ = g.ctl.Pop()
+		g.after(m)
+		return
+	}
+	if g.cur >= 0 {
+		g.jump(m, k)
+	}
+	edges := mem.Take(&g.ctl[k].edges)
+	g.stack.Truncate(int(g.ctl[k].base))
+	g.merge(edges[:], n)
+	_ = g.ctl.Pop()
+}
+
+func (g *graph) after(m *const Module) {
+	if g.cur < 0 && len(g.ctl) > 0 && g.r.more() {
+		g.r.skipDead(len(m.types))
+	}
+}
+
+func (g *graph) brTable(m *const Module) {
+	n := int(g.r.u32(""))
+	x := g.pop()
+	var made Vec[int32]
+	for range len(g.ctl) {
+		made = append(made, -1)
+	}
+	var es Vec[int32]
+	for range n + 1 {
+		k := g.label()
+		if g.ctl[k].kind == cFunc && g.level == 0 {
+			// Its place is taken by a block that returns.
+			if made[k] < 0 {
+				made[k] = g.newEdge(int32(len(g.list)))
+			}
+		} else if made[k] < 0 {
+			made[k] = g.branch(m, k)
+		}
+		es = append(es, made[k])
+	}
+	at := int32(len(g.list))
+	g.list = append(g.list, es...)
+	from := g.cur
+	g.end(node{op: nTable, a: x, b: at, c: int32(n + 1)})
+	if g.level == 0 {
+		for k := range len(g.ctl) {
+			if g.ctl[k].kind == cFunc && made[k] >= 0 {
+				t3 := g.newBlock(from)
+				g.enterBlock(made[k], t3)
+				g.jump(m, k)
+			}
+		}
+	}
+}
+
+func (g *graph) brIf(m *const Module, k int, cond int32, want bool) {
+	from := g.cur
+	ret := g.ctl[k].kind == cFunc && g.level == 0
+	yes := int32(-1)
+	if ret {
+		yes = g.newEdge(int32(len(g.list)))
+	} else {
+		yes = g.branch(m, k)
+	}
+	no := g.newEdge(int32(len(g.list)))
+	if want {
+		g.condBranch(cond, yes, no)
+	} else {
+		g.condBranch(cond, no, yes)
+	}
+	if ret {
+		t4 := g.newBlock(from)
+		g.enterBlock(yes, t4)
+		g.jump(m, k)
+	}
+	t5 := g.newBlock(from)
+	g.enterBlock(no, t5)
+}
+
+// effect adds an instruction that is not pure, compiled as the baseline
+// compiler does.
+func (g *graph) raw(op int, kind uint8, a, b, c int32, at int, flag uint16) int32 {
+	return g.add(node{op: int16(op), kind: kind, a: a, b: b, c: c, imm: uint64(at), flag: fRaw | flag})
+}
+
+func (g *graph) bulk(m *const Module, op int) {
+	n, kind := 3, tNone
+	at := g.pos
+	x := g.r.u32("")
+	switch op {
+	case opMemoryGrow:
+		n, kind = 1, codeOf(addrType(m.mems[int(x)].lim.is64))
+	case opDataDrop, opElemDrop:
+		n = 0
+	case opTableSize:
+		n, kind = 0, codeOf(addrType(m.tables[int(x)].lim.is64))
+	case opTableGet:
+		n, kind = 1, tRef
+	case opTableSet:
+		n = 2
+	case opTableGrow:
+		n, kind = 2, codeOf(addrType(m.tables[int(x)].lim.is64))
+	case opMemoryInit, opMemoryCopy, opTableInit, opTableCopy:
+		_ = g.r.u32("")
+	}
+	g.called()
+	t6 := g.args(n)
+	v := g.add(node{op: nBulk, kind: kind, a: t6, b: int32(n), c: int32(op), imm: uint64(at)})
+	if kind != tNone {
+		g.push(v)
+	}
+}
+
+// args moves n operands to the list.
+func (g *graph) args(n int) int32 {
+	at := int32(len(g.list))
+	first := len(g.stack) - n
+	for i := range n {
+		g.list = append(g.list, g.stack[first+i])
+	}
+	g.stack.Truncate(first)
+	return at
+}
+
+// called notes that the loops around have a call.
+func (g *graph) called() {
+	g.forget()
+	for l := g.loop; l >= 0; l = g.loops[int(l)].parent {
+		if g.loops[int(l)].calls {
+			break
+		}
+		g.loops[int(l)].calls = true
+	}
+}
+
+func (g *graph) call(m *const Module, sig *const FuncType, kind callKind, target uint64, ref int32, tail bool) {
+	n := len(sig.Params)
+	if ref >= 0 {
+		g.push(ref) // behind the arguments
+		n++
+	}
+	at := g.args(n)
+	c := int32(kind)
+	if tail {
+		g.tails = true
+		g.end(node{op: nCall, a: at, b: int32(n), c: c | 256, imm: target})
+		g.die(m)
+		return
+	}
+	g.called()
+	g.result(m, sig, node{op: nCall, a: at, b: int32(n), c: c, imm: target})
+}
+
+// result adds a call and pushes what it returns.
+func (g *graph) result(m *const Module, sig *const FuncType, n node) {
+	x := g.add(n)
+	for i, t := range sig.Results {
+		t7 := g.add(node{op: nProj, kind: codeOf(t), flag: refFlags(t), a: x, b: -1, c: -1, imm: uint64(i)})
+		g.push(t7)
+	}
+	g.mayThrow(m, true)
+}
+
+// fits reports whether a function is small enough to be compiled in place.
+func (g *const graph) fits(m *const Module, f int) bool {
+	d := m.funcs[f]
+	size := int(d.end - d.start)
+	limit := 80
+	if g.loop >= 0 {
+		limit = 260
+	}
+	if size > limit || g.level >= 6 || size > g.budget || g.try >= 0 {
+		return false
+	}
+	same := 0
+	for i := g.inl; i >= 0; i = g.inls[int(i)].parent {
+		if int(g.inls[int(i)].fn) == f {
+			same++
+		}
+	}
+	if g.root == f {
+		same++
+	}
+	if same > 1 {
+		return false
+	}
+	return true
+}
+
+// speculate compiles a call_indirect whose callees are known so far, those that
+// are small in place: with a question for each, and the call if it is another.
+func (g *graph) speculate(m *const Module, ty, pos, which int, ref int32) {
+	f := -1
+	word := uintptr(0)
+	if which < maxCalleeFeed {
+		f, word = m.likelyCallee(g.fn, pos, which)
+	}
+	if f < 0 || m.types[int(m.funcs[f].typ)].canon != m.types[ty].canon || !g.fits(m, f) {
+		if which == 0 {
+			g.call(m, &m.types[ty].sig, callRef, uint64(ty), ref, false)
+			return
+		}
+		c := int32(callRef)
+		if which == maxCalleeFeed {
+			c |= callCold
+		} else if word != 0 {
+			c |= callCold | callNote
+			g.notes = append(g.notes, word)
+		}
+		g.push(ref)
+		n := len(m.types[ty].sig.Params) + 1
+		at := g.args(n)
+		if c&callNote != 0 {
+			g.list = append(g.list, int32(len(g.notes)-1))
+		}
+		if c&callCold == 0 {
+			g.called()
+		} else {
+			g.forget()
+		}
+		g.result(m, &m.types[ty].sig, node{op: nCall, a: at, b: int32(n), c: c, imm: uint64(ty)})
+		return
+	}
+	is := g.pure(nIs, tI32, ref, -1, -1, uint64(f), 0)
+	k := g.enter(m, cIf, blockType{one: ValType{}, sig: int32(ty)})
+	g.ctl[k].hidden = true
+	g.fork(m, k, is)
+	if !g.inlined(m, f) {
+		g.call(m, &m.types[ty].sig, callDirect, uint64(f), -1, false)
+	}
+	g.elseOp(m, false)
+	g.speculate(m, ty, pos, which+1, ref)
+	g.endOp(m)
+}
+
+// inlined compiles the callee in place if it is small.
+func (g *graph) inlined(m *const Module, f int) bool {
+	if !g.fits(m, f) {
+		return false
+	}
+	size := int(m.funcs[f].end - m.funcs[f].start)
+	sets := mem.Take(&g.sets)
+	setAt := g.setAt
+	if !g.scan(m, f, true) {
+		g.sets = move sets
+		g.setAt = setAt
+		return false
+	}
+	g.budget -= size
+	g.inls = append(g.inls, inlineAt{parent: g.inl, fn: int32(f), pos: g.pos})
+	inl, fn, r := g.inl, g.fn, g.r
+	n := len(m.sigOf(uint32(f)).Params)
+	locals := mem.Take(&g.locals)
+	first := len(g.stack) - n
+	for i := range n {
+		g.locals = append(g.locals, g.stack[first+i])
+	}
+	g.stack.Truncate(first)
+	g.inl = int32(len(g.inls) - 1)
+	g.fn = f
+	g.level++
+	g.body(m, f)
+	g.level--
+	g.inl, g.fn, g.r = inl, fn, r
+	g.locals = move locals
+	g.sets = move sets
+	g.setAt = setAt
+	if g.cur < 0 && !g.bad {
+		g.die(m)
+	}
+	return true
+}
+
+func (g *graph) step(m *const Module) {
+	at := g.r.pos
+	op := g.r.opcode()
+	switch op {
+	case opNop:
+	case opUnreachable:
+		g.end(node{op: nDead, a: -1, b: -1, c: -1})
+		g.die(m)
+	case opBlock:
+		bt := g.r.blockType(m)
+		_ = g.enter(m, cBlock, bt)
+	case opLoop:
+		g.loopOp(m)
+	case opIf:
+		g.ifOp(m)
+	case opElse:
+		g.elseOp(m, false)
+	case opEnd:
+		g.endOp(m)
+	case opBr, opReturn:
+		k := 0
+		if op == opBr {
+			k = g.label()
+		} else {
+			// The function that the code is from.
+			k = len(g.ctl) - 1
+			for g.ctl[k].kind != cFunc {
+				k--
+			}
+		}
+		g.jump(m, k)
+		g.die(m)
+	case opBrIf:
+		k := g.label()
+		cond := g.pop()
+		if g.isConst(cond) {
+			if g.nodes[int(cond)].imm != 0 {
+				g.jump(m, k)
+				g.die(m)
+			}
+			return
+		}
+		g.brIf(m, k, cond, true)
+	case opBrTable:
+		g.brTable(m)
+		g.die(m)
+	case opBrOnNull:
+		k := g.label()
+		x := g.pop()
+		t8 := g.constant(tI64, 0)
+		cond := g.compare(opI64Eq, x, t8)
+		g.brIf(m, k, cond, true)
+		g.push(x)
+	case opBrOnNonNull:
+		k := g.label()
+		t9 := g.constant(tI64, 0)
+		cond := g.compare(opI64Ne, g.stack[len(g.stack)-1], t9)
+		g.brIf(m, k, cond, true)
+		_ = g.pop()
+	case opCallFunction, opReturnCall:
+		f := int(g.r.u32(""))
+		if f >= m.impFuncs && op == opCallFunction && g.inlined(m, f) {
+			return
+		}
+		kind := callDirect
+		if f < m.impFuncs {
+			kind = callImport
+		}
+		g.call(m, m.sigOf(uint32(f)), kind, uint64(f), -1, op == opReturnCall)
+	case opCallIndirect, opReturnCallIndirect:
+		at := g.r.pos
+		ty := g.r.u32("")
+		tab := g.r.u32("")
+		if !m.types[int(ty)].final {
+			g.called()
+		}
+		x := g.pop()
+		ref := g.add(node{op: nIndirect, kind: tRef, a: x, b: -1, c: -1, imm: uint64(tab)<<32 | uint64(ty)})
+		if op == opCallIndirect {
+			g.speculate(m, int(ty), at, 0, ref)
+			return
+		}
+		g.call(m, &m.types[int(ty)].sig, callRef, uint64(ty), ref, true)
+	case opCallRef, opReturnCallRef:
+		at := g.r.pos
+		ty := int(g.r.u32(""))
+		x := g.pop()
+		_ = g.add(node{op: nNull, a: x, b: -1, c: -1, imm: uint64(TrapNullRef)})
+		if op == opCallRef {
+			g.speculate(m, ty, at, 0, x)
+			return
+		}
+		g.call(m, &m.types[ty].sig, callRef, uint64(ty), x, true)
+	case opThrow:
+		tag := int(g.r.u32(""))
+		n := len(m.types[int(m.tags[tag])].sig.Params)
+		at := g.args(n)
+		g.called()
+		_ = g.add(node{op: nThrow, a: at, b: int32(n), c: -1, imm: uint64(tag)})
+		g.mayThrow(m, false)
+		g.die(m)
+	case opThrowRef, opRethrow:
+		x := int32(-1)
+		if op == opThrowRef {
+			x = g.pop()
+		} else {
+			x = g.ctl[g.label()].exn
+		}
+		g.called()
+		_ = g.add(node{op: nThrowRef, a: x, b: -1, c: -1})
+		g.mayThrow(m, false)
+		g.die(m)
+	case opTry:
+		g.tryOp(m)
+	case opCatch, opCatchAll:
+		g.catchOp(m, op)
+	case opTryTable:
+		g.tryTable(m)
+	case opDrop:
+		_ = g.pop()
+	case opSelect, opSelectWithType:
+		if op == opSelectWithType {
+			g.r.skipImm(op, len(m.types))
+		}
+		c := g.pop()
+		y := g.pop()
+		x := g.pop()
+		t10 := g.choose(c, x, y)
+		g.push(t10)
+	case opLocalGet:
+		i := int(g.r.u32(""))
+		g.push(g.locals[i])
+	case opLocalSet:
+		i := int(g.r.u32(""))
+		g.locals[i] = g.pop()
+	case opLocalTee:
+		i := int(g.r.u32(""))
+		g.locals[i] = g.stack[len(g.stack)-1]
+	case opGlobalGet:
+		i := int(g.r.u32(""))
+		k := codeOf(m.globals[i].t)
+		fl := refFlags(m.globals[i].t)
+		if !m.globals[i].mut {
+			t11 := g.pure(int16(op), k, -1, -1, -1, uint64(at), fRaw|fl)
+			g.push(t11)
+		} else if v := g.recallGlobal(int32(i)); v >= 0 {
+			g.push(v)
+		} else {
+			t12 := g.raw(op, k, -1, -1, -1, at, fl)
+			g.remember(mGlobRead, -2, int32(i), t12, 0)
+			g.push(t12)
+		}
+	case opGlobalSet:
+		i := int(g.r.u32(""))
+		x := g.pop()
+		_ = g.raw(op, tNone, x, -1, -1, at, 0)
+		g.remember(mGlobWrite, -2, int32(i), x, 0)
+	case opI32Const:
+		v := uint64(uint32(g.r.i32("")))
+		k := g.constant(tI32, v)
+		g.push(k)
+	case opF32Const:
+		v := uint64(g.r.fixed32())
+		k := g.constant(tF32, v)
+		g.push(k)
+	case opI64Const:
+		v := uint64(g.r.i64(""))
+		k := g.constant(tI64, v)
+		g.push(k)
+	case opF64Const:
+		v := g.r.fixed64()
+		k := g.constant(tF64, v)
+		g.push(k)
+	case opS128Const:
+		g.r.pos += 16
+		t17 := g.pure(int16(op), tV128, -1, -1, -1, uint64(at), fRaw)
+		g.push(t17)
+	case opRefNull:
+		_ = g.r.heapType(len(m.types))
+		t18 := g.constant(tRef, 0)
+		g.push(t18)
+	case opRefIsNull:
+		x := g.pop()
+		t19 := g.constant(tI64, 0)
+		t20 := g.compare(opI64Eq, x, t19)
+		g.push(t20)
+	case opRefFunc:
+		_ = g.r.u32("")
+		t21 := g.pure(int16(op), tRef, -1, -1, -1, uint64(at), fRaw|fNonNull)
+		g.push(t21)
+	case opRefAsNonNull:
+		x := g.stack[len(g.stack)-1]
+		if !g.isNonNull(x) {
+			_ = g.add(node{op: nNull, a: x, b: -1, c: -1, imm: uint64(TrapNullRef)})
+		}
+	case opMemorySize:
+		i := int(g.r.u32(""))
+		t22 := g.raw(op, codeOf(addrType(m.mems[i].lim.is64)), -1, -1, -1, at, 0)
+		g.push(t22)
+	case opAtomicFence:
+		g.r.pos++
+		g.forgetLinear()
+		_ = g.raw(op, tNone, -1, -1, -1, at, 0)
+	case opMemoryGrow, opDataDrop, opElemDrop, opTableSize, opTableGet, opTableSet, opMemoryFill, opTableGrow, opTableFill,
+		opMemoryInit, opMemoryCopy, opTableInit, opTableCopy:
+		g.bulk(m, op)
+	case opRefEq:
+		y := g.pop()
+		x := g.pop()
+		c := g.compare(opI64Eq, x, y)
+		g.push(c)
+	default:
+		if op >= baseGC {
+			g.gc(m, op, at)
+			return
+		}
+		g.plain(m, op, at)
+	}
+}
+
+// plain is for instructions that take operands and make a result.
+func (g *graph) plain(m *const Module, op, at int) {
+	t := opTab[op]
+	kind := uint8(t.sig & 15)
+	n := 0
+	for s := t.sig >> 4; s != 0; s >>= 4 {
+		n++
+	}
+	switch t.cls {
+	case clsLoad, clsStore:
+		im := g.r.memImm()
+		if g.guard && im.mem == 0 && !m.mems[0].lim.is64 && (op < baseSimd || op == opS128LoadMem || op == opS128StoreMem) {
+			g.access(op, kind, t, im.off)
+			return
+		}
+		if t.cls == clsStore && im.mem == 0 {
+			g.forgetLinear()
+		}
+		if !g.guard || m.mems[im.mem].lim.is64 || im.mem != 0 || op >= baseSimd {
+			g.temps = true
+		}
+	case clsAtomicWait, clsAtomicNotify:
+		_ = g.r.memImm()
+		g.called()
+		t23 := g.args(n)
+		v := g.add(node{op: nBulk, kind: kind, a: t23, b: int32(n), c: int32(op), imm: uint64(at)})
+		g.push(v)
+		return
+	case clsAtomicLoad, clsAtomicStore, clsAtomicRmw, clsAtomicCas:
+		_ = g.r.memImm()
+		if t.cls != clsAtomicLoad {
+			g.forgetLinear()
+		}
+		g.temps = true
+	case clsLoadLane, clsStoreLane:
+		im := g.r.memImm()
+		g.r.pos++
+		if t.cls == clsStoreLane && im.mem == 0 {
+			g.forgetLinear()
+		}
+		g.temps = true
+	case clsExtract, clsReplace:
+		g.r.pos++
+	default:
+		if op == opI8x16Shuffle {
+			g.r.pos += 16
+		} else if op < baseNumeric {
+			g.scalar(op, kind, n)
+			return
+		} else {
+			at = 0
+		}
+	}
+	x := [3]int32{-1, -1, -1}
+	for i := n - 1; i >= 0; i-- {
+		x[i] = g.pop()
+	}
+	v := int32(-1)
+	switch t.cls {
+	case clsExtract, clsReplace, clsSimple, clsSpecial:
+		v = g.pure(int16(op), kind, x[0], x[1], x[2], uint64(at), fRaw)
+	default:
+		v = g.raw(op, kind, x[0], x[1], x[2], at, 0)
+	}
+	if kind != tNone {
+		g.push(v)
+	}
+}
+
+// access is a load or store of memory 0 with guard pages behind it: the
+// address needs no check.
+func (g *graph) access(op int, kind uint8, t opMeta, off uint64) {
+	v, rawV := int32(-1), int32(-1)
+	if t.cls == clsStore {
+		rawV = g.pop()
+		v = rawV
+		if op == opI32StoreMem || op == opI32StoreMem8 || op == opI32StoreMem16 || op == opI64StoreMem8 || op == opI64StoreMem16 || op == opI64StoreMem32 {
+			v = g.low(v)
+		}
+	}
+	x := g.pop()
+	size := 1 << t.size
+	base, effOff := x, off
+	if g.isConst(x) {
+		base = -1
+		effOff = uint64(uint32(g.nodes[int(x)].imm)) + off
+	}
+	if t.cls == clsLoad {
+		if r := g.recallLinear(op, base, effOff, uint64(size)); r >= 0 {
+			g.push(r)
+			return
+		}
+	}
+	n := node{op: int16(op), kind: kind, a: x, b: v, c: -1}
+	switch {
+	case g.isConst(x):
+		ea := effOff
+		if asm.IsMemOffset(int64(ea), size) {
+			n.a = -1
+			n.imm = ea
+		} else {
+			n.a = g.constant(tI64, ea)
+		}
+	case off == 0:
+	case asm.IsMemOffset(int64(off), size):
+		n.a = g.pure(nAddr, tI64, x, -1, -1, 0, 0)
+		n.imm = off
+		n.flag = fAddrMod
+	default:
+		t24 := g.constant(tI64, off)
+		n.a = g.pure(int16(opI64Add), tI64, x, t24, -1, 0, 0)
+	}
+	r := g.add(n)
+	if t.cls == clsLoad {
+		g.remember(mLinRead, base, int32(op), r, effOff)
+		g.push(r)
+	} else {
+		g.remember(mLinWrite, base, int32(op), rawV, effOff)
+	}
+}
+
+// low is a node with the same lower half as an i32, for those that read no more.
+func (g *const graph) low(x int32) int32 {
+	if n := g.nodes[int(x)]; n.op == int16(opI32ConvertI64) {
+		return n.a
+	}
+	return x
+}
+
+func (g *graph) choose(c, x, y int32) int32 {
+	if g.isConst(c) {
+		if g.nodes[int(c)].imm != 0 {
+			return x
+		}
+		return y
+	}
+	if x == y {
+		return x
+	}
+	for {
+		n := g.nodes[int(c)]
+		if n.op != int16(opI32Eq) && n.op != int16(opI32Ne) || !g.isConst(n.b) || g.nodes[int(n.b)].imm != 0 {
+			break
+		}
+		c = n.a
+		if n.op == int16(opI32Eq) {
+			x, y = y, x
+		}
+	}
+	return g.pure(int16(opSelect), max(g.kindOf(x), g.kindOf(y)), x, y, c, 0, 0)
+}
+
+// Exceptions.
+
+// mayThrow ends the block after a call or throw if handlers are around it.
+func (g *graph) mayThrow(m *const Module, returns bool) {
+	if g.try < 0 {
+		if !returns {
+			g.end(node{op: nMayThrow, a: int32(len(g.list)), b: -1, c: 0})
+		}
+		return
+	}
+	if g.caught < 0 {
+		// It has no place of its own: the unwinder brings it.
+		g.nodes = append(g.nodes, node{op: nCaught, kind: tRef, a: -1, b: -1, c: -1, flag: fPure, block: g.cur, pos: g.pos, inl: g.inl})
+		g.caught = int32(len(g.nodes) - 1)
+	}
+	var out Vec[int32]
+	for t := g.try; t >= 0; t = g.ctl[int(t)].outer {
+		all := false
+		for i := range len(g.ctl[int(t)].catches) {
+			at := int32(len(g.snaps))
+			g.snaps = append(g.snaps, g.locals...)
+			g.snaps = append(g.snaps, g.caught)
+			e := g.newEdge(at)
+			c := &g.ctl[int(t)].catches[i]
+			c.edges = append(c.edges, e)
+			out = append(out, c.tag, e)
+			all = all || c.tag < 0
+		}
+		if all {
+			break
+		}
+	}
+	g.handlers += len(out)
+	if g.handlers > 20000 {
+		g.bad = true
+	}
+	at := int32(len(g.list))
+	g.list = append(g.list, out...)
+	b := int32(-1)
+	if returns {
+		b = g.newEdge(int32(len(g.list)))
+	}
+	from := g.cur
+	g.end(node{op: nMayThrow, a: at, b: b, c: int32(len(out) / 2)})
+	if returns {
+		next := g.newBlock(from)
+		g.enterBlock(b, next)
+	}
+}
+
+func (g *graph) enterTry(k int) {
+	g.ctl[k].outer = g.try
+	g.try = int32(k)
+}
+
+// tryOp looks ahead for the clauses: calls in the body need them.
+func (g *graph) tryOp(m *const Module) {
+	bt := g.r.blockType(m)
+	k := g.enter(m, cTry, bt)
+	r := reader{base: g.r.base, pos: g.r.pos, end: g.r.end}
+	for {
+		r.skipDead(len(m.types))
+		op := r.opcode()
+		if op == opEnd {
+			break
+		}
+		tag := int32(-1)
+		if op == opCatch {
+			tag = int32(r.u32(""))
+		}
+		c := &g.ctl[k].catches
+		*c = append(*c, gcatch{tag: tag, ref: false, label: -1})
+	}
+	g.enterTry(k)
+}
+
+func (g *graph) catchOp(m *const Module, op int) {
+	k := len(g.ctl) - 1
+	tag := -1
+	if op == opCatch {
+		tag = int(g.r.u32(""))
+	}
+	if g.cur >= 0 {
+		g.jump(m, k)
+	}
+	if g.ctl[k].kind == cTry {
+		g.ctl[k].kind = cCatch
+		g.try = g.ctl[k].outer
+	}
+	i := int(g.ctl[k].caught)
+	g.ctl[k].caught++
+	edges := mem.Take(&g.ctl[k].catches[i].edges)
+	g.stack.Truncate(int(g.ctl[k].base))
+	if len(edges) == 0 {
+		g.die(m) // nothing throws
+		return
+	}
+	g.merge(edges[:], 1)
+	x := g.pop()
+	g.ctl[k].exn = x
+	if tag >= 0 {
+		g.payload(m, tag, x)
+	}
+}
+
+// payload pushes the values of an exception.
+func (g *graph) payload(m *const Module, tag int, x int32) {
+	off := uint64(xData)
+	for _, t := range m.types[int(m.tags[tag])].sig.Params {
+		v := g.pure(nPayload, codeOf(t), x, -1, -1, off, 0)
+		g.push(v)
+		off += uint64(8 * t.words())
+	}
+}
+
+func (g *graph) tryTable(m *const Module) {
+	bt := g.r.blockType(m)
+	k := g.enter(m, cTryTable, bt)
+	for range int(g.r.u32("")) {
+		kind := g.r.u8()
+		tag := int32(-1)
+		if kind < 2 {
+			tag = int32(g.r.u32(""))
+		}
+		label := int32(g.r.u32(""))
+		c := &g.ctl[k].catches
+		*c = append(*c, gcatch{tag: tag, ref: kind&1 != 0, label: label})
+	}
+	g.enterTry(k)
+}
+
+// endTryTable makes the blocks that go from a handler to its label.
+func (g *graph) endTryTable(m *const Module) {
+	k := len(g.ctl) - 1
+	g.try = g.ctl[k].outer
+	if g.cur >= 0 {
+		g.jump(m, k)
+	}
+	for i := range len(g.ctl[k].catches) {
+		edges := mem.Take(&g.ctl[k].catches[i].edges)
+		if len(edges) == 0 {
+			continue
+		}
+		c := &g.ctl[k].catches[i]
+		tag, ref, label := c.tag, c.ref, int(c.label)
+		g.stack.Truncate(int(g.ctl[k].base))
+		g.merge(edges[:], 1)
+		x := g.pop()
+		if tag >= 0 {
+			g.payload(m, int(tag), x)
+		}
+		if ref {
+			g.push(x)
+		}
+		// The label counts from outside of the try_table.
+		at := k - 1
+		for {
+			if !g.ctl[at].hidden {
+				if label == 0 {
+					break
+				}
+				label--
+			}
+			at--
+		}
+		g.jump(m, at)
+	}
+}

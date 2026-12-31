@@ -1,0 +1,590 @@
+package vm
+
+// Promise (ECMA-262 §27.2).
+
+func (vm VM) setupPromise() {
+	p := vm.protoObj(rPromiseProto, vm.in(rObjectProto))
+	c := vm.ctorG("Promise", 1, promiseCtor, p.v())
+	vm.setIn(rPromise, c.v())
+	_ = vm.getterSym(c, sySpecies, "[Symbol.species]", returnThis)
+	vm.setIn(rPromiseSpecies, vm.ownRaw(c, vm.sy(sySpecies)))
+	vm.setIn(rPromiseShape, Value(vm.rootShape(p.v(), 0, clsOther)))
+	vm.setIn(rPromiseAllFn, vm.fn(c, "all", 1, promiseAll).v())
+	vm.setIn(rPromiseSettledFn, vm.fn(c, "allSettled", 1, promiseAllSettled).v())
+	vm.setIn(rPromiseAnyFn, vm.fn(c, "any", 1, promiseAny).v())
+	_ = vm.fn(c, "race", 1, promiseRace)
+	vm.setIn(rPromiseResolveFn, vm.fn(c, "resolve", 1, promiseResolveFn).v())
+	_ = vm.fn(c, "reject", 1, promiseRejectFn)
+	_ = vm.fn(c, "withResolvers", 0, promiseWithResolvers)
+	_ = vm.fn(c, "try", 1, promiseTry)
+	vm.setIn(rPromiseThen, vm.fn(p, "then", 2, promThen).v())
+	_ = vm.fn(p, "catch", 1, promCatch)
+	_ = vm.fn(p, "finally", 1, promFinally)
+	vm.tag(p, "Promise")
+	vm.setIn(rAsyncCoShape, Value(vm.rootShape(Null, 0, clsOther)))
+	vm.setIn(rResolveInfo, Value(vm.nativeV(vm.s().empty.v(), 1, resolveFn, 0).info()))
+	vm.setIn(rRejectInfo, Value(vm.nativeV(vm.s().empty.v(), 1, rejectFn, 0).info()))
+}
+
+func promiseCtor(vm VM, a Args) Value {
+	if !a.isNew() {
+		return vm.throwType("Promise constructor cannot be invoked without 'new'")
+	}
+	f := a.at(0)
+	if !isCallable(f) {
+		return vm.throwTypeK("Promise resolver %v is not a function", 0, f)
+	}
+	pr := vm.protoFrom(a.newTarget(), rPromiseProto)
+	if pr == Exc {
+		return Exc
+	}
+	p := vm.newPromise(pr)
+	res, rej := vm.resolvers(p)
+	if vm.call(f, Undefined, res, rej) == Exc {
+		if vm.s().interrupt&intTerminate != 0 {
+			return Exc
+		}
+		_ = vm.call(rej, Undefined, vm.takeExc())
+	}
+	return p.v()
+}
+
+// speciesOf is SpeciesConstructor.
+func (vm VM) speciesOf(o Obj, def Value) Value {
+	c := vm.getN(o, nConstructor)
+	if c == Exc || c == Undefined {
+		if c == Undefined {
+			return def
+		}
+		return c
+	}
+	if !c.isObj() {
+		return vm.throwTypeK("The .constructor property is not an object", 0, c)
+	}
+	s := vm.getK(Obj(c), vm.sy(sySpecies))
+	if s == Exc {
+		return Exc
+	}
+	if s.isNullish() {
+		return def
+	}
+	if !isCtor(s) {
+		return vm.throwType("object.constructor[Symbol.species] is not a constructor")
+	}
+	return s
+}
+
+// plainPromise: then, constructor and species of this promise are the built-in ones.
+func (vm VM) plainPromise(o Obj) bool {
+	if o.shapeID() != Shape(vm.in(rPromiseShape)).id() {
+		return false
+	}
+	x := &vm.x().extra
+	if x.prRealm == vm.s().realm && x.prEpoch == vm.s().epoch {
+		return x.prOK
+	}
+	return vm.checkPromise()
+}
+
+// checkPromise finds out for plainPromise whether Promise and its prototype are
+// as they were made. From then on a change of that is a new epoch.
+func (vm VM) checkPromise() bool {
+	x := &vm.x().extra
+	p, c := Obj(vm.in(rPromiseProto)), Obj(vm.in(rPromise))
+	vm.markAsProto(c)
+	vm.holdFuncs(p)
+	vm.holdFuncs(c)
+	is := func(vm VM, o Obj, k Key, want int) bool {
+		i := vm.slotOf(o, k)
+		return i >= 0 && vm.slotIs(o, i, want)
+	}
+	x.prOK = is(vm, p, vm.nm(nThen), rPromiseThen) && is(vm, p, vm.nm(nConstructor), rPromise) && is(vm, c, vm.sy(sySpecies), rPromiseSpecies)
+	x.prRealm = vm.s().realm
+	x.prEpoch = vm.s().epoch
+	return x.prOK
+}
+
+func promThen(vm VM, a Args) Value {
+	t := a.this()
+	if !t.isKind(KPromise) {
+		return vm.throwTypeK("Method Promise.prototype.then called on incompatible receiver %v", 0, t)
+	}
+	return vm.then(Obj(t), a.at(0), a.at(1))
+}
+
+// then is Promise.prototype.then.
+func (vm VM) then(t Obj, f, r Value) Value {
+	c := vm.in(rPromise)
+	if !vm.plainPromise(t) {
+		c = vm.speciesOf(t, c)
+	}
+	if c == Exc {
+		return Exc
+	}
+	if !isCallable(f) {
+		f = Undefined
+	}
+	if !isCallable(r) {
+		r = Undefined
+	}
+	if c == vm.in(rPromise) {
+		d := vm.newPromise(vm.in(rPromiseProto))
+		vm.addThen(t, d, f, r)
+		return d.v()
+	}
+	cap := vm.newCapability(c)
+	if cap == 0 {
+		return Exc
+	}
+	vm.addReaction(t, rcThen, Value(cap), f, r)
+	return recAt(cap, 0)
+}
+
+// invokeN calls a method by name.
+func (vm VM) invokeN(v Value, name int, args ...Value) Value {
+	f := vm.getV(v, vm.nm(name))
+	if f == Exc {
+		return Exc
+	}
+	if !isCallable(f) {
+		return vm.throwNotFunction(f)
+	}
+	return vm.call(f, v, args...)
+}
+
+func promCatch(vm VM, a Args) Value {
+	if t := a.this(); t.isKind(KPromise) && vm.plainPromise(Obj(t)) {
+		return vm.then(Obj(t), Undefined, a.at(0)) // its then is the built-in one
+	}
+	return vm.invokeN(a.this(), nThen, Undefined, a.at(0))
+}
+
+func promFinally(vm VM, a Args) Value {
+	t := a.this()
+	if !t.isObj() {
+		return vm.throwTypeK("Promise.prototype.finally called on non-object", 0, t)
+	}
+	c := vm.speciesOf(Obj(t), vm.in(rPromise))
+	if c == Exc {
+		return Exc
+	}
+	f := a.at(0)
+	if !isCallable(f) {
+		return vm.invokeN(t, nThen, f, f)
+	}
+	x := vm.closure(thenFinally, 1, f, c, True)
+	y := vm.closure(thenFinally, 1, f, c, False)
+	return vm.invokeN(t, nThen, x.v(), y.v())
+}
+
+// closure makes an anonymous native function with values: closed(a, i).
+func (vm VM) closure(f NativeFn, length int32, vals ...Value) Obj {
+	x := vm.nativeV(vm.s().empty.v(), length, f, 0)
+	x.setF(vm, fnFields, Value(vm.newRec(vals...)))
+	return x
+}
+
+func closed(a Args, i int) Value { return recAt(uintptr(a.fn().f(fnFields)), i) }
+
+func setClosed(vm VM, a Args, i int, v Value) { vm.recSet(uintptr(a.fn().f(fnFields)), i, v) }
+
+func thenFinally(vm VM, a Args) Value {
+	r := vm.call(closed(a, 0), Undefined)
+	if r == Exc {
+		return Exc
+	}
+	p := vm.promiseResolveC(closed(a, 1), r)
+	if p == Exc {
+		return Exc
+	}
+	g := vm.closure(valueThunk, 0, a.at(0))
+	if closed(a, 2) == False {
+		g = vm.closure(throwThunk, 0, a.at(0))
+	}
+	return vm.invokeN(p, nThen, g.v())
+}
+
+func valueThunk(vm VM, a Args) Value { return closed(a, 0) }
+func throwThunk(vm VM, a Args) Value { return vm.throw(closed(a, 0)) }
+
+// promiseResolveC is PromiseResolve(c, v).
+func (vm VM) promiseResolveC(c, v Value) Value {
+	if v.isKind(KPromise) {
+		if c == vm.in(rPromise) && vm.plainPromise(Obj(v)) {
+			return v // its constructor is this one
+		}
+		k := vm.getN(Obj(v), nConstructor)
+		if k == Exc {
+			return Exc
+		}
+		if sameValue(k, c) {
+			return v
+		}
+	}
+	if c == vm.in(rPromise) {
+		if !v.isObj() || vm.noThen(Obj(v)) {
+			return vm.newFulfilledPromise(v).v()
+		}
+		p := vm.newPromise(vm.in(rPromiseProto))
+		vm.resolvePromise(p, v)
+		return p.v()
+	}
+	cap := vm.newCapability(c)
+	if cap == 0 || vm.call(recAt(cap, 1), Undefined, v) == Exc {
+		return Exc
+	}
+	return recAt(cap, 0)
+}
+
+func promiseResolveFn(vm VM, a Args) Value {
+	if !a.this().isObj() {
+		return vm.throwType("PromiseResolve called on non-object")
+	}
+	return vm.promiseResolveC(a.this(), a.at(0))
+}
+
+func promiseRejectFn(vm VM, a Args) Value {
+	if a.this() == vm.in(rPromise) {
+		p := vm.newPromise(vm.in(rPromiseProto))
+		if vm.s().jitOn < 0 {
+			vm.debugReject(p, a.at(0))
+		}
+		vm.settle(p, a.at(0), false)
+		return p.v()
+	}
+	cap := vm.newCapability(a.this())
+	if cap == 0 || vm.call(recAt(cap, 2), Undefined, a.at(0)) == Exc {
+		return Exc
+	}
+	return recAt(cap, 0)
+}
+
+func promiseWithResolvers(vm VM, a Args) Value {
+	cap := vm.newCapability(a.this())
+	if cap == 0 {
+		return Exc
+	}
+	o := vm.newPlain()
+	vm.put(o, vm.atomKey("promise"), recAt(cap, 0))
+	vm.put(o, vm.atomKey("resolve"), recAt(cap, 1))
+	vm.put(o, vm.atomKey("reject"), recAt(cap, 2))
+	return o.v()
+}
+
+func promiseTry(vm VM, a Args) Value {
+	if !a.this().isObj() {
+		return vm.throwType("Promise.try called on non-object")
+	}
+	cap := vm.newCapability(a.this())
+	if cap == 0 {
+		return Exc
+	}
+	args := vm.newArray(0)
+	for i := 1; i < a.len(); i++ {
+		vm.push(args, a.at(i))
+	}
+	r := Exc
+	if isCallable(a.at(0)) {
+		r = vm.callList(a.at(0), Undefined, args, Undefined)
+	} else {
+		r = vm.throwNotFunction(a.at(0))
+	}
+	f := recAt(cap, 1)
+	if r == Exc {
+		if vm.s().interrupt&intTerminate != 0 {
+			return Exc
+		}
+		r = vm.takeExc()
+		f = recAt(cap, 2)
+	}
+	if vm.call(f, Undefined, r) == Exc {
+		return Exc
+	}
+	return recAt(cap, 0)
+}
+
+const (
+	pcAll int32 = iota
+	pcSettled
+	pcAny
+	pcRace
+)
+
+// combine is the common part of all, allSettled, any and race.
+func (vm VM) combine(a Args, kind int32) Value {
+	c := a.this()
+	cap := vm.newCapability(c)
+	if cap == 0 {
+		return Exc
+	}
+	if !vm.combineInner(a, kind, cap) {
+		if vm.s().interrupt&intTerminate != 0 {
+			return Exc
+		}
+		if vm.call(recAt(cap, 2), Undefined, vm.takeExc()) == Exc {
+			return Exc
+		}
+	}
+	return recAt(cap, 0)
+}
+
+func (vm VM) combineInner(a Args, kind int32, cap uintptr) bool {
+	c := a.this()
+	res := vm.getN(Obj(c), nResolve)
+	if res == Exc {
+		return false
+	}
+	if !isCallable(res) {
+		_ = vm.throwType("Promise resolve or reject function is not callable")
+		return false
+	}
+	vals := vm.newArray(0)
+	// The number of promises still open, and one for the loop.
+	left := vm.newRec(intV(1))
+	i := int32(0)
+	// What happens to a promise with the built-in then nobody sees: no function is
+	// made for such an element, its reaction does what the function would, see
+	// combined. share is what the reactions have in common.
+	share := uintptr(0)
+	if d := vm.dbg(); kind == pcAll && c == vm.in(rPromise) && res == vm.in(rPromiseResolveFn) && !d.on && !d.following {
+		share = vm.newRec(vals.v(), Value(left), recAt(cap, 1), recAt(cap, 2))
+	}
+	if arg := a.at(0); share != 0 && vm.arrayIterPlain(arg) && !Obj(arg).has(OFSparse) {
+		arr := Obj(arg)
+		n0 := int(arr.arrLen())
+		if n0 > 0 {
+			vel := vm.newVals(n0, n0, Undefined)
+			stp(uintptr(vals)+objElems, vel)
+			vals.setArrLen(uint32(n0))
+			vm.barrier(uintptr(vals))
+		}
+		x := &vm.x().extra
+		if x.prRealm != vm.s().realm || x.prEpoch != vm.s().epoch {
+			_ = vm.checkPromise()
+		}
+		prOK := x.prOK
+		prShapeID := Shape(vm.in(rPromiseShape)).id()
+		added := int32(0)
+		fastOnly := true
+		for idx := 0; ; idx++ {
+			if idx >= int(arr.arrLen()) {
+				if idx < int(vals.arrLen()) {
+					st32(vals.elems()+8, uint32(idx))
+					vals.setArrLen(uint32(idx))
+				}
+				break
+			}
+			v := Empty
+			if !arr.has(OFSparse) {
+				if el := arr.elems(); idx < valsLen(el) {
+					v = valsAt(el, idx)
+				}
+			} else {
+				if fastOnly {
+					stv(left+8, intV(1+added))
+					fastOnly = false
+				}
+				v = vm.getElem(arr.v(), intV(int32(idx)))
+				if v == Exc {
+					return false
+				}
+				if x.prRealm != vm.s().realm || x.prEpoch != vm.s().epoch {
+					prOK = vm.checkPromise()
+				}
+			}
+			if v == Empty {
+				if vm.s().protoElems != 0 {
+					if fastOnly {
+						stv(left+8, intV(1+added))
+						fastOnly = false
+					}
+					v = vm.getElem(arr.v(), intV(int32(idx)))
+					if v == Exc {
+						return false
+					}
+					if x.prRealm != vm.s().realm || x.prEpoch != vm.s().epoch {
+						prOK = vm.checkPromise()
+					}
+				} else {
+					v = Undefined
+				}
+			}
+			if idx >= int(vals.arrLen()) {
+				vm.push(vals, Undefined)
+			}
+			if prOK && v.isKind(KPromise) && Obj(v).shapeID() == prShapeID {
+				p := Obj(v)
+				if fastOnly {
+					added++
+				} else {
+					stv(left+8, intV(recAt(left, 0).int()+1))
+				}
+				if p.f(prState) == intV(1) {
+					stv(uintptr(p)+objFields+prHandled*8, True)
+					vm.enqueue(jbCombine, Value(share), p.f(prResult), intV(int32(idx)))
+				} else {
+					vm.addReaction(p, rcCombine, Value(share), intV(int32(idx)), Undefined)
+				}
+				continue
+			}
+			if prOK && !v.isObj() {
+				if fastOnly {
+					added++
+				} else {
+					stv(left+8, intV(recAt(left, 0).int()+1))
+				}
+				vm.enqueue(jbCombine, Value(share), v, intV(int32(idx)))
+				continue
+			}
+			// Fallback for non-plain promise or object (may invoke user JS / mutate arr).
+			if fastOnly {
+				stv(left+8, intV(1+added))
+				fastOnly = false
+			}
+			p := vm.promiseResolveC(c, v)
+			if p == Exc {
+				return false
+			}
+			if x.prRealm != vm.s().realm || x.prEpoch != vm.s().epoch {
+				prOK = vm.checkPromise()
+			}
+			stv(left+8, intV(recAt(left, 0).int()+1))
+			if p.isKind(KPromise) && vm.plainPromise(Obj(p)) {
+				vm.addReaction(Obj(p), rcCombine, Value(share), intV(int32(idx)), Undefined)
+				continue
+			}
+			once := vm.newRec(False)
+			f := vm.closure(combineStep, 1, Value(once), intV(int32(idx)), vals.v(), Value(left), recAt(cap, 1), intV(0)).v()
+			if vm.invokeN(p, nThen, f, recAt(cap, 2)) == Exc {
+				return false
+			}
+			if x.prRealm != vm.s().realm || x.prEpoch != vm.s().epoch {
+				prOK = vm.checkPromise()
+			}
+		}
+		n := added
+		if !fastOnly {
+			n = recAt(left, 0).int() - 1
+		}
+		stv(left+8, intV(n))
+		if n == 0 {
+			return vm.call(recAt(cap, 1), Undefined, vals.v()) != Exc
+		}
+		return true
+	}
+	if !vm.iterate(a.at(0), func(v Value) bool {
+		p := Exc
+		if share != 0 {
+			p = vm.promiseResolveC(c, v)
+		} else {
+			p = vm.call(res, c, v)
+		}
+		if p == Exc {
+			return false
+		}
+		if share != 0 && p.isKind(KPromise) && vm.plainPromise(Obj(p)) {
+			vm.push(vals, Undefined)
+			vm.recSet(left, 0, intV(recAt(left, 0).int()+1))
+			vm.addReaction(Obj(p), rcCombine, Value(share), intV(i), Undefined)
+			i++
+			return true
+		}
+		f, g := recAt(cap, 1), recAt(cap, 2)
+		if kind != pcRace {
+			vm.push(vals, Undefined)
+			vm.recSet(left, 0, intV(recAt(left, 0).int()+1))
+			once := vm.newRec(False)
+			switch kind {
+			case pcAll:
+				f = vm.closure(combineStep, 1, Value(once), intV(i), vals.v(), Value(left), f, intV(0)).v()
+			case pcAny:
+				g = vm.closure(combineStep, 1, Value(once), intV(i), vals.v(), Value(left), g, intV(3)).v()
+			default:
+				h := f
+				f = vm.closure(combineStep, 1, Value(once), intV(i), vals.v(), Value(left), h, intV(1)).v()
+				g = vm.closure(combineStep, 1, Value(once), intV(i), vals.v(), Value(left), h, intV(2)).v()
+			}
+		}
+		i++
+		return vm.invokeN(p, nThen, f, g) != Exc
+	}) {
+		return false
+	}
+	if kind == pcRace {
+		return true
+	}
+	n := recAt(left, 0).int() - 1
+	vm.recSet(left, 0, intV(n))
+	if n == 0 {
+		if kind == pcAny {
+			_ = vm.throw(vm.aggregate(vals))
+			return false
+		}
+		return vm.call(recAt(cap, 1), Undefined, vals.v()) != Exc
+	}
+	return true
+}
+
+// combined is the reaction rcCombine: element i of the Promise.all with the
+// shared record c (the values, the count, the functions of the result) has settled.
+func (vm VM) combined(c uintptr, i int32, v Value, ok bool) {
+	if !ok {
+		_ = vm.call(recAt(c, 3), Undefined, v)
+		return
+	}
+	vals := Obj(recAt(c, 0))
+	vm.valsSet(vals.elems(), int(i), v)
+	left := uintptr(recAt(c, 1))
+	n := recAt(left, 0).int() - 1
+	stv(left+8, intV(n))
+	if n == 0 {
+		_ = vm.call(recAt(c, 2), Undefined, vals.v())
+	}
+}
+
+func (vm VM) aggregate(errs Obj) Value {
+	e := vm.newError(rAggregateErrorProto, "All promises were rejected")
+	vm.putA(e, vm.nm(nErrors), errs.v(), AWC)
+	return e.v()
+}
+
+// combineStep settles one element: closed over once, index, values, count, the
+// function to call at the end, and what to store.
+func combineStep(vm VM, a Args) Value {
+	once := uintptr(closed(a, 0))
+	if recAt(once, 0) == True {
+		return Undefined
+	}
+	vm.recSet(once, 0, True)
+	v := a.at(0)
+	how := closed(a, 5).int()
+	if how == 1 || how == 2 {
+		o := vm.newPlain()
+		if how == 1 {
+			vm.put(o, vm.atomKey("status"), vm.atomValue("fulfilled"))
+			vm.putN(o, nValue, v)
+		} else {
+			vm.put(o, vm.atomKey("status"), vm.atomValue("rejected"))
+			vm.put(o, vm.atomKey("reason"), v)
+		}
+		v = o.v()
+	}
+	vals := Obj(closed(a, 2))
+	vm.valsSet(vals.elems(), int(closed(a, 1).int()), v)
+	left := uintptr(closed(a, 3))
+	n := recAt(left, 0).int() - 1
+	vm.recSet(left, 0, intV(n))
+	if n != 0 {
+		return Undefined
+	}
+	r := vals.v()
+	if how == 3 {
+		r = vm.aggregate(vals)
+	}
+	return vm.call(closed(a, 4), Undefined, r)
+}
+
+func promiseAll(vm VM, a Args) Value        { return vm.combine(a, pcAll) }
+func promiseAllSettled(vm VM, a Args) Value { return vm.combine(a, pcSettled) }
+func promiseAny(vm VM, a Args) Value        { return vm.combine(a, pcAny) }
+func promiseRace(vm VM, a Args) Value       { return vm.combine(a, pcRace) }

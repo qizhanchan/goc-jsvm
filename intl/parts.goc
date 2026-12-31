@@ -1,0 +1,198 @@
+package intl
+
+// The types of formatToParts, for every formatter.
+const (
+	PtLiteral uint8 = iota
+	PtInteger
+	PtGroup
+	PtDecimal
+	PtFraction
+	PtMinus
+	PtPlus
+	PtPercent
+	PtCurrency
+	PtUnit
+	PtCompact
+	PtExpSep
+	PtExpMinus
+	PtExpInteger
+	PtNaN
+	PtInf
+	PtApprox
+	PtEra
+	PtYear
+	PtRelatedYear
+	PtYearName
+	PtMonth
+	PtWeekday
+	PtDay
+	PtDayPeriod
+	PtHour
+	PtMinute
+	PtSecond
+	PtFracSecond
+	PtZone
+	PtElement
+	PtUnknown
+	ptCount
+)
+
+var partNames = [ptCount]string{"literal", "integer", "group", "decimal", "fraction", "minusSign", "plusSign",
+	"percentSign", "currency", "unit", "compact", "exponentSeparator", "exponentMinusSign", "exponentInteger",
+	"nan", "infinity", "approximatelySign", "era", "year", "relatedYear", "yearName", "month", "weekday", "day",
+	"dayPeriod", "hour", "minute", "second", "fractionalSecond", "timeZoneName", "element", "unknown"}
+
+func PartName(t uint8) string { return partNames[t] }
+
+// Where a part of a range comes from.
+const (
+	SrcShared uint8 = iota
+	SrcStart
+	SrcEnd
+)
+
+// Part is a stretch of a formatted text.
+type Part struct {
+	Type, Src  uint8
+	Tag        uint8 // what the caller of Append… set: the unit of a duration
+	Start, End int32
+}
+
+// Out collects a formatted text and, when asked, its parts.
+type Out struct {
+	B    Vec[byte]
+	P    Vec[Part]
+	Want bool
+	Src  uint8
+	Tag  uint8
+}
+
+func (o *Out) add(t uint8, s string) {
+	n := int32(len(o.B))
+	o.B = append(o.B, s...)
+	if o.Want {
+		o.mark(t, n)
+	}
+}
+
+// mark makes what was written from start on a part, joined with one of the same
+// type before it.
+func (o *Out) mark(t uint8, start int32) {
+	end := int32(len(o.B))
+	if !o.Want || start == end {
+		return
+	}
+	if k := len(o.P) - 1; k >= 0 && t == PtLiteral && o.P[k].Type == t && o.P[k].Src != o.Src && o.P[k].End == start {
+		o.P[k].End = end
+		o.P[k].Src = SrcShared
+		return
+	}
+	if k := len(o.P) - 1; k >= 0 && o.P[k].Type == t && o.P[k].Src == o.Src && o.P[k].Tag == o.Tag && o.P[k].End == start {
+		o.P[k].End = end
+		return
+	}
+	o.P = append(o.P, Part{t, o.Src, o.Tag, start, end})
+}
+
+// ignorable is the length of a character at i that ICU keeps out of the ends of
+// a field: spaces, controls of direction and variation selectors.
+func ignorable(s string, i int) int {
+	c := s[i]
+	if c == ' ' || c == '\t' {
+		return 1
+	}
+	if c == 0xc2 && s[i+1] == 0xa0 {
+		return 2
+	}
+	if c == 0xd8 && s[i+1] == 0x9c {
+		return 2
+	}
+	if c == 0xe2 && s[i+1] == 0x80 && (s[i+2] <= 0x8a || s[i+2] == 0x8e || s[i+2] == 0x8f || s[i+2] >= 0xaa && s[i+2] <= 0xaf) {
+		return 3
+	}
+	if c == 0xe2 && s[i+1] == 0x81 && (s[i+2] == 0x9f || s[i+2] >= 0xa6 && s[i+2] <= 0xa9) {
+		return 3
+	}
+	if c == 0xe3 && s[i+1] == 0x80 && s[i+2] == 0x80 || c == 0xef && s[i+1] == 0xb8 && s[i+2] <= 0x8f {
+		return 3
+	}
+	return 0
+}
+
+// addTrim is add, with ignorable characters at both ends as literals.
+func (o *Out) addTrim(t uint8, s string) {
+	if !o.Want {
+		o.B = append(o.B, s...)
+		return
+	}
+	i := 0
+	for i < len(s) {
+		n := ignorable(s, i)
+		if n == 0 {
+			break
+		}
+		i += n
+	}
+	j := len(s)
+	for k := i; k < len(s); {
+		if n := ignorable(s, k); n > 0 {
+			j = min(j, k)
+			k += n
+			continue
+		}
+		j = len(s)
+		k++
+	}
+	if i > 0 {
+		o.add(PtLiteral, s[:i])
+	}
+	if i < j {
+		o.add(t, s[i:j])
+	}
+	if j < len(s) && i < len(s) {
+		o.add(PtLiteral, s[j:])
+	}
+}
+
+func (o *const Out) Text() string { return string(o.B) }
+
+func (o *Out) Reset() {
+	o.B.Clear()
+	o.P.Clear()
+	o.Src = 0
+	o.Tag = 0
+}
+
+// decodeRune reads the UTF-8 character at i.
+func decodeRune(s string, i int) (rune, int) {
+	c := s[i]
+	if c < 0x80 {
+		return rune(c), 1
+	}
+	if c < 0xe0 {
+		return rune(c&0x1f)<<6 | rune(s[i+1]&0x3f), 2
+	}
+	if c < 0xf0 {
+		return rune(c&0xf)<<12 | rune(s[i+1]&0x3f)<<6 | rune(s[i+2]&0x3f), 3
+	}
+	return rune(c&7)<<18 | rune(s[i+1]&0x3f)<<12 | rune(s[i+2]&0x3f)<<6 | rune(s[i+3]&0x3f), 4
+}
+
+func lastRune(s string) rune {
+	i := len(s) - 1
+	for i > 0 && s[i]&0xc0 == 0x80 {
+		i--
+	}
+	r, _ := decodeRune(s, i)
+	return r
+}
+
+func runeCount(s string) int {
+	n := 0
+	for i := 0; i < len(s); i++ {
+		if s[i]&0xc0 != 0x80 {
+			n++
+		}
+	}
+	return n
+}

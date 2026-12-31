@@ -1,0 +1,592 @@
+package intl
+
+import "sync"
+
+// The pattern generator: from a skeleton, the fields that are wanted, to the
+// pattern of a locale. It is ICU's DateTimePatternGenerator, whose choices are
+// what the browsers show.
+
+const (
+	pfEra = iota
+	pfYear
+	pfQuarter
+	pfMonth
+	pfWeek
+	pfWeekOfMonth
+	pfWeekday
+	pfDayOfYear
+	pfWeekdayOfMonth
+	pfDay
+	pfDayPeriod
+	pfHour
+	pfMinute
+	pfSecond
+	pfFrac
+	pfZone
+	pfCount
+)
+
+type ptnType struct {
+	ch    byte
+	field uint8
+	typ   int16
+	min   uint8
+}
+
+const (
+	dtDelta  = 0x10
+	dtNum    = 0x100
+	dtNarrow = -0x101
+	dtShorter = -0x102
+	dtShort  = -0x103
+	dtLong   = -0x104
+)
+
+var ptnTypes = []const ptnType{
+	{'G', pfEra, dtShort, 1}, {'G', pfEra, dtLong, 4}, {'G', pfEra, dtNarrow, 5},
+	{'y', pfYear, dtNum, 1}, {'Y', pfYear, dtNum + dtDelta, 1}, {'u', pfYear, dtNum + 2*dtDelta, 1},
+	{'r', pfYear, dtNum + 3*dtDelta, 1},
+	{'U', pfYear, dtShort, 1}, {'U', pfYear, dtLong, 4}, {'U', pfYear, dtNarrow, 5},
+	{'Q', pfQuarter, dtNum, 1}, {'Q', pfQuarter, dtShort, 3}, {'Q', pfQuarter, dtLong, 4}, {'Q', pfQuarter, dtNarrow, 5},
+	{'q', pfQuarter, dtNum + dtDelta, 1}, {'q', pfQuarter, dtShort - dtDelta, 3}, {'q', pfQuarter, dtLong - dtDelta, 4},
+	{'q', pfQuarter, dtNarrow - dtDelta, 5},
+	{'M', pfMonth, dtNum, 1}, {'M', pfMonth, dtShort, 3}, {'M', pfMonth, dtLong, 4}, {'M', pfMonth, dtNarrow, 5},
+	{'L', pfMonth, dtNum + dtDelta, 1}, {'L', pfMonth, dtShort - dtDelta, 3}, {'L', pfMonth, dtLong - dtDelta, 4},
+	{'L', pfMonth, dtNarrow - dtDelta, 5},
+	{'l', pfMonth, dtNum + dtDelta, 1},
+	{'w', pfWeek, dtNum, 1}, {'W', pfWeekOfMonth, dtNum, 1},
+	{'E', pfWeekday, dtShort, 1}, {'E', pfWeekday, dtLong, 4}, {'E', pfWeekday, dtNarrow, 5}, {'E', pfWeekday, dtShorter, 6},
+	{'c', pfWeekday, dtNum + 2*dtDelta, 1}, {'c', pfWeekday, dtShort - 2*dtDelta, 3}, {'c', pfWeekday, dtLong - 2*dtDelta, 4},
+	{'c', pfWeekday, dtNarrow - 2*dtDelta, 5}, {'c', pfWeekday, dtShorter - 2*dtDelta, 6},
+	{'e', pfWeekday, dtNum + dtDelta, 1}, {'e', pfWeekday, dtShort - dtDelta, 3}, {'e', pfWeekday, dtLong - dtDelta, 4},
+	{'e', pfWeekday, dtNarrow - dtDelta, 5}, {'e', pfWeekday, dtShorter - dtDelta, 6},
+	{'d', pfDay, dtNum, 1}, {'g', pfDay, dtNum + dtDelta, 1}, {'D', pfDayOfYear, dtNum, 1}, {'F', pfWeekdayOfMonth, dtNum, 1},
+	{'a', pfDayPeriod, dtShort, 1}, {'a', pfDayPeriod, dtLong, 4}, {'a', pfDayPeriod, dtNarrow, 5},
+	{'b', pfDayPeriod, dtShort - dtDelta, 1}, {'b', pfDayPeriod, dtLong - dtDelta, 4}, {'b', pfDayPeriod, dtNarrow - dtDelta, 5},
+	{'B', pfDayPeriod, dtShort - 3*dtDelta, 1}, {'B', pfDayPeriod, dtLong - 3*dtDelta, 4},
+	{'B', pfDayPeriod, dtNarrow - 3*dtDelta, 5},
+	{'H', pfHour, dtNum + 10*dtDelta, 1}, {'k', pfHour, dtNum + 11*dtDelta, 1}, {'h', pfHour, dtNum, 1},
+	{'K', pfHour, dtNum + dtDelta, 1},
+	{'m', pfMinute, dtNum, 1}, {'s', pfSecond, dtNum, 1}, {'A', pfSecond, dtNum + dtDelta, 1}, {'S', pfFrac, dtNum, 1},
+	{'v', pfZone, dtShort - 2*dtDelta, 1}, {'v', pfZone, dtLong - 2*dtDelta, 4}, {'z', pfZone, dtShort, 1},
+	{'z', pfZone, dtLong, 4}, {'Z', pfZone, dtNarrow - dtDelta, 1}, {'Z', pfZone, dtLong - dtDelta, 4},
+	{'Z', pfZone, dtShort - dtDelta, 5}, {'O', pfZone, dtShort - dtDelta, 1}, {'O', pfZone, dtLong - dtDelta, 4},
+	{'V', pfZone, dtShort - dtDelta, 1}, {'V', pfZone, dtLong - dtDelta, 2}, {'V', pfZone, dtLong - 1 - dtDelta, 3},
+	{'V', pfZone, dtLong - 2 - dtDelta, 4}, {'X', pfZone, dtNarrow - dtDelta, 1}, {'X', pfZone, dtShort - dtDelta, 2},
+	{'X', pfZone, dtLong - dtDelta, 4}, {'x', pfZone, dtNarrow - dtDelta, 1}, {'x', pfZone, dtShort - dtDelta, 2},
+	{'x', pfZone, dtLong - dtDelta, 4},
+}
+
+func isLetter(c byte) bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+
+// typeRow is the row of ptnTypes for a letter written n times, or -1.
+func typeRow(c byte, n int) int {
+	best := -1
+	for i := 0; i < len(ptnTypes); i++ {
+		if ptnTypes[i].ch != c {
+			if best >= 0 {
+				break
+			}
+			continue
+		}
+		if best < 0 || int(ptnTypes[i].min) <= n {
+			best = i
+		} else {
+			break
+		}
+	}
+	return best
+}
+
+// skel is a parsed skeleton: for every field the letter, how often it is
+// written, and its type.
+type skel struct {
+	ch  [pfCount]byte
+	n   [pfCount]uint8
+	typ [pfCount]int16
+	min [pfCount]uint8 // of the base skeleton
+}
+
+func (s *skel) set(field int, ch byte, n int, row int) {
+	t := ptnTypes[row]
+	s.ch[field] = ch
+	s.n[field] = uint8(min(n, 255))
+	s.min[field] = t.min
+	s.typ[field] = t.typ
+	if t.typ > 0 {
+		s.typ[field] += int16(min(n, 100))
+	}
+}
+
+// parseSkel reads a skeleton or a pattern.
+func parseSkel(p string) skel {
+	var s skel
+	quote := false
+	for i := 0; i < len(p); {
+		c := p[i]
+		if c == '\'' {
+			quote = !quote
+			i++
+			continue
+		}
+		if quote || !isLetter(c) {
+			i++
+			continue
+		}
+		n := 1
+		for i+n < len(p) && p[i+n] == c {
+			n++
+		}
+		i += n
+		if r := typeRow(c, n); r >= 0 {
+			s.set(int(ptnTypes[r].field), c, n, r)
+		}
+	}
+	if s.n[pfMinute] > 0 && s.n[pfFrac] > 0 && s.n[pfSecond] == 0 {
+		s.set(pfSecond, 's', 1, typeRow('s', 1))
+	}
+	if s.n[pfHour] > 0 {
+		if s.ch[pfHour] == 'h' || s.ch[pfHour] == 'K' {
+			if s.n[pfDayPeriod] == 0 {
+				s.set(pfDayPeriod, 'a', 1, typeRow('a', 1))
+			}
+		} else {
+			s.ch[pfDayPeriod] = 0
+			s.n[pfDayPeriod] = 0
+			s.min[pfDayPeriod] = 0
+			s.typ[pfDayPeriod] = 0
+		}
+	}
+	return s
+}
+
+func (s *const skel) mask() int {
+	m := 0
+	for i := 0; i < pfCount; i++ {
+		if s.typ[i] != 0 {
+			m |= 1 << uint(i)
+		}
+	}
+	return m
+}
+
+func (s *const skel) first() byte {
+	for i := 0; i < pfCount; i++ {
+		if s.n[i] > 0 {
+			return s.ch[i]
+		}
+	}
+	return 0
+}
+
+// text writes the skeleton.
+func (s *const skel) text() string {
+	b := Vec[byte]{}
+	for i := 0; i < pfCount; i++ {
+		for j := 0; j < int(s.n[i]); j++ {
+			b = append(b, s.ch[i])
+		}
+	}
+	return string(b)
+}
+
+func sameBase(a, b *const skel) bool { return a.ch == b.ch && a.min == b.min }
+
+func sameSkel(a, b *const skel) bool { return a.ch == b.ch && a.n == b.n }
+
+type ptnEntry struct {
+	s    skel
+	pat  string
+	spec bool // from availableFormats
+}
+
+// dateGen has the patterns of a locale and calendar.
+type dateGen struct {
+	l       Loc
+	cal     string
+	dom     int
+	entries Vec[ptnEntry] // in the order of ICU's search
+	glue    Vec[string]
+	apps    [pfCount]string
+	names   [pfCount]string
+}
+
+var fieldAppend = [pfCount]string{"Era", "Year", "Quarter", "Month", "Week", "*", "Day-Of-Week", "*", "*", "Day", "*",
+	"Hour", "Minute", "Second", "*", "Timezone"}
+var fieldNames = [pfCount]string{"era", "year", "quarter", "month", "week", "weekOfMonth", "weekday", "dayOfYear",
+	"weekdayOfMonth", "day", "dayperiod", "hour", "minute", "second", "*", "zone"}
+
+func calDomain(cal string) int {
+	if cal == "gregorian" {
+		return dMain
+	}
+	return dCal
+}
+
+func bootRank(c byte) int {
+	if c >= 'a' {
+		return int(c) - 'a' + 26
+	}
+	return int(c) - 'A'
+}
+
+func (g *dateGen) add(s skel, pat string, spec, override bool) {
+	// A pattern with the same fields.
+	for i := 0; i < len(g.entries); i++ {
+		if sameBase(&g.entries[i].s, &s) {
+			if !g.entries[i].spec || spec && !override {
+				if !override {
+					return
+				}
+			}
+			break
+		}
+	}
+	for i := 0; i < len(g.entries); i++ {
+		if sameSkel(&g.entries[i].s, &s) {
+			if !override || spec && g.entries[i].spec {
+				return
+			}
+			break
+		}
+	}
+	for i := 0; i < len(g.entries); i++ {
+		if g.entries[i].s.typ == s.typ && sameBase(&g.entries[i].s, &s) {
+			g.entries[i].pat = pat
+			g.entries[i].spec = spec
+			return
+		}
+	}
+	r := bootRank(s.first())
+	at := len(g.entries)
+	for at > 0 && bootRank(g.entries[at-1].s.first()) > r {
+		at--
+	}
+	g.entries.Insert(at, ptnEntry{s, pat, spec})
+}
+
+func newDateGen(l Loc, cal string) dateGen {
+	g := dateGen{l: l, cal: cal, dom: calDomain(cal)}
+	for _, c := range "GyQMwWEDFdaHmsSv" {
+		p := string(rune(c))
+		s := parseSkel(p)
+		if c == 'a' {
+			s = skel{}
+			s.set(pfDayPeriod, 'a', 1, typeRow('a', 1))
+		}
+		g.add(s, p, false, false)
+	}
+	pre := "c/" + cal + "/"
+	std := split(l.str(g.dom, pre+"DateTimePatterns"), 0x1f)
+	for i := 0; i < 8 && i < len(std); i++ {
+		p := stem(std[i])
+		g.add(parseSkel(p), p, false, false)
+	}
+	for i := 0; i < pfCount; i++ {
+		g.apps[i] = l.get(g.dom, pre+"appendItems/"+fieldAppend[i]) ?? "{0} ├{2}: {1}┤"
+		g.names[i] = l.get(dMain, "f/"+fieldNames[i]+"/dn") ?? ""
+	}
+	// Of patterns that fit equally well the first one wins.
+	for _, k := range split(l.str(g.dom, pre+"order"), ' ') {
+		if p := l.get(g.dom, pre+"a/"+k); p != nil {
+			g.add(parseSkel(k), p, true, true)
+		}
+	}
+	g.glue = glueOf(l, cal, &std)
+	return g
+}
+
+// stem is a pattern without the numbering system it may name.
+func stem(p string) string {
+	for i := 0; i < len(p); i++ {
+		if p[i] == 0x1e {
+			return p[:i]
+		}
+	}
+	return p
+}
+
+// glueOf is how date and time are put together, for full to short.
+func glueOf(l Loc, cal string, std *const Vec[string]) Vec[string] {
+	at := l.get(calDomain(cal), "c/"+cal+"/DateTimePatterns%atTime") ?? l.get(dMain, "c/gregorian/DateTimePatterns%atTime")
+	if at != nil {
+		return split(at, 0x1f)
+	}
+	o := Vec[string]{}
+	for i := 9; i < 13; i++ {
+		if i < len(std) {
+			o = append(o, std[i])
+		} else {
+			o = append(o, "{1} {0}")
+		}
+	}
+	return o
+}
+
+type dist struct{ missing, extra int }
+
+func (s *const skel) distance(o *const skel, include int) (int, dist) {
+	d := 0
+	var x dist
+	for i := 0; i < pfCount; i++ {
+		mine := int(s.typ[i])
+		if include&(1<<uint(i)) == 0 {
+			mine = 0
+		}
+		other := int(o.typ[i])
+		switch {
+		case mine == other:
+		case mine == 0:
+			d += 0x10000
+			x.extra |= 1 << uint(i)
+		case other == 0:
+			d += 0x1000
+			x.missing |= 1 << uint(i)
+		default:
+			d += max(mine-other, other-mine)
+		}
+	}
+	return d, x
+}
+
+func (g *const dateGen) raw(s *const skel, include int) (int, dist) {
+	best := 0x7fffffff
+	mask := -1
+	at := -1
+	var x dist
+	for i := 0; i < len(g.entries); i++ {
+		d, y := s.distance(&g.entries[i].s, include)
+		if d < best || d == best && mask < y.missing {
+			best = d
+			mask = y.missing
+			at = i
+			x = y
+			if d == 0 {
+				break
+			}
+		}
+	}
+	return at, x
+}
+
+// adjust gives the fields of a found pattern the widths asked for.
+func (g *const dateGen) adjust(pat string, e int, s *const skel, def byte, hourLen, frac bool, dec string) string {
+	b := Vec[byte]{}
+	quote := false
+	for i := 0; i < len(pat); {
+		c := pat[i]
+		if c == '\'' {
+			quote = !quote
+		}
+		if quote || !isLetter(c) {
+			b = append(b, c)
+			i++
+			continue
+		}
+		n := 1
+		for i+n < len(pat) && pat[i+n] == c {
+			n++
+		}
+		i += n
+		r := typeRow(c, n)
+		if r < 0 {
+			for j := 0; j < n; j++ {
+				b = append(b, c)
+			}
+			continue
+		}
+		t := ptnTypes[r]
+		f := int(t.field)
+		if frac && f == pfSecond {
+			for j := 0; j < n; j++ {
+				b = append(b, c)
+			}
+			b = append(b, dec...)
+			for j := 0; j < int(s.n[pfFrac]); j++ {
+				b = append(b, s.ch[pfFrac])
+			}
+			continue
+		}
+		if s.typ[f] != 0 {
+			req := s.ch[f]
+			rn := int(s.n[f])
+			if req == 'E' && rn < 3 {
+				rn = 3
+			}
+			w := rn
+			if f == pfHour && !hourLen || f == pfMinute || f == pfSecond {
+				w = n
+			} else if e >= 0 && g.entries[e].spec && req != 'c' && req != 'e' {
+				sn := int(g.entries[e].s.n[f])
+				if sn == rn || (t.typ > 0) != (s.typ[f] > 0) {
+					w = n
+				}
+			}
+			if f != pfHour && f != pfMonth && f != pfWeekday && (f != pfYear || req == 'Y') {
+				c = req
+			}
+			if c == 'E' && w < 3 {
+				c = 'e'
+			}
+			if f == pfHour && def != 0 {
+				switch {
+				case req == def:
+					c = def
+				case req == 'h' && def == 'K':
+					c = 'K'
+				case req == 'H' && def == 'k':
+					c = 'k'
+				case req == 'k' && def == 'H':
+					c = 'H'
+				case req == 'K' && def == 'h':
+					c = 'h'
+				}
+			}
+			n = w
+		}
+		for j := 0; j < n; j++ {
+			b = append(b, c)
+		}
+	}
+	return string(b)
+}
+
+const dateMask = 1<<pfDayPeriod - 1
+const timeMask = 1<<pfCount - 1 - dateMask
+
+func (g *const dateGen) appending(s *const skel, want int, def byte, hourLen bool, dec string) string {
+	if want == 0 {
+		return ""
+	}
+	e, x := g.raw(s, want)
+	r := g.adjust(g.entries[e].pat, e, s, def, hourLen, false, dec)
+	last := 0
+	for x.missing != 0 && last != x.missing {
+		const sf = 1<<pfSecond | 1<<pfFrac
+		if x.missing&sf == 1<<pfFrac && want&sf == sf {
+			r = g.adjust(r, e, s, def, hourLen, true, dec)
+			x.missing &^= 1 << pfFrac
+			continue
+		}
+		start := x.missing
+		e2, y := g.raw(s, start)
+		e = e2
+		x = y
+		t := g.adjust(g.entries[e].pat, e, s, def, hourLen, false, dec)
+		found := start &^ x.missing
+		top := 0
+		for i := 0; i < pfCount; i++ {
+			if found>>uint(i)&1 != 0 {
+				top = i
+			}
+		}
+		r = fill3(g.apps[top], r, t, "'"+g.names[top]+"'")
+		last = x.missing // ICU appends one pattern only
+	}
+	return r
+}
+
+func fill3(p, a, b, c string) string {
+	o := Vec[byte]{}
+	for i := 0; i < len(p); i++ {
+		if p[i] == '{' && i+2 < len(p) && p[i+2] == '}' {
+			switch p[i+1] {
+			case '0':
+				o = append(o, a...)
+			case '1':
+				o = append(o, b...)
+			default:
+				o = append(o, c...)
+			}
+			i += 2
+			continue
+		}
+		o = append(o, p[i])
+	}
+	return string(o)
+}
+
+// best is the pattern for a skeleton. def is the letter of the locale's hour
+// cycle; hourLen asks for the hour as wide as in the skeleton; dec is the
+// decimal separator.
+func (g *const dateGen) best(skeleton string, def byte, hourLen bool, dec string) string {
+	m := Vec[byte]{}
+	for i := 0; i < len(skeleton); i++ {
+		if c := skeleton[i]; c == 'j' {
+			n := 1
+			for i+1 < len(skeleton) && skeleton[i+1] == 'j' {
+				n++
+				i++
+			}
+			if def != 'H' && def != 'k' {
+				m = append(m, 'a')
+			}
+			for j := 0; j < 2-n&1; j++ {
+				m = append(m, def)
+			}
+		} else {
+			m = append(m, c)
+		}
+	}
+	s := parseSkel(string(m))
+	e, x := g.raw(&s, -1)
+	if x.missing == 0 && x.extra == 0 {
+		return g.adjust(g.entries[e].pat, e, &s, def, hourLen, false, dec)
+	}
+	need := s.mask()
+	d := g.appending(&s, need&dateMask, def, hourLen, dec)
+	t := g.appending(&s, need&timeMask, def, hourLen, dec)
+	if d == "" {
+		return t
+	}
+	if t == "" {
+		return d
+	}
+	style := 3
+	switch s.typ[pfMonth] {
+	case dtLong, dtLong - dtDelta:
+		style = 1
+		if s.n[pfWeekday] > 0 {
+			style = 0
+		}
+	case dtShort, dtShort - dtDelta:
+		style = 2
+	}
+	return fill3(g.glue[style], t, d, "")
+}
+
+// --- shared generators ---
+
+var genCache = sync.NewMutex(map[string]uintptr{})
+
+// withGen calls f with the generator of a locale and calendar. The ones used
+// first stay in memory.
+func withGen(l Loc, cal string, f func(g *const dateGen)) {
+	key := cal + "/" + l.Name()
+	p := uintptr(0)
+	full := false
+	genCache.With(func(m *map[string]uintptr) {
+		p = m[key]
+		full = len(m) >= 24
+	})
+	if p == 0 {
+		g := newDateGen(l, cal)
+		if full {
+			f(&g)
+			return
+		}
+		p = unsafe.Leak(Box(move g)).Addr()
+		genCache.With(func(m *map[string]uintptr) { m[key] = p })
+	}
+	f(unsafe(unsafe.FromAddr[dateGen](p).Raw()))
+}
+
+func bestPattern(l Loc, cal, ns, skeleton string, def byte, hourLen bool) string {
+	r := ""
+	dec := "."
+	if indexByte(skeleton, 'S') >= 0 {
+		dec = l.get(dMain, "n/"+ns+"/s/decimal") ?? l.get(dMain, "n/latn/s/decimal") ?? "."
+	}
+	withGen(l, cal, func(g *const dateGen) { r = g.best(skeleton, def, hourLen, dec) })
+	return r
+}

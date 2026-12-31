@@ -1,0 +1,355 @@
+package vm
+
+import (
+	"mem"
+	"shared"
+
+	"github.com/qizhanchan/goc-jsvm/regex"
+	"github.com/qizhanchan/goc-jsvm/syntax"
+)
+
+// Running scripts, eval, new Function and modules.
+
+// Source describes a text to run.
+type Source struct {
+	Text   Vec[byte] // UTF-8; lone surrogates as three bytes
+	URL    string
+	Line   int // of the first character in its resource, from 0
+	Column int
+	dynamic bool
+	base    string // where its imports are relative to, if not URL
+	Host   uint64 // for the embedder: passed to its import hook
+	Hidden bool   // the debugger does not show it
+	skip   int // see Script
+	evalFrom ?shared.Ptr[Script] // where the text was made, see Script
+	evalName string
+	evalPos  uint32
+	lib    bool // see Script
+}
+
+func (vm VM) newScript(src *Source, module bool, t *const syntax.Tree) shared.Ptr[Script] {
+	x := &vm.x().extra
+	x.lastScript++
+	s := Script{lines: shared.NewVar(lineTable{}), id: x.lastScript, url: src.URL, line: src.Line, col: src.Column, module: module, host: src.Host, base: src.base, dynamic: src.dynamic, skip: src.skip, lib: src.lib, hidden: src.Hidden || src.lib, sourceURL: t.SourceURL, mapURL: t.SourceMapURL, evalFrom: src.evalFrom, evalName: src.evalName, evalPos: src.evalPos}
+	s.src = mem.Take(&src.Text)
+	return shared.NewPtr(move s)
+}
+
+// checkTree reports an early error of the parser, or of a regular expression.
+func (vm VM) checkTree(t *const syntax.Tree, err *const ?syntax.Error, sc *const shared.Ptr[Script]) bool {
+	if t.Callers {
+		vm.s().keepArgs = 1
+	}
+	if e := *err; e != nil {
+		p := rSyntaxErrorProto
+		if e.Reference {
+			p = rReferenceErrorProto
+		} else if e.Msg == syntax.TooDeep {
+			p = rRangeErrorProto
+		}
+		o := vm.newError(p, e.Msg)
+		vm.x().extra.errPos = e.Pos
+		vm.x().extra.errScript = sc.id
+		l, c := sc.place(e.Pos)
+		o.setF(vm, errPlace, Value(vm.newRec(vm.str(sc.name()).v(), intV(int32(l+1)), intV(int32(c+1)), intV(int32(sc.id)))))
+		_ = vm.throw(o.v())
+		return false
+	}
+	for _, id := range t.RegExps {
+		n := &t.Nodes[int(id)]
+		p := vm.str(t.Strs[int(n.Str)])
+		f := vm.str(t.Strs[int(n.A)])
+		if msg := vm.checkRegExp(p, f); msg != "" {
+			o := vm.newError(rSyntaxErrorProto, msg)
+			l, c := sc.place(n.Pos)
+			o.setF(vm, errPlace, Value(vm.newRec(vm.str(sc.name()).v(), intV(int32(l+1)), intV(int32(c+1)), intV(int32(sc.id)))))
+			_ = vm.throw(o.v())
+			return false
+		}
+	}
+	return true
+}
+
+// checkRegExp is the message of an invalid pattern, "" if it is fine.
+func (vm VM) checkRegExp(p, f Str) string {
+	ft := vm.textOf(f)
+	fu := ft.units()
+	fl, ok := regex.ParseFlags(fu[:])
+	if !ok {
+		return "Invalid regular expression flags"
+	}
+	pt := vm.textOf(p)
+	pu := pt.units()
+	if e := regex.Validate(pu[:], fl); e != nil {
+		return "Invalid regular expression: /" + vm.goStr(p) + "/" + vm.goStr(f) + ": " + e.Msg
+	}
+	return ""
+}
+
+func (t *const text) units() Vec[uint16] {
+	u := make(Vec[uint16], t.n)
+	for i := 0; i < t.n; i++ {
+		u[i] = t.at(i)
+	}
+	return u
+}
+
+// Functions of programs with more nodes than this are compiled when called.
+const eagerNodes = 2000
+
+func (vm VM) compileProgram(t *const syntax.Tree, sc *const shared.Ptr[Script], o *compileOpts) uintptr {
+	info, _ := vm.compileTree(t, sc, o)
+	return info
+}
+
+func (vm VM) compileTree(t *const syntax.Tree, sc *const shared.Ptr[Script], o *compileOpts) (uintptr, treeState) {
+	ts := treeState{id: vm.newTreeID(), loc: make(Vec[vloc], len(t.Vars))}
+	fn := t.Funcs[1]
+	info := vm.allocInfo(vm.intern(vm.str(t.Strs[int(fn.Name)])).v(), flagsOfFunc(fn.Flags), fn.Length)
+	d := infoData{script: *sc, outer: o.outer, paramsPos: fn.ParamsPos, pos: fn.Pos, end: fn.End, fnFlags: fn.Flags}
+	stp(info+inData, unsafe.Leak(Box(move d)).Addr())
+	o.eager = len(t.Nodes) < eagerNodes
+	if !vm.compileFunc(t, &ts, sc, 1, o, info) {
+		return 0, ts
+	}
+	return info, ts
+}
+
+// compileScript parses and compiles a script; 0 if it threw.
+func (vm VM) compileScript(src *Source, completion bool) uintptr {
+	t, err := syntax.ParseScript(src.Text[:])
+	sc := vm.newScript(src, false, &t)
+	if !vm.checkTree(&t, &err, &sc) {
+		return 0
+	}
+	vm.noteScript(&sc, &t)
+	o := compileOpts{completion: completion}
+	info, ts := vm.compileTree(&t, &sc, &o)
+	vm.keepTree(move t, move ts)
+	return info
+}
+
+func (vm VM) noteScript(sc *shared.Ptr[Script], t *const syntax.Tree) {
+	vm.scriptParsed(sc)
+}
+
+// runInfo runs a compiled script in the current realm.
+func (vm VM) runInfo(info uintptr) Value {
+	f := vm.makeFunc(info, Undefined)
+	return vm.call(f.v(), vm.in(rGlobalThis))
+}
+
+// Run runs a script and returns its completion value, or Exc.
+func (vm VM) Run(move src Source) Value {
+	info := vm.compileScript(&src, true)
+	if info == 0 {
+		return Exc
+	}
+	return vm.runInfo(info)
+}
+
+// --- eval ---
+
+// evalContext finds what the code around a direct eval allows.
+func evalContext(s *const ?shared.Ptr[SScope], cx *syntax.Context) (evalVars bool) {
+	p := *s
+	inner := true
+	for p != nil {
+		for _, v := range p.vars {
+			if v.flags&svPrivate != 0 {
+				cx.Private = append(cx.Private, v.name[1:])
+			}
+		}
+		if p.kind == ssWith || p.kind == ssEvalVars {
+			cx.Dynamic = true
+		}
+		if p.kind == ssArrow || p.kind == ssFunc {
+			program := p.flags&syntax.FnProgram != 0
+			if !program {
+				evalVars = true
+			}
+			if inner && p.flags&(syntax.FnFieldInit|syntax.FnStaticBlock) != 0 {
+				cx.InField = true
+			}
+			if inner && p.kind == ssFunc && !program {
+				inner = false
+				cx.InFunction = true
+				cx.InMethod = p.flags&(syntax.FnMethod|syntax.FnGetter|syntax.FnSetter|syntax.FnCtor|syntax.FnFieldInit|syntax.FnStaticBlock) != 0
+				cx.InDerived = p.flags&syntax.FnCtor != 0 && p.flags&syntax.FnDerived != 0
+			}
+		}
+		p = parentOf(p)
+	}
+	return evalVars
+}
+
+// evalStrict marks a scope of opEvalCall: the call is in strict code.
+const evalStrict = 1 << 30
+
+func (vm VM) directEval(v Value, f *const Frame, code *const Code, scope int32, envReg int, strict bool) Value {
+	if !v.isStr() {
+		return vm.evalNonString(v)
+	}
+	if !vm.allowEval(v) {
+		return Exc
+	}
+	strict = strict || code.flags&cfStrict != 0
+	var outer ?shared.Ptr[SScope] = code.dataRef().scopes[int(scope)]
+	cx := syntax.Context{Strict: strict}
+	ev := evalContext(&outer, &cx)
+	env := f.env
+	if envReg != noReg {
+		env = ldv(reg(f.regs, uint64(envReg)))
+	}
+	src := Source{Text: vm.wtf8(Str(v), false)}
+	vm.inherit(&src)
+	t, err := syntax.ParseEval(src.Text[:], &cx)
+	sc := vm.newScript(&src, false, &t)
+	if !vm.checkTree(&t, &err, &sc) {
+		return Exc
+	}
+	vm.noteScript(&sc, &t)
+	o := compileOpts{outer: outer, completion: true, evalVars: ev}
+	info, ts := vm.compileTree(&t, &sc, &o)
+	vm.keepTree(move t, move ts)
+	if info == 0 {
+		return Exc
+	}
+	return vm.call(vm.makeFunc(info, env).v(), vm.in(rGlobalThis))
+}
+
+// inherit marks a text made at run time; import() in it works as in the code
+// that is running.
+func (vm VM) inherit(src *Source) {
+	src.dynamic = true
+	for p := vm.s().frame; p >= vm.s().frames; p -= frameSize {
+		f := frameAt(p)
+		if f.code == 0 {
+			continue
+		}
+		sc := vm.scriptOf(unsafe(unsafe.FromAddr[Code](f.code).Raw()).info)
+		src.Host = sc.host
+		src.base = sc.importBase()
+		src.Hidden = sc.hidden
+		c := unsafe(unsafe.FromAddr[Code](f.code).Raw())
+		src.evalName = vm.debugName(Obj(f.fn))
+		src.evalPos = c.dataRef().posOf(uint32((f.pc-c.ins)/8 - 1))
+		src.evalFrom = sc
+		return
+	}
+}
+
+// evalNonString: eval of anything but a string gives it back.
+func (vm VM) evalNonString(v Value) Value { return v }
+
+// indirectEval is the function eval called in any other way.
+func indirectEval(vm VM, a Args) Value {
+	v := a.at(0)
+	if !v.isStr() {
+		return vm.evalNonString(v)
+	}
+	if !vm.allowEval(v) {
+		return Exc
+	}
+	src := Source{Text: vm.wtf8(Str(v), false)}
+	vm.inherit(&src)
+	key, keep := vm.evalKeyOf(&src, 0, 0)
+	if keep {
+		if old := vm.cachedEval(&key, src.Text[:]); old != 0 {
+			return vm.runInfo(old)
+		}
+	}
+	cx := syntax.Context{}
+	t, err := syntax.ParseEval(src.Text[:], &cx)
+	sc := vm.newScript(&src, false, &t)
+	if !vm.checkTree(&t, &err, &sc) {
+		return Exc
+	}
+	vm.noteScript(&sc, &t)
+	o := compileOpts{completion: true}
+	info, ts := vm.compileTree(&t, &sc, &o)
+	if info == 0 {
+		return Exc
+	}
+	if keep {
+		vm.keepEval(&key, Vec[byte]{}, &sc, &t, info)
+	}
+	vm.keepTree(move t, move ts)
+	return vm.runInfo(info)
+}
+
+// dynamicFunction is new Function(…) and its relatives.
+func (vm VM) dynamicFunction(a Args, flags uint32, proto int) Value {
+	n := a.len()
+	var params, body Vec[byte]
+	for i := 0; i < n; i++ {
+		s := vm.toStr(a.at(i))
+		if s == Exc {
+			return Exc
+		}
+		b := vm.wtf8(Str(s), false)
+		if i == n-1 {
+			body = move b
+			break
+		}
+		if i > 0 {
+			params = append(params, ',')
+		}
+		params = append(params, b[:]...)
+	}
+	if vm.x().hostState.on && vm.GuardsEval() {
+		q := Vec[byte]("(function anonymous(")
+		q = append(q, params[:]...)
+		q = append(q, "\n) {\n"...)
+		q = append(q, body[:]...)
+		q = append(q, "\n})"...)
+		if !vm.allowEval(vm.strUTF8(q[:]).v()) {
+			return Exc
+		}
+	} else if !vm.allowEval(vm.strUTF8(body[:]).v()) {
+		return Exc
+	}
+	src := Source{}
+	vm.inherit(&src)
+	key, keep := vm.evalKeyOf(&src, evalFn|flags, len(params))
+	var all Vec[byte]
+	info := uintptr(0)
+	if keep {
+		all = append(all, params[:]...)
+		all = append(all, body[:]...)
+		info = vm.cachedEval(&key, all[:])
+	}
+	var p Value
+	if info != 0 {
+		p = vm.protoFrom(a.newTarget(), proto)
+		if p == Exc {
+			return Exc
+		}
+	} else {
+		text, t, err := syntax.ParseDynamicFunction(params[:], body[:], flags)
+		src.Text = move text
+		sc := vm.newScript(&src, false, &t)
+		if !vm.checkTree(&t, &err, &sc) {
+			return Exc
+		}
+		vm.noteScript(&sc, &t)
+		p = vm.protoFrom(a.newTarget(), proto)
+		if p == Exc {
+			return Exc
+		}
+		o := compileOpts{}
+		info = vm.compileProgram(&t, &sc, &o)
+		if info == 0 {
+			return Exc
+		}
+		stv(info+inName, vm.atomValue("anonymous"))
+		if keep {
+			vm.keepEval(&key, move all, &sc, &t, info)
+		}
+	}
+	f := vm.makeFunc(info, Undefined)
+	if p != f.shape(vm).proto() {
+		vm.changeProto(f, p)
+	}
+	return f.v()
+}

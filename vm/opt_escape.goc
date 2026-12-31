@@ -1,0 +1,924 @@
+package vm
+
+import "github.com/qizhanchan/goc-jsvm/asm"
+
+// Objects that never leave the code are not made: what is read from them is what
+// was stored. States may still refer to them (oVirtual then); the way out of the
+// code makes them, with what they have at that point.
+
+// virt is a store into an object that is not made.
+type virt struct {
+	obj int32
+	off int32 // -1: x is its shape from here on
+	v   int32
+	id  int32 // of the store; it comes before a state if this is < ofs.made
+	x   uint32
+}
+
+const maxVirt = 200
+
+const (
+	bailArgs = "arguments escapes"
+	bailCtor = "constructor returns a value"
+	bailLoop = "a register changed in a loop"
+)
+
+// virtRe in mem of an oVirtual: a regular expression, x the one it is a copy of.
+const virtRe = 2
+
+// regexps: a literal that only built-in functions get to work with (nfRe) is not
+// copied: they take the one in the constants, which they keep from script. Only
+// the way out of the code makes the copy.
+func (o og) regexps(shape uint32) {
+	g := o.g()
+	st := Vec[uint8]{}
+	for i := 0; i < len(g.order); i++ {
+		b := o.blk(g.order[i])
+		for z := 0; z < len(b.n); z++ {
+			if n := o.at(b.n[z]); n.op == oNewRe && n.fl&nfDead == 0 {
+				if len(st) == 0 {
+					st = make(Vec[uint8], len(g.n))
+				}
+				st[int(b.n[z])] = 1
+			}
+		}
+	}
+	if len(st) == 0 {
+		return
+	}
+	out := func(st *Vec[uint8], v int32) {
+		if v = o.real(v); v >= 0 && int(v) < len(st) {
+			st[int(v)] = 0
+		}
+	}
+	for i := 1; i < len(g.inl); i++ {
+		out(&st, g.inl[i].fn)
+		out(&st, g.inl[i].env)
+		out(&st, g.inl[i].nt)
+		out(&st, g.inl[i].this)
+	}
+	for i := 0; i < len(g.order); i++ {
+		b := o.blk(g.order[i])
+		for z := 0; z < len(b.n); z++ {
+			n := o.at(b.n[z])
+			if n.fl&nfDead != 0 {
+				continue
+			}
+			for q := 0; q < len(n.in); q++ {
+				out(&st, n.in[q])
+			}
+			out(&st, n.b)
+			out(&st, n.c)
+			switch {
+			case n.op == oStk && n.fl&nfRe != 0, n.op == oCkShape && uint32(n.x) == shape, n.op == oCkObj, n.op == oCkFull:
+			default:
+				out(&st, n.a)
+			}
+		}
+	}
+	for i := 0; i < len(g.order); i++ {
+		b := o.blk(g.order[i])
+		for z := 0; z < len(b.n); z++ {
+			n := o.at(b.n[z])
+			a := o.real(n.a)
+			if n.fl&nfDead != 0 || a < 0 || int(a) >= len(st) || st[int(a)] == 0 {
+				continue
+			}
+			if n.op != oStk {
+				n.fl |= nfDead
+				n.a = -1
+				continue
+			}
+			v := o.node(oVal, repTag, -1, -1, -1, o.at(a).x)
+			o.at(v).blk = g.order[0]
+			list := [1]int32{v}
+			o.insertEnd(g.order[0], list[:])
+			o.at(b.n[z]).a = v
+		}
+	}
+	for i := 0; i < len(st); i++ {
+		if st[i] != 0 {
+			g.n[i].op = oVirtual
+			g.n[i].mem = virtRe
+			g.nvirt++
+		}
+	}
+}
+
+func isVirtual(op uint8) bool { return op == oVirtual || op == oArgsObj }
+
+// argsObjs makes sure that arguments objects are only in states.
+func (o og) argsObjs() {
+	g := o.g()
+	is := func(v int32) bool {
+		v = o.real(v)
+		return v >= 0 && o.at(v).op == oArgsObj
+	}
+	for i := 0; i < len(g.order); i++ {
+		b := o.blk(g.order[i])
+		for z := 0; z < len(b.n); z++ {
+			n := o.at(b.n[z])
+			if n.fl&nfDead != 0 {
+				continue
+			}
+			if n.op == oArgsObj {
+				g.nvirt += 2 + g.inl[int(n.x)].argc
+			}
+			bad := is(n.a) || is(n.b) || is(n.c)
+			for q := 0; q < len(n.in); q++ {
+				bad = bad || is(n.in[q])
+			}
+			if bad {
+				o.fail(bailArgs)
+				return
+			}
+		}
+	}
+	for i := 0; i < len(g.argv); i++ {
+		if is(g.argv[i]) {
+			o.fail(bailArgs)
+		}
+	}
+}
+
+func (o og) escape(vm VM) {
+	_ = vm
+	o.argsObjs()
+	o.regexps(o.g().rlm.reShape)
+	for round := 0; round < 4; round++ {
+		if o.failed() || !o.escapeOnce(o.g().rlm.arrShape) {
+			break
+		}
+		o.unbox()
+		o.number()
+	}
+	if o.g().nvirt > 0 {
+		o.g().scratch = o.g().top
+		o.g().top += int32(len(o.g().virt)) + o.g().nvirt
+	}
+}
+
+// quiet drops the notes of this for stack traces of functions in which nothing
+// is called.
+func (o og) quiet() {
+	g := o.g()
+	calls := make(Vec[bool], len(g.inl))
+	for i := 0; i < len(g.order); i++ {
+		b := o.blk(g.order[i])
+		for z := 0; z < len(b.n); z++ {
+			n := o.at(b.n[z])
+			if n.fl&nfDead != 0 || n.fs < 0 || !isCall(n.op) && n.op != oNewThis && n.op != oSuspend {
+				continue
+			}
+			for f := n.fs; f >= 0; {
+				l := g.fs[int(f)].inl
+				if calls[int(l)] {
+					break
+				}
+				calls[int(l)] = true
+				f = g.inl[int(l)].parentFs
+			}
+		}
+	}
+	for i := 0; i < len(g.order); i++ {
+		b := o.blk(g.order[i])
+		for z := 0; z < len(b.n); z++ {
+			if n := o.at(b.n[z]); n.op == oStk && n.y != 0 && !calls[int(n.y)] {
+				n.fl |= nfDead
+				n.a = -1
+			}
+		}
+	}
+}
+
+func (o og) escapeOnce(arr uint32) bool {
+	g := o.g()
+	ok := make(Vec[bool], len(g.n))
+	nodePos := make(Vec[int32], len(g.n))
+	any := false
+	for i := 0; i < len(g.order); i++ {
+		b := o.blk(g.order[i])
+		for z := 0; z < len(b.n); z++ {
+			id := b.n[z]
+			nodePos[int(id)] = int32(z)
+			if n := o.at(id); n.fl&nfDead == 0 && (n.op == oNewObj && n.y <= 16 || isArrOp(n.op)) {
+				ok[int(id)] = true
+				any = true
+			}
+		}
+	}
+	if !any {
+		return false
+	}
+	// The elements of arrays: a pointer that must not get out either.
+	own := make(Vec[int32], len(g.n))
+	for i := 0; i < len(g.n); i++ {
+		own[i] = -1
+	}
+	for i := 0; i < len(g.order); i++ {
+		b := o.blk(g.order[i])
+		for z := 0; z < len(b.n); z++ {
+			if n := o.at(b.n[z]); n.op == oLd && n.x == objElems && n.fl&nfDead == 0 {
+				if a := o.real(n.a); a >= 0 && ok[int(a)] && isArrOp(o.at(a).op) {
+					own[int(b.n[z])] = a
+				}
+			}
+		}
+	}
+	out := func(ok *Vec[bool], v int32) {
+		if v = o.real(v); v >= 0 {
+			ok[int(v)] = false
+			if v = own[int(v)]; v >= 0 {
+				ok[int(v)] = false
+			}
+		}
+	}
+	for i := 1; i < len(g.inl); i++ {
+		out(&ok, g.inl[i].fn)
+		out(&ok, g.inl[i].env)
+		out(&ok, g.inl[i].nt)
+	}
+	// Track whether a candidate has any store outside its allocation block.
+	multiBlk := make(Vec[bool], len(g.n))
+	storeOk := func(a, k, id int32) bool {
+		b0 := o.at(a).blk
+		if k == b0 {
+			return nodePos[int(id)] > nodePos[int(a)]
+		}
+		if o.dom(b0, k) && o.blk(b0).loop == o.blk(k).loop {
+			multiBlk[int(a)] = true
+			return true
+		}
+		return false
+	}
+	for i := 0; i < len(g.order); i++ {
+		k := g.order[i]
+		b := o.blk(k)
+		for z := 0; z < len(b.n); z++ {
+			id := b.n[z]
+			n := o.at(id)
+			if n.fl&nfDead != 0 {
+				continue
+			}
+			for q := 0; q < len(n.in); q++ {
+				out(&ok, n.in[q])
+			}
+			out(&ok, n.b)
+			out(&ok, n.c)
+			a := o.real(n.a)
+			if a >= 0 && own[int(a)] >= 0 {
+				a = own[int(a)]
+				if idx := o.real(n.b); n.op != oLdInt && (n.op != oLdElem || o.at(idx).op != oInt || int32(o.at(idx).x) < 0) {
+					ok[int(a)] = false
+				}
+				continue
+			}
+			if a < 0 || !ok[int(a)] {
+				continue
+			}
+			m := o.at(a)
+			if isArrOp(m.op) {
+				switch n.op {
+				case oArrPush:
+					if !storeOk(a, k, id) {
+						ok[int(a)] = false
+					}
+				case oLd:
+					if n.x != objElems {
+						ok[int(a)] = false
+					}
+				case oCkShape, oAssumeShape:
+					if uint32(n.x) != arr {
+						ok[int(a)] = false
+					}
+				case oCkArr, oLen, oCkObj, oCkFull:
+				default:
+					ok[int(a)] = false
+				}
+				continue
+			}
+			switch n.op {
+			case oSt:
+				if n.mem != mField || n.x < objFields || n.x >= objFields+m.y*8 || !storeOk(a, k, id) {
+					ok[int(a)] = false
+				}
+			case oStShape:
+				if !storeOk(a, k, id) {
+					ok[int(a)] = false
+				}
+			case oLd:
+				if n.mem != mField || n.x < objFields || n.x >= objFields+m.y*8 {
+					ok[int(a)] = false
+				}
+			case oCkShape, oAssumeShape, oCkObj, oCkFull:
+			default:
+				ok[int(a)] = false
+			}
+		}
+	}
+	// Validate multi-block candidates: store blocks must form a dominance chain,
+	// every use and deopt state must see unambiguous stores, and deopt states
+	// must agree with remake's e.id < fs.made check.
+	hasMulti := false
+	for i := 0; i < len(ok); i++ {
+		if ok[i] && multiBlk[i] {
+			hasMulti = true
+			break
+		}
+	}
+	if hasMulti {
+		nb := len(g.b)
+		reach := func(start, stop int32) Vec[bool] {
+			vis := make(Vec[bool], nb)
+			st := Vec[int32]{start}
+			vis[int(start)] = true
+			for len(st) > 0 {
+				cur := st.Pop() ?? 0
+				cb := o.blk(cur)
+				for q := 0; q < int(cb.ns); q++ {
+					nx := cb.succ[q]
+					if nx >= 0 && nx != stop && !vis[int(nx)] {
+						vis[int(nx)] = true
+						st = append(st, nx)
+					}
+				}
+			}
+			return move vis
+		}
+		// Check every live use of a frame state (nodes with n.fs >= 0 and block.out)
+		// directly, since multiple nodes in a block routinely share the same fs.
+		type fsSite struct {
+			fs, blk, nid int32
+		}
+		var sites Vec[fsSite]
+		for i := 0; i < len(g.order); i++ {
+			k := g.order[i]
+			b := o.blk(k)
+			if b.out >= 0 {
+				sites = append(sites, fsSite{fs: b.out, blk: k, nid: -1})
+			}
+			for z := 0; z < len(b.n); z++ {
+				id := b.n[z]
+				if n := o.at(id); n.fl&nfDead == 0 && n.fs >= 0 {
+					sites = append(sites, fsSite{fs: n.fs, blk: k, nid: id})
+				}
+			}
+		}
+		for a := 0; a < len(ok); a++ {
+			if !ok[a] || !multiBlk[a] {
+				continue
+			}
+			b0 := o.at(int32(a)).blk
+			var sblks Vec[int32]
+			var sids Vec[int32]
+			for i := 0; i < len(g.order); i++ {
+				k := g.order[i]
+				b := o.blk(k)
+				for z := 0; z < len(b.n); z++ {
+					id := b.n[z]
+					n := o.at(id)
+					if n.fl&nfDead == 0 && (n.op == oSt || n.op == oStShape || n.op == oArrPush) && o.real(n.a) == int32(a) {
+						sids = append(sids, id)
+						if !hasID(sblks[:], k) {
+							sblks = append(sblks, k)
+						}
+					}
+				}
+			}
+			reaches := make(Vec[Vec[bool]], len(sblks))
+			for j := 0; j < len(sblks); j++ {
+				reaches[j] = reach(sblks[j], b0)
+			}
+			good := true
+			// Store blocks must be totally ordered by dominance (in RPO order).
+			for j := 0; j+1 < len(sblks) && good; j++ {
+				if !o.dom(sblks[j], sblks[j+1]) || reaches[j+1][int(sblks[j])] {
+					good = false
+				}
+			}
+			// Every use of a must see unambiguous store blocks.
+			for i := 0; i < len(g.order) && good; i++ {
+				k := g.order[i]
+				b := o.blk(k)
+				for z := 0; z < len(b.n) && good; z++ {
+					n := o.at(b.n[z])
+					if n.fl&nfDead != 0 {
+						continue
+					}
+					u := o.real(n.a)
+					if u >= 0 && own[int(u)] >= 0 {
+						u = own[int(u)]
+					}
+					if u != int32(a) {
+						continue
+					}
+					for j := 0; j < len(sblks); j++ {
+						if sblks[j] != k && !o.dom(sblks[j], k) && reaches[j][int(k)] {
+							good = false
+							break
+						}
+					}
+				}
+			}
+			// Every reachable deopt site dominated by b0 must be unambiguous and
+			// agree with remake's e.id < fs.made check.
+			for s := 0; s < len(sites) && good; s++ {
+				st := sites[s]
+				bf := st.blk
+				if !o.dom(b0, bf) {
+					continue
+				}
+				for j := 0; j < len(sblks); j++ {
+					if sblks[j] != bf && !o.dom(sblks[j], bf) && reaches[j][int(bf)] {
+						good = false
+						break
+					}
+				}
+				if !good {
+					break
+				}
+				made := g.fs[int(st.fs)].made
+				nid := st.nid
+				for q := 0; q < len(sids); q++ {
+					sid := sids[q]
+					sb := o.at(sid).blk
+					before := false
+					if sb == bf {
+						before = nid < 0 || nodePos[int(sid)] < nodePos[int(nid)]
+					} else {
+						before = o.dom(sb, bf)
+					}
+					if before != (sid < made) {
+						good = false
+						break
+					}
+				}
+			}
+			if !good {
+				ok[a] = false
+			}
+		}
+	}
+	// Shape checks must hold.
+	was := len(g.virt)
+	storeBefore := func(sid, useID int32) bool {
+		sb := o.at(sid).blk
+		ub := o.at(useID).blk
+		if sb == ub && o.at(useID).fl&nfHoist == 0 {
+			return nodePos[int(sid)] < nodePos[int(useID)]
+		}
+		return o.dom(sb, ub)
+	}
+	for i := 0; i < len(g.order); i++ {
+		b := o.blk(g.order[i])
+		for z := 0; z < len(b.n); z++ {
+			id := b.n[z]
+			n := o.at(id)
+			if n.fl&nfDead != 0 || n.op != oSt && n.op != oStShape && n.op != oArrPush {
+				continue
+			}
+			if a := o.real(n.a); a >= 0 && ok[int(a)] {
+				e := virt{obj: a, off: int32(n.x), v: n.b, id: id}
+				if n.op == oStShape {
+					e.off, e.v, e.x = -1, -1, uint32(n.x)
+				} else if n.op == oArrPush {
+					cnt := int32(0)
+					for q := was; q < len(g.virt); q++ {
+						if g.virt[q].obj == a && storeBefore(g.virt[q].id, id) {
+							cnt++
+						}
+					}
+					e.off = cnt
+				}
+				g.virt = append(g.virt, e)
+			}
+		}
+	}
+	shapeAt := func(a, useID int32) uint32 {
+		gv := o.g()
+		x := uint32(o.at(a).x)
+		for i := was; i < len(gv.virt); i++ {
+			if e := gv.virt[i]; e.obj == a && e.off < 0 && storeBefore(e.id, useID) {
+				x = e.x
+			}
+		}
+		return x
+	}
+	countAt := func(a, useID int32) int32 {
+		gv := o.g()
+		cnt := int32(0)
+		for i := was; i < len(gv.virt); i++ {
+			if e := gv.virt[i]; e.obj == a && storeBefore(e.id, useID) {
+				cnt++
+			}
+		}
+		return cnt
+	}
+	fieldAt := func(a, off, useID int32) int32 {
+		gv := o.g()
+		v := int32(-1)
+		for i := was; i < len(gv.virt); i++ {
+			if e := gv.virt[i]; e.obj == a && e.off == off && storeBefore(e.id, useID) {
+				v = e.v
+			}
+		}
+		return o.real(v)
+	}
+	for i := 0; i < len(g.order); i++ {
+		k := g.order[i]
+		b := o.blk(k)
+		for z := 0; z < len(b.n); z++ {
+			id := b.n[z]
+			n := o.at(id)
+			if a := o.real(n.a); (n.op == oCkShape || n.op == oAssumeShape) && n.fl&nfDead == 0 && a >= 0 && ok[int(a)] && !isArrOp(o.at(a).op) && shapeAt(a, id) != uint32(n.x) {
+				ok[int(a)] = false
+			}
+		}
+	}
+	for i := 0; i < len(g.order); i++ {
+		b := o.blk(g.order[i])
+		for z := 0; z < len(b.n); z++ {
+			id := b.n[z]
+			n := o.at(id)
+			if a := o.real(n.a); n.op == oLdElem && n.fl&nfDead == 0 && a >= 0 && own[int(a)] >= 0 {
+				if a = own[int(a)]; int32(o.at(o.real(n.b)).x) >= countAt(a, id) {
+					ok[int(a)] = false
+				}
+			}
+		}
+	}
+	m := was
+	any = false
+	for i := was; i < len(g.virt); i++ {
+		if ok[int(g.virt[i].obj)] && len(g.virt) <= maxVirt {
+			g.virt[m] = g.virt[i]
+			m++
+		}
+	}
+	if len(g.virt) > maxVirt {
+		g.virt.Truncate(was)
+		return false
+	}
+	g.virt.Truncate(m)
+	undef := int32(-1)
+	for i := 0; i < len(g.order); i++ {
+		b := o.blk(g.order[i])
+		for z := 0; z < len(b.n); z++ {
+			id := b.n[z]
+			n := o.at(id)
+			if n.fl&nfDead != 0 {
+				continue
+			}
+			a := o.real(n.a)
+			if a >= 0 && int(a) < len(own) && own[int(a)] >= 0 {
+				a = own[int(a)]
+			}
+			if a < 0 || int(a) >= len(ok) || !ok[int(a)] {
+				continue
+			}
+			if isArrOp(o.at(a).op) {
+				switch n.op {
+				case oLd:
+				case oLen, oLdInt:
+					v := o.node(oInt, repInt, -1, -1, -1, uint64(uint32(countAt(a, id))))
+					o.at(v).blk = g.order[0]
+					list := [1]int32{v}
+					o.insertEnd(g.order[0], list[:])
+					o.become(id, v)
+				case oLdElem:
+					o.become(id, fieldAt(a, int32(o.at(o.real(n.b)).x), id))
+				default:
+					n.fl |= nfDead
+					n.a = -1
+				}
+				continue
+			}
+			switch n.op {
+			case oLd:
+				v := fieldAt(a, int32(n.x), id)
+				if v < 0 {
+					if undef < 0 {
+						undef = o.node(oVal, repTag, -1, -1, -1, uint64(Undefined))
+						o.at(undef).blk = g.order[0]
+						list := [1]int32{undef}
+						o.insertEnd(g.order[0], list[:])
+					}
+					v = undef
+				}
+				o.become(id, v)
+			case oSt, oStShape, oCkShape, oAssumeShape, oCkObj, oCkFull:
+				n.fl |= nfDead
+				n.a = -1
+			default:
+			}
+		}
+	}
+	for i := 0; i < len(ok) && i < len(g.n); i++ {
+		if ok[i] {
+			g.n[i].mem = uint8(b2i(isArrOp(g.n[i].op))) // an array
+			g.n[i].op = oVirtual
+			g.nvirt++
+			any = true
+		}
+	}
+	return any
+}
+
+func isArrOp(op uint8) bool { return op == oNewArr || op == oNewArrN }
+
+// countThen is how many elements array a has at that point.
+func (o og) countThen(a, at int32) int32 {
+	g := o.g()
+	n := int32(0)
+	for i := 0; i < len(g.virt); i++ {
+		if e := g.virt[i]; e.obj == a && e.id < at {
+			n++
+		}
+	}
+	return n
+}
+
+// when is the point in time of node id for object a: loads elsewhere see it as it
+// is at the end of its block.
+func (o og) when(id, a int32) int32 {
+	if o.at(id).blk == o.at(a).blk && o.at(id).fl&nfHoist == 0 {
+		return id
+	}
+	return 1 << 30
+}
+
+func (o og) shapeThen(a, at int32) uint32 {
+	g := o.g()
+	x := uint32(o.at(a).x)
+	for i := 0; i < len(g.virt); i++ {
+		if e := g.virt[i]; e.obj == a && e.off < 0 && e.id < at {
+			x = e.x
+		}
+	}
+	return x
+}
+
+func (o og) fieldThen(a, off, at int32) int32 {
+	g := o.g()
+	v := int32(-1)
+	for i := 0; i < len(g.virt); i++ {
+		if e := g.virt[i]; e.obj == a && e.off == off && e.id < at {
+			v = e.v
+		}
+	}
+	return o.real(v)
+}
+
+// unbox takes the number out of a value it was just put into.
+func (o og) unbox() {
+	g := o.g()
+	for i := 0; i < len(g.order); i++ {
+		b := o.blk(g.order[i])
+		for z := 0; z < len(b.n); z++ {
+			n := o.at(b.n[z])
+			if n.fl&nfDead != 0 || n.op != oUntagD && n.op != oUntagI {
+				continue
+			}
+			m := o.at(o.real(n.a))
+			switch {
+			case n.op == oUntagD && m.op == oTagD || n.op == oUntagI && m.op == oTagI:
+				o.become(b.n[z], o.real(m.a))
+			case n.op == oUntagD && m.op == oTagI:
+				n.op, n.a, n.fs = oI2D, o.real(m.a), -1
+			default:
+			}
+		}
+	}
+}
+
+// plainOf is what a stored value was made of.
+func (o og) plainOf(v int32) int32 {
+	v = o.real(v)
+	if n := o.at(v); n.op == oTagD || n.op == oTagI || n.op == oTagB {
+		return o.real(n.a)
+	}
+	return v
+}
+
+// virtuals finds the objects that state f and those around it need, also through
+// each other.
+func (o og) virtuals(f int32) Vec[int32] {
+	g := o.g()
+	out := Vec[int32]{}
+	add := func(out *Vec[int32], v int32) {
+		if v = o.real(v); v >= 0 && isVirtual(o.at(v).op) && !hasID(out[:], v) {
+			out.push(v)
+		}
+	}
+	at := g.fs[int(f)].made
+	for q := f; q >= 0; {
+		s := g.fs[int(q)]
+		for i := 0; i < int(s.n); i++ {
+			add(&out, g.regs[int(s.at)+i*2+1])
+		}
+		l := g.inl[int(s.inl)]
+		if l.parent >= 0 {
+			add(&out, l.this)
+		}
+		q = l.parentFs
+	}
+	for i := 0; i < len(out); i++ {
+		if n := o.at(out[i]); n.op == oArgsObj {
+			l := g.inl[int(n.x)]
+			for k := 0; k < int(l.argc); k++ {
+				add(&out, g.argv[int(l.argAt)+k])
+			}
+			continue
+		}
+		for k := 0; k < len(g.virt); k++ {
+			if e := g.virt[k]; e.obj == out[i] && e.off >= 0 && e.id < at {
+				add(&out, o.fieldThen(e.obj, e.off, at))
+			}
+		}
+	}
+	return move out
+}
+
+// virtVals are the values such objects have.
+func (o og) virtVals(f int32) Vec[int32] {
+	g := o.g()
+	out := Vec[int32]{}
+	if g.nvirt == 0 {
+		return move out
+	}
+	objs := o.virtuals(f)
+	at := g.fs[int(f)].made
+	for i := 0; i < len(objs); i++ {
+		if n := o.at(objs[i]); n.op == oArgsObj {
+			l := g.inl[int(n.x)]
+			for k := 0; k < int(l.argc); k++ {
+				if v := o.plainOf(g.argv[int(l.argAt)+k]); !isVirtual(o.at(v).op) {
+					out = append(out, v)
+				}
+			}
+			out = append(out, o.real(l.fn))
+			continue
+		}
+		for k := 0; k < len(g.virt); k++ {
+			if e := g.virt[k]; e.obj == objs[i] && e.off >= 0 && e.id < at {
+				if v := o.plainOf(o.fieldThen(e.obj, e.off, at)); !isVirtual(o.at(v).op) {
+					out = append(out, v)
+				}
+			}
+		}
+	}
+	return move out
+}
+
+func jRemakeArr(vm VM, vals uintptr, n int) Value {
+	o := vm.newArray(0)
+	for i := 0; i < n; i++ {
+		vm.push(o, ldv(vals+uintptr(i)*8))
+	}
+	return o.v()
+}
+
+func jRemakeArgs(vm VM, args uintptr, n int32, code uintptr, fn Value) Value {
+	f := Frame{args: args, argc: n, fn: uintptr(fn), code: code}
+	return vm.plainArgs(&f, unsafe(unsafe.FromAddr[Code](code).Raw()))
+}
+
+func jGCOff(vm VM, n int32) { vm.s().gcOff += n }
+
+// remake makes the objects that are missing in the registers of state f, all
+// others having been written.
+func (c *const cg) remake(f int32) {
+	g := c.o.g()
+	if g.nvirt == 0 {
+		return
+	}
+	objs := c.o.virtuals(f)
+	if len(objs) == 0 {
+		return
+	}
+	a := asmAt(c.as)
+	at := g.fs[int(f)].made
+	where := func(i int) asm.Mem { return asm.Ptr(xRegs, int64(int(g.scratch)+i)*8) }
+	index := func(v int32) int {
+		for i := 0; i < len(objs); i++ {
+			if objs[i] == v {
+				return i
+			}
+		}
+		return -1
+	}
+	// The values first, while they are where they were.
+	n := len(objs)
+	from := make(Vec[int], len(objs))
+	for i := 0; i < len(objs); i++ {
+		from[i] = n
+		if m := c.o.at(objs[i]); m.op == oArgsObj {
+			l := g.inl[int(m.x)]
+			for k := 0; k < int(l.argc); k++ {
+				if v := c.o.plainOf(g.argv[int(l.argAt)+k]); isVirtual(c.o.at(v).op) {
+					a.MovImm(xA, uint64(Undefined))
+					a.Str(xA, where(n))
+				} else {
+					a.Str(c.boxed(v, xA), where(n))
+				}
+				n++
+			}
+			a.Str(c.boxed(c.o.real(l.fn), xA), where(n))
+			n++
+			continue
+		}
+		for k := 0; k < len(g.virt); k++ {
+			if e := g.virt[k]; e.obj == objs[i] && e.off >= 0 && e.id < at {
+				if v := c.o.plainOf(c.o.fieldThen(e.obj, e.off, at)); !isVirtual(c.o.at(v).op) {
+					a.Str(c.boxed(v, xA), where(n))
+				} else {
+					a.MovImm(xA, uint64(Undefined))
+					a.Str(xA, where(n))
+				}
+				n++
+			}
+		}
+	}
+	a.MovImm(asm.X1, 1)
+	callGo(a, rawFn(jGCOff), 1)
+	for i := 0; i < len(objs); i++ {
+		if m := c.o.at(objs[i]); m.op == oArgsObj {
+			l := g.inl[int(m.x)]
+			a.AddI(asm.X1, xRegs, int64(int(g.scratch)+from[i])*8)
+			a.MovImm(asm.X2, uint64(l.argc))
+			a.LoadConst(asm.X3, uint64(l.code))
+			a.Ldr(asm.X4, where(from[i]+int(l.argc)))
+			callGo(a, rawFn(jRemakeArgs), 4)
+			a.Str(asm.X0, where(i))
+			continue
+		}
+		if m := c.o.at(objs[i]); m.mem == virtRe {
+			a.LoadConst(asm.X1, m.x)
+			a.MovImm(asm.X2, m.y)
+			callGo(a, rawFn(jCopyRe), 2)
+			a.Str(asm.X0, where(i))
+			continue
+		}
+		if c.o.at(objs[i]).mem != 0 {
+			a.AddI(asm.X1, xRegs, int64(int(g.scratch)+from[i])*8)
+			a.MovImm(asm.X2, uint64(c.o.countThen(objs[i], at)))
+			callGo(a, rawFn(jRemakeArr), 2)
+			a.Str(asm.X0, where(i))
+			continue
+		}
+		a.MovImm(asm.X1, uint64(c.o.shapeThen(objs[i], at)))
+		a.MovImm(asm.X2, c.o.at(objs[i]).y)
+		callGo(a, rawFn(jNewSized), 2)
+		a.Str(asm.X0, where(i))
+	}
+	n = len(objs)
+	for i := 0; i < len(objs); i++ {
+		a.Ldr(asm.X9, where(i))
+		if m := c.o.at(objs[i]); m.op == oArgsObj {
+			l := g.inl[int(m.x)]
+			for k := 0; k < int(l.argc); k++ {
+				if from := index(c.o.real(g.argv[int(l.argAt)+k])); from >= 0 {
+					a.Ldr(asm.X10, asm.Ptr(asm.X9, objElems))
+					a.Ldr(asm.X11, where(from))
+					a.Str(asm.X11, asm.Ptr(asm.X10, int64(valsHdr+k*8)))
+				}
+				n++
+			}
+			n++
+			continue
+		}
+		for k := 0; k < len(g.virt); k++ {
+			if e := g.virt[k]; e.obj == objs[i] && e.off >= 0 && e.id < at {
+				from := index(c.o.fieldThen(e.obj, e.off, at))
+				if from < 0 {
+					from = n
+				}
+				a.Ldr(asm.X10, where(from))
+				if c.o.at(objs[i]).mem != 0 {
+					a.Ldr(asm.X11, asm.Ptr(asm.X9, objElems))
+					a.Str(asm.X10, asm.Ptr(asm.X11, int64(valsHdr+int(e.off)*8)))
+				} else {
+					a.Str(asm.X10, asm.Ptr(asm.X9, int64(e.off)))
+				}
+				n++
+			}
+		}
+	}
+	for q := f; q >= 0; {
+		s := g.fs[int(q)]
+		l := g.inl[int(s.inl)]
+		if i := index(c.o.real(l.this)); l.parent >= 0 && i >= 0 {
+			a.Ldr(asm.X9, where(i))
+			a.Str(asm.X9, asm.Ptr(xRegs, int64(l.base-l.below-1)*8))
+		}
+		for k := 0; k < int(s.n); k++ {
+			if i := index(c.o.real(g.regs[int(s.at)+k*2+1])); i >= 0 {
+				a.Ldr(asm.X9, where(i))
+				a.Str(asm.X9, asm.Ptr(xRegs, int64(l.base+g.regs[int(s.at)+k*2])*8))
+			}
+		}
+		q = l.parentFs
+	}
+	a.MovImm(asm.X1, uint64(0xffffffff))
+	callGo(a, rawFn(jGCOff), 1)
+}

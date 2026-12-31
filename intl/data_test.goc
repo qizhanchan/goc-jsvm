@@ -1,0 +1,21 @@
+package intl
+
+import (
+	"testing"
+	"time"
+)
+
+func TestData(t *testing.T) {
+	t0 := time.Now()
+	l := findLoc("zh_TW")
+	t.Log(l.Name(), time.Since(t0))
+	t.Log(l.str(dMain, "c/gregorian/DateTimePatterns"), time.Since(t0))
+	t.Log(l.str(dMain, "n/latn/cs/decimalFormat/10000/other"), time.Since(t0))
+	t.Log(l.str(dName, "l/de"), time.Since(t0))
+	t.Log(l.str(dCurr, "n/USD"), time.Since(t0))
+	t.Log(l.str(dUnit, "l/meter/other"), time.Since(t0))
+	t.Log(l.str(dZone, "z/meta:America_Pacific/ls"), time.Since(t0))
+	t.Log(l.str(dCal, "c/chinese/monthPatterns/format/wide/leap"), time.Since(t0))
+	t.Log(supp("w/US") ?? "?", time.Since(t0))
+	t.Log(l.get(dLikely, "L/zh//TW") ?? "?", time.Since(t0))
+}

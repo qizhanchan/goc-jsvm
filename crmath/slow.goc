@@ -1,0 +1,331 @@
+package crmath
+
+import (
+	"math"
+	"math/big"
+)
+
+// The slow ways compute with integers that stand for n/2^prec. No value of
+// these functions is so near the middle between two doubles that 384 bits do
+// not tell.
+
+const (
+	prec  = 384
+	wide  = 1536 // to reduce large angles
+)
+
+func num(n int64) big.Int {
+	var z big.Int
+	z.SetInt64(n)
+	return move z
+}
+
+func add(a, b big.Int) big.Int {
+	var z big.Int
+	z.Add(a, b)
+	return move z
+}
+
+func sub(a, b big.Int) big.Int {
+	var z big.Int
+	z.Sub(a, b)
+	return move z
+}
+
+// shift is a*2^k, rounded down.
+func shift(a big.Int, k int) big.Int {
+	var z big.Int
+	if k >= 0 {
+		z.Lsh(a, uint(k))
+	} else {
+		z.Rsh(a, uint(-k))
+	}
+	return move z
+}
+
+func mul(a, b big.Int) big.Int {
+	var z big.Int
+	z.Mul(a, b)
+	return shift(z, -prec)
+}
+
+func quo(a, b big.Int) big.Int {
+	n := shift(a, prec)
+	var z big.Int
+	z.Quo(n, b)
+	return move z
+}
+
+func quoInt(a big.Int, n int64) big.Int {
+	var z big.Int
+	z.Quo(a, num(n))
+	return move z
+}
+
+func one() big.Int { return shift(num(1), prec) }
+
+// fixed is x with p bits after the point.
+func fixed(x float64, p int) big.Int {
+	f, e := math.Frexp(x)
+	return shift(num(int64(f*0x1p53)), e-53+p)
+}
+
+// constant is a table of words with p bits after the point.
+func constant(w []const uint64, p int) big.Int {
+	var z big.Int
+	for _, x := range w {
+		var y big.Int
+		y.SetUint64(x)
+		s := shift(z, 64)
+		z = add(s, y)
+	}
+	return shift(z, p-64*(len(w)-1))
+}
+
+// float is the double nearest to a*2^k/2^prec.
+func float(a big.Int, k int) float64 {
+	k -= prec
+	n := a.BitLen()
+	if n == 0 {
+		return 0
+	}
+	drop := max(n-53, -1074-k)
+	var m big.Int
+	m.Abs(a)
+	if drop > 0 {
+		// Round to even; what was cut off stays as the last bit.
+		q := shift(m, 1-drop)
+		back := shift(q, drop-1)
+		v := q.Uint64()
+		if v&1 != 0 && (v&2 != 0 || back.Cmp(m) != 0) {
+			v++
+		}
+		m.SetUint64(v >> 1)
+		k += drop
+	}
+	return math.Copysign(math.Ldexp(float64(m.Uint64()), k), float64(a.Sign()))
+}
+
+// expBig is e^a as a number times 2^k.
+func expBig(a big.Int) (big.Int, int) {
+	ln2 := constant(ln2Bits[:], prec)
+	k := int(math.Floor(float(a, 0)*0x1.71547652b82fep0 + 0.5))
+	var z big.Int
+	z.Mul(ln2, num(int64(k)))
+	r := shift(sub(a, z), -8)
+	s := one()
+	t := one()
+	for i := int64(1); t.BitLen() > 1; i++ {
+		x := mul(t, r)
+		t = quoInt(x, i)
+		s = add(s, t)
+	}
+	for range 8 {
+		s = mul(s, s)
+	}
+	return move s, k
+}
+
+// logBig is the logarithm of x.
+func logBig(x big.Int) big.Int {
+	e := x.BitLen() - 1 - prec
+	m := shift(x, -e)
+	// m = e^y * (1+u) with a small u.
+	y := fixed(math.Log(float(m, 0)), prec)
+	var minus big.Int
+	minus.Neg(y)
+	f, k := expBig(minus)
+	p := shift(mul(m, f), k)
+	u := sub(p, one())
+	t := u.Clone()
+	s := move y
+	for i := int64(1); t.BitLen() > 1; i++ {
+		q := quoInt(t, i)
+		if i&1 != 0 {
+			s = add(s, q)
+		} else {
+			s = sub(s, q)
+		}
+		t = mul(t, u)
+	}
+	ln2 := constant(ln2Bits[:], prec)
+	var z big.Int
+	z.Mul(ln2, num(int64(e)))
+	return add(s, z)
+}
+
+// sinCosBig is the sine and the cosine of x.
+func sinCosBig(x float64) (big.Int, big.Int) {
+	p := prec
+	if math.Abs(x) > 0x1p40 {
+		p = wide
+	}
+	a := fixed(x, p)
+	half := constant(piBits[:], p-1)
+	// The nearest multiple of pi/2.
+	var n big.Int
+	n.Quo(add(shift(a, 1), half), shift(half, 1))
+	var z big.Int
+	z.Mul(n, half)
+	r := sub(a, z)
+	if r.Sign() < 0 {
+		var m big.Int
+		m.Neg(r)
+		if m.Cmp(shift(half, -1)) > 0 {
+			r = add(r, half)
+			n = sub(n, num(1))
+		}
+	}
+	r = shift(r, prec-p)
+	q := mul(r, r)
+	series := func(t big.Int, i int64) big.Int {
+		s := t.Clone()
+		u := t.Clone()
+		for ; u.BitLen() > 1; i += 2 {
+			v := mul(u, q)
+			w := quoInt(v, (i+1)*(i+2))
+			u.Neg(w)
+			s = add(s, u)
+		}
+		return move s
+	}
+	s := series(r, 1)
+	c := series(one(), 0)
+	var low big.Int
+	low.And(n, num(3))
+	turn := low.Int64()
+	if turn&1 != 0 {
+		var m big.Int
+		m.Neg(s)
+		s = move c
+		c = move m
+	}
+	if turn&2 != 0 {
+		var m, o big.Int
+		m.Neg(s)
+		o.Neg(c)
+		return move m, move o
+	}
+	return move s, move c
+}
+
+// angle is the angle of the point x, y, which guess is near.
+func angle(y, x big.Int, guess float64) big.Int {
+	s, c := sinCosBig(guess)
+	u := sub(mul(y, c), mul(x, s))
+	v := add(mul(x, c), mul(y, s))
+	t := quo(u, v)
+	q := mul(t, t)
+	r := add(fixed(guess, prec), t)
+	for i := int64(3); t.BitLen() > 1; i += 2 {
+		p := mul(t, q)
+		t.Neg(p)
+		d := quoInt(t, i)
+		r = add(r, d)
+	}
+	return move r
+}
+
+func slowExp(x float64) float64 {
+	r, k := expBig(fixed(x, prec))
+	return float(r, k)
+}
+
+// expPair is e^x and e^-x.
+func expPair(x float64) (big.Int, big.Int) {
+	r, k := expBig(fixed(x, prec))
+	s, j := expBig(fixed(-x, prec))
+	return shift(r, k), shift(s, j)
+}
+
+func slowExpm1(x float64) float64 {
+	r, k := expBig(fixed(x, prec))
+	return float(sub(shift(r, k), one()), 0)
+}
+
+func slowSinh(x float64) float64 {
+	a, b := expPair(x)
+	return float(sub(a, b), -1)
+}
+
+func slowCosh(x float64) float64 {
+	a, b := expPair(x)
+	return float(add(a, b), -1)
+}
+
+func slowTanh(x float64) float64 {
+	a, b := expPair(x)
+	return float(quo(sub(a, b), add(a, b)), 0)
+}
+
+// logOfBig is the logarithm of any positive double.
+func logOfBig(x float64) big.Int {
+	f, e := math.Frexp(x)
+	ln2 := constant(ln2Bits[:], prec)
+	var z big.Int
+	z.Mul(ln2, num(int64(e)))
+	return add(logBig(fixed(f, prec)), z)
+}
+
+func slowLog(x float64) float64 { return float(logOfBig(x), 0) }
+
+func slowLog2(x float64) float64 {
+	return float(quo(logOfBig(x), constant(ln2Bits[:], prec)), 0)
+}
+
+func slowLog10(x float64) float64 {
+	return float(quo(logOfBig(x), constant(ln10Bits[:], prec)), 0)
+}
+
+func slowLog1p(x float64) float64 {
+	return float(logBig(add(fixed(x, prec), one())), 0)
+}
+
+func slowSin(x float64) float64 {
+	s, _ := sinCosBig(x)
+	return float(s, 0)
+}
+
+func slowCos(x float64) float64 {
+	_, c := sinCosBig(x)
+	return float(c, 0)
+}
+
+func slowTan(x float64) float64 {
+	s, c := sinCosBig(x)
+	return float(quo(s, c), 0)
+}
+
+// other is the root of 1-x*x.
+func other(x big.Int) big.Int {
+	d := shift(sub(one(), mul(x, x)), prec)
+	var z big.Int
+	z.Sqrt(d)
+	return move z
+}
+
+func slowAsin(x float64) float64 {
+	a := fixed(x, prec)
+	return float(angle(a, other(a), math.Asin(x)), 0)
+}
+
+func slowAcos(x float64) float64 {
+	a := fixed(x, prec)
+	return float(angle(other(a), a, math.Acos(x)), 0)
+}
+
+// slowAtan2 is base plus the angle of the point d, n; base is a double near 0,
+// pi/2 or pi and stands for it.
+func slowAtan2(n, d, base float64) float64 {
+	_, e := math.Frexp(d)
+	// Both are made less than one; n is not much smaller than d.
+	x := shift(fixed(d, prec+1100), -e-1100)
+	y := shift(fixed(n, prec+1100), -e-1100)
+	r := angle(y, x, math.Atan2(n, d))
+	if base > 3 {
+		r = add(r, constant(piBits[:], prec))
+	} else if base > 1 {
+		r = add(r, constant(piBits[:], prec-1))
+	}
+	return float(r, 0)
+}

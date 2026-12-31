@@ -1,0 +1,665 @@
+package vm
+
+import (
+	"github.com/qizhanchan/goc-jsvm/asm"
+	"github.com/qizhanchan/goc-jsvm/wasm"
+)
+
+// Machine code for calls between JavaScript and wasm, a stub per signature and
+// direction. They do what wasmNative and wasmImport do when all values fit into
+// registers and need no conversion that could run script, and leave the rest to
+// these.
+
+const (
+	wjMaxArgs = 8 // of each kind
+	slotMask  = 1<<48 - 1
+)
+
+// wjKind: how a type crosses in a stub; 0: not at all.
+func wjKind(t wasm.ValType, result bool) uint8 {
+	switch {
+	case t == wasm.I32:
+		return 1
+	case t == wasm.F64:
+		return 2
+	case t == wasm.F32:
+		return 3
+	case t == wasm.I64:
+		return 4
+	case t == wasm.ExternRef:
+		return 5
+	case t.IsExtern() && result && !t.OnlyNull():
+		return 5
+	case t.IsAny() && result && !t.OnlyNull():
+		return 6 // as it is for JavaScript, but it has to be looked at on the way back
+	}
+	return 0
+}
+
+func (g *const wsig) fits(in, out []const wasm.ValType, host bool) bool {
+	ni, nf := 0, 0
+	for _, t := range in {
+		switch wjKind(t, host) {
+		case 0:
+			return false
+		case 2, 3:
+			nf++
+		default:
+			ni++
+		}
+	}
+	return !g.bad && ni <= wjMaxArgs && nf <= wjMaxArgs && len(out) <= 1 && (len(out) == 0 || wjKind(out[0], true) != 0)
+}
+
+func (vm VM) wjInstall() uintptr {
+	j := vm.j()
+	p := j.space.Install(asmAt(j.as))
+	asmAt(j.as).Reset()
+	if p == 0 {
+		return 1
+	}
+	return p
+}
+
+// wasmNativeStub is the code of exported functions of a signature, 0 if that is
+// wasmNative.
+func (vm VM) wasmNativeStub(p uintptr) uintptr {
+	g := wsigAt(p)
+	if g.native == 0 {
+		g.native = 1
+		if vm.x().jit != 0 && wasm.EnterRegs() != 0 && g.fits(g.params[:], g.results[:], false) {
+			vm.makeNativeStub(g)
+			g.native = vm.wjInstall()
+		}
+	}
+	if g.native == 1 {
+		return 0
+	}
+	return g.native
+}
+
+// The arguments are those of a NativeFn entry: X1 the vm, X2 the frame.
+func (vm VM) makeNativeStub(g *const wsig) {
+	a := asmAt(vm.j().as)
+	a.Reset()
+	slow := a.NewLabel()
+	a.Stp(asm.FP, asm.LR, asm.PreIdx(asm.SP, -32))
+	a.Mov(asm.FP, asm.SP)
+	a.Stp(asm.X1, asm.X2, asm.Ptr(asm.FP, 16))
+	n := len(g.params)
+	if n > 0 {
+		a.Ldr(asm.W10, asm.Ptr(asm.X2, ofArgc))
+		a.CmpI(asm.W10, int64(n))
+		a.Bcond(asm.LO, slow)
+	}
+	a.Ldr(asm.X11, asm.Ptr(asm.X2, ofFn))
+	a.Ldr(asm.X11, asm.Ptr(asm.X11, objFields+fnHome*8))
+	a.AndI(asm.X11, asm.X11, slotMask)
+	a.Ldr(asm.X12, asm.Ptr(asm.X2, ofArgs))
+	a.LoadConst(asm.X14, uint64(numTag))
+	a.LoadConst(asm.X15, dblOffset)
+	gi, fi := 0, 0
+	for i, t := range g.params {
+		at := asm.Ptr(asm.X12, int64(i*8))
+		a.Ldr(asm.X13, at)
+		switch wjKind(t, false) {
+		case 1:
+			a.Cmp(asm.X13, asm.X14)
+			a.Bcond(asm.LO, slow)
+			a.Mov(asm.XReg(gi).W(), asm.W13)
+			gi++
+		case 2, 3:
+			d := asm.DReg(fi)
+			isInt, done := a.NewLabel(), a.NewLabel()
+			a.Cmp(asm.X13, asm.X14)
+			a.Bcond(asm.HS, isInt)
+			a.Tst(asm.X13, asm.X14)
+			a.Bcond(asm.EQ, slow)
+			a.Sub(asm.X13, asm.X13, asm.X15)
+			a.FmovFromGP(d, asm.X13)
+			a.B(done)
+			a.Bind(isInt)
+			a.Scvtf(d, asm.W13)
+			a.Bind(done)
+			if t == wasm.F32 {
+				a.Fcvt(d.S(), d)
+			}
+			fi++
+		case 4:
+			// A BigInt of at most one limb.
+			r := asm.XReg(gi)
+			done := a.NewLabel()
+			a.TstI(asm.X13, cellMask)
+			a.Bcond(asm.NE, slow)
+			a.Cbz(asm.X13, slow)
+			a.Ldrb(asm.W10, asm.Ptr(asm.X13, 4))
+			a.CmpI(asm.W10, int64(KBig))
+			a.Bcond(asm.NE, slow)
+			a.Ldr(asm.W10, asm.Ptr(asm.X13, 8))
+			a.MovImm(asm.X9, 0)
+			a.Cbz(asm.W10, done)
+			a.CmpI(asm.W10, 1)
+			a.Bcond(asm.HI, slow)
+			a.Ldr(asm.W10, asm.Ptr(asm.X13, 12))
+			a.Ldr(asm.X9, asm.Ptr(asm.X13, 16))
+			a.CmpI(asm.W10, 0)
+			a.Cneg(asm.X9, asm.X9, asm.NE)
+			a.Bind(done)
+			a.Mov(r, asm.X9)
+			gi++
+		default:
+			a.CmpI(asm.X13, int64(Null))
+			a.Csel(asm.XReg(gi), asm.XZR, asm.X13, asm.EQ)
+			gi++
+		}
+	}
+	a.Ldr(asm.X9, asm.Ptr(asm.X11, wasm.OffCtx))
+	a.Ldr(asm.X10, asm.Ptr(asm.X11, wasm.OffCode))
+	a.CallAbs(wasm.EnterRegs())
+	failed := a.NewLabel()
+	a.Cbnz(asm.W9, failed)
+	leave := a.NewLabel()
+	if len(g.results) == 0 {
+		a.MovImm(asm.X0, uint64(Undefined))
+	} else {
+		switch wjKind(g.results[0], true) {
+		case 1:
+			a.Mov(asm.W0, asm.W0)
+			a.OrrI(asm.X0, asm.X0, uint64(numTag))
+		case 2, 3:
+			if g.results[0] == wasm.F32 {
+				a.Fcvt(asm.D0, asm.S0)
+			}
+			boxDouble(a, asm.X0, asm.D0)
+		case 4:
+			a.Mov(asm.X2, asm.X0)
+			a.Ldr(asm.X1, asm.Ptr(asm.FP, 16))
+			a.CallAbs(rawFn(wjBig))
+		default:
+			a.MovImm(asm.X10, uint64(Null))
+			a.CmpI(asm.X0, 0)
+			a.Csel(asm.X0, asm.X10, asm.X0, asm.EQ)
+		}
+	}
+	a.Bind(leave)
+	a.Ldp(asm.FP, asm.LR, asm.PostIdx(asm.SP, 32))
+	a.Ret()
+	a.Bind(failed)
+	a.Ldr(asm.X1, asm.Ptr(asm.FP, 16))
+	a.Mov(asm.W2, asm.W9)
+	a.CallAbs(rawFn(wjFailed))
+	a.B(leave)
+	a.Bind(slow)
+	a.Ldp(asm.X1, asm.X2, asm.Ptr(asm.FP, 16))
+	a.Ldp(asm.FP, asm.LR, asm.PostIdx(asm.SP, 32))
+	a.MovImm(asm.X0, 0)
+	a.JumpAbs(rawFn(wasmNative))
+}
+
+func wjBig(vm VM, v uint64) Value    { return vm.bigFromI64(int64(v)) }
+func wjFailed(vm VM, st uint64) Value { return vm.wasmFailed(wasm.Status(uint32(st))) }
+
+// Helpers for Tier-2 direct JS -> Wasm calls (oWasmCall).
+func (vm VM) wasmDirectCheck(info uintptr, argc int) (wf uintptr, gPtr uintptr, fv Value, retRep uint8, ok bool) {
+	if argc > 3 || vm.x().wasm == 0 || wasm.EnterRegs() == 0 {
+		return 0, 0, 0, repNone, false
+	}
+	fn := ldp(info + inNative)
+	if fn == 0 {
+		return 0, 0, 0, repNone, false
+	}
+	w := vm.ws()
+	matched := fn == rawFn(wasmNative)
+	if !matched {
+		for _, p := range w.sigs {
+			if p != 0 && wsigAt(p).native == fn {
+				gPtr = p
+				matched = true
+				break
+			}
+		}
+	}
+	if !matched {
+		return 0, 0, 0, repNone, false
+	}
+	wf = ldp(info + inData)
+	if wf == 0 {
+		return 0, 0, 0, repNone, false
+	}
+	u := wasm.Object(wf).User()
+	if u == 0 {
+		return 0, 0, 0, repNone, false
+	}
+	fv = Value(u)
+	if gPtr == 0 {
+		gPtr = rawP(Obj(Obj(fv).f(fnFields)).f(wfAux))
+	}
+	g := wsigAt(gPtr)
+	if g.bad || len(g.params) != argc || len(g.results) > 1 {
+		return 0, 0, 0, repNone, false
+	}
+	for _, t := range g.params {
+		k := wjKind(t, false)
+		if k != 1 && k != 2 && k != 3 && k != 5 {
+			return 0, 0, 0, repNone, false
+		}
+	}
+	retRep = repNone
+	if len(g.results) == 1 {
+		switch wjKind(g.results[0], true) {
+		case 1:
+			retRep = repInt
+		case 2, 3:
+			retRep = repDbl
+		case 5, 6:
+			retRep = repTag
+		default:
+			return 0, 0, 0, repNone, false
+		}
+	}
+	return wf, gPtr, fv, retRep, true
+}
+
+func wasmParamRep(gPtr uintptr, k int) uint8 {
+	g := wsigAt(gPtr)
+	switch wjKind(g.params[k], false) {
+	case 1:
+		return repInt
+	case 2, 3:
+		return repDbl
+	default:
+		return repTag
+	}
+}
+
+func wasmParamKind(gPtr uintptr, k int) uint8 { return wjKind(wsigAt(gPtr).params[k], false) }
+func wasmParamCount(gPtr uintptr) int         { return len(wsigAt(gPtr).params) }
+func wasmResKind(gPtr uintptr) uint8          { return wjKind(wsigAt(gPtr).results[0], true) }
+func wasmEnterRegs() uintptr                  { return wasm.EnterRegs() }
+func wasmOffCtx() int64                       { return wasm.OffCtx }
+func wasmOffCode() int64                      { return wasm.OffCode }
+
+// boxDouble makes d a Value in x, an int32 if it is one. X9, X10 and v31 are used.
+func boxDouble(a *asm.Asm, x asm.Reg, d asm.FReg) {
+	dbl := a.NewLabel()
+	end := a.NewLabel()
+	v := asm.DReg(31)
+	a.Fcvtzs(asm.W9, d)
+	a.Scvtf(v, asm.W9)
+	a.Fcmp(v, d)
+	a.Bcond(asm.NE, dbl)
+	a.OrrI(x, asm.X9, uint64(numTag))
+	a.Cbnz(asm.W9, end)
+	a.FmovToGP(asm.X10, d)
+	a.Cbz(asm.X10, end)
+	a.Bind(dbl)
+	a.FmovToGP(asm.X9, d)
+	a.LoadConst(asm.X10, dblOffset)
+	a.Add(x, asm.X9, asm.X10)
+	a.Fcmp(d, d)
+	a.LoadConst(asm.X10, uint64(nanValue))
+	a.Csel(x, asm.X10, x, asm.VS)
+	a.Bind(end)
+}
+
+// wasmHostStub is the code of imported JavaScript functions of a signature, 0 if
+// that is what package wasm has.
+func (vm VM) wasmHostStub(p uintptr, sig uint32) uintptr {
+	g := wsigAt(p)
+	if g.host == 0 {
+		g.host = 1
+		if vm.x().jit != 0 && wasm.EnterRegs() != 0 && g.fits(g.params[:], g.results[:], true) {
+			vm.makeHostStub(g, wasm.HostStub(sig))
+			g.host = vm.wjInstall()
+		}
+	}
+	if g.host == 1 {
+		return 0
+	}
+	return g.host
+}
+
+// Wasm code calls it with X28 the function object. Below X29:
+const (
+	whFunc = -8
+	whBase = -16 // State.sp before
+	whWord = -24 // a result
+	whSave = -96 // the arguments, while goc code runs
+	whSize = 96
+)
+
+// wasmStrStub returns direct leaf machine code for hot wasm:js-string builtins
+// (test, cast, length, charCodeAt, equals), bypassing JS frames and Go calls.
+func (vm VM) wasmStrStub(callable Value, sig uint32) uintptr {
+	if vm.x().jit == 0 || wasm.EnterRegs() == 0 || !callable.isKind(KFunc) {
+		return 0
+	}
+	fn := ldp(Obj(callable).info() + inNative)
+	which := -1
+	switch fn {
+	case rawFn(wsTest):
+		which = 0
+	case rawFn(wsCast):
+		which = 1
+	case rawFn(wsLength):
+		which = 2
+	case rawFn(wsCharCodeAt):
+		which = 3
+	case rawFn(wsEquals):
+		which = 4
+	case rawFn(wsFromCharCode):
+		which = 5
+	case rawFn(wsFromCodePoint):
+		which = 6
+	default:
+		return 0
+	}
+	j := vm.j()
+	for i := 0; i < len(j.wasmStrs); i++ {
+		if j.wasmStrs[i].which == which && j.wasmStrs[i].sig == sig {
+			return j.wasmStrs[i].code
+		}
+	}
+	generic := wasm.HostStub(sig)
+	a := asmAt(j.as)
+	a.Reset()
+	switch which {
+	case 0: // test(externref) -> i32
+		no := a.NewLabel()
+		cell(a, asm.X0, no)
+		a.Ldrb(asm.W9, asm.Ptr(asm.X0, 4))
+		a.CmpI(asm.W9, int64(KStr))
+		a.Cset(asm.W0, asm.EQ)
+		a.Ret()
+		a.Bind(no)
+		a.MovImm(asm.W0, 0)
+		a.Ret()
+	case 1: // cast(externref) -> (ref extern)
+		slow := a.NewLabel()
+		cell(a, asm.X0, slow)
+		a.Ldrb(asm.W9, asm.Ptr(asm.X0, 4))
+		a.CmpI(asm.W9, int64(KStr))
+		a.Bcond(asm.NE, slow)
+		a.Ret()
+		a.Bind(slow)
+		a.JumpAbs(generic)
+	case 2: // length(externref) -> i32
+		slow := a.NewLabel()
+		cell(a, asm.X0, slow)
+		a.Ldrb(asm.W9, asm.Ptr(asm.X0, 4))
+		a.CmpI(asm.W9, int64(KStr))
+		a.Bcond(asm.NE, slow)
+		a.Ldr(asm.W0, asm.Ptr(asm.X0, 8))
+		a.Ret()
+		a.Bind(slow)
+		a.JumpAbs(generic)
+	case 3: // charCodeAt(externref, i32) -> i32
+		slow, two := a.NewLabel(), a.NewLabel()
+		cell(a, asm.X0, slow)
+		a.Ldrh(asm.W9, asm.Ptr(asm.X0, 4))
+		a.Uxtb(asm.W10, asm.W9)
+		a.CmpI(asm.W10, int64(KStr))
+		a.Bcond(asm.NE, slow)
+		a.TstI(asm.W9, uint64(SFRope|SFSlice)<<8)
+		a.Bcond(asm.NE, slow)
+		a.Ldr(asm.W10, asm.Ptr(asm.X0, 8))
+		a.Cmp(asm.W1, asm.W10)
+		a.Bcond(asm.HS, slow)
+		a.AddI(asm.X10, asm.X0, strData)
+		a.Tbnz(asm.W9, 8, two) // SF2
+		a.Ldrb(asm.W0, asm.IdxExt(asm.X10, asm.W1, asm.UXTW, 0))
+		a.Ret()
+		a.Bind(two)
+		a.Ldrh(asm.W0, asm.IdxExt(asm.X10, asm.W1, asm.UXTW, 1))
+		a.Ret()
+		a.Bind(slow)
+		a.JumpAbs(generic)
+	case 4: // equals(externref, externref) -> i32
+		slow, diff, one, zero, chk1 := a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel()
+		a.Cmp(asm.X0, asm.X1)
+		a.Bcond(asm.NE, diff)
+		a.Cbz(asm.X0, one)
+		cell(a, asm.X0, slow)
+		a.Ldrb(asm.W9, asm.Ptr(asm.X0, 4))
+		a.CmpI(asm.W9, int64(KStr))
+		a.Bcond(asm.NE, slow)
+		a.Bind(one)
+		a.MovImm(asm.W0, 1)
+		a.Ret()
+		a.Bind(diff)
+		a.Cbz(asm.X0, chk1)
+		cell(a, asm.X0, slow)
+		a.Ldrb(asm.W9, asm.Ptr(asm.X0, 4))
+		a.CmpI(asm.W9, int64(KStr))
+		a.Bcond(asm.NE, slow)
+		a.Cbz(asm.X1, zero)
+		cell(a, asm.X1, slow)
+		a.Ldrb(asm.W9, asm.Ptr(asm.X1, 4))
+		a.CmpI(asm.W9, int64(KStr))
+		a.Bcond(asm.NE, slow)
+		a.Ldr(asm.W9, asm.Ptr(asm.X0, 8))
+		a.Ldr(asm.W10, asm.Ptr(asm.X1, 8))
+		a.Cmp(asm.W9, asm.W10)
+		a.Bcond(asm.NE, zero)
+		a.Ldrb(asm.W9, asm.Ptr(asm.X0, 5))
+		a.Ldrb(asm.W10, asm.Ptr(asm.X1, 5))
+		a.And(asm.W9, asm.W9, asm.W10)
+		a.TstI(asm.W9, uint64(SFAtom))
+		a.Bcond(asm.EQ, slow)
+		a.Bind(zero)
+		a.MovImm(asm.W0, 0)
+		a.Ret()
+		a.Bind(chk1)
+		cell(a, asm.X1, slow)
+		a.Ldrb(asm.W9, asm.Ptr(asm.X1, 4))
+		a.CmpI(asm.W9, int64(KStr))
+		a.Bcond(asm.EQ, zero)
+		a.Bind(slow)
+		a.JumpAbs(generic)
+	case 5: // fromCharCode(i32) -> (ref extern)
+		slow := a.NewLabel()
+		a.AndI(asm.W9, asm.W0, 0xffff)
+		a.CmpI(asm.W9, 256)
+		a.Bcond(asm.HS, slow)
+		a.LoadConst(asm.X10, uint64(vm.s().chars))
+		a.Ldr(asm.X0, asm.Idx(asm.X10, asm.X9, 3))
+		a.Ret()
+		a.Bind(slow)
+		a.JumpAbs(generic)
+	case 6: // fromCodePoint(i32) -> (ref extern)
+		slow := a.NewLabel()
+		a.CmpI(asm.W0, 256)
+		a.Bcond(asm.HS, slow)
+		a.LoadConst(asm.X10, uint64(vm.s().chars))
+		a.Ldr(asm.X0, asm.Idx(asm.X10, asm.X0, 3))
+		a.Ret()
+		a.Bind(slow)
+		a.JumpAbs(generic)
+	}
+	p := vm.wjInstall()
+	if p == 1 {
+		return 0
+	}
+	j.wasmStrs = append(j.wasmStrs, wasmStrEntry{which: which, sig: sig, code: p})
+	return p
+}
+
+func (vm VM) makeHostStub(g *const wsig, generic uintptr) {
+	a := asmAt(vm.j().as)
+	a.Reset()
+	slow := a.NewLabel()
+	n := len(g.params)
+	hasBig := false
+	for _, t := range g.params {
+		hasBig = hasBig || t == wasm.I64
+	}
+	a.Ldr(asm.X19, asm.Ptr(asm.X28, wasm.OffExtra+weVM))
+	a.Ldr(asm.X9, asm.Ptr(xVM, osSP))
+	a.Ldr(asm.X10, asm.Ptr(xVM, osSPLim))
+	a.AddI(asm.X11, asm.X9, int64(16+n*8))
+	a.Cmp(asm.X11, asm.X10)
+	a.Bcond(asm.HI, slow)
+	a.Stp(asm.FP, asm.LR, asm.PreIdx(asm.SP, -16))
+	a.Mov(asm.FP, asm.SP)
+	a.SubI(asm.SP, asm.SP, whSize)
+	a.Stp(asm.X9, asm.X28, asm.Ptr(asm.FP, whBase))
+	a.Ldr(asm.X10, asm.Ptr(asm.X28, wasm.OffStore))
+	a.Ldr(asm.X10, asm.Ptr(asm.X10, wasm.OffEntry))
+	a.Str(asm.FP, asm.Ptr(asm.X10, wasm.OffHostFrame))
+	a.Ldr(asm.X10, asm.Ptr(asm.X28, wasm.OffHostID))
+	a.MovImm(asm.X12, uint64(Undefined))
+	a.Stp(asm.X10, asm.X12, asm.Ptr(asm.X9, 0))
+	a.Str(asm.X11, asm.Ptr(xVM, osSP))
+	a.Mov(asm.X25, asm.X9)
+	a.LoadConst(xNum, uint64(numTag))
+	if hasBig {
+		// They are made last, when everything else is in its place, and the
+		// words are numbers until then.
+		gi := 0
+		for i, t := range g.params {
+			switch wjKind(t, true) {
+			case 4:
+				a.Str(asm.XReg(gi), asm.Ptr(asm.FP, int64(whSave+gi*8)))
+				a.Str(asm.X12, asm.Ptr(asm.X9, int64(16+i*8)))
+				gi++
+			case 1, 5, 6:
+				gi++
+			}
+		}
+	}
+	gi, fi := 0, 0
+	for i, t := range g.params {
+		at := asm.Ptr(asm.X25, int64(16+i*8))
+		switch wjKind(t, true) {
+		case 1:
+			a.Mov(asm.W11, asm.XReg(gi).W())
+			a.Orr(asm.X11, asm.X11, xNum)
+			a.Str(asm.X11, at)
+			gi++
+		case 2, 3:
+			d := asm.DReg(fi)
+			if t == wasm.F32 {
+				a.Fcvt(d, d.S())
+			}
+			boxDouble(a, asm.X11, d)
+			a.Str(asm.X11, at)
+			fi++
+		case 5, 6:
+			a.MovImm(asm.X11, uint64(Null))
+			a.CmpI(asm.XReg(gi), 0)
+			a.Csel(asm.X11, asm.X11, asm.XReg(gi), asm.EQ)
+			a.Str(asm.X11, at)
+			gi++
+		default:
+			gi++
+		}
+	}
+	if hasBig {
+		gi = 0
+		for i, t := range g.params {
+			switch wjKind(t, true) {
+			case 4:
+				a.Mov(asm.X1, xVM)
+				a.Ldr(asm.X2, asm.Ptr(asm.FP, int64(whSave+gi*8)))
+				a.CallAbs(rawFn(wjBig))
+				a.Str(asm.X0, asm.Ptr(asm.X25, int64(16+i*8)))
+				gi++
+			case 1, 5, 6:
+				gi++
+			}
+		}
+	}
+	a.Ldr(xFrame, asm.Ptr(xVM, osFrame))
+	a.Ldr(xRegs, asm.Ptr(xFrame, ofRegs))
+	a.MovImm(asm.X2, 0) // no cache
+	a.Mov(asm.X0, asm.X25)
+	a.MovImm(asm.W1, uint64(n))
+	a.CallAbs(vm.j().call)
+	raise, convert, done := a.NewLabel(), a.NewLabel(), a.NewLabel()
+	a.Ldp(asm.X9, asm.X28, asm.Ptr(asm.FP, whBase))
+	a.Str(asm.X9, asm.Ptr(xVM, osSP))
+	a.CmpI(asm.X0, int64(Exc))
+	a.Bcond(asm.EQ, raise)
+	if len(g.results) == 1 {
+		switch wjKind(g.results[0], true) {
+		case 1:
+			a.Cmp(asm.X0, xNum)
+			a.Bcond(asm.LO, convert)
+			a.Mov(asm.W0, asm.W0) // without the tag: the upper half counts
+		case 2, 3:
+			isInt, have := a.NewLabel(), a.NewLabel()
+			a.Cmp(asm.X0, xNum)
+			a.Bcond(asm.HS, isInt)
+			a.Tst(asm.X0, xNum)
+			a.Bcond(asm.EQ, convert)
+			a.Movz(asm.X9, 2, 48)
+			a.Sub(asm.X9, asm.X0, asm.X9)
+			a.FmovFromGP(asm.D0, asm.X9)
+			a.B(have)
+			a.Bind(isInt)
+			a.Scvtf(asm.D0, asm.W0)
+			a.Bind(have)
+			if g.results[0] == wasm.F32 {
+				a.Fcvt(asm.S0, asm.D0)
+			}
+		case 4, 6:
+			a.B(convert)
+		default:
+			a.CmpI(asm.X0, int64(Null))
+			if g.results[0].Nullable() {
+				a.Csel(asm.X0, asm.XZR, asm.X0, asm.EQ)
+			} else {
+				a.Bcond(asm.EQ, convert)
+			}
+		}
+	}
+	a.Bind(done)
+	a.Ldr(asm.X9, asm.Ptr(asm.X28, wasm.OffStore))
+	a.Ldr(asm.X9, asm.Ptr(asm.X9, wasm.OffEntry))
+	a.Str(asm.XZR, asm.Ptr(asm.X9, wasm.OffHostFrame))
+	a.Mov(asm.SP, asm.FP)
+	a.Ldp(asm.FP, asm.LR, asm.PostIdx(asm.SP, 16))
+	a.Ret()
+
+	a.Bind(convert)
+	if len(g.results) == 1 {
+		a.Mov(asm.X1, xVM)
+		a.Mov(asm.X3, asm.X0)
+		a.Mov(asm.X2, asm.X28)
+		a.SubI(asm.X4, asm.FP, -whWord)
+		a.CallAbs(rawFn(wjResult))
+		thrown := a.NewLabel()
+		a.Cbnz(asm.X0, thrown)
+		a.Ldr(asm.X28, asm.Ptr(asm.FP, whFunc))
+		switch wjKind(g.results[0], true) {
+		case 2:
+			a.LdrF(asm.D0, asm.Ptr(asm.FP, whWord))
+		case 3:
+			a.LdrF(asm.S0, asm.Ptr(asm.FP, whWord))
+		default:
+			a.Ldr(asm.X0, asm.Ptr(asm.FP, whWord))
+		}
+		a.B(done)
+		a.Bind(thrown)
+		a.LoadConst(asm.X16, uint64(wasm.UnwindStub()))
+		a.Blr(asm.X16)
+	}
+	a.Bind(raise)
+	a.Mov(asm.X1, xVM)
+	a.CallAbs(rawFn(wjRaise))
+	a.LoadConst(asm.X16, uint64(wasm.UnwindStub()))
+	a.Blr(asm.X16)
+	a.Bind(slow)
+	a.JumpAbs(generic)
+}
+
+func wjRaise(vm VM) uint64 { return uint64(vm.wasmRaise()) }
+
+// wjResult converts a result the long way; it returns a status.
+func wjResult(vm VM, f uintptr, v Value, out uintptr) uint64 {
+	g := wsigAt(ldp(wasm.Func(f).Extra() + weSig))
+	if !vm.wasmReturn(g, v, out) {
+		return uint64(vm.wasmRaise())
+	}
+	return 0
+}

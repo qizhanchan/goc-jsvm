@@ -1,0 +1,960 @@
+package vm
+
+// The essential internal methods of objects (ECMA-262 §10), for every kind.
+//
+// Functions that can run script return Exc, or ok = false, when it threw.
+
+// Desc is a property descriptor. Has says which fields are present.
+type Desc struct {
+	value, get, set Value
+	has             uint32 // DValue, DGet, DSet, and AW, AE, AC for the attributes present
+	attrs           Attr   // AW | AE | AC
+}
+
+const (
+	DValue uint32 = 0x10
+	DGet   uint32 = 0x20
+	DSet   uint32 = 0x40
+	dAll          = DValue | AttrAll
+)
+
+func dataDesc(v Value, attrs Attr) Desc { return Desc{v, Undefined, Undefined, dAll, attrs} }
+
+func (d *const Desc) isAccessor() bool { return d.has&(DGet|DSet) != 0 }
+func (d *const Desc) isData() bool     { return d.has&(DValue|AW) != 0 }
+
+// own finds an ordinary own property, without running script and without the
+// kind's own keys.
+func (vm VM) ownOrdinary(o Obj, k Key, d *Desc) bool {
+	if k.isIdx() {
+		e := o.elems()
+		if !o.has(OFSparse) {
+			i := int(k.idx())
+			if i >= valsLen(e) {
+				return false
+			}
+			v := valsAt(e, i)
+			if v == Empty {
+				return false
+			}
+			a := AttrAll
+			if o.has(OFFrozen) {
+				a = AE
+			} else if o.has(OFSealed) {
+				a = AW | AE
+			}
+			*d = dataDesc(v, a)
+			return true
+		}
+		p := spFind(e, k.idx())
+		if p == 0 || ldv(p+8) == Empty {
+			return false
+		}
+		setDesc(d, ldv(p+8), ld32(p+4))
+		return true
+	}
+	if o.kind() == KArray && k == vm.nm(nLength) {
+		*d = vm.arrLenDesc(o)
+		return true
+	}
+	s := o.shape(vm)
+	if s.flags()&SLazy != 0 {
+		if !vm.lazyHas(o, k) {
+			return false
+		}
+		vm.fillFunc(o)
+		s = o.shape(vm)
+	}
+	i := s.find(k)
+	if i < 0 {
+		return false
+	}
+	t := s.props()
+	setDesc(d, o.slot(s, prSlot(t, i)), prAttrs(t, i))
+	if d.has&DGet != 0 && o.kind() == KFunc && d.attrs == 0 {
+		vm.frameProp(o, d)
+	}
+	return true
+}
+
+func setDesc(d *Desc, v Value, a Attr) {
+	if a&AA != 0 {
+		*d = Desc{Undefined, accGet(v), accSet(v), DGet | DSet | AE | AC, a & (AE | AC)}
+		return
+	}
+	*d = dataDesc(v, a)
+}
+
+// getOwn is [[GetOwnProperty]].
+func (vm VM) getOwn(o Obj, k Key, d *Desc) (found, ok bool) {
+	if !o.has(OFExotic) {
+		return vm.ownOrdinary(o, k, d), true
+	}
+	return vm.getOwnExotic(o, k, d)
+}
+
+// get is [[Get]].
+func (vm VM) get(o Obj, k Key, recv Value) Value {
+	var d Desc
+	p := o
+	for {
+		if p.has(OFExotic) {
+			v := vm.getExotic(p, k, recv)
+			if v != NotFound {
+				return v
+			}
+		} else if k.isIdx() && !p.has(OFSparse) {
+			e := p.elems()
+			if i := int(k.idx()); i < valsLen(e) {
+				if v := valsAt(e, i); v != Empty {
+					return v
+				}
+			}
+		} else if vm.ownOrdinary(p, k, &d) {
+			if d.has&DGet == 0 {
+				return d.value
+			}
+			if d.get == Undefined {
+				return Undefined
+			}
+			return vm.call(d.get, recv)
+		}
+		q := p.shape(vm).proto()
+		if q == Null {
+			return Undefined
+		}
+		p = Obj(q)
+		if p.kind() == KProxy {
+			return vm.proxyGet(p, k, recv)
+		}
+	}
+}
+
+func (vm VM) getK(o Obj, k Key) Value          { return vm.get(o, k, o.v()) }
+func (vm VM) getN(o Obj, name int) Value       { return vm.get(o, vm.nm(name), o.v()) }
+func (vm VM) getIdx(o Obj, i uint32) Value     { return vm.get(o, idxKey(i), o.v()) }
+
+// getInt reads a property whose index may be beyond the array indexes.
+func (vm VM) keyOfInt(i int64) Key {
+	if i >= 0 && i < 1<<32-1 {
+		return idxKey(uint32(i))
+	}
+	return vm.keyOfStr(vm.numToStr(float64(i)))
+}
+
+func (vm VM) getAt(o Obj, i int64) Value { return vm.get(o, vm.keyOfInt(i), o.v()) }
+
+// getV is GetV: property of any value.
+func (vm VM) getV(v Value, k Key) Value {
+	if v.isObj() {
+		return vm.get(Obj(v), k, v)
+	}
+	if v.isStr() {
+		s := Str(v)
+		if k.isIdx() {
+			if i := int(k.idx()); i < s.len() {
+				t := vm.textOf(s)
+				return vm.charStr(t.at(i)).v()
+			}
+		} else if k == vm.nm(nLength) {
+			return intV(int32(s.len()))
+		}
+	}
+	p := vm.protoOfPrim(v)
+	if p == Empty {
+		return vm.throwReadOf(v, k)
+	}
+	return vm.get(Obj(p), k, v)
+}
+
+// protoOfPrim is where property lookup on a primitive starts, Empty for
+// undefined and null.
+func (vm VM) protoOfPrim(v Value) Value {
+	switch {
+	case v.isNum():
+		return vm.in(rNumberProto)
+	case v.isBool():
+		return vm.in(rBooleanProto)
+	case v.isStr():
+		return vm.in(rStringProto)
+	case v.isSym():
+		return vm.in(rSymbolProto)
+	case v.isBig():
+		return vm.in(rBigIntProto)
+	default:
+		return Empty
+	}
+}
+
+// has is [[HasProperty]].
+func (vm VM) has(o Obj, k Key) (found, ok bool) {
+	var d Desc
+	p := o
+	for {
+		if p.kind() == KProxy {
+			return vm.proxyHas(p, k)
+		}
+		if p.kind() == KNamespace {
+			if !vm.nsReady(p, k) {
+				return false, false
+			}
+			return vm.ownOrdinary(p, k, &d), true
+		}
+		if p.kind() == KTyped && p.has(OFExotic) {
+			if r := vm.typedKey(p, k); r != 0 {
+				return r == 1, true
+			}
+		}
+		f, good := vm.getOwn(p, k, &d)
+		if !good {
+			return false, false
+		}
+		if f {
+			return true, true
+		}
+		q := p.shape(vm).proto()
+		if q == Null {
+			return false, true
+		}
+		p = Obj(q)
+	}
+}
+
+// set is [[Set]]; ok is false when it threw, done when it was refused.
+func (vm VM) set(o Obj, k Key, v, recv Value) (done, ok bool) {
+	var d Desc
+	p := o
+	found := false
+	for {
+		if p.has(OFExotic) {
+			if p.kind() == KProxy {
+				return vm.proxySet(p, k, v, recv)
+			}
+			handled, r, good := vm.setExotic(p, k, v, recv)
+			if !good {
+				return false, false
+			}
+			if handled {
+				return r, true
+			}
+			f, good := vm.getOwn(p, k, &d)
+			if !good {
+				return false, false
+			}
+			found = f
+		} else {
+			found = vm.ownOrdinary(p, k, &d)
+		}
+		if found {
+			break
+		}
+		q := p.shape(vm).proto()
+		if q == Null {
+			break
+		}
+		p = Obj(q)
+	}
+	if found {
+		if d.isAccessor() {
+			if d.set == Undefined {
+				return false, true
+			}
+			return true, vm.call(d.set, recv, v) != Exc
+		}
+		if d.attrs&AW == 0 {
+			return false, true
+		}
+		if recv == p.v() && !p.has(OFExotic) && (p.kind() != KArray || k != vm.nm(nLength)) {
+			vm.storeOwn(p, k, v)
+			return true, true
+		}
+	}
+	if !recv.isObj() {
+		return false, true
+	}
+	r := Obj(recv)
+	if !r.has(OFExotic) && r.kind() != KArray {
+		if r != p || !found {
+			if !vm.ownOrdinary(r, k, &d) {
+				if r.has(OFNoExt) {
+					return false, true
+				}
+				vm.createData(r, k, v)
+				return true, true
+			}
+		}
+		if d.isAccessor() || d.attrs&AW == 0 {
+			return false, true
+		}
+		vm.storeOwn(r, k, v)
+		return true, true
+	}
+	f, good := vm.getOwn(r, k, &d)
+	if !good {
+		return false, false
+	}
+	if f {
+		if d.isAccessor() || d.attrs&AW == 0 {
+			return false, true
+		}
+		nd := Desc{v, Undefined, Undefined, DValue, 0}
+		return vm.defineOwn(r, k, &nd)
+	}
+	nd := dataDesc(v, AttrAll)
+	return vm.defineOwn(r, k, &nd)
+}
+
+// storeOwn writes an existing writable data property.
+func (vm VM) storeOwn(o Obj, k Key, v Value) {
+	if k.isIdx() {
+		e := o.elems()
+		if o.has(OFSparse) {
+			p := spFind(e, k.idx())
+			stv(p+8, v)
+			vm.barrier(e)
+			return
+		}
+		vm.valsSet(e, int(k.idx()), v)
+		return
+	}
+	s := o.shape(vm)
+	vm.replace(o, s, prSlot(s.props(), s.find(k)), v)
+}
+
+// createData adds a default data property to an ordinary extensible object
+// that does not have it.
+func (vm VM) createData(o Obj, k Key, v Value) {
+	if k.isIdx() {
+		vm.addElem(o, k.idx(), v, AttrAll)
+		return
+	}
+	vm.addProp(o, k, v, AttrAll)
+}
+
+func (vm VM) addElem(o Obj, i uint32, v Value, attrs Attr) {
+	if o.has(OFProto) {
+		vm.s().protoElems = 1
+	}
+	if !o.has(OFSparse) {
+		e := o.elems()
+		n := uint32(valsLen(e))
+		if attrs == AttrAll && !o.has(OFSealed|OFFrozen|OFNoExt) && (i <= n || vm.staysDense(e, i)) {
+			vm.setElemRaw(o, i, v)
+			return
+		}
+		vm.makeSparse(o)
+	}
+	vm.spPut(o, i, v, attrs)
+}
+
+// setOrThrow is Set(o, k, v, true) with the messages of V8.
+func (vm VM) setOrThrow(o Obj, k Key, v Value) bool {
+	done, ok := vm.set(o, k, v, o.v())
+	if ok && !done {
+		_ = vm.throwReadOnly(o, k)
+		return false
+	}
+	return ok
+}
+
+// defineOwn is [[DefineOwnProperty]].
+func (vm VM) defineOwn(o Obj, k Key, d *const Desc) (done, ok bool) {
+	if o.has(OFExotic) {
+		return vm.defineExotic(o, k, d)
+	}
+	if o.kind() == KArray {
+		return vm.defineArray(o, k, d)
+	}
+	return vm.defineOrdinary(o, k, d), true
+}
+
+// validate is ValidateAndApplyPropertyDescriptor's checking half.
+func validate(cur *const Desc, d *const Desc) bool {
+	if cur.attrs&AC != 0 {
+		return true
+	}
+	if d.has&AC != 0 && d.attrs&AC != 0 {
+		return false
+	}
+	if d.has&AE != 0 && (d.attrs^cur.attrs)&AE != 0 {
+		return false
+	}
+	if !d.isAccessor() && !d.isData() {
+		return true
+	}
+	if d.isAccessor() != cur.isAccessor() {
+		return false
+	}
+	if cur.isAccessor() {
+		return (d.has&DGet == 0 || d.get == cur.get) && (d.has&DSet == 0 || d.set == cur.set)
+	}
+	if cur.attrs&AW == 0 {
+		if d.has&AW != 0 && d.attrs&AW != 0 {
+			return false
+		}
+		if d.has&DValue != 0 && !sameValue(d.value, cur.value) {
+			return false
+		}
+	}
+	return true
+}
+
+func (vm VM) defineOrdinary(o Obj, k Key, d *const Desc) bool {
+	var cur Desc
+	if !vm.ownOrdinary(o, k, &cur) {
+		if o.has(OFNoExt) {
+			return false
+		}
+		attrs := d.attrs & d.has & AttrAll
+		v := Undefined
+		if d.isAccessor() {
+			attrs = attrs&^AW | AA
+			v = vm.newAccessor(accOr(d.has&DGet, d.get), accOr(d.has&DSet, d.set))
+		} else if d.has&DValue != 0 {
+			v = d.value
+		}
+		if k.isIdx() {
+			vm.addElem(o, k.idx(), v, attrs)
+		} else {
+			vm.addProp(o, k, v, attrs)
+		}
+		return true
+	}
+	if !validate(&cur, d) {
+		return false
+	}
+	attrs := cur.attrs&^d.has | d.attrs&d.has&AttrAll
+	v := cur.value
+	if d.isAccessor() || cur.isAccessor() && !d.isData() {
+		g, s := Undefined, Undefined
+		if cur.isAccessor() {
+			g, s = cur.get, cur.set
+		}
+		if d.has&DGet != 0 {
+			g = d.get
+		}
+		if d.has&DSet != 0 {
+			s = d.set
+		}
+		attrs = attrs&^AW | AA
+		v = vm.newAccessor(g, s)
+	} else {
+		if cur.isAccessor() {
+			v = Undefined
+			attrs = attrs&^AW | d.attrs&d.has&AW
+		}
+		if d.has&DValue != 0 {
+			v = d.value
+		}
+	}
+	if k.isIdx() {
+		if !o.has(OFSparse) && attrs == cur.attrs && !cur.isAccessor() && !d.isAccessor() {
+			vm.valsSet(o.elems(), int(k.idx()), v)
+			return true
+		}
+		vm.makeSparse(o)
+		vm.spPut(o, k.idx(), v, attrs)
+		return true
+	}
+	s := o.shape(vm)
+	vm.setAttrs(o, s.find(k), v, attrs)
+	return true
+}
+
+func accOr(has uint32, v Value) Value {
+	if has == 0 {
+		return Undefined
+	}
+	return v
+}
+
+// defineArray is ArrayDefineOwnProperty. An array whose length is read-only
+// has the length negated… it is kept as field 0 with OFNoExt aside, in the
+// aux-free way: see arrLenRO.
+func (vm VM) defineArray(o Obj, k Key, d *const Desc) (done, ok bool) {
+	if k.isIdx() {
+		n := o.arrLen()
+		if k.idx() >= n {
+			if vm.arrLenRO(o) {
+				return false, true
+			}
+			if !vm.defineOrdinary(o, k, d) {
+				return false, true
+			}
+			o.setArrLen(k.idx() + 1)
+			return true, true
+		}
+		return vm.defineOrdinary(o, k, d), true
+	}
+	if k != vm.nm(nLength) {
+		return vm.defineOrdinary(o, k, d), true
+	}
+	cur := vm.arrLenDesc(o)
+	if d.has&DValue == 0 {
+		if !validate(&cur, d) {
+			return false, true
+		}
+		if d.has&AW != 0 && d.attrs&AW == 0 {
+			vm.setArrLenRO(o)
+		}
+		return true, true
+	}
+	n, good := vm.toArrayLength(d.value)
+	if !good {
+		return false, false
+	}
+	cur = vm.arrLenDesc(o)
+	nd := *d
+	nd.value = u32V(n)
+	if !validate(&cur, &nd) {
+		return false, true
+	}
+	old := o.arrLen()
+	if n >= old {
+		o.setArrLen(n)
+	} else {
+		if cur.attrs&AW == 0 {
+			return false, true
+		}
+		if !vm.truncate(o, n) {
+			if d.has&AW != 0 && d.attrs&AW == 0 {
+				vm.setArrLenRO(o)
+			}
+			return false, true
+		}
+	}
+	if d.has&AW != 0 && d.attrs&AW == 0 {
+		vm.setArrLenRO(o)
+	}
+	return true, true
+}
+
+// The length property of arrays is not in the shape. A read-only one is
+// recorded by a private key in the shape, which also keeps the caches off.
+func (vm VM) arrLenRO(o Obj) bool {
+	s := o.shape(vm)
+	return s.count() > 0 && s.flags()&SAccess != 0 && s.find(vm.s().lenRO) >= 0
+}
+
+func (vm VM) setArrLenRO(o Obj) {
+	if !vm.arrLenRO(o) {
+		vm.addProp(o, vm.s().lenRO, Undefined, 0)
+		// Appending in place must stop too.
+		vm.makeSparse(o)
+	}
+}
+
+func (vm VM) arrLenDesc(o Obj) Desc {
+	a := AW
+	if vm.arrLenRO(o) {
+		a = 0
+	}
+	return dataDesc(o.f(0), a)
+}
+
+// truncate shortens an array; false if an element refuses to go.
+func (vm VM) truncate(o Obj, n uint32) bool {
+	if !o.has(OFSparse) {
+		if o.has(OFFrozen | OFSealed) {
+			e := o.elems()
+			for i := valsLen(e) - 1; i >= int(n); i-- {
+				if valsAt(e, i) != Empty {
+					o.setArrLen(uint32(i + 1))
+					return false
+				}
+			}
+			o.setArrLen(n)
+			return true
+		}
+		e := o.elems()
+		if m := valsLen(e); int(n) < m {
+			if n == 0 && m > 16 {
+				stp(uintptr(o)+objElems, vm.s().noElems)
+			} else {
+				st32(e+8, n)
+			}
+		}
+		o.setArrLen(n)
+		return true
+	}
+	c := o.elems()
+	keys := sparseKeys(c)
+	for i := len(keys) - 1; i >= 0 && keys[i] >= n; i-- {
+		e := spFind(c, keys[i])
+		if ld32(e+4)&AC == 0 {
+			o.setArrLen(keys[i] + 1)
+			return false
+		}
+		stv(e+8, Empty)
+	}
+	o.setArrLen(n)
+	return true
+}
+
+func (vm VM) toArrayLength(v Value) (uint32, bool) {
+	if v.isInt() && v.int() >= 0 {
+		return uint32(v.int()), true
+	}
+	n, ok := vm.toUint32(v)
+	if !ok {
+		return 0, false
+	}
+	f, ok := vm.toNum(v)
+	if !ok {
+		return 0, false
+	}
+	if float64(n) != f {
+		_ = vm.throwRange("Invalid array length")
+		return 0, false
+	}
+	return n, true
+}
+
+// del is [[Delete]].
+func (vm VM) del(o Obj, k Key) (done, ok bool) {
+	if o.has(OFExotic) {
+		return vm.delExotic(o, k)
+	}
+	if o.kind() == KArray && k == vm.nm(nLength) {
+		return false, true
+	}
+	return vm.delOrdinary(o, k), true
+}
+
+func (vm VM) delOrdinary(o Obj, k Key) bool {
+	var d Desc
+	if !vm.ownOrdinary(o, k, &d) {
+		return true
+	}
+	if d.attrs&AC == 0 {
+		return false
+	}
+	if k.isIdx() {
+		if o.has(OFSparse) {
+			stv(spFind(o.elems(), k.idx())+8, Empty)
+		} else {
+			e := o.elems()
+			stv(e+valsHdr+uintptr(k.idx())*8, Empty)
+			addFlags(e, vfHoley)
+		}
+		return true
+	}
+	vm.removeProp(o, o.shape(vm).find(k))
+	return true
+}
+
+// getProto is [[GetPrototypeOf]].
+func (vm VM) getProto(o Obj) Value {
+	if o.kind() == KProxy {
+		return vm.proxyGetProto(o)
+	}
+	if o.kind() == KHost || o.kind() == KGlobal {
+		return vm.hostGetProto(o)
+	}
+	return o.shape(vm).proto()
+}
+
+// setProto is [[SetPrototypeOf]].
+func (vm VM) setProto(o Obj, p Value) (done, ok bool) {
+	if o.kind() == KProxy {
+		return vm.proxySetProto(o, p)
+	}
+	if o.shape(vm).proto() == p {
+		return true, true
+	}
+	if o.has(OFNoExt) || o.kind() == KNamespace || vm.immutableProto(o) {
+		return false, true
+	}
+	for q := p; q != Null; {
+		if q == o.v() {
+			return false, true
+		}
+		if Obj(q).kind() == KProxy {
+			break
+		}
+		q = Obj(q).shape(vm).proto()
+	}
+	vm.changeProto(o, p)
+	return true, true
+}
+
+func (vm VM) immutableProto(o Obj) bool {
+	return o.v() == vm.in(rObjectProto) || o.kind() == KGlobal && hostClassOf(o) != 0 || vm.hostImmutableProto(o)
+}
+
+func (vm VM) isExtensible(o Obj) (yes, ok bool) {
+	if o.kind() == KProxy {
+		return vm.proxyIsExtensible(o)
+	}
+	return !o.has(OFNoExt), true
+}
+
+func (vm VM) preventExt(o Obj) (done, ok bool) {
+	if o.kind() == KWObj {
+		vm.throwOpaque()
+		return false, false
+	}
+	if o.kind() == KProxy {
+		return vm.proxyPreventExt(o)
+	}
+	if o.kind() == KTyped && !vm.typedFixed(o) {
+		return false, true
+	}
+	if o.shape(vm).flags()&SLazy != 0 {
+		vm.fillFunc(o)
+	}
+	if !o.has(OFNoExt) {
+		addFlags(uintptr(o), OFNoExt)
+		// Inline caches that add properties look only at the shape.
+		vm.renewShape(o)
+	}
+	return true, true
+}
+
+// renewShape gives the object a shape no inline cache knows.
+func (vm VM) renewShape(o Obj) {
+	s := o.shape(vm)
+	if s.isDict() {
+		vm.renew(o, s)
+		return
+	}
+	// Shared by the objects of this shape that are treated so.
+	k := vm.s().noExtKey
+	c := vm.findTrans(s, k, 0x200)
+	if c == 0 {
+		c = vm.newShape(s.proto(), s, s.inlineCap(), s.flags()&(SExotic|SAccess), s.class())
+		p := uintptr(c)
+		stp(p+shProps, s.props())
+		st64(p+shCount, ld64(uintptr(s)+shCount))
+		st64(p+shKey, uint64(k))
+		st32(p+shAttrs, 0x200)
+		vm.addTrans(s, c)
+	}
+	o.setShape(vm, c)
+}
+
+// --- keys ---
+
+const (
+	kStrings uint8 = 1 << iota
+	kSymbols
+	kPrivate
+)
+
+// ownKeys appends [[OwnPropertyKeys]] to out, an array the engine made.
+func (vm VM) ownKeys(o Obj, out Obj, what uint8) bool {
+	if o.has(OFExotic) {
+		if o.kind() == KProxy {
+			return vm.proxyOwnKeys(o, out, what)
+		}
+		if !vm.exoticKeys(o, out, what) {
+			return false
+		}
+	}
+	vm.ordinaryKeys(o, out, what)
+	return true
+}
+
+func (vm VM) ordinaryKeys(o Obj, out Obj, what uint8) {
+	if what&kStrings != 0 {
+		if o.has(OFSparse) {
+			ks := sparseKeys(o.elems())
+			for _, i := range ks {
+				vm.push(out, vm.u32Str(i).v())
+			}
+		} else {
+			n := valsLen(o.elems())
+			for i := 0; i < n; i++ {
+				if valsAt(o.elems(), i) != Empty {
+					vm.push(out, vm.u32Str(uint32(i)).v())
+				}
+			}
+		}
+		if o.kind() == KArray || o.kind() == KStringObj {
+			vm.push(out, Value(vm.nm(nLength)))
+		}
+	}
+	if o.shape(vm).flags()&SLazy != 0 {
+		vm.fillFunc(o)
+	}
+	s := o.shape(vm)
+	t := s.props()
+	n := s.count()
+	syms := false
+	for i := 0; i < n; i++ {
+		k := prKey(t, i)
+		if k == 0 {
+			continue
+		}
+		if k.isSym() {
+			syms = true
+		} else if what&kStrings != 0 {
+			vm.push(out, Value(k))
+		}
+	}
+	if syms && what&(kSymbols|kPrivate) != 0 {
+		for i := 0; i < n; i++ {
+			k := prKey(t, i)
+			if k == 0 || !k.isSym() {
+				continue
+			}
+			if isPrivateKey(k) {
+				if what&kPrivate != 0 {
+					vm.push(out, Value(k))
+				}
+			} else if what&kSymbols != 0 {
+				vm.push(out, Value(k))
+			}
+		}
+	}
+}
+
+// --- helpers for built-ins ---
+
+// put makes or replaces a plain property of an object the engine made.
+func (vm VM) put(o Obj, k Key, v Value) { vm.putA(o, k, v, AttrAll) }
+
+func (vm VM) putA(o Obj, k Key, v Value, attrs Attr) {
+	d := dataDesc(v, attrs)
+	_, _ = vm.defineOwn(o, k, &d)
+}
+
+func (vm VM) putN(o Obj, name int, v Value) { vm.putA(o, vm.nm(name), v, AttrAll) }
+
+// createDataProp is CreateDataPropertyOrThrow.
+func (vm VM) createDataProp(o Obj, k Key, v Value) bool {
+	if !o.has(OFExotic) && o.kind() == KObject && !o.has(OFNoExt) {
+		var cur Desc
+		if !vm.ownOrdinary(o, k, &cur) {
+			vm.createData(o, k, v)
+			return true
+		}
+	}
+	d := dataDesc(v, AttrAll)
+	done, ok := vm.defineOwn(o, k, &d)
+	if ok && !done {
+		_ = vm.throwCannotDefine(o, k)
+		return false
+	}
+	return ok
+}
+
+func (vm VM) defineOrThrow(o Obj, k Key, d *const Desc) bool {
+	done, ok := vm.defineOwn(o, k, d)
+	if ok && !done {
+		_ = vm.throwCannotDefine(o, k)
+		return false
+	}
+	return ok
+}
+
+func (vm VM) delOrThrow(o Obj, k Key) bool {
+	done, ok := vm.del(o, k)
+	if ok && !done {
+		if o.kind() == KProxy {
+			_ = vm.throwTypeK("'deleteProperty' on proxy: trap returned falsish for property '%k'", k, 0)
+			return false
+		}
+		_ = vm.throwTypeK("Cannot delete property '%k' of %o", k, o.v())
+		return false
+	}
+	return ok
+}
+
+// method is GetMethod: undefined for undefined or null, Exc if not callable.
+func (vm VM) method(v Value, k Key) Value { return vm.asMethod(vm.getV(v, k), v, k) }
+
+// asMethod is f, which v has under k, if that is a function; Undefined for null.
+func (vm VM) asMethod(f, v Value, k Key) Value {
+	if f == Exc || f.isNullish() {
+		if f == Null {
+			return Undefined
+		}
+		return f
+	}
+	if !isCallable(f) {
+		return vm.throwType("'" + vm.describe(f) + "' returned for property '" + vm.keyText(k) + "' of object '" + vm.describe(v) + "' is not a function")
+	}
+	return f
+}
+
+func isCallable(v Value) bool { return v.isObj() && Obj(v).has(OFCallable) }
+func isCtor(v Value) bool     { return v.isObj() && Obj(v).has(OFCtor) }
+
+// fromDesc is FromPropertyDescriptor.
+func (vm VM) fromDesc(d *const Desc) Value {
+	o := vm.newPlain()
+	if d.has&DValue != 0 {
+		vm.putN(o, nValue, d.value)
+	}
+	if d.has&AW != 0 {
+		vm.putN(o, nWritable, boolV(d.attrs&AW != 0))
+	}
+	if d.has&DGet != 0 {
+		vm.putN(o, nGet, d.get)
+	}
+	if d.has&DSet != 0 {
+		vm.putN(o, nSet, d.set)
+	}
+	if d.has&AE != 0 {
+		vm.putN(o, nEnumerable, boolV(d.attrs&AE != 0))
+	}
+	if d.has&AC != 0 {
+		vm.putN(o, nConfigurable, boolV(d.attrs&AC != 0))
+	}
+	return o.v()
+}
+
+// toDesc is ToPropertyDescriptor.
+func (vm VM) toDesc(v Value, d *Desc) bool {
+	*d = Desc{Undefined, Undefined, Undefined, 0, 0}
+	if !v.isObj() {
+		_ = vm.throwTypeK("Property description must be an object: %v", 0, v)
+		return false
+	}
+	o := Obj(v)
+	names := [6]int{nEnumerable, nConfigurable, nValue, nWritable, nGet, nSet}
+	bits := [6]uint32{AE, AC, DValue, AW, DGet, DSet}
+	for i := 0; i < 6; i++ {
+		k := vm.nm(names[i])
+		f, ok := vm.has(o, k)
+		if !ok {
+			return false
+		}
+		if !f {
+			continue
+		}
+		x := vm.get(o, k, v)
+		if x == Exc {
+			return false
+		}
+		d.has |= bits[i]
+		switch names[i] {
+		case nValue:
+			d.value = x
+		case nGet, nSet:
+			if x != Undefined && !isCallable(x) {
+				w := "Getter"
+				if names[i] == nSet {
+					w = "Setter"
+				}
+				_ = vm.throwTypeK(w+" must be a function: %v", 0, x)
+				return false
+			}
+			if names[i] == nGet {
+				d.get = x
+			} else {
+				d.set = x
+			}
+		default:
+			if vm.truthy(x) {
+				d.attrs |= bits[i]
+			}
+		}
+	}
+	if d.isAccessor() && d.isData() {
+		_ = vm.throwType("Invalid property descriptor. Cannot both specify accessors and a value or writable attribute, " + vm.describe(v))
+		return false
+	}
+	return true
+}

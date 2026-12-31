@@ -1,0 +1,537 @@
+package vm
+
+import (
+	"time"
+
+	"github.com/qizhanchan/goc-jsvm/intl"
+)
+
+// Intl.DateTimeFormat, toLocaleString of dates, and the time zone.
+
+type dateState struct {
+	fmt     intl.DateFmt
+	locale  string
+	date    int // styles, -1 without
+	time    int
+	out     intl.Out
+	raw     string // the skeleton of the options alone
+	hour    byte   // the hour cycle if hours are shown
+	// Formatters for the classes of Temporal, made when needed.
+	temporal Vec[temporalFmt]
+}
+
+type temporalFmt struct {
+	class int
+	f     intl.DateFmt
+}
+
+const dateStyles = "full|long|medium|short"
+
+// What a formatter must have, and what it gets when the options name nothing.
+const (
+	dfDate = 1
+	dfTime = 2
+	dfAny  = 3
+	dfZone = 4 // a default only: the name of the time zone
+)
+
+func (vm VM) setupIntlDate(o Obj) {
+	c, p := vm.intlClass(o, "DateTimeFormat", 0, dateFmtCtor, rIntlDateProto)
+	vm.setIn(rIntlDate, c.v())
+	_ = vm.fn(c, "supportedLocalesOf", 1, supportedLocales)
+	_ = vm.getter(p, "format", dfGetFormat)
+	_ = vm.fn(p, "formatToParts", 1, dfFormatToParts)
+	_ = vm.fn(p, "formatRange", 2, dfFormatRange)
+	_ = vm.fn(p, "formatRangeToParts", 2, dfFormatRangeToParts)
+	_ = vm.fn(p, "resolvedOptions", 0, dfResolved)
+}
+
+func dateValid(l intl.Loc, key, val string) bool {
+	switch key {
+	case "ca":
+		return intl.IsCalendar(val)
+	case "hc":
+		return inList(val, "h11|h12|h23|h24")
+	}
+	return intl.IsNS(val)
+}
+
+// field reads one of the options that make the skeleton.
+func (r *optReader) field(sk *Vec[byte], name string, words string, letters string) bool {
+	v := r.str(name, words, "")
+	if v == "" {
+		return false
+	}
+	i := wordIndex(words, v)
+	*sk = append(move *sk, wordAt(letters, i)...)
+	return true
+}
+
+func cycleOf(h string) byte {
+	switch h {
+	case "h11":
+		return 'K'
+	case "h12":
+		return 'h'
+	case "h23":
+		return 'H'
+	case "h24":
+		return 'k'
+	}
+	return 0
+}
+
+func cycleName(c byte) string {
+	switch c {
+	case 'K':
+		return "h11"
+	case 'h':
+		return "h12"
+	case 'k':
+		return "h24"
+	}
+	return "h23"
+}
+
+// makeDate is CreateDateTimeFormat; 0 if it threw.
+func (vm VM) makeDate(locales, options Value, required, defaults int) uintptr {
+	return vm.makeDateIn(locales, options, required, defaults, "")
+}
+
+// makeDateIn is makeDate with a time zone that the options must not name, "" for
+// none.
+func (vm VM) makeDateIn(locales, options Value, required, defaults int, zone string) uintptr {
+	l, ok := vm.localeList(locales)
+	if !ok {
+		return 0
+	}
+	r := vm.options(options, true)
+	_ = r.str("localeMatcher", "lookup|best fit", "best fit")
+	ca := r.typed("calendar")
+	nu := r.typed("numberingSystem")
+	h12 := r.boolean("hour12")
+	hco := r.str("hourCycle", "h11|h12|h23|h24", "")
+	if r.bad {
+		return 0
+	}
+	var hcv ?string
+	if hco != "" && h12 == Undefined {
+		hcv = hco
+	}
+	res := intl.Resolve(l[:], vm.DefaultLocale(), []const string{"ca", "hc", "nu"}, []const ?string{ca, nil, nu}, dateValid)
+	t, _ := intl.ParseTag(res.Locale)
+	base, _ := intl.ParseTag(res.Locale)
+	base.ClearU()
+	def := cycleOf(intl.HourCycleOf(&base))
+	o := intl.DateOptions{L: res.Loc, Lang: base.Lang, Cal: res.Vals[0], NS: res.Vals[2], DateStyle: -1, TimeStyle: -1}
+	if ext := res.Vals[1]; ext != "" {
+		def = cycleOf(ext)
+	}
+	hc := def
+	if h12 == True {
+		if def != 'h' && def != 'K' {
+			hc = 'h'
+			if base.Region == "JP" {
+				hc = 'K' // as V8: not for plain ja
+			}
+		}
+	} else if h12 == False {
+		if def != 'H' && def != 'k' {
+			hc = 'H'
+		}
+	} else if hcv != nil {
+		hc = cycleOf(hcv)
+	}
+	o.Def = def
+	o.HCExt = res.Vals[1] != "" && hc == def
+	if o.Cal == "" {
+		o.Cal = intl.CalendarsOf(&base)[0]
+	}
+	if o.NS == "" {
+		o.NS = intl.DefaultNS(res.Loc)
+	}
+	// The time zone.
+	z := r.get("timeZone")
+	if r.bad {
+		return 0
+	}
+	if zone != "" {
+		o.Zone = zone
+		if z != Undefined {
+			_ = vm.throwType("The timeZone option is not allowed for a Temporal.ZonedDateTime")
+			return 0
+		}
+	} else if z == Undefined {
+		o.Zone = vm.TimeZone()
+	} else {
+		s := vm.toStr(z)
+		if s == Exc {
+			return 0
+		}
+		w := vm.goStr(Str(s))
+		o.Zone = intl.ZoneID(w)
+		if o.Zone == "" && vm.x().extra.likeChrome {
+			o.Zone = intl.OldZone(w)
+		}
+		if o.Zone == "" {
+			_ = vm.throwRange("Invalid time zone specified: " + w)
+			return 0
+		}
+	}
+	const widths = "narrow|short|long"
+	const digits = "2-digit|numeric"
+	hours := [2]string{"hh|h", "HH|H"}[0]
+	switch hc {
+	case 'H':
+		hours = "HH|H"
+	case 'k':
+		hours = "kk|k"
+	case 'K':
+		hours = "KK|K"
+	}
+	sk := Vec[byte]{}
+	date := false
+	clock := false
+	any := false
+	if r.field(&sk, "weekday", widths, "EEEEE|EEE|EEEE") {
+		date = true
+	}
+	if r.field(&sk, "era", widths, "GGGGG|GGG|GGGG") {
+		any = true
+	}
+	if r.field(&sk, "year", digits, "yy|y") {
+		date = true
+	}
+	if r.field(&sk, "month", "2-digit|numeric|narrow|short|long", "MM|M|MMMMM|MMM|MMMM") {
+		date = true
+	}
+	if r.field(&sk, "day", digits, "dd|d") {
+		date = true
+	}
+	if r.field(&sk, "dayPeriod", widths, "BBBBB|B|BBBB") {
+		clock = true
+	}
+	hour := r.field(&sk, "hour", digits, hours)
+	if hour {
+		clock = true
+	}
+	if r.field(&sk, "minute", digits, "mm|m") {
+		clock = true
+	}
+	if r.field(&sk, "second", digits, "ss|s") {
+		clock = true
+	}
+	if n := r.number("fractionalSecondDigits", 1, 3, 0); n > 0 {
+		clock = true
+		for i := 0; i < n; i++ {
+			sk = append(sk, 'S')
+		}
+	}
+	if r.field(&sk, "timeZoneName", "short|long|shortOffset|longOffset|shortGeneric|longGeneric", "z|zzzz|O|OOOO|v|vvvv") {
+		any = true
+	}
+	_ = r.str("formatMatcher", "basic|best fit", "best fit")
+	o.DateStyle = wordIndex(dateStyles, r.str("dateStyle", dateStyles, ""))
+	o.TimeStyle = wordIndex(dateStyles, r.str("timeStyle", dateStyles, ""))
+	if r.bad {
+		return 0
+	}
+	raw := string(sk[:])
+	if o.DateStyle >= 0 || o.TimeStyle >= 0 {
+		if date || clock || any {
+			_ = vm.throwType("Can't set option when dateStyle or timeStyle is used")
+			return 0
+		}
+		if required == dfDate && o.TimeStyle >= 0 || required == dfTime && o.DateStyle >= 0 {
+			_ = vm.throwType("Invalid option : timeStyle or dateStyle")
+			return 0
+		}
+		if o.TimeStyle >= 0 {
+			o.Hour = hc
+		}
+	} else {
+		need := !(required&dfDate != 0 && date || required&dfTime != 0 && clock)
+		if need && defaults&dfDate != 0 {
+			sk = append(sk, "yMd"...)
+		}
+		if need && defaults&dfTime != 0 {
+			sk = append(sk, hc)
+			sk = append(sk, "ms"...)
+			hour = true
+		}
+		if need && defaults&dfZone != 0 && pick(raw, "zOv") == "" {
+			sk = append(sk, 'z')
+		}
+		if hour {
+			o.Hour = hc
+		}
+	}
+	o.Skeleton = string(sk)
+	st := dateState{locale: res.Locale, date: o.DateStyle, time: o.TimeStyle, fmt: intl.NewDateFmt(o), raw: raw, hour: hc}
+	if res.Vals[1] != "" && (h12 != Undefined || hco != "") && o.Hour != def {
+		t.Delete("hc")
+		st.locale = t.String()
+	}
+	return unsafe.Leak(Box(move st)).Addr()
+}
+
+func dateFmtCtor(vm VM, a Args) Value {
+	p := vm.in(rIntlDateProto)
+	if a.isNew() {
+		p = vm.intlProto(a, rIntlDateProto)
+		if p == Exc {
+			return Exc
+		}
+	}
+	st := vm.makeDate(a.at(0), a.at(1), dfAny, dfDate)
+	if st == 0 {
+		return Exc
+	}
+	return vm.legacyResult(a, vm.newIntl(p, icDate, st), vm.in(rIntlDate))
+}
+
+func (vm VM) formatDate(p uintptr, t float64) Value {
+	st := unsafe(unsafe.FromAddr[dateState](p).Raw())
+	st.out.Reset()
+	st.fmt.Append(&st.out, t)
+	return vm.strUTF8(st.out.B[:]).v()
+}
+
+// dateArg is the time a method gets; false if it threw.
+func (vm VM) dateArg(v Value, now bool) (float64, bool) {
+	t := 0.0
+	if v == Undefined && now {
+		t = nowMs()
+	} else {
+		n, ok := vm.toNum(v)
+		if !ok {
+			return 0, false
+		}
+		t = timeClip(n)
+	}
+	if t != t {
+		_ = vm.throwRange("Invalid time value")
+		return 0, false
+	}
+	return t, true
+}
+
+func dfFormat(vm VM, a Args) Value {
+	p := rawP(Obj(closed(a, 0)).f(ixPtr))
+	if tmpClass(a.at(0)) != 0 {
+		f, t := vm.temporalArg(unsafe(unsafe.FromAddr[dateState](p).Raw()), a.at(0))
+		if f == nil {
+			return Exc
+		}
+		out := intl.Out{}
+		f.Append(&out, t)
+		return vm.strUTF8(out.B[:]).v()
+	}
+	t, ok := vm.dateArg(a.at(0), true)
+	if !ok {
+		return Exc
+	}
+	return vm.formatDate(p, t)
+}
+
+func dfGetFormat(vm VM, a Args) Value {
+	o := vm.unwrapLegacy(a, icDate, vm.in(rIntlDate), "DateTimeFormat.prototype.format")
+	if o == 0 {
+		return Exc
+	}
+	if o.f(ixFn) == Undefined {
+		o.setF(vm, ixFn, vm.closure(dfFormat, 1, o.v()).v())
+	}
+	return o.f(ixFn)
+}
+
+func dfFormatToParts(vm VM, a Args) Value {
+	o := vm.intlThis(a, icDate, "DateTimeFormat.prototype.formatToParts")
+	if o == 0 {
+		return Exc
+	}
+	out := intl.Out{Want: true}
+	if tmpClass(a.at(0)) != 0 {
+		f, t := vm.temporalArg(intlAt[dateState](o), a.at(0))
+		if f == nil {
+			return Exc
+		}
+		f.Append(&out, t)
+		return vm.partsArray(&out, false)
+	}
+	t, ok := vm.dateArg(a.at(0), true)
+	if !ok {
+		return Exc
+	}
+	intlAt[dateState](o).fmt.Append(&out, t)
+	return vm.partsArray(&out, false)
+}
+
+func (vm VM) dateRange(a Args, name string, parts bool) Value {
+	o := vm.intlThis(a, icDate, "DateTimeFormat.prototype."+name)
+	if o == 0 {
+		return Exc
+	}
+	if a.at(0) == Undefined || a.at(1) == Undefined {
+		return vm.throwType("startDate or endDate cannot be undefined")
+	}
+	c, d := tmpClass(a.at(0)), tmpClass(a.at(1))
+	if c == tcDuration || d == tcDuration {
+		c, d = 0, 0 // no date, so the conversion below throws
+	}
+	x, y := 0.0, 0.0
+	ok := true
+	if c == 0 {
+		x, ok = vm.toNum(a.at(0))
+		if !ok {
+			return Exc
+		}
+	}
+	if d == 0 {
+		y, ok = vm.toNum(a.at(1))
+		if !ok {
+			return Exc
+		}
+	}
+	out := intl.Out{Want: parts}
+	st := intlAt[dateState](o)
+	if c != d {
+		return vm.throwType("startDate and endDate must be of the same kind")
+	}
+	if c != 0 {
+		_, x = vm.temporalArg(st, a.at(0))
+		if vm.threw() {
+			return Exc
+		}
+		f, t := vm.temporalArg(st, a.at(1))
+		if f == nil {
+			return Exc
+		}
+		f.AppendRange(&out, x, t)
+	} else {
+		x = timeClip(x)
+		y = timeClip(y)
+		if x != x || y != y {
+			return vm.throwRange("Invalid time value")
+		}
+		st.fmt.AppendRange(&out, x, y)
+	}
+	if parts {
+		return vm.partsArray(&out, true)
+	}
+	return vm.strUTF8(out.B[:]).v()
+}
+
+func dfFormatRange(vm VM, a Args) Value        { return vm.dateRange(a, "formatRange", false) }
+func dfFormatRangeToParts(vm VM, a Args) Value { return vm.dateRange(a, "formatRangeToParts", true) }
+
+func dfResolved(vm VM, a Args) Value {
+	x := vm.unwrapLegacy(a, icDate, vm.in(rIntlDate), "DateTimeFormat.prototype.resolvedOptions")
+	if x == 0 {
+		return Exc
+	}
+	st := intlAt[dateState](x)
+	o := &st.fmt.O
+	r := vm.newPlain()
+	vm.setText(r, "locale", st.locale)
+	vm.setText(r, "calendar", o.Cal)
+	vm.setText(r, "numberingSystem", o.NS)
+	if vm.x().extra.likeChrome {
+		vm.setText(r, "timeZone", intl.ChromeZone(o.Zone))
+	} else {
+		vm.setText(r, "timeZone", o.Zone)
+	}
+	if o.Hour != 0 {
+		vm.setText(r, "hourCycle", cycleName(o.Hour))
+		vm.setProp(r, "hour12", boolV(o.Hour == 'h' || o.Hour == 'K'))
+	}
+	if st.date < 0 && st.time < 0 {
+		for _, c := range st.fmt.Components() {
+			if c.Name == "fractionalSecondDigits" {
+				vm.setInt(r, c.Name, int(c.Value[0]-'0'))
+			} else {
+				vm.setText(r, c.Name, c.Value)
+			}
+		}
+	}
+	if st.date >= 0 {
+		vm.setText(r, "dateStyle", wordAt(dateStyles, st.date))
+	}
+	if st.time >= 0 {
+		vm.setText(r, "timeStyle", wordAt(dateStyles, st.time))
+	}
+	return r.v()
+}
+
+// localeDate is toLocaleString of dates: bit 0 of what the date, bit 1 the time.
+func (vm VM) localeDate(t float64, locales, options Value, what int) Value {
+	if t != t {
+		return vm.str("Invalid Date").v()
+	}
+	if options != Undefined || locales != Undefined && !locales.isStr() {
+		p := vm.makeDate(locales, options, what, what)
+		if p == 0 {
+			return Exc
+		}
+		s := vm.formatDate(p, t)
+		freeAt[dateState](p)
+		return s
+	}
+	name := wordAt("|d|t|a", what)
+	if locales.isStr() {
+		name += vm.goStr(Str(locales))
+	}
+	p := vm.intlFind(icDate, name)
+	if p == 0 {
+		p = vm.makeDate(locales, Undefined, what, what)
+		if p == 0 {
+			return Exc
+		}
+		vm.intlKeep(icDate, name, p)
+	}
+	return vm.formatDate(p, t)
+}
+
+// --- the time zone ---
+
+// SetTimeZone sets the zone of dates, a name of the tz database or an offset,
+// "" for the system's; false if there is none of that name.
+func (vm VM) SetTimeZone(name string) bool {
+	x := &vm.x().extra
+	id := ""
+	if name != "" {
+		id = intl.ZoneID(name)
+		if id == "" {
+			return false
+		}
+	}
+	x.intl.zone = id
+	x.intl.zoneSet = id != ""
+	x.tzOK = false
+	vm.dropIntlCache()
+	return true
+}
+
+// TimeZone is the name of the zone of dates.
+func (vm VM) TimeZone() string {
+	x := &vm.x().extra.intl
+	if x.zone == "" {
+		x.zone = intl.LocalZoneName()
+	}
+	return x.zone
+}
+
+// zoneOffset is the offset in seconds at a time in seconds.
+func (vm VM) zoneOffset(t int64) int {
+	x := &vm.x().extra.intl
+	if x.zoneSet {
+		o, _ := intl.SharedZone(x.zone).At(t)
+		return int(o)
+	}
+	_, o := time.Unix(t, 0).Zone()
+	return o
+}
+
+func (vm VM) zoneName(t float64) string {
+	return intl.ZoneLongName(intl.LocOf(vm.DefaultLocale()), vm.TimeZone(), int64(t/1000))
+}

@@ -1,0 +1,4 @@
+package unicodex
+
+// CombiningClass is the canonical combining class of a character.
+func CombiningClass(r rune) uint8 { return ccc(r) }

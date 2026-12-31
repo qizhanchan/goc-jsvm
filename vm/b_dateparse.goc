@@ -1,0 +1,503 @@
+package vm
+
+import (
+	"math"
+	"unicode/utf8"
+)
+
+// Date.parse as V8 has it (src/date/dateparser*): first the format of the
+// specification; from where a text leaves it, or altogether, the old rules, by
+// which words and numbers may come in many orders:
+//
+//   - a word before the first number means nothing, unless it names a month;
+//     after it only months, zones, am and pm are allowed;
+//   - text in parentheses is ignored;
+//   - a number before a : is part of the time, as is one before a . when a
+//     second is due; others are parts of the date;
+//   - + and - after a time or UTC give the distance from UTC.
+
+type dateToken struct {
+	kind uint8
+	sym  byte  // dtSym
+	word uint8 // dtWord: dw…
+	n    int   // of a number, or what the word stands for
+	size int   // how long it is
+}
+
+const (
+	dtEnd = iota
+	dtNumber
+	dtSym
+	dtWord
+	dtSpace
+	dtOther
+)
+
+const (
+	dwNone = iota
+	dwMonth
+	dwHalf // am, pm
+	dwZone
+	dwT
+)
+
+type dateScan struct {
+	s    string
+	i    int
+	peek dateToken
+}
+
+func (r *dateScan) next() dateToken {
+	t := r.peek
+	r.peek = r.scan()
+	return t
+}
+
+func (r *dateScan) skip(c byte) bool {
+	if r.peek.kind != dtSym || r.peek.sym != c {
+		return false
+	}
+	_ = r.next()
+	return true
+}
+
+// spaceAt is the width of the white space at i, 0 if there is none.
+func (r *const dateScan) spaceAt(i int) int {
+	c := r.s[i]
+	if c < 0x80 {
+		return b2i(c == ' ' || c >= 9 && c <= 13)
+	}
+	x, w := utf8.DecodeRuneInString(r.s[i:])
+	switch x {
+	case 0xa0, 0x1680, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff:
+		return w
+	}
+	if x >= 0x2000 && x <= 0x200a {
+		return w
+	}
+	return 0
+}
+
+func (r *dateScan) scan() dateToken {
+	s := r.s
+	at := r.i
+	if at >= len(s) {
+		return dateToken{kind: dtEnd}
+	}
+	c := s[at]
+	if c >= '0' && c <= '9' {
+		for r.i < len(s) && s[r.i] == '0' {
+			r.i++
+		}
+		n, k := 0, 0
+		for r.i < len(s) && s[r.i] >= '0' && s[r.i] <= '9' {
+			if k < 9 {
+				n = n*10 + int(s[r.i]-'0')
+			}
+			k++
+			r.i++
+		}
+		return dateToken{kind: dtNumber, n: n, size: r.i - at}
+	}
+	switch c {
+	case ':', '-', '+', '.', ')':
+		r.i++
+		return dateToken{kind: dtSym, sym: c}
+	case '(':
+		depth := 0
+		for r.i < len(s) {
+			if s[r.i] == '(' {
+				depth++
+			} else if s[r.i] == ')' {
+				depth--
+			}
+			r.i++
+			if depth == 0 {
+				break
+			}
+		}
+		return dateToken{kind: dtOther}
+	}
+	if w := r.spaceAt(at); w > 0 {
+		r.i += w
+		return dateToken{kind: dtSpace}
+	}
+	if c < 'A' {
+		r.i++
+		return dateToken{kind: dtOther}
+	}
+	var pre [3]byte
+	n := 0
+	for r.i < len(s) && s[r.i] >= 'A' && r.spaceAt(r.i) == 0 {
+		b := s[r.i]
+		if b >= 'A' && b <= 'Z' {
+			b += 32
+		}
+		if n < 3 {
+			pre[n] = b
+		}
+		n++
+		r.i++
+	}
+	t := dateToken{kind: dtWord, size: n}
+	t.word, t.n = dateWord(string(pre[:min(n, 3)]), n)
+	return t
+}
+
+func dateWord(w string, n int) (word uint8, value int) {
+	if len(w) == 3 {
+		for k := 0; k < 12; k++ {
+			m := monthNames[k]
+			if m[0]+32 == w[0] && m[1:] == w[1:] {
+				return dwMonth, k + 1
+			}
+		}
+	}
+	if n > 3 {
+		return dwNone, 0
+	}
+	switch w {
+	case "am":
+		return dwHalf, 0
+	case "pm":
+		return dwHalf, 12
+	case "t":
+		return dwT, 0
+	case "ut", "utc", "z", "gmt":
+		return dwZone, 0
+	case "edt":
+		return dwZone, -4
+	case "cdt", "est":
+		return dwZone, -5
+	case "cst", "mdt":
+		return dwZone, -6
+	case "mst", "pdt":
+		return dwZone, -7
+	case "pst":
+		return dwZone, -8
+	}
+	return dwNone, 0
+}
+
+const dateNone = 1 << 40
+
+type dateParts struct {
+	day   [3]int
+	days  int // how many of them there are
+	month int // by name, or dateNone
+	iso   bool
+	time  [4]int
+	times int
+	half  int // what am or pm adds
+	sign  int // of the zone, then its hours and minutes; or dateNone
+	zh    int
+	zm    int
+}
+
+func (p *dateParts) addDay(n int) bool {
+	if p.days >= 3 {
+		return false
+	}
+	p.day[p.days] = n
+	p.days++
+	return true
+}
+
+func (p *dateParts) addTime(n int) bool {
+	if p.times >= 4 {
+		return false
+	}
+	p.time[p.times] = n
+	p.times++
+	return true
+}
+
+func (p *dateParts) endTime(n int) {
+	_ = p.addTime(n)
+	p.times = 4
+}
+
+func (p *const dateParts) timeWants(n int) bool {
+	return n >= 0 && (p.times == 1 || p.times == 2) && n <= 59 || p.times == 3 && n <= 999
+}
+
+func (p *dateParts) setZone(h int) {
+	p.sign = 1
+	if h < 0 {
+		p.sign = -1
+		h = -h
+	}
+	p.zh = h
+	p.zm = 0
+}
+
+// millis takes the first three digits of a fraction.
+func millis(t dateToken) int {
+	n := t.n
+	l := min(t.size, 9)
+	for ; l < 3; l++ {
+		n *= 10
+	}
+	for ; l > 3; l-- {
+		n /= 10
+	}
+	return n
+}
+
+// isoDate reads as much as there is of the specified format; the result is the
+// first token that is not part of it. ok: it can still be a date.
+func (r *dateScan) isoDate(p *dateParts) (t dateToken, ok bool) {
+	none := dateToken{kind: dtEnd}
+	fixed := func(r *dateScan, size, lo, hi int) bool {
+		t := r.peek
+		return t.kind == dtNumber && t.size == size && t.n >= lo && t.n <= hi
+	}
+	if k := r.peek; k.kind == dtSym && (k.sym == '+' || k.sym == '-') {
+		_ = r.next()
+		if !fixed(r, 6, 0, 999999) {
+			return k, true
+		}
+		y := r.next().n
+		if k.sym == '-' {
+			if y == 0 {
+				return k, true
+			}
+			y = -y
+		}
+		_ = p.addDay(y)
+	} else if fixed(r, 4, 0, 9999) {
+		_ = p.addDay(r.next().n)
+	} else {
+		return r.next(), true
+	}
+	if r.skip('-') {
+		if !fixed(r, 2, 1, 12) {
+			return r.next(), true
+		}
+		_ = p.addDay(r.next().n)
+		if r.skip('-') {
+			if !fixed(r, 2, 1, 31) {
+				return r.next(), true
+			}
+			_ = p.addDay(r.next().n)
+		}
+	}
+	if r.peek.kind != dtWord || r.peek.word != dwT {
+		if r.peek.kind != dtEnd {
+			return r.next(), true
+		}
+	} else {
+		_ = r.next()
+		if !fixed(r, 2, 0, 24) {
+			return none, false
+		}
+		h := r.next().n
+		top := 59
+		if h == 24 {
+			top = 0
+		}
+		_ = p.addTime(h)
+		if !r.skip(':') || !fixed(r, 2, 0, top) {
+			return none, false
+		}
+		_ = p.addTime(r.next().n)
+		if r.skip(':') {
+			if !fixed(r, 2, 0, top) {
+				return none, false
+			}
+			_ = p.addTime(r.next().n)
+			if r.skip('.') {
+				if r.peek.kind != dtNumber || h == 24 && r.peek.n > 0 {
+					return none, false
+				}
+				_ = p.addTime(millis(r.next()))
+			}
+		}
+		if r.peek.kind == dtWord && r.peek.word == dwZone && r.peek.size == 1 {
+			_ = r.next()
+			p.setZone(0)
+		} else if k := r.peek; k.kind == dtSym && (k.sym == '+' || k.sym == '-') {
+			_ = r.next()
+			p.sign = 1
+			if k.sym == '-' {
+				p.sign = -1
+			}
+			if r.peek.kind == dtNumber && r.peek.size == 4 {
+				n := r.next().n
+				if n/100 > 23 || n%100 > 59 {
+					return none, false
+				}
+				p.zh, p.zm = n/100, n%100
+			} else {
+				if !fixed(r, 2, 0, 23) {
+					return none, false
+				}
+				p.zh = r.next().n
+				if !r.skip(':') || !fixed(r, 2, 0, 59) {
+					return none, false
+				}
+				p.zm = r.next().n
+			}
+		}
+		if r.peek.kind != dtEnd {
+			return none, false
+		}
+	}
+	if p.zh == dateNone && p.times == 0 {
+		p.setZone(0) // a date alone is in UTC
+	}
+	p.iso = true
+	return none, true
+}
+
+// oldDate reads the rest, from t on, by the old rules.
+func (r *dateScan) oldDate(p *dateParts, first dateToken) bool {
+	seen := p.days > 0 // a number
+	for t := first; t.kind != dtEnd; t = r.next() {
+		sign := t.kind == dtSym && (t.sym == '+' || t.sym == '-')
+		switch {
+		case t.kind == dtNumber:
+			seen = true
+			n := t.n
+			if r.skip(':') {
+				if r.skip(':') {
+					if p.times != 0 {
+						return false
+					}
+					_ = p.addTime(n)
+					_ = p.addTime(0)
+				} else {
+					if !p.addTime(n) {
+						return false
+					}
+					_ = r.skip('.')
+				}
+				continue
+			}
+			if r.skip('.') {
+				if p.timeWants(n) {
+					_ = p.addTime(n)
+					if r.peek.kind != dtNumber {
+						return false
+					}
+					p.endTime(millis(r.next()))
+					continue
+				}
+			}
+			if p.zh != dateNone && p.zm == dateNone && n <= 59 {
+				p.zm = n
+			} else if p.timeWants(n) {
+				p.endTime(n)
+				k := r.peek
+				if !(k.kind == dtEnd || k.kind == dtSpace || k.kind == dtWord && k.word == dwZone && k.size == 1 || k.kind == dtSym && (k.sym == '+' || k.sym == '-')) {
+					return false
+				}
+			} else {
+				if !p.addDay(n) {
+					return false
+				}
+				_ = r.skip('-')
+			}
+		case t.kind == dtWord:
+			if t.word == dwHalf && p.times != 0 {
+				p.half = t.n
+			} else if t.word == dwMonth {
+				p.month = t.n
+				_ = r.skip('-')
+			} else if t.word == dwZone && seen {
+				p.setZone(t.n)
+			} else if seen || r.peek.kind == dtNumber {
+				return false
+			}
+		case sign && (p.zh == 0 && p.zm == 0 || p.times != 0):
+			p.sign = 1
+			if t.sym == '-' {
+				p.sign = -1
+			}
+			n, size := 0, 0
+			if r.peek.kind == dtNumber {
+				k := r.next()
+				n, size = k.n, k.size
+			}
+			seen = true
+			if r.peek.kind == dtSym && r.peek.sym == ':' {
+				p.zh, p.zm = n, dateNone
+			} else if size == 1 || size == 2 {
+				p.zh, p.zm = n, 0
+			} else if size == 3 || size == 4 {
+				p.zh, p.zm = n/100, n%100
+			} else {
+				return false
+			}
+		case (sign || t.kind == dtSym && t.sym == ')') && seen:
+			return false
+		}
+	}
+	return true
+}
+
+func (vm VM) parseDate(s Str) float64 {
+	bad := math.NaN()
+	r := dateScan{s: vm.goStr(s)}
+	r.peek = r.scan()
+	p := dateParts{month: dateNone, half: dateNone, sign: dateNone, zh: dateNone, zm: dateNone}
+	t, ok := r.isoDate(&p)
+	if !ok || !r.oldDate(&p, t) || p.days < 1 {
+		return bad
+	}
+	isDay := func(n int) bool { return n >= 1 && n <= 31 }
+	for i := p.days; i < 3; i++ { // so that a missing year is 2001
+		p.day[i] = 1
+	}
+	a, b, c := p.day[0], p.day[1], p.day[2]
+	y, mon, d := 0, 0, 0
+	if p.month == dateNone {
+		if p.iso || !isDay(a) {
+			y, mon, d = a, b, c
+		} else {
+			mon, d, y = a, b, c
+		}
+	} else {
+		mon = p.month
+		if !isDay(a) {
+			y, d = a, b
+		} else {
+			d, y = a, b
+		}
+	}
+	if !p.iso {
+		if y >= 0 && y <= 49 {
+			y += 2000
+		} else if y >= 50 && y <= 99 {
+			y += 1900
+		}
+	}
+	if mon < 1 || mon > 12 || !isDay(d) {
+		return bad
+	}
+	h, m, sec, ms := p.time[0], p.time[1], p.time[2], p.time[3]
+	if p.half != dateNone {
+		if h > 12 {
+			return bad
+		}
+		h = h%12 + p.half
+	}
+	if (h > 23 || m > 59 || sec > 59 || ms > 999) && !(h == 24 && m == 0 && sec == 0 && ms == 0) {
+		return bad
+	}
+	v := makeDate(makeDay(float64(y), float64(mon-1), float64(d)), makeTime(float64(h), float64(m), float64(sec), float64(ms)))
+	if p.sign == dateNone {
+		return timeClip(vm.utc(v))
+	}
+	if p.zh == dateNone {
+		p.zh = 0
+	}
+	if p.zm == dateNone {
+		p.zm = 0
+	}
+	off := p.zh*3600 + p.zm*60
+	if off > 1<<30-1 {
+		return bad
+	}
+	return timeClip(v - float64(p.sign*off)*1000)
+}

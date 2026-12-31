@@ -1,0 +1,1069 @@
+package intl
+
+import "github.com/qizhanchan/goc-jsvm/unicodex"
+
+// Number formatting, after ICU's number formatter, which V8 uses.
+
+const (
+	StyleDecimal uint8 = iota
+	StylePercent
+	StyleCurrency
+	StyleUnit
+)
+
+const (
+	CurSymbol uint8 = iota
+	CurNarrow
+	CurCode
+	CurName
+)
+
+const (
+	UnitShort uint8 = iota
+	UnitNarrow
+	UnitLong
+)
+
+const (
+	NotStandard uint8 = iota
+	NotScientific
+	NotEngineering
+	NotCompact
+	NotCompactLong
+)
+
+const (
+	SignAuto uint8 = iota
+	SignNever
+	SignAlways
+	SignExceptZero
+	SignNegative
+)
+
+const (
+	GroupAuto uint8 = iota
+	GroupNever
+	GroupAlways
+	GroupMin2
+)
+
+const (
+	ByFraction uint8 = iota
+	BySignificant
+	ByMore
+	ByLess
+)
+
+// NumOptions are the resolved options of Intl.NumberFormat.
+type NumOptions struct {
+	Loc        Loc
+	NS         string // numbering system
+	Style      uint8
+	Currency   string
+	CurDisplay uint8
+	Accounting bool
+	Unit       string
+	UnitWidth  uint8
+	Notation   uint8
+	Grouping   uint8
+	Sign       uint8
+	MinInt     int
+	MinFrac    int
+	MaxFrac    int
+	MinSig     int
+	MaxSig     int
+	Rounding   uint8 // By…
+	Mode       int   // Round…
+	Increment  int
+	StripZeros bool // trailingZeroDisplay: stripIfInteger
+}
+
+type piece struct {
+	typ uint8
+	s   string
+}
+
+type affixes struct {
+	pre, suf Vec[piece]
+}
+
+// ptSpace is the type of the space put between a currency and the number.
+const ptSpace uint8 = 255
+
+// The signs a pattern can be shown with.
+const (
+	sgNone = iota // positive, no sign
+	sgPlus
+	sgMinus
+	sgApprox // approximately, no sign
+	sgApproxPlus
+	sgApproxMinus
+	sgCount
+)
+
+type compactPat struct {
+	raw   string
+	aff   Vec[affixes] // by sign
+	noNum bool         // a word instead of the number
+}
+
+type outerAffix struct {
+	noNum    bool // a word instead of the number
+	pre, suf string
+}
+
+const compactMax = 20
+
+// NumFmt formats numbers.
+type NumFmt struct {
+	o                                               NumOptions
+	digits                                          [10]string
+	ascii                                           bool
+	decimal, group                                  string
+	minus, plus, percent, permille, approx, nan, inf, exp string
+	g1, g2, gmin                                    int
+	aff                                             Vec[affixes] // by sign
+	hasOuter                                        bool
+	outer                                           [plCount]outerAffix
+	outType                                         uint8
+	plural                                          PluralRules
+	needPlural                                      bool
+	cMult                                           [compactMax]int8
+	cPat                                            [compactMax * (plCount + 2)]int16 // 1 + index in pats, 0 none, -1 plain
+	cMax                                            int
+	pats                                            Vec[compactPat]
+	cur                                             string // as shown in patterns
+	rangePre, rangeMid, rangeSuf                    string
+	simple                                          bool
+}
+
+func numKey(l Loc, ns, tab, k string) ?string {
+	if ns != "latn" {
+		if v := l.get(dMain, "n/"+ns+"/"+tab+"/"+k); v != nil {
+			return v
+		}
+	}
+	return l.get(dMain, "n/latn/"+tab+"/"+k)
+}
+
+// Digits returns the ten digits of a numbering system, nil if it has none.
+func digitsOf(ns string) ?[10]string {
+	t := supp("ns/"+ns) ?? ""
+	if t == "" {
+		return nil
+	}
+	var d [10]string
+	i := 0
+	for k := 0; k < 10; k++ {
+		_, n := decodeRune(t, i)
+		d[k] = t[i : i+n]
+		i += n
+	}
+	return d
+}
+
+// CurrencyDigits is the number of decimals of a currency.
+func CurrencyDigits(code string) int {
+	return atoi(supp("cd/"+code) ?? "2")
+}
+
+type numPattern struct {
+	pre, suf         string // raw affixes
+	hasNeg           bool
+	negPre, negSuf   string
+	g1, g2           int
+}
+
+func scanAffix(p string, at *int, stop string) string {
+	j := *at
+	i := j
+	quoted := false
+scan:
+	for i < len(p) {
+		c := p[i]
+		if c == '\'' {
+			quoted = !quoted
+		} else if !quoted {
+			for k := 0; k < len(stop); k++ {
+				if stop[k] == c {
+					break scan
+				}
+			}
+		}
+		i++
+	}
+	*at = i
+	return p[j:i]
+}
+
+// parseNumPattern takes a CLDR number pattern apart.
+func parseNumPattern(p string) numPattern {
+	var o numPattern
+	o.g1 = -1
+	o.g2 = -1
+	i := 0
+	o.pre = scanAffix(p, &i, "#0123456789,.;")
+	run := 0
+	seen := false
+	frac := false
+	for i < len(p) {
+		c := p[i]
+		if c == ',' {
+			if seen {
+				o.g2 = run
+			}
+			seen = true
+			run = 0
+		} else if c == '#' || isDigit(c) {
+			if !frac {
+				run++
+			}
+		} else if c == '.' {
+			frac = true
+		} else if c == 'E' {
+			i++
+			for i < len(p) && (p[i] == '0' || p[i] == '+') {
+				i++
+			}
+			break
+		} else {
+			break
+		}
+		i++
+	}
+	if seen {
+		o.g1 = run
+		if o.g2 < 0 {
+			o.g2 = run
+		}
+	}
+	o.suf = scanAffix(p, &i, ";")
+	if i < len(p) {
+		i++
+		o.hasNeg = true
+		o.negPre = scanAffix(p, &i, "#0123456789,.;")
+		for i < len(p) && (p[i] == '#' || isDigit(p[i]) || p[i] == ',' || p[i] == '.') {
+			i++
+		}
+		o.negSuf = scanAffix(p, &i, ";")
+	}
+	return o
+}
+
+func hasMinus(s string) bool {
+	q := false
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\'' {
+			q = !q
+		} else if s[i] == '-' && !q {
+			return true
+		}
+	}
+	return false
+}
+
+// addPiece appends to a list, joining neighbours of a type.
+func addPiece(v *Vec[piece], t uint8, s string) {
+	if s == "" {
+		return
+	}
+	if k := len(v) - 1; k >= 0 && v[k].typ == t {
+		v[k].s += s
+		return
+	}
+	*v = append(*v, piece{t, s})
+}
+
+func (f *const NumFmt) signs(o *Vec[piece], sign int) {
+	if sign >= sgApprox {
+		addPiece(o, PtApprox, f.approx)
+	}
+	switch sign {
+	case sgPlus, sgApproxPlus:
+		addPiece(o, PtPlus, f.plus)
+	case sgApprox:
+	default:
+		addPiece(o, PtMinus, f.minus)
+	}
+}
+
+// expand turns a raw affix into pieces; lit is the type of plain text.
+func (f *const NumFmt) expand(raw string, prepend bool, sign int, lit uint8) Vec[piece] {
+	o := Vec[piece]{}
+	if prepend {
+		f.signs(&o, sign)
+	}
+	quoted := false
+	for i := 0; i < len(raw); {
+		c := raw[i]
+		if c == '\'' {
+			if i+1 < len(raw) && raw[i+1] == '\'' {
+				addPiece(&o, lit, "'")
+				i += 2
+				continue
+			}
+			quoted = !quoted
+			i++
+			continue
+		}
+		_, n := decodeRune(raw, i)
+		if !quoted {
+			if c == '-' {
+				f.signs(&o, sign)
+				i++
+				continue
+			}
+			if c == '+' {
+				addPiece(&o, PtPlus, f.plus)
+				i++
+				continue
+			}
+			if c == '%' {
+				t := PtPercent
+				if f.o.Style == StyleUnit {
+					t = PtUnit
+				}
+				addPiece(&o, t, f.percent)
+				i++
+				continue
+			}
+			if c == 0xc2 && raw[i+1] == 0xa4 {
+				addPiece(&o, PtCurrency, f.cur)
+				i += 2
+				continue
+			}
+		}
+		addPiece(&o, lit, raw[i:i+n])
+		i += n
+	}
+	return o
+}
+
+// affixesOf makes the affixes of a pattern for every sign.
+func (f *const NumFmt) affixesOf(p *const numPattern, lit uint8) Vec[affixes] {
+	v := Vec[affixes]{}
+	negMinus := p.hasNeg && (hasMinus(p.negPre) || hasMinus(p.negSuf))
+	for s := 0; s < sgCount; s++ {
+		neg := s == sgMinus || s == sgApproxMinus
+		plus := s == sgPlus || s == sgApproxPlus
+		appr := s >= sgApprox
+		useNeg := p.hasNeg && (neg || negMinus && (plus || appr))
+		pre, suf := p.pre, p.suf
+		if useNeg {
+			pre, suf = p.negPre, p.negSuf
+		}
+		prepend := !useNeg && (neg || plus || appr)
+		a := affixes{f.expand(pre, prepend, s, lit), f.expand(suf, false, s, lit)}
+		// Space between a currency that ends in a letter and the number.
+		if k := len(a.pre) - 1; k >= 0 && a.pre[k].typ == PtCurrency && spaced(lastRune(a.pre[k].s)) {
+			a.pre = append(a.pre, piece{ptSpace, "\u00a0"})
+		}
+		if len(a.suf) > 0 && a.suf[0].typ == PtCurrency {
+			if r, _ := decodeRune(a.suf[0].s, 0); spaced(r) {
+				a.suf.Insert(0, piece{ptSpace, "\u00a0"})
+			}
+		}
+		v = append(v, move a)
+	}
+	return v
+}
+
+// spaced is CLDR's currencyMatch, [[:^S:]&[:^Z:]].
+func spaced(r rune) bool {
+	if r < 0x80 {
+		return !(r == ' ' || r == '$' || r == '+' || r == '<' || r == '=' || r == '>' || r == '^' || r == '`' || r == '|' || r == '~')
+	}
+	return !hasProp("S", r) && !hasProp("Z", r)
+}
+
+func hasProp(name string, r rune) bool {
+	p := unicodex.LookupProperty(name, false)
+	return p != nil && p.Contains(r)
+}
+
+// NewNumFmt makes a formatter from resolved options.
+func NewNumFmt(o *const NumOptions) NumFmt {
+	f := NumFmt{o: *o}
+	l := o.Loc
+	ns := o.NS
+	f.digits = digitsOf(ns) ?? digitsOf("latn") ?? [10]string{}
+	f.ascii = ns == "latn"
+	f.minus = numKey(l, ns, "s", "minusSign") ?? "-"
+	f.plus = numKey(l, ns, "s", "plusSign") ?? "+"
+	f.percent = numKey(l, ns, "s", "percentSign") ?? "%"
+	f.approx = numKey(l, ns, "s", "approximatelySign") ?? "~"
+	f.nan = numKey(l, ns, "s", "nan") ?? "NaN"
+	f.inf = numKey(l, ns, "s", "infinity") ?? "∞"
+	f.exp = numKey(l, ns, "s", "exponential") ?? "E"
+	f.decimal = numKey(l, ns, "s", "decimal") ?? "."
+	f.group = numKey(l, ns, "s", "group") ?? ","
+	isCur := o.Style == StyleCurrency
+	if isCur {
+		f.decimal = numKey(l, ns, "s", "currencyDecimal") ?? f.decimal
+		f.group = numKey(l, ns, "s", "currencyGroup") ?? f.group
+		f.cur = currencySymbol(l, o.Currency, o.CurDisplay)
+	}
+	compact := o.Notation == NotCompact || o.Notation == NotCompactLong
+	cldrUnit := o.Style == StyleUnit && (o.Unit != "percent" || o.UnitWidth == UnitLong || compact) ||
+		o.Style == StylePercent && compact
+	pat := "decimalFormat"
+	if o.Style == StylePercent && !compact || o.Style == StyleUnit && !cldrUnit {
+		pat = "percentFormat"
+	} else if isCur && o.CurDisplay != CurName {
+		pat = "currencyFormat"
+		if o.Accounting && o.Sign != SignNever {
+			pat = "accountingFormat"
+		}
+	}
+	p := parseNumPattern(numKey(l, ns, "p", pat) ?? numKey(l, ns, "p", "currencyFormat") ?? "#,##0.###")
+	f.g1 = p.g1
+	f.g2 = p.g2
+	f.gmin = atoi(l.str(dMain, "n/minimumGroupingDigits"))
+	g := o.Grouping
+	if g == GroupAuto && compact {
+		g = GroupMin2
+	}
+	switch g {
+	case GroupNever:
+		f.g1 = -1
+	case GroupAlways:
+		f.gmin = 1
+		if f.g1 < 0 {
+			f.g1, f.g2 = 3, 3
+		}
+	case GroupMin2:
+		f.gmin = max(f.gmin, 2)
+	}
+	f.aff = f.affixesOf(&p, PtLiteral)
+	if cldrUnit {
+		f.hasOuter = true
+		f.outType = PtUnit
+		u := o.Unit
+		if o.Style == StylePercent {
+			u = "percent"
+		}
+		f.unitNames(u)
+	} else if isCur && o.CurDisplay == CurName {
+		f.hasOuter = true
+		f.outType = PtCurrency
+		f.currencyNames()
+	}
+	if compact {
+		f.loadCompact(isCur && o.CurDisplay != CurName)
+	}
+	f.needPlural = f.hasOuter || compact
+	if f.needPlural {
+		f.plural = NewPluralRules(l, false)
+	}
+	r := numKey(l, ns, "m", "range") ?? "{0}–{1}"
+	f.rangePre, f.rangeMid, f.rangeSuf = cut2(r)
+	f.simple = !f.needPlural && o.Notation == NotStandard && f.ascii && o.Rounding == ByFraction && o.Increment == 1 && !o.StripZeros
+	return f
+}
+
+// cut2 splits "a{0}b{1}c".
+func cut2(s string) (string, string, string) {
+	i := index(s, "{0}")
+	j := index(s, "{1}")
+	if i < 0 || j < 0 {
+		return "", "", ""
+	}
+	if j < i {
+		i, j = j, i
+	}
+	return s[:i], s[i+3 : j], s[j+3:]
+}
+
+func index(s, t string) int {
+	for i := 0; i+len(t) <= len(s); i++ {
+		if s[i:i+len(t)] == t {
+			return i
+		}
+	}
+	return -1
+}
+
+func currencySymbol(l Loc, code string, display uint8) string {
+	if display == CurNarrow {
+		if s := l.get(dCurr, "w/"+code); s != nil {
+			return s
+		}
+	}
+	if display != CurCode {
+		if s := l.get(dCurr, "s/"+code); s != nil {
+			return s
+		}
+	}
+	return code
+}
+
+func (f *NumFmt) setOuter(i int, pat string) {
+	k := index(pat, "{0}")
+	if k < 0 {
+		f.outer[i] = outerAffix{true, pat, ""}
+		return
+	}
+	f.outer[i] = outerAffix{false, pat[:k], pat[k+3:]}
+}
+
+func (f *NumFmt) currencyNames() {
+	l := f.o.Loc
+	for i := 0; i < plCount; i++ {
+		n := pluralNames[i]
+		p := l.get(dCurr, "u/"+n) ?? l.get(dCurr, "u/other") ?? "{0} {1}"
+		name := l.get(dCurr, "p/"+f.o.Currency+"/"+n) ?? l.get(dCurr, "p/"+f.o.Currency+"/other") ?? l.get(dCurr, "n/"+f.o.Currency) ?? f.o.Currency
+		if k := index(p, "{1}"); k >= 0 {
+			p = p[:k] + name + p[k+3:]
+		}
+		f.setOuter(i, p)
+	}
+}
+
+func trimSpaces(s string) string {
+	i, j := 0, len(s)
+	for i < j {
+		n := ignorable(s, i)
+		if n == 0 {
+			break
+		}
+		i += n
+	}
+	for j > i {
+		k := j - 1
+		for k > i && s[k]&0xc0 == 0x80 {
+			k--
+		}
+		if ignorable(s, k) == 0 {
+			break
+		}
+		j = k
+	}
+	return s[i:j]
+}
+
+func (f *NumFmt) unitNames(unit string) {
+	l := f.o.Loc
+	w := "s/"
+	if f.o.UnitWidth == UnitLong {
+		w = "l/"
+	} else if f.o.UnitWidth == UnitNarrow {
+		w = "n/"
+	}
+	per := ""
+	if l.get(dUnit, w+unit+"/other") == nil {
+		if k := index(unit, "-per-"); k >= 0 {
+			den := unit[k+5:]
+			unit = unit[:k]
+			per = l.str(dUnit, w+den+"/per")
+			if per == "" {
+				d := l.get(dUnit, w+den+"/one") ?? l.str(dUnit, w+den+"/other")
+				if i := index(d, "{0}"); i >= 0 {
+					d = d[:i] + d[i+3:]
+				}
+				per = l.str(dUnit, w+"per")
+				if i := index(per, "{1}"); i >= 0 {
+					per = per[:i] + trimSpaces(d) + per[i+3:]
+				}
+			}
+		}
+	}
+	for i := 0; i < plCount; i++ {
+		p := l.get(dUnit, w+unit+"/"+pluralNames[i]) ?? l.str(dUnit, w+unit+"/other")
+		if per != "" {
+			if k := index(per, "{0}"); k >= 0 {
+				p = per[:k] + p + per[k+3:]
+			}
+		}
+		f.setOuter(i, p)
+	}
+}
+
+func (f *NumFmt) tryCompact(ns, style, typ string) bool {
+	l := f.o.Loc
+	found := false
+	l.each(dMain, "n/"+ns+"/"+style+typ, func(k, v string) {
+		i := 0
+		for i < len(k) && k[i] != '/' {
+			i++
+		}
+		m := i - 1
+		if m < 0 || m >= compactMax {
+			return
+		}
+		pl := 0
+		switch k[i+1:] {
+		case "0":
+			pl = plCount
+		case "1":
+			pl = plCount + 1
+		default:
+			pl = pluralOf(k[i+1:])
+		}
+		found = true
+		at := m*(plCount+2) + pl
+		f.cMax = max(f.cMax, m)
+		if v == "0" {
+			f.cPat[at] = -1
+			return
+		}
+		zeros := 0
+		q := false
+		for j := 0; j < len(v); j++ {
+			if v[j] == '\'' {
+				q = !q
+			} else if v[j] == '0' && !q {
+				zeros++
+			} else if zeros > 0 {
+				break
+			}
+		}
+		if zeros > 0 && f.cMult[m] == 0 {
+			f.cMult[m] = int8(zeros - m - 1)
+		}
+		for j := 0; j < len(f.pats); j++ {
+			if f.pats[j].raw == v {
+				f.cPat[at] = int16(j + 1)
+				return
+			}
+		}
+		p := parseNumPattern(v)
+		f.pats = append(f.pats, compactPat{v, f.affixesOf(&p, PtCompact), zeros == 0})
+		f.cPat[at] = int16(len(f.pats))
+	})
+	return found
+}
+
+func (f *NumFmt) loadCompact(cur bool) {
+	typ := "/decimalFormat/"
+	if cur {
+		typ = "/currencyFormat/"
+	}
+	ns := f.o.NS
+	long := f.o.Notation == NotCompactLong
+	if long && !cur {
+		if ns != "latn" && f.tryCompact(ns, "cl", typ) {
+			return
+		}
+		if f.tryCompact("latn", "cl", typ) {
+			return
+		}
+	}
+	if ns != "latn" && f.tryCompact(ns, "cs", typ) {
+		return
+	}
+	_ = f.tryCompact("latn", "cs", typ)
+}
+
+func (f *const NumFmt) multiplier(mag int) int {
+	if f.o.Notation == NotScientific {
+		return -mag
+	}
+	if f.o.Notation == NotEngineering {
+		return (mag%3+3)%3 - mag
+	}
+	if mag < 0 {
+		return 0
+	}
+	return int(f.cMult[min(mag, f.cMax)])
+}
+
+// shown is a number after rounding, ready to be written.
+type shown struct {
+	d       Dec
+	minFrac int
+	exp     int // of scientific notation, or taken out by compact notation
+	sign    int
+	pat     int // index in pats, -1 the plain pattern
+	pl      int // plural category
+}
+
+// Prec is the precision of rounding: what ToRawPrecision and ToRawFixed get.
+func (f *const NumFmt) applyRounding(d *Dec) int {
+	return RoundNumber(d, &f.o)
+}
+
+// RoundNumber rounds d as the options say and returns the number of digits to
+// show after the point.
+func RoundNumber(d *Dec, o *const NumOptions) int {
+	if d.Kind != DecFinite {
+		return 0
+	}
+	minF := o.MinFrac
+	switch o.Rounding {
+	case ByFraction:
+		d.round(-o.MaxFrac, o.Mode, o.Increment)
+	case BySignificant:
+		minF = roundSig(d, o)
+	default:
+		// Both, and the one with more, or fewer, digits wins.
+		magS := -(o.MaxSig - 1)
+		if !d.zeroish() {
+			magS = d.mag() - o.MaxSig + 1
+		}
+		s := d.Clone()
+		sf := roundSig(&s, o)
+		if !s.zeroish() && !d.zeroish() && s.mag() != d.mag() {
+			magS++
+		}
+		useS := magS <= -o.MaxFrac
+		if o.Rounding == ByLess {
+			useS = !useS
+		}
+		if useS {
+			*d = move s
+			minF = sf
+		} else {
+			d.round(-o.MaxFrac, o.Mode, o.Increment)
+		}
+	}
+	if o.StripZeros && d.fracLen() == 0 {
+		return 0
+	}
+	return minF
+}
+
+func roundSig(d *Dec, o *const NumOptions) int {
+	if d.zeroish() {
+		return o.MinSig - 1
+	}
+	d.round(d.mag()-o.MaxSig+1, o.Mode, 1)
+	return max(0, o.MinSig-1-d.mag())
+}
+
+func (f *const NumFmt) prepare(d0 *const Dec) shown {
+	s := shown{d: d0.Clone(), pat: -1, pl: PlOther}
+	if f.o.Style == StylePercent && !s.d.zeroish() {
+		s.d.E += 2
+	}
+	not := f.o.Notation
+	if not == NotStandard || s.d.Kind != DecFinite || s.d.zeroish() {
+		s.minFrac = f.applyRounding(&s.d)
+	} else {
+		mag := s.d.mag()
+		m := f.multiplier(mag)
+		t := s.d.Clone()
+		t.E += m
+		s.minFrac = f.applyRounding(&t)
+		if !t.zeroish() && t.mag() != mag+m {
+			// Like ICU this rounds what is rounded already.
+			if m2 := f.multiplier(mag + 1); m2 != m {
+				t.E += m2 - m
+				m = m2
+				s.minFrac = f.applyRounding(&t)
+			}
+		}
+		s.d = move t
+		s.exp = -m
+	}
+	d := &s.d
+	zero := d.zeroish() && d.Kind != DecInf
+	switch f.o.Sign {
+	case SignAuto:
+		if d.Neg {
+			s.sign = sgMinus
+		}
+	case SignAlways:
+		s.sign = sgPlus
+		if d.Neg {
+			s.sign = sgMinus
+		}
+	case SignExceptZero:
+		if !zero {
+			s.sign = sgPlus
+			if d.Neg {
+				s.sign = sgMinus
+			}
+		}
+	case SignNegative:
+		if d.Neg && !zero {
+			s.sign = sgMinus
+		}
+	}
+	if f.needPlural {
+		exp := 0
+		if not >= NotCompact {
+			mag := s.exp
+			if !d.zeroish() {
+				mag += d.mag()
+			}
+			ops := d.ops(s.minFrac, 0)
+			row := min(mag, f.cMax) * (plCount + 2)
+			k := int16(0)
+			if mag >= 0 && row >= 0 {
+				if d.Kind == DecFinite && !d.Neg && d.fracLen() == 0 && (d.zeroish() || d.E == 1 && d.D[0] == 1 && len(d.D) == 1) {
+					k = f.cPat[row+plCount+b2i(!d.zeroish())]
+				}
+				if k == 0 {
+					k = f.cPat[row+f.plural.selectOps(&ops)]
+				}
+				if k == 0 {
+					k = f.cPat[row+PlOther]
+				}
+			}
+			if k > 0 {
+				s.pat = int(k) - 1
+			}
+		}
+		if not != NotStandard {
+			exp = s.exp
+		}
+		ops := d.ops(s.minFrac, exp)
+		s.pl = f.plural.selectOps(&ops)
+	}
+	return s
+}
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func (f *const NumFmt) digit(out *Out, c byte) {
+	if f.ascii {
+		out.B = append(out.B, '0'+c)
+		return
+	}
+	out.B = append(out.B, f.digits[c]...)
+}
+
+// number writes the digits.
+func (f *const NumFmt) number(out *Out, s *const shown) {
+	d := &s.d
+	if s.pat >= 0 && f.pats[s.pat].noNum {
+		return
+	}
+	if d.Kind == DecNaN {
+		out.add(PtNaN, f.nan)
+	} else if d.Kind == DecInf {
+		out.add(PtInf, f.inf)
+	} else {
+		n := max(d.E, f.o.MinInt)
+		if n < 1 && f.o.MinInt > 0 {
+			n = 1
+		}
+		at := int32(len(out.B))
+		group := f.g1 > 0 && n >= f.g1+f.gmin
+		for m := n - 1; m >= 0; m-- {
+			f.digit(out, d.digit(m))
+			if group && m >= f.g1 && (m-f.g1)%f.g2 == 0 {
+				out.mark(PtInteger, at)
+				out.add(PtGroup, f.group)
+				at = int32(len(out.B))
+			}
+		}
+		out.mark(PtInteger, at)
+		if fr := max(s.minFrac, d.fracLen()); fr > 0 {
+			out.add(PtDecimal, f.decimal)
+			at = int32(len(out.B))
+			for m := 1; m <= fr; m++ {
+				f.digit(out, d.digit(-m))
+			}
+			out.mark(PtFraction, at)
+		}
+	}
+	if (f.o.Notation == NotScientific || f.o.Notation == NotEngineering) && d.Kind == DecFinite {
+		out.add(PtExpSep, f.exp)
+		e := s.exp
+		if e < 0 {
+			out.addTrim(PtExpMinus, f.minus)
+			e = -e
+		}
+		x := FromInt(int64(e))
+		at := int32(len(out.B))
+		for m := max(x.E, 1) - 1; m >= 0; m-- {
+			f.digit(out, x.digit(m))
+		}
+		out.mark(PtExpInteger, at)
+	}
+}
+
+func (f *const NumFmt) middle(s *const shown, sign int) *const affixes {
+	if s.pat >= 0 {
+		return &f.pats[s.pat].aff[sign]
+	}
+	return &f.aff[sign]
+}
+
+func writePieces(out *Out, v []const piece, finite bool) {
+	for i := 0; i < len(v); i++ {
+		p := &v[i]
+		if p.typ == PtLiteral || p.typ == ptSpace {
+			if p.typ == ptSpace && !finite {
+				continue // only next to a digit
+			}
+			out.add(PtLiteral, p.s)
+		} else {
+			out.addTrim(p.typ, p.s)
+		}
+	}
+}
+
+func (f *const NumFmt) pre(out *Out, s *const shown, outer, middle bool, sign int) {
+	if outer && f.hasOuter {
+		out.addTrim(f.outType, f.outer[s.pl].pre)
+	}
+	if middle {
+		writePieces(out, f.middle(s, sign).pre[:], s.d.Kind == DecFinite && f.o.NS != "hanidec")
+	}
+}
+
+func (f *const NumFmt) suf(out *Out, s *const shown, outer, middle bool, sign int) {
+	if middle {
+		writePieces(out, f.middle(s, sign).suf[:], s.d.Kind == DecFinite && f.o.NS != "hanidec")
+	}
+	if outer && f.hasOuter {
+		out.addTrim(f.outType, f.outer[s.pl].suf)
+	}
+}
+
+// Append formats a number.
+func (f *const NumFmt) Append(out *Out, d *const Dec) {
+	s := f.prepare(d)
+	if f.hasOuter && f.outer[s.pl].noNum {
+		out.addTrim(f.outType, f.outer[s.pl].pre)
+		return
+	}
+	f.pre(out, &s, true, true, s.sign)
+	f.number(out, &s)
+	f.suf(out, &s, true, true, s.sign)
+}
+
+// AppendFloat is Append for a number, with a short way for common ones.
+func (f *const NumFmt) AppendFloat(out *Out, x float64) {
+	if f.simple && !out.Want {
+		a := x
+		if a < 0 {
+			a = -a
+		}
+		if a < 1e15 && a == float64(int64(a)) && x != 0 && f.o.MinFrac == 0 && f.o.Style == StyleDecimal && f.o.MinInt <= 1 && f.o.Sign == SignAuto {
+			sign := sgNone
+			if x < 0 {
+				sign = sgMinus
+			}
+			writePieces(out, f.aff[sign].pre[:], true)
+			var b [20]byte
+			i := 20
+			for u := uint64(a); u > 0; u /= 10 {
+				i--
+				b[i] = '0' + byte(u%10)
+			}
+			n := 20 - i
+			if f.g1 > 0 && n >= f.g1+f.gmin {
+				for ; i < 20; i++ {
+					out.B = append(out.B, b[i])
+					if m := 19 - i; m >= f.g1 && (m-f.g1)%f.g2 == 0 {
+						out.B = append(out.B, f.group...)
+					}
+				}
+			} else {
+				out.B = append(out.B, b[i:]...)
+			}
+			writePieces(out, f.aff[sign].suf[:], true)
+			return
+		}
+	}
+	d := FromFloat(x)
+	f.Append(out, &d)
+}
+
+func (f *const NumFmt) Format(x float64) string {
+	var o Out
+	f.AppendFloat(&o, x)
+	return o.Text()
+}
+
+func samePieces(a, b []const piece) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		if a[i].typ != b[i].typ || a[i].s != b[i].s {
+			return false
+		}
+	}
+	return true
+}
+
+func countPieces(a *const affixes) int {
+	n := 0
+	for i := 0; i < len(a.pre); i++ {
+		n += runeCount(a.pre[i].s)
+	}
+	for i := 0; i < len(a.suf); i++ {
+		n += runeCount(a.suf[i].s)
+	}
+	return n
+}
+
+func isWhite(c rune) bool {
+	return c == ' ' || c >= 9 && c <= 13 || c == 0x85 || c == 0x200e || c == 0x200f || c == 0x2028 || c == 0x2029
+}
+
+// AppendRange formats a range of two numbers, neither NaN.
+func (f *const NumFmt) AppendRange(out *Out, a, b *const Dec) {
+	x := f.prepare(a)
+	y := f.prepare(b)
+	mx, my := f.middle(&x, x.sign), f.middle(&y, y.sign)
+	sameMid := samePieces(mx.pre[:], my.pre[:]) && samePieces(mx.suf[:], my.suf[:])
+	sci := f.o.Notation == NotScientific || f.o.Notation == NotEngineering
+	if sameMid && (a.Cmp(b) == 0 || x.d.Cmp(&y.d) == 0 && x.d.Neg == y.d.Neg && x.exp == y.exp) {
+		sign := sgApprox + x.sign
+		out.Src = SrcShared
+		f.pre(out, &x, true, true, sign)
+		f.number(out, &x)
+		f.suf(out, &x, true, true, sign)
+		return
+	}
+	colMid := sameMid && countPieces(mx) > 1
+	repeat := !colMid && countPieces(mx) > 0 || sci && x.d.Kind == DecFinite
+	pl := y.pl
+	if f.hasOuter {
+		pl = f.plural.Range(x.pl, y.pl)
+	}
+	x.pl = pl
+	y.pl = pl
+	out.Src = SrcShared
+	f.pre(out, &x, true, colMid, x.sign)
+	out.add(PtLiteral, f.rangePre)
+	out.Src = SrcStart
+	f.pre(out, &x, false, !colMid, x.sign)
+	f.number(out, &x)
+	f.suf(out, &x, false, !colMid, x.sign)
+	out.Src = SrcShared
+	mid := f.rangeMid
+	if repeat {
+		if r, _ := decodeRune(mid, 0); !isWhite(r) {
+			mid = " " + mid
+		}
+		if !isWhite(lastRune(mid)) {
+			mid += " "
+		}
+	}
+	out.add(PtLiteral, mid)
+	out.Src = SrcEnd
+	f.pre(out, &y, false, !colMid, y.sign)
+	f.number(out, &y)
+	f.suf(out, &y, false, !colMid, y.sign)
+	out.Src = SrcShared
+	out.add(PtLiteral, f.rangeSuf)
+	f.suf(out, &x, true, colMid, x.sign)
+}
+
+// SelectNumber is the category of a number shown with some options, of which
+// the rounding and the notation count.
+func (p *const PluralRules) SelectNumber(d0 *const Dec, o *const NumOptions) int {
+	d := d0.Clone()
+	if o.Notation == NotStandard || d.Kind != DecFinite || d.zeroish() {
+		mf := RoundNumber(&d, o)
+		ops := d.ops(mf, 0)
+		return p.selectOps(&ops)
+	}
+	k := *o
+	k.NS = "latn"
+	f := NewNumFmt(&k)
+	s := f.prepare(d0)
+	ops := s.d.ops(s.minFrac, s.exp)
+	return p.selectOps(&ops)
+}

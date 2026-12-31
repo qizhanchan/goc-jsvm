@@ -1,0 +1,48 @@
+package wasm
+
+import (
+	"github.com/qizhanchan/goc-jsvm/asm"
+	"os"
+	"testing"
+)
+
+func (c *const codeState) ptrs() Vec[uintptr] {
+	var r Vec[uintptr]
+	c.done.With(func(v *Vec[uintptr]) { r = append(r, *v...) })
+	return r
+}
+
+func words(a, b uintptr) Vec[uint32] {
+	var r Vec[uint32]
+	for p := a; p < b; p += 4 {
+		r = append(r, ld32(p))
+	}
+	return r
+}
+
+// TestDump prints the code of a function: WASM_FILE=x.wasm WASM_FUNC=index.
+func TestDump(t *testing.T) {
+	if os.Getenv("WASM_FUNC") == "" {
+		return
+	}
+	mixedEH.Store(true)
+	b, _ := os.ReadFile(os.Getenv("WASM_FILE"))
+	mr, e2 := Compile(move b)
+	if e2 != nil {
+		t.Fatal(e2)
+	}
+	f := 0
+	for _, c := range []const byte(os.Getenv("WASM_FUNC")) {
+		f = f*10 + int(c-'0')
+	}
+	m := mr.Get()
+	_ = m.compiled(f)
+	c := fcodeAt(m.code.ptrs()[0])
+	for _, x := range c.sites {
+		t.Logf("site %x pos %x try %d", x.off, x.pos, x.try)
+	}
+	for _, x := range c.clauses {
+		t.Logf("clause tag %d at %x", x.tag, x.target)
+	}
+	t.Log(asm.Disasm(words(c.start, c.end), 0))
+}

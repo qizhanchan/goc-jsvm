@@ -1,0 +1,396 @@
+package vm
+
+import (
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/qizhanchan/goc-jsvm/asm"
+)
+
+// script is a DebugHost that answers each pause with the next of its steps and
+// writes down what it sees.
+type scripted struct {
+	log   Vec[string]
+	steps Vec[string] // over into out go, or =expression to evaluate first
+	onParse Vec[string] // line:col breakpoints
+}
+
+type testHost struct{ at uintptr }
+
+func (h *const testHost) t() *scripted { return unsafe(unsafe.FromAddr[scripted](h.at).Raw()) }
+
+func (h *const testHost) Parsed(vm VM) {
+	x := h.t()
+	for len(x.onParse) > 0 {
+		b := x.onParse.Remove(0)
+		where, cond, _ := strings.Cut(b, " ")
+		l, c, _ := strings.Cut(where, ":")
+		ln, _ := strconv.Atoi(l)
+		cn, _ := strconv.Atoi(c)
+		s := vm.Scripts(0)
+		id, rl, rc := vm.SetBreak(s[len(s)-1].ID, ln, cn, cond, false)
+		x.log = append(x.log, "set "+strconv.Itoa(id)+" "+strconv.Itoa(rl)+":"+strconv.Itoa(rc))
+	}
+}
+
+func (h *const testHost) Paused(vm VM, p *const Pause) {
+	x := h.t()
+	fs := vm.PausedFrames(10)
+	names := [7]string{"break", "step", "debugger", "asked", "now", "throw", "reject"}
+	t := names[int(p.Reason)]
+	if p.Uncaught {
+		t += "!"
+	}
+	for i := range fs {
+		t += " " + fs[i].Function + "@" + strconv.Itoa(fs[i].Line-1) + ":" + strconv.Itoa(fs[i].Column-1)
+	}
+	if fs[0].Return != Empty {
+		t += " -> " + vm.describe(fs[0].Return)
+	}
+	for {
+		if len(x.steps) == 0 {
+			vm.DebugOn(nil)
+			break
+		}
+		s := x.steps.Remove(0)
+		if s[0] == '=' {
+			v := vm.EvaluateOn(fs[0].Index, s[1:])
+			if v == Exc {
+				t += " [" + vm.describe(vm.takeExc()) + "]"
+			} else {
+				t += " [" + vm.describe(v) + "]"
+			}
+			continue
+		}
+		if s == "scopes" {
+			var si ScopeInfo
+			for n := 0; vm.FrameScope(fs[0].Index, n, &si); n++ {
+				t += " " + si.Kind
+				if si.Kind != "global" {
+					j := vm.call(vm.in(rJSONStringify), Undefined, si.Object)
+					t += vm.describe(j)
+				}
+			}
+			continue
+		}
+		if s == "async" {
+			l := vm.AsyncStacks()
+			for i := range l {
+				t += " <" + l[i].What
+				for k := range l[i].Frames {
+					t += " " + l[i].Frames[k].Function
+				}
+				t += ">"
+			}
+			continue
+		}
+		switch s {
+		case "over":
+			vm.Step(StepOver)
+		case "into":
+			vm.Step(StepInto)
+		case "out":
+			vm.Step(StepOut)
+		default:
+		}
+		break
+	}
+	x.log = append(x.log, t)
+}
+
+func debugged(t *testing.T, name, src, breaks, steps, want string, catch int) {
+	for mode := 0; mode < 3; mode++ {
+		o := Options{}
+		if mode == 1 {
+			o.Stress = 3
+			o.Verify = true
+		} else if mode == 2 {
+			o.Eager = true
+		}
+		vm := New(o)
+		_ = vm.NewRealm()
+		x := Box(scripted{steps: strings.Fields(steps), onParse: strings.FieldsFunc(breaks, func(r rune) bool { return r == ';' })})
+		vm.hst().hs = unsafe(cMmap(0, 1<<20, 3, mapReserve, -1, 0))
+		vm.hst().hp = vm.hst().hs
+		vm.hst().hend = vm.hst().hs + 1<<20
+		vm.AsyncDepth(8)
+		vm.DebugOn(Box(testHost{unsafe.Of(&x).Addr()}))
+		vm.PauseOnCatch(catch)
+		r := vm.Run(Source{Text: append(Vec[byte]{}, src...), URL: "t.js"})
+		if r == Exc {
+			x.log = append(x.log, "threw "+vm.describe(vm.takeExc()))
+		}
+		vm.RunJobs()
+		vm.DebugOn(nil)
+		got := strings.Join(x.log[:], "\n")
+		w := strings.TrimSpace(want)
+		if got != w {
+			t.Errorf("%s (mode %d):\n%s\nwant\n%s", name, mode, got, w)
+		}
+		vm.hst().hs = 0
+		vm.Close()
+	}
+}
+
+func TestDebugger(t *testing.T) {
+	debugged(t, "steps", `function f(a) {
+  let b = a + 1;
+  return b * 2;
+}
+var x = f(1);
+var y = f(x);
+y;`, "4:0", "into over over over into over go", `
+set 1 4:8
+break @4:8
+step f@1:10 @4:8
+step f@2:2 @4:8
+step f@2:15 @4:8 -> 4
+step @5:8
+step f@1:10 @5:8
+step f@2:2 @5:8`, 0)
+	debugged(t, "scopes", `function outer(p) {
+  let q = 2, un;
+  { let z = 5; const k = () => p + z;
+    debugger;
+    z = k(); later = z; }
+  let after = 1;
+  return after;
+}
+var later;
+outer(7);
+later`, "", "=p+q+z =z=10 =[z,p,typeof(un)]+'' =k() =after =this===globalThis scopes over =z over =z go", `
+debugger outer@3:4 @9:0 [14] [10] [10,7,undefined] [17] [ReferenceError: Cannot access 'after' before initialization] [true] block{"z":10} local{"p":7,"q":2} script{} global
+step outer@4:4 @9:0 [10]
+step outer@4:13 @9:0 [17]`, 0)
+	debugged(t, "conditions", `let s = 0;
+for (let i = 0; i < 5; i++) {
+  s += i;
+}
+s`, "2:0 i===3", "=i =s go", `
+set 1 2:2
+break @2:2 [3] [3]`, 0)
+	debugged(t, "loop", `for (let i = 0; i < 3; i++) {
+  let j = i;
+}`, "1:0", "=i go =i go =i over over over go", `
+set 1 1:10
+break @1:10 [0]
+break @1:10 [1]
+break @1:10 [2]
+step @0:23
+step @0:16
+step @2:1 -> undefined`, 0)
+	debugged(t, "throw", `function g() { throw new Error('a'); }
+try { g(); } catch (e) { g2 = e; }
+var g2;
+null.x;`, "", "go go", `
+throw g@0:15 @1:6
+throw! @3:5
+threw TypeError: Cannot read properties of null (reading 'x')`, CatchAll)
+	debugged(t, "uncaught", `try { throw 1 } catch {}
+new Promise((a, b) => b(1)).catch(() => 0);
+async function h() { await 0; throw 2 }
+h().catch(() => 0);
+h();
+`, "", "go go go", `
+reject! @1:22 @1:0
+throw! h@2:30`, CatchUncaught)
+	debugged(t, "await", `async function a() {
+  let r = await b();
+  return r;
+}
+async function b() {
+  await 1;
+  return 3;
+}
+a();`, "1:0", "over =r go", `
+set 1 1:10
+break a@1:10 @8:0
+step a@2:11 -> 3 [3]`, 0)
+	debugged(t, "stacks", `function start() { Promise.resolve().then(function done() { debugger; }); }
+start();
+async function w() { await 1; debugger }
+function call() { w() }
+call()`, "", "async go async go", `
+debugger done@0:60 <Promise.then start >
+debugger w@2:30 <await call >`, 0)
+	debugged(t, "generator", `function* g() {
+  yield 1;
+  yield 2;
+}
+for (const v of g()) {
+  v;
+}`, "4:0", "into into into into into go", `
+set 1 4:11
+break @4:11
+step @5:2
+step g@2:2 @4:16
+break @4:11
+step @5:2
+step g@3:0 @4:16 -> undefined`, 0)
+	debugged(t, "eval", `class A { #p = 4; constructor() { this.q = 1 } m(a = 2) { const c = a; return () => this.q + c } }
+const f = new A().m();
+(function (x) { with ({ w: 9 }) { eval('var ev = x + w; debugger'); } })(5);
+f();`, "0:71", "=c =this.#p =c=5 =arguments.length =(()=>c)() go =ev+x+w =ev=1,ev scopes out go", `
+set 1 0:71
+break m@0:71 @1:18 [2] [SyntaxError: Private field '#p' must be declared in an enclosing class] [TypeError: Assignment to constant variable.] [0] [2]
+debugger @0:16 @2:34 @2:72 [28] [1] with{"w":9} closure{"x":5,"arguments":{"0":5}} closure{"ev":1} script{} global
+step @2:70 @2:72 -> undefined`, 0)
+	debugged(t, "arrow", `const o = { v: 3, go() { return [1, 2].map(x => x * this.v); } };
+o.go();`, "0:48", "=this.v+x out =x go go", `
+set 1 0:48
+break @0:48 go@0:39 @1:2 [4]
+break @0:48 go@0:39 @1:2 [2]`, 0)
+}
+
+func TestHeapSnapshot(t *testing.T) {
+	vm := New(Options{Verify: true})
+	_ = vm.NewRealm()
+	vm.SampleHeap()
+	_ = vm.Run(Source{Text: append(Vec[byte]{}, `class Thing { constructor() { this.data = 'needle' + Math.random(); this.list = [{}, 'x']; } }
+var kept = [];
+function fill() { const big = new Thing(); for (let i = 0; i < 5000; i++) kept.push(new Thing()); return () => big }
+var keep = fill();`...), URL: "h.js"})
+	samples := vm.HeapSamples(true)
+	if !strings.Contains(samples, `"functionName":"fill"`) {
+		t.Errorf("samples: %s", samples)
+	}
+	var b strings.Builder
+	vm.HeapSnapshot(func(s string) { b.WriteString(s) })
+	vm.global("text", vm.str(b.String()).v())
+	r := vm.Run(Source{Text: append(Vec[byte]{}, `(() => {
+  const s = JSON.parse(text), F = 6, n = s.nodes, e = s.edges;
+  if (n.length !== s.snapshot.node_count * F || e.length !== s.snapshot.edge_count * 3) return 'counts';
+  let at = 0, things = 0, big = false, ids = new Set();
+  const reach = new Uint8Array(s.snapshot.node_count), first = [];
+  for (let i = 0; i < n.length; i += F) {
+    first.push(at);
+    if (ids.has(n[i + 2])) return 'id twice ' + n[i + 2];
+    ids.add(n[i + 2]);
+    const name = s.strings[n[i + 1]];
+    if (name === 'Thing' && n[i] === 3) {
+      things++;
+      const props = [];
+      for (let k = at; k < at + n[i + 4] * 3; k += 3) if (e[k] === 2) props.push(s.strings[e[k + 1]]);
+      if (props.join() !== '__proto__,data,list' && props.join() !== '__proto__,constructor') return props.join();
+    }
+    if (name === 'system / Context') for (let k = at; k < at + n[i + 4] * 3; k += 3) if (e[k] === 0 && s.strings[e[k + 1]] === 'big') big = true;
+    at += n[i + 4] * 3;
+  }
+  if (at !== e.length) return 'edges';
+  first.push(at);
+  const todo = [0]; reach[0] = 1; let seen = 1;
+  while (todo.length) { const i = todo.pop(); for (let k = first[i]; k < first[i + 1]; k += 3) { const j = e[k + 2] / F; if (!(j < reach.length)) return 'to ' + j; if (!reach[j]) { reach[j] = 1; seen++; todo.push(j); } } }
+  return (things >= 5002 && things < 5010) + ' ' + big + ' ' + (seen / reach.length > 0.97) + ' ' + (s.locations.length >= 4 * 3);
+})()`...)})
+	if got := vm.describe(r); got != "true true true true" {
+		t.Errorf("snapshot: %s", got)
+	}
+	vm.Close()
+}
+
+var attachTo atomic.Uintptr // *scripted
+
+func attachFn(vm VM, a Args) Value {
+	vm.DebugOn(Box(testHost{attachTo.Load()}))
+	if a.at(0) == True {
+		vm.RequestPause()
+	} else {
+		s := vm.Scripts(0)
+		_, _, _ = vm.SetBreak(s[len(s)-1].ID, 2, 0, "", false)
+	}
+	return Undefined
+}
+
+// A debugger attached while machine code of either tier runs: the function
+// goes on in the interpreter from its next loop head on, and into machine code
+// again once it is gone.
+func TestAttachToMachineCode(t *testing.T) {
+	for mode := 0; mode < 4; mode++ {
+		for _, pause := range [2]string{"true", "false"} {
+			o := Options{NoOpt: mode == 1, NoJIT: mode == 2, Eager: mode == 3}
+			vm := New(o)
+			_ = vm.NewRealm()
+			vm.hst().hs = unsafe(cMmap(0, 1<<20, 3, mapReserve, -1, 0))
+			vm.hst().hp = vm.hst().hs
+			vm.hst().hend = vm.hst().hs + 1<<20
+			x := Box(scripted{})
+			for _, s := range [4]string{"=[i,s,g(1)]+''", "over", "over", "go"} {
+				x.steps = append(x.steps, s)
+			}
+			attachTo.Store(unsafe.Of(&x).Addr())
+			vm.global("attach", vm.native("attach", 1, attachFn).v())
+			r := vm.Run(Source{Text: append(Vec[byte]{}, `function g(x) { return x + 1 }
+function hot(n, at) { let s = 0; for (let i = 0; i < n; i++) {
+    s = g(s);
+    if (i === at) attach(`+pause+`);
+  }
+  return s;
+}
+hot(60000, -1); hot(60000, 50000)`...), URL: "hot.js"})
+			got := ""
+			if len(x.log) >= 3 {
+				got = x.log[0] + "|" + x.log[1] + "|" + x.log[2]
+			}
+			want := "asked hot@2:4 @7:16 [50001,50001,2]|step hot@3:4 @7:16|step hot@1:56 @7:16"
+			if pause == "false" {
+				want = "break" + want[5:]
+			}
+			if got != want || vm.describe(r) != "60000" {
+				t.Errorf("mode %d %s: %s, result %s\nwant %s", mode, pause, got, vm.describe(r), want)
+			}
+			vm.DebugOn(nil)
+			if j := vm.s().jitOn; (j > 0) != (mode != 2 && asm.Available()) {
+				t.Errorf("mode %d: jitOn %d afterwards", mode, j)
+			}
+			vm.hst().hs = 0
+			vm.Close()
+		}
+	}
+}
+
+// The second tier puts functions of its own in the place of array methods;
+// their frames are not shown, and stepping out of a callback passes them. In
+// the first round nothing is hot; in the second sum is in machine code when the
+// debugger comes, and stays there until it returns, so nothing in it can stop.
+func TestDebugArrayLibrary(t *testing.T) {
+	for _, m := range [2]bool{false, true} {
+		vm := New(Options{})
+		n, want := "2", "asked @1:50 sum@1:35 @7:0|step @2:4 sum@1:35 @7:0|step sum@4:2 @7:0|"
+		if m {
+			n = "20000"
+		}
+		if m && asm.Available() { // the callback is part of sum's machine code
+			want = "asked @1:50 sum@1:35 @7:0|step @2:4 sum@1:35 @7:0|"
+		}
+		_ = vm.NewRealm()
+		vm.hst().hs = unsafe(cMmap(0, 1<<20, 3, mapReserve, -1, 0))
+		vm.hst().hp = vm.hst().hs
+		vm.hst().hend = vm.hst().hs + 1<<20
+		x := Box(scripted{})
+		for _, s := range [3]string{"over", "out", "go"} {
+			x.steps = append(x.steps, s)
+		}
+		attachTo.Store(unsafe.Of(&x).Addr())
+		vm.global("attach", vm.native("attach", 1, attachFn).v())
+		r := vm.Run(Source{Text: append(Vec[byte]{}, `const list = [1, 2, 3];
+function sum(at) { let s = 0; list.forEach(v => { if (v === at) attach(true);
+    s += v;
+  });
+  return s;
+}
+for (let i = 0; i < `+n+`; i++) sum(-1);
+sum(2)`...), URL: "lib.js"})
+		log := ""
+		for i := range x.log {
+			log += x.log[i] + "|"
+		}
+		if log != want || vm.describe(r) != "6" {
+			t.Errorf("hot %v: %s, result %s", m, log, vm.describe(r))
+		}
+		vm.DebugOn(nil)
+		vm.hst().hs = 0
+		vm.Close()
+	}
+}

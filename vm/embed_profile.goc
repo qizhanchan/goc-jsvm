@@ -1,0 +1,166 @@
+package vm
+
+import (
+	"mem"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"thread"
+	"time"
+)
+
+// The sampling profiler. A thread asks for an interrupt at each tick; the script
+// answers at its next loop head or call with its stack. Time without script does
+// not show: samples are where script runs.
+
+type profNode struct {
+	key    string // function, URL and position
+	fn     string
+	url    string
+	line, col, script int
+	parent int
+	kids   Vec[int]
+	hits   int
+}
+
+type profile struct {
+	nodes   Vec[profNode]
+	samples Vec[int]
+	times   Vec[int64] // microseconds
+	start   int64
+	on      uintptr // u32 in malloc'ed memory, shared with the thread: 1 running, 0 to end
+	done    ?thread.Handle
+}
+
+func nowUs() int64 { return nanotime() / 1000 }
+
+// StartProfile starts sampling every us microseconds; false if it runs already.
+func (vm VM) StartProfile(us int) bool {
+	h := vm.hst()
+	if h.prof != nil {
+		return false
+	}
+	flag := unsafe(cMalloc(8))
+	st32(flag, 1)
+	p := profile{start: nowUs(), on: flag}
+	p.nodes = append(p.nodes, profNode{fn: "(root)", parent: -1})
+	step := time.Duration(max(us, 100)) * time.Microsecond
+	p.done = thread.Spawn(Box(move func() {
+		for atomic.LoadUint32(unsafe(unsafe.FromAddr[uint32](flag).Raw())) != 0 {
+			time.Sleep(step)
+			vm.requestInterrupt(intHost)
+		}
+	}))
+	h.prof = Box(move p)
+	return true
+}
+
+// sample is called between instructions, on the VM's thread.
+func (vm VM) sample() {
+	h := vm.hst()
+	if h.prof == nil {
+		return
+	}
+	fs := vm.StackTrace(128)
+	at := 0
+	x := &h.prof
+	for i := len(fs) - 1; i >= 0; i-- {
+		f := &fs[i]
+		info := Obj(f.Fn).info()
+		pos := vm.infoData(info).paramsPos
+		sc := vm.scriptOf(info)
+		l, c := sc.place(pos)
+		at = x.child(at, f, strconv.Itoa(f.Script)+":"+strconv.Itoa(int(pos)), l, c)
+	}
+	x.nodes[at].hits++
+	x.samples = append(x.samples, at)
+	x.times = append(x.times, nowUs())
+}
+
+func (p *profile) child(at int, f *const FrameInfo, key string, line, col int) int {
+	for _, k := range p.nodes[at].kids {
+		if p.nodes[k].key == key {
+			return k
+		}
+	}
+	n := len(p.nodes)
+	p.nodes = append(p.nodes, profNode{key: key, fn: f.Function, url: f.URL, line: line, col: col, script: f.Script, parent: at})
+	p.nodes[at].kids = append(p.nodes[at].kids, n)
+	return n
+}
+
+func jsonText(b *strings.Builder, s string) {
+	b.WriteByte('"')
+	for _, r := range s {
+		switch {
+		case r == '"' || r == '\\':
+			b.WriteByte('\\')
+			b.WriteByte(byte(r))
+		case r < 32:
+			b.WriteString("\\u00")
+			b.WriteByte("0123456789abcdef"[int(r>>4)])
+			b.WriteByte("0123456789abcdef"[int(r&15)])
+		default:
+			b.WriteString(string(r))
+		}
+	}
+	b.WriteByte('"')
+}
+
+// StopProfile returns the profile as Chrome's .cpuprofile, "" if none ran.
+func (vm VM) StopProfile() string {
+	h := vm.hst()
+	pp := mem.Take(&h.prof)
+	if pp == nil {
+		return ""
+	}
+	p := move pp
+	atomic.StoreUint32(unsafe(unsafe.FromAddr[uint32](p.on).Raw()), 0)
+	t := mem.Take(&p.done)
+	if t != nil {
+		t.Join()
+	}
+	unsafe(cFree(p.on))
+	var b strings.Builder
+	b.WriteString(`{"nodes":[`)
+	for i := 0; i < len(p.nodes); i++ {
+		n := &p.nodes[i]
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(`{"id":` + strconv.Itoa(i+1) + `,"callFrame":{"functionName":`)
+		jsonText(&b, n.fn)
+		b.WriteString(`,"scriptId":"` + strconv.Itoa(n.script) + `","url":`)
+		jsonText(&b, n.url)
+		b.WriteString(`,"lineNumber":` + strconv.Itoa(n.line) + `,"columnNumber":` + strconv.Itoa(n.col) + `},"hitCount":` + strconv.Itoa(n.hits))
+		if len(n.kids) > 0 {
+			b.WriteString(`,"children":[`)
+			for k := 0; k < len(n.kids); k++ {
+				if k > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteString(strconv.Itoa(n.kids[k] + 1))
+			}
+			b.WriteByte(']')
+		}
+		b.WriteByte('}')
+	}
+	b.WriteString(`],"startTime":` + strconv.FormatInt(p.start, 10) + `,"endTime":` + strconv.FormatInt(nowUs(), 10) + `,"samples":[`)
+	for i := 0; i < len(p.samples); i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.Itoa(p.samples[i] + 1))
+	}
+	b.WriteString(`],"timeDeltas":[`)
+	last := p.start
+	for i := 0; i < len(p.times); i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.FormatInt(p.times[i]-last, 10))
+		last = p.times[i]
+	}
+	b.WriteString("]}")
+	return b.String()
+}

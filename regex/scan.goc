@@ -1,0 +1,338 @@
+package regex
+
+// ScanKind is how to find the next position where a match can start.
+type ScanKind uint8
+
+const (
+	ScanAll   ScanKind = iota // every position
+	ScanStart                 // only position 0
+	ScanUnit                  // where s[pos] == Unit[0]
+	ScanPair                  // where s[pos+At[i]] | Mask[i] == Unit[i] for i = 0, 1
+	ScanSet                   // where s[pos] is in First
+	ScanShift                 // see Shift
+)
+
+// Scan speeds up searching. A match needs at least MinLen units.
+//
+// With ScanShift the K units from a start position are constrained: d =
+// Shift[s[pos+K-1] & 255]; if d > 0 no match starts before pos+d. In the same
+// way, if d = Shift[s[pos+K-1-m] & 255] > m, none starts before pos+d-m.
+// Otherwise pos is a candidate if s[pos] is in First.
+//
+// When a match cannot start at pos and Run >= 0, none can start at a later
+// position q where s[q-1] is in set Run either: the pattern begins with an
+// unbounded loop over that set, so starting at q-1 would have reached the same
+// states.
+type Scan struct {
+	Kind   ScanKind
+	K      uint8
+	Unit   [2]uint16
+	Mask   [2]uint16
+	At     [2]int32
+	MinLen int32
+	Run    int32
+	First  [4]uint64
+	High   bool // units above 255 are in First
+	Shift  [256]uint8
+}
+
+const maxShift = 12
+
+// reach adds the low bytes of the units id can match to pre, one set per
+// offset from the start of a match. at has a bit for every offset where id can
+// begin; the result has one for every offset where it can end. Offsets beyond
+// pre are dropped, so each set is complete when a match has at least len(pre)
+// units.
+func (c *compiler) reach(id int32, at uint32, pre [][4]uint64) uint32 {
+	n := c.p.nodes[id]
+	limit := uint32(1)<<len(pre) - 1
+	if at == 0 {
+		return 0
+	}
+	// Nested loops could take exponential time.
+	c.steps++
+	if c.steps > 20000 {
+		n.kind = nBackRef
+	}
+	switch n.kind {
+	case nChar, nSet:
+		f := [4]uint64{}
+		if n.kind == nChar && n.x < 0x10000 {
+			f = residues(n.x, 0)
+		} else if n.maxLen == 2 {
+			all := allFirst()
+			f = all.w
+		} else {
+			g := first{}
+			for _, r := range c.p.setRanges(n.x) {
+				if lo, hi := r.Lo, min(r.Hi, 0xffff); lo <= hi {
+					g.union(first{w: residues(lo, hi-lo)})
+				}
+			}
+			f = g.w
+		}
+		out := at << 1
+		if n.maxLen == 2 {
+			at |= at << 1
+			if n.minLen == 2 {
+				out = 0
+			}
+			out |= at << 1 &^ 1
+		}
+		for o := 0; o < len(pre); o++ {
+			if at>>o&1 != 0 {
+				for k := 0; k < 4; k++ {
+					pre[o][k] |= f[k]
+				}
+			}
+		}
+		return out & limit
+	case nSeq:
+		for a := n.child; a != 0; a = c.p.nodes[a].next {
+			at = c.reach(a, at, pre)
+		}
+		return at
+	case nAlt:
+		out := uint32(0)
+		for a := n.child; a != 0; a = c.p.nodes[a].next {
+			out |= c.reach(a, at, pre)
+		}
+		return out
+	case nCapture:
+		return c.reach(n.child, at, pre)
+	case nLoop:
+		for i := int32(0); i < n.x && i < maxShift && at != 0; i++ {
+			at = c.reach(n.child, at, pre)
+		}
+		for i := n.x; i < n.y; i++ {
+			next := at | c.reach(n.child, at, pre)
+			if next == at {
+				break
+			}
+			at = next
+		}
+		return at
+	case nBackRef:
+		low := at & -at
+		all := allFirst()
+		for o := 0; o < len(pre); o++ {
+			if low <= 1<<o {
+				pre[o] = all.w
+			}
+		}
+		return limit &^ (low - 1)
+	}
+	return at
+}
+
+const anyUnit = ^uint32(0)
+
+// fixedUnits appends value | mask<<16 for the units every match starts with,
+// anyUnit where the unit varies. It returns false when what follows is at no
+// fixed offset.
+func (c *const compiler) fixedUnits(id int32, dst *Vec[uint32]) bool {
+	n := c.p.nodes[id]
+	if len(*dst) >= 32 {
+		return false
+	}
+	switch n.kind {
+	case nEmpty, nAssert, nLook:
+		return true
+	case nChar, nSet:
+		u := Vec[uint16]{}
+		if c.unitMask(n, &u) {
+			for i := 0; i < len(u); i += 2 {
+				*dst = append(*dst, uint32(u[i])|uint32(u[i+1])<<16)
+			}
+			return true
+		}
+		if n.minLen != n.maxLen {
+			return false
+		}
+		for i := int32(0); i < n.minLen; i++ {
+			*dst = append(*dst, anyUnit)
+		}
+		return true
+	case nCapture:
+		return c.fixedUnits(n.child, dst)
+	case nSeq:
+		for a := n.child; a != 0; a = c.p.nodes[a].next {
+			if !c.fixedUnits(a, dst) {
+				return false
+			}
+		}
+		return true
+	case nLoop:
+		for i := int32(0); i < n.x; i++ {
+			if !c.fixedUnits(n.child, dst) {
+				return false
+			}
+		}
+		return n.x == n.y
+	}
+	return false
+}
+
+// rarity ranks units: the higher, the less often it is in text and code.
+func rarity(u uint32) int {
+	if u == anyUnit {
+		return -1
+	}
+	c := u & 0xffff
+	if u>>16 != 0 && c < 128 {
+		c |= 0x20
+	}
+	const common = " etaoinsrhldcumfpgwybvk"
+	for i := 0; i < len(common); i++ {
+		if uint32(common[i]) == c {
+			return i
+		}
+	}
+	return 40
+}
+
+// residues is the set of the low bytes of c … c+n.
+func residues(c, n rune) [4]uint64 {
+	f := first{}
+	if n >= 255 {
+		all := allFirst()
+		return all.w
+	}
+	for i := rune(0); i <= n; i++ {
+		f.add((c + i) & 255)
+	}
+	return f.w
+}
+
+func (c *const compiler) anchored(id int32) bool {
+	n := c.p.nodes[id]
+	switch n.kind {
+	case nAssert:
+		return n.x == aStart
+	case nSeq, nCapture:
+		return c.anchored(n.child)
+	case nAlt:
+		for a := n.child; a != 0; a = c.p.nodes[a].next {
+			if !c.anchored(a) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func (c *compiler) scan(root int32) Scan {
+	s := Scan{Run: -1}
+	n := c.p.nodes[root]
+	s.MinLen = n.minLen
+	if c.anchored(root) {
+		s.Kind = ScanStart
+		return s
+	}
+	// The leading loop, for Run.
+	id := root
+	for c.p.nodes[id].kind == nSeq || c.p.nodes[id].kind == nCapture {
+		id = c.p.nodes[id].child
+	}
+	if l := c.p.nodes[id]; l.kind == nLoop && l.y == infinity && !c.p.backref {
+		b := c.p.nodes[l.child]
+		if (b.kind == nChar || b.kind == nSet) && !c.wide(b) {
+			s.Run = c.addSet(c.nodeSet(b))
+		}
+	}
+	f := c.first(root, allFirst())
+	if f.end || n.minLen == 0 {
+		return s
+	}
+	s.First = f.w
+	s.High = f.hi
+	fixed := Vec[uint32]{}
+	c.fixedUnits(root, &fixed)
+	// The two rarest units at fixed offsets.
+	a, b := -1, -1
+	for i, u := range fixed {
+		if a < 0 || rarity(u) > rarity(fixed[a]) {
+			b = a
+			a = i
+		} else if b < 0 || rarity(u) > rarity(fixed[b]) {
+			b = i
+		}
+	}
+	if a >= 0 && fixed[a] != anyUnit {
+		if b < 0 || fixed[b] == anyUnit {
+			b = a
+		}
+		if a != b || a > 0 || fixed[a]>>16 != 0 {
+			s.Kind = ScanPair
+			s.At = [2]int32{int32(a), int32(b)}
+			s.Unit = [2]uint16{uint16(fixed[a]), uint16(fixed[b])}
+			s.Mask = [2]uint16{uint16(fixed[a] >> 16), uint16(fixed[b] >> 16)}
+			return s
+		}
+	}
+	pre := make(Vec[[4]uint64], min(maxShift, int(n.minLen)))
+	c.reach(root, 1, pre[:])
+	unit := c.unitStart(root)
+	// Take the length with the best average shift over printable ASCII.
+	best, bestSum := 0, 0
+	for k := 2; k <= len(pre); k++ {
+		sum := 0
+		for u := 32; u < 127; u++ {
+			sum += shiftOf(pre[:k], u)
+		}
+		if sum > bestSum {
+			best = k
+			bestSum = sum
+		}
+	}
+	if bestSum >= 95*7/4 && unit < 0 {
+		s.Kind = ScanShift
+		s.K = uint8(best)
+		for u := 0; u < 256; u++ {
+			s.Shift[u] = uint8(shiftOf(pre[:best], u))
+		}
+		return s
+	}
+	if unit >= 0 {
+		s.Kind = ScanUnit
+		s.Unit[0] = uint16(unit)
+		return s
+	}
+	if !f.isAll() {
+		s.Kind = ScanSet
+	}
+	return s
+}
+
+// unitStart is the only unit a match can start with, or -1.
+func (c *const compiler) unitStart(root int32) rune {
+	id := root
+	for {
+		n := c.p.nodes[id]
+		switch n.kind {
+		case nSeq, nCapture:
+			id = n.child
+			continue
+		case nLoop:
+			if n.x > 0 {
+				id = n.child
+				continue
+			}
+		case nChar:
+			return c.headUnit(id)
+		}
+		return -1
+	}
+}
+
+// shiftOf is how far a window over pre can move when its last unit is u.
+func shiftOf(pre []const [4]uint64, u int) int {
+	k := len(pre)
+	for d := 0; d < k; d++ {
+		if pre[k-1-d][u>>6]>>(u&63)&1 != 0 {
+			return d
+		}
+	}
+	return k
+}

@@ -1,0 +1,8 @@
+#const P=Promise.resolve(1);const F=r=>{};const G=r=>r(1);
+newonly: for(let i=0;i<n;i++)new Promise(F)
+newshared: for(let i=0;i<n;i++)new Promise(G)
+newclos: for(let i=0;i<n;i++)new Promise(r=>r(i))
+newawait: for(let i=0;i<n;i++)await new Promise(r=>r(i))
+newtwo: for(let i=0;i<n;i++)await new Promise((r,j)=>{if(i<0)j(i);else r(i)})
+newlate: for(let i=0;i<n;i++){let q;const p=new Promise(r=>{q=r});q(i);await p}
+newthen: for(let i=0;i<n;i++)await new Promise(r=>P.then(r))

@@ -1,0 +1,68 @@
+package wasm
+
+import (
+	"os"
+	"testing"
+	"time"
+)
+
+func TestDecodeFiles(t *testing.T) {
+	p := os.Getenv("WASM_FILE")
+	if p == "" {
+		return
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := len(b)
+	t0 := time.Now()
+	m, err := decode(move b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Log("decode ", time.Since(t0).String(), " bytes ", n, " funcs ", len(m.funcs))
+	t0 = time.Now()
+	v := newValidator(addrOf(m.bytes[:]))
+	total := 0
+	for i := m.impFuncs; i < len(m.funcs); i++ {
+		v.function(&m, i)
+		total += int(m.funcs[i].end - m.funcs[i].start)
+		if v.r.failed {
+			t.Fatalf("function %d: %s @+%d", i, v.r.errMsg, v.r.errOff)
+		}
+	}
+	d := time.Since(t0)
+	t.Log("validate ", d.String(), " MB/s ", float64(total)/1e6/d.Seconds())
+}
+
+// TestCompileFiles compiles every function of $WASM_FILE.
+func TestCompileFiles(t *testing.T) {
+	p := os.Getenv("WASM_FILE")
+	if p == "" {
+		return
+	}
+	for _, threads := range [2]int{1, 0} {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := len(b)
+		t0 := time.Now()
+		mr, e2 := Compile(move b)
+		if e2 != nil {
+			t.Fatal(e2)
+		}
+		d0 := time.Since(t0)
+		m := mr.Get()
+		_ = m.codeSpace()
+		body := 0
+		for _, f := range m.funcs {
+			body += int(f.end - f.start)
+		}
+		t0 = time.Now()
+		m.CompileAll(threads)
+		d := time.Since(t0)
+		t.Log(n, " bytes, Compile ", d0.String(), ", code on ", threads, " threads ", d.String(), " MB/s ", float64(body)/1e6/d.Seconds(), " code/wasm ", float64(m.CodeSize())/float64(body))
+	}
+}

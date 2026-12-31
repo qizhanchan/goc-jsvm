@@ -1,0 +1,1256 @@
+package vm
+
+import (
+	"strconv"
+
+	"github.com/qizhanchan/goc-jsvm/syntax"
+	"github.com/qizhanchan/goc-jsvm/unicodex"
+)
+
+// Stack traces: Error.captureStackTrace, the stack property, call sites and the
+// text, all as V8 has them (src/objects/call-site-info.cc,
+// src/execution/isolate.cc), because programs parse them.
+//
+// A captured trace is a KVals of traceWords values per frame: the function, the
+// instruction (native: -1), flags and this.
+const traceWords = 4
+
+// Flags of a frame in a trace, beside frNew.
+const (
+	tfAsync   uint32 = 1 << (iota + 16)
+	tfCombine        // Promise.all and its like: the instruction is the index
+	tfStrict         // this and the function are not told: a strict function is above
+	tfWasm
+)
+
+// stackLimit is Error.stackTraceLimit, -1 if that is no number.
+func (vm VM) stackLimit() int {
+	e := vm.in(rError)
+	if !e.isObj() {
+		return 10
+	}
+	v := vm.plainGet(Obj(e), vm.nm(nStackTraceLimit))
+	if !v.isNum() {
+		return -1
+	}
+	if f := v.num(); f > 0 {
+		return int(min(f, maxFrames))
+	}
+	return 0
+}
+
+// tailCall: built-in functions that leave no frame in V8, because they jump to
+// the function they call.
+func tailCall(fn uintptr) bool {
+	switch fn {
+	case rawFn(fnCall), rawFn(fnApply), rawFn(reflectApply), rawFn(reflectConstruct), rawFn(fnHasInstance), rawFn(stackGet):
+		return true
+	}
+	return false
+}
+
+// hiddenFrame: stack traces leave out the functions of the embedder and those
+// of the engine that script never sees.
+func hiddenFrame(p uintptr) bool {
+	f := frameAt(p)
+	if kindOf(f.fn) != KFunc {
+		return false
+	}
+	info := Obj(f.fn).info()
+	if f.code != 0 {
+		return infoFlags(info)&ifFields != 0
+	}
+	if infoFlags(info)&ifHost != 0 {
+		return true
+	}
+	if n := ldv(info + inName); !n.isStr() || Str(n).len() == 0 {
+		return ldp(info+inNative) != 0 && !isWasm(Obj(f.fn).f(fnFields), wcFunc)
+	}
+	fn := ldp(info + inNative)
+	switch fn {
+	case rawFn(reReplace), rawFn(reMatch), rawFn(reMatchAll), rawFn(reSearch), rawFn(reSplit):
+		// Called by the method of String, which V8 does itself.
+		q := frameAt(p - frameSize)
+		return q.flags&frNative != 0
+	}
+	return tailCall(fn)
+}
+
+// How a trace starts.
+const (
+	skipNone  = Value(0)
+	skipFirst = True // without the innermost function
+)
+
+// stackFrames records the active functions, from the caller of the function
+// skip on, and then the async functions that wait for what runs.
+func (vm VM) stackFrames(limit int, skip Value) Value {
+	s := vm.s()
+	p := s.frame
+	if skip == skipFirst {
+		p -= frameSize
+	} else if skip != skipNone {
+		for p > s.frames && frameAt(p).fn != uintptr(skip) {
+			p -= frameSize
+		}
+		p -= frameSize
+	}
+	n := 0
+	for q := p; q > s.frames && n < limit; q -= frameSize {
+		if !hiddenFrame(q) {
+			n++
+			for o := vm.outerGen(frameAt(q).co); o != Undefined; o = vm.outerGen(o) {
+				n += 2
+			}
+			if calledByNext(frameAt(q).co) {
+				n++
+			}
+		}
+	}
+	wf := vm.wasmFrames(p, limit)
+	n = min(n+len(wf.list), limit)
+	a := vm.newVals(n*traceWords, n*traceWords, Undefined)
+	i := 0
+	for q := p; q > s.frames && i < n; q -= frameSize {
+		if hiddenFrame(q) {
+			continue
+		}
+		f := frameAt(q)
+		if f.code == 0 && vm.x().wasm != 0 {
+			j := vm.putWasmFrames(&wf, a, i, n, q)
+			if j >= 0 {
+				i = j
+				continue
+			}
+		}
+		pc := int32(-1)
+		this := Undefined
+		if f.flags&frNoThis == 0 {
+			this = ldv(f.args - 8)
+			if this == Empty || !vm.liveValue(this) {
+				this = Undefined
+			}
+		}
+		fl := f.flags & frNew
+		if f.code != 0 {
+			c := unsafe(unsafe.FromAddr[Code](f.code).Raw())
+			pc = int32((f.pc-c.ins)/8) - 1
+			if this.isNullish() && c.flags&cfStrict == 0 {
+				this = valsAt(ldp(Obj(f.fn).info()+inRealm), rGlobalThis)
+			}
+		} else if f.newTarget != Undefined {
+			fl |= frNew
+		}
+		putTrace(a, i, Value(f.fn), pc, fl, this)
+		i++
+		in := f.co
+		if calledByNext(in) && i < n {
+			putTrace(a, i, vm.in(rGenNext), -1, 0, in)
+			i++
+			in = Undefined
+		}
+		for o := vm.outerGen(in); o != Undefined && i < n; o = vm.outerGen(o) {
+			// As if yield* had called next.
+			putTrace(a, i, vm.in(rGenNext), -1, 0, in)
+			if i++; i < n {
+				putTrace(a, i, Obj(o).f(coFunc), Obj(o).f(coPC).int()-1, 0, valsAt(uintptr(Obj(o).f(coRegs)), 0))
+				i++
+			}
+			in = o
+		}
+	}
+	st32(a+8, uint32(i*traceWords))
+	if i < limit && vm.x().jobs.running && vm.jobDepthOK() {
+		return vm.asyncFrames(Value(a), limit)
+	}
+	return Value(a)
+}
+
+// outerGen is the generator that has generator co run instead of itself, see
+// genStep, or undefined.
+func (vm VM) outerGen(co Value) Value {
+	if co.isKind(KGenerator) && Obj(co).f(coQueue).isKind(KGenerator) {
+		return Obj(co).f(coQueue)
+	}
+	return Undefined
+}
+
+func calledByNext(co Value) bool { return co.isKind(KGenerator) && Obj(co).f(coQueue) == True }
+
+func putTrace(a uintptr, i int, fn Value, pc int32, fl uint32, this Value) {
+	c := a + valsHdr + uintptr(i*traceWords)*8
+	stv(c, fn)
+	stv(c+8, intV(pc))
+	stv(c+16, intV(int32(fl)))
+	stv(c+24, this)
+}
+
+// liveValue: a word of the JS stack that is a value still.
+func (vm VM) liveValue(v Value) bool {
+	return !v.isCell() || uintptr(v)&15 == 0 && vm.cellAt(uintptr(v)) == uintptr(v)
+}
+
+// jobDepthOK: what runs belongs to the current job, not to script that runs the
+// jobs itself.
+func (vm VM) jobDepthOK() bool { return true }
+
+// asyncFrames adds the async functions that wait, directly or not, for the end
+// of the current job.
+func (vm VM) asyncFrames(trace Value, limit int) Value {
+	x := vm.x()
+	j := x.jobs.cur
+	p := Undefined
+	switch j.kind.int() {
+	case jbAwait:
+		p = vm.coroPromise(Obj(j.a), csRun)
+	case jbReaction:
+		r := uintptr(j.a)
+		if j.a.isObj() {
+			p = j.a
+			break
+		}
+		switch recAt(r, 1).int() {
+		case rcAwait:
+			p = vm.coroPromise(Obj(recAt(r, 2)), csRun)
+		case rcThen:
+			p = recAt(r, 2)
+		}
+	case jbThenable:
+		p = j.a
+	}
+	if !p.isKind(KPromise) || Obj(p).f(prState) != intV(0) {
+		return trace
+	}
+	l := Vec[Value]{}
+	n := valsLen(uintptr(trace)) / traceWords
+	for n < limit && p.isKind(KPromise) && Obj(p).f(prState) == intV(0) {
+		q := Obj(p).f(prReactions)
+		if q == Undefined || !q.isObj() && recAt(uintptr(q), 0) != Undefined {
+			break
+		}
+		r := uintptr(q)
+		p = Undefined
+		k := loneKind(q)
+		if !q.isObj() {
+			k = recAt(r, 1).int()
+		}
+		if k == rcAwait {
+			o := Obj(q)
+			if !q.isObj() {
+				o = Obj(recAt(r, 2))
+			}
+			regs := o.f(coRegs)
+			this := Undefined
+			if regs.isKind(KVals) {
+				this = valsAt(uintptr(regs), 0)
+			}
+			fn := Obj(o.f(coFunc))
+			if this.isNullish() && codeOf(fn.info()).flags&cfStrict == 0 {
+				this = valsAt(ldp(fn.info()+inRealm), rGlobalThis)
+			}
+			l = append(l, fn.v(), intV(o.f(coPC).int()-1), intV(int32(tfAsync)), this)
+			n++
+			p = vm.coroPromise(o, -1)
+			continue
+		}
+		if k == rcResolve {
+			p = recAt(r, 2)
+			continue
+		}
+		if k == rcCombine {
+			l = append(l, vm.in(rPromiseAllFn), recAt(r, 3), intV(int32(tfAsync|tfCombine)), vm.in(rPromise))
+			n++
+			p = resolverPromise(recAt(uintptr(recAt(r, 2)), 2))
+			continue
+		}
+		if k != rcThen {
+			break
+		}
+		h, g, to := Undefined, Undefined, q
+		if q.isObj() {
+			h, g = Obj(q).f(prOnOk), Obj(q).f(prOnErr)
+		} else {
+			h, g, to = recAt(r, 3), recAt(r, 4), recAt(r, 2)
+		}
+		if c := combineFn(h); c != 0 && recAt(c, 5).int() < 2 {
+			how := rPromiseAllFn
+			if recAt(c, 5).int() == 1 {
+				how = rPromiseSettledFn
+			}
+			l = append(l, vm.in(how), recAt(c, 1), intV(int32(tfAsync|tfCombine)), vm.in(rPromise))
+			n++
+			p = resolverPromise(recAt(c, 4))
+			continue
+		}
+		if c := combineFn(g); c != 0 && recAt(c, 5).int() == 3 {
+			l = append(l, vm.in(rPromiseAnyFn), recAt(c, 1), intV(int32(tfAsync|tfCombine)), vm.in(rPromise))
+			n++
+			p = resolverPromise(recAt(c, 4))
+			continue
+		}
+		if q := resolverPromise(h); q != Undefined {
+			p = q
+			continue
+		}
+		p = to
+	}
+	if len(l) == 0 {
+		return trace
+	}
+	m := valsLen(uintptr(trace))
+	a := vm.newVals(m+len(l), m+len(l), Undefined)
+	copyMem(a+valsHdr, uintptr(trace)+valsHdr, m*8)
+	for i := 0; i < len(l); i++ {
+		stv(a+valsHdr+uintptr(m+i)*8, l[i])
+	}
+	return Value(a)
+}
+
+// coroPromise is the promise of what a coroutine works on; state -1 is any.
+func (vm VM) coroPromise(o Obj, state int32) Value {
+	if state >= 0 && o.f(coState).int() != state {
+		return Undefined
+	}
+	if o.kind() == KAsyncGenerator {
+		q := o.f(coQueue)
+		if q.isKind(KPromise) {
+			return q
+		}
+		if q == Undefined || Obj(q).arrLen() == 0 {
+			return Undefined
+		}
+		return valsAt(Obj(q).elems(), 2)
+	}
+	return o.f(coPromise)
+}
+
+// combineFn is the record of a function that Promise.all and its like made, else 0.
+func combineFn(v Value) uintptr {
+	if !v.isKind(KFunc) || ldp(Obj(v).info()+inNative) != rawFn(combineStep) {
+		return 0
+	}
+	return uintptr(Obj(v).f(fnFields))
+}
+
+// resolverPromise is the promise a resolve or reject function belongs to.
+func resolverPromise(v Value) Value {
+	if !v.isKind(KFunc) {
+		return Undefined
+	}
+	if n := ldp(Obj(v).info() + inNative); n != rawFn(resolveFn) && n != rawFn(rejectFn) {
+		return Undefined
+	}
+	return Obj(v).f(fnFields)
+}
+
+// --- what a frame is ---
+
+// FrameInfo is one line of a stack trace.
+type FrameInfo struct {
+	Function string
+	URL      string
+	Script   int
+	Line     int // from 1
+	Column   int // from 1
+	Native   bool
+	New      bool
+	Async    bool
+	Eval     bool
+	Wasm     int // 1 + the index of a wasm function; Column is the offset in the module, from 0
+	Fn       Value
+	this     Value
+	flags    uint32
+	pc       int32
+}
+
+func (vm VM) frameInfos(frames Value) Vec[FrameInfo] {
+	var out Vec[FrameInfo]
+	if !frames.isKind(KVals) {
+		return out
+	}
+	c := uintptr(frames)
+	strict := false
+	for i := 0; i+traceWords <= valsLen(c); i += traceWords {
+		o := Obj(valsAt(c, i))
+		if o.kind() == KWasm {
+			out = append(out, vm.wasmFrameInfo(o, valsAt(c, i+1).int(), valsAt(c, i+2).int()))
+			continue
+		}
+		if !o.has(OFCallable) {
+			continue
+		}
+		pc := valsAt(c, i+1).int()
+		fl := uint32(valsAt(c, i+2).int())
+		x := FrameInfo{New: fl&frNew != 0, Async: fl&tfAsync != 0, Fn: o.v(), this: valsAt(c, i+3), flags: fl, pc: pc}
+		x.Native = true
+		if o.kind() != KFunc {
+			out = append(out, x)
+			continue
+		}
+		info := o.info()
+		if pc >= 0 && fl&tfCombine == 0 && ldp(info+inCode) != 0 {
+			x.Native = false
+			d := codeOf(info).dataRef()
+			sc := vm.scriptOf(info)
+			if sc.lib {
+				x.Native = true
+				x.Function = vm.goStr(Str(ldv(info + inName)))
+				out = append(out, x)
+				continue
+			}
+			l, col := sc.placeShown(d.posOf(uint32(pc)))
+			x.Line = l + 1
+			x.Column = col + 1
+			x.URL = sc.name()
+			x.Script = sc.id
+			x.Eval = sc.dynamic
+			strict = strict || codeOf(info).flags&cfStrict != 0
+		}
+		if strict {
+			x.flags |= tfStrict
+		}
+		x.Function = vm.debugName(o)
+		if x.Function == "<instance_members_initializer>" && x.this.isObj() && Obj(x.this).has(OFCallable) {
+			x.Function = "<static_initializer>"
+		}
+		if x.Function == "" && x.Eval {
+			x.Function = "eval"
+		}
+		out = append(out, x)
+	}
+	return out
+}
+
+// placeShown is place, but a text that names itself starts at its own first line.
+func (s *const Script) placeShown(pos uint32) (int, int) {
+	l, c := s.place(pos)
+	if s.sourceURL != "" {
+		if l == s.line+s.skip {
+			c -= s.col
+		}
+		l -= s.line
+	}
+	return l, c
+}
+
+// debugName is JSFunction::GetDebugName.
+func (vm VM) debugName(o Obj) string {
+	if o.kind() != KFunc {
+		return ""
+	}
+	info := o.info()
+	if o.shape(vm).flags()&SLazy == 0 {
+		if n := vm.plainGet(o, vm.nm(nName)); n.isStr() && Str(n).len() > 0 {
+			return vm.shownName(o, vm.goStr(Str(n)))
+		}
+	}
+	n := ldv(info + inName)
+	s := ""
+	if n.isStr() {
+		s = vm.goStr(Str(n))
+	}
+	if s != "" && infoFlags(info)&(ifGetter|ifSetter) != 0 {
+		if infoFlags(info)&ifGetter != 0 {
+			s = "get " + s
+		} else {
+			s = "set " + s
+		}
+	}
+	if s != "" {
+		return vm.shownName(o, s)
+	}
+	return vm.inferredName(info)
+}
+
+func (vm VM) shownName(o Obj, s string) string {
+	info := o.info()
+	if infoFlags(info)&(ifNative|ifHost) != 0 || ldp(info+inData) == 0 {
+		return s
+	}
+	d := vm.infoData(info)
+	if s == "anonymous" && d.fnFlags&syntax.FnProgram == 0 && d.script.dynamic && d.outer == nil && d.pos < 8 {
+		return "" // of new Function
+	}
+	return s
+}
+
+// inferredName is the name V8 gives functions without one: a.b for the function
+// in a.b = function() {}. It is read off the text before the function.
+func (vm VM) inferredName(info uintptr) string {
+	if infoFlags(info)&(ifNative|ifHost) != 0 || ldp(info+inData) == 0 {
+		return ""
+	}
+	d := vm.infoData(info)
+	if d.fnFlags&syntax.FnProgram != 0 {
+		return ""
+	}
+	if d.fnFlags&syntax.FnStaticBlock != 0 {
+		return "<static_initializer>"
+	}
+	if d.fnFlags&syntax.FnFieldInit != 0 {
+		return "<instance_members_initializer>"
+	}
+	src := d.script.src[:]
+	i := beforeSpace(src, int(d.pos))
+	if i == 0 || src[i-1] != '=' {
+		return ""
+	}
+	i = beforeSpace(src, i-1)
+	name := ""
+	parts := 0
+	for i > 0 {
+		c := src[i-1]
+		part := ""
+		if c == ']' {
+			part = "<computed>"
+			depth := 0
+			j := i
+			for j > 0 {
+				j--
+				if src[j] == ']' {
+					depth++
+				} else if src[j] == '[' {
+					depth--
+					if depth == 0 {
+						break
+					}
+				} else if src[j] == '\n' {
+					return ""
+				}
+			}
+			if depth != 0 {
+				return ""
+			}
+			if q := src[j+1]; (q == '"' || q == '\'') && src[i-2] == q && i-2 > j+1 {
+				part = string(src[j+2 : i-2])
+			}
+			i = beforeSpace(src, j)
+		} else {
+			j := i
+			for j > 0 && (src[j-1] >= 0x80 || unicodex.IsIDContinue(rune(src[j-1])) || src[j-1] == '$' || src[j-1] == '#') {
+				j--
+			}
+			if j == i {
+				return ""
+			}
+			part = string(src[j:i])
+			i = beforeSpace(src, j)
+			if i == 0 || src[i-1] != '.' {
+				if part == "this" {
+					break
+				}
+				if parts == 0 {
+					return "" // a variable: its name was the function's
+				}
+				name = part + "." + name
+				parts++
+				return name
+			}
+			i = beforeSpace(src, i-1)
+			if i > 0 && src[i-1] == '?' {
+				return ""
+			}
+		}
+		if part == "prototype" {
+			continue
+		}
+		if name == "" {
+			name = part
+		} else {
+			name = part + "." + name
+		}
+		parts++
+	}
+	// this.x = …: in a constructor its name comes first.
+	if n := vm.enclosingName(info); n != "" && n[0] >= 'A' && n[0] <= 'Z' {
+		return n + "." + name
+	}
+	return name
+}
+
+// beforeSpace skips the space before an offset.
+func beforeSpace(src []const byte, i int) int {
+	for i > 0 && src[i-1] <= ' ' {
+		i--
+	}
+	return i
+}
+
+// enclosingName is the name of the function around another one.
+func (vm VM) enclosingName(info uintptr) string {
+	d := vm.infoData(info)
+	p := d.outer
+	for p != nil {
+		if p.kind == ssFunc {
+			return p.name
+		}
+		p = parentOf(p)
+	}
+	return ""
+}
+
+// ctorName is JSReceiver::GetConstructorName.
+func (vm VM) ctorName(o Obj) string {
+	if o.kind() == KGenerator || o.kind() == KAsyncGenerator {
+		if f := o.f(coFunc); f.isKind(KFunc) {
+			if n := vm.debugName(Obj(f)); n != "" {
+				return n
+			}
+		}
+	}
+	first := true
+	for p := o.v(); p.isObj(); p = Obj(p).shape(vm).proto() {
+		q := Obj(p)
+		if q.kind() == KProxy {
+			break
+		}
+		var d Desc
+		if vm.ownOrdinary(q, vm.sy(syToStringTag), &d) && d.has&DValue != 0 && d.value.isStr() {
+			return vm.goStr(Str(d.value))
+		}
+		if !first && vm.ownOrdinary(q, vm.nm(nConstructor), &d) && d.has&DValue != 0 && d.value.isKind(KFunc) {
+			if n := vm.debugName(Obj(d.value)); n != "" && n != "Object" {
+				return n
+			}
+		}
+		first = false
+	}
+	if o.has(OFCallable) {
+		return "Function"
+	}
+	switch o.kind() {
+	case KArray:
+		return "Array"
+	case KError:
+		return "Error"
+	}
+	return "Object"
+}
+
+func (vm VM) topLevel(f *const FrameInfo) bool {
+	if f.this.isNullish() {
+		return true
+	}
+	return f.this.isObj() && Obj(f.this).kind() == KGlobal
+}
+
+func (vm VM) methodCall(f *const FrameInfo) bool { return f.Wasm == 0 && !f.New && !vm.topLevel(f) }
+
+func (vm VM) typeName(f *const FrameInfo) string {
+	if !vm.methodCall(f) {
+		return ""
+	}
+	v := vm.toObj(f.this)
+	if !v.isObj() {
+		return ""
+	}
+	o := Obj(v)
+	if o.kind() == KProxy {
+		return "Proxy"
+	}
+	if o.kind() == KFunc {
+		if n := vm.debugName(o); n != "" {
+			return n
+		}
+	}
+	return vm.ctorName(o)
+}
+
+// methodName is the property of this that holds the function, "" if there is
+// none or more than one.
+func (vm VM) methodName(f *const FrameInfo) string {
+	if f.Wasm != 0 || f.this.isNullish() || !f.Fn.isKind(KFunc) {
+		return ""
+	}
+	fn := Obj(f.Fn)
+	info := fn.info()
+	n := ""
+	if v := ldv(info + inName); v.isStr() {
+		n = vm.goStr(Str(v))
+	}
+	if n == "" {
+		n = vm.inferredName(info)
+		if n != "" && n[0] == '<' && n != "<computed>" {
+			return ""
+		}
+		for i := len(n) - 1; i >= 0; i-- {
+			if n[i] == '.' {
+				n = n[i+1:]
+				break
+			}
+		}
+	} else if len(n) > 4 && (n[:4] == "get " || n[:4] == "set ") {
+		n = n[4:]
+	}
+	v := vm.toObj(f.this)
+	if !v.isObj() {
+		return ""
+	}
+	if n != "" {
+		k := vm.keyOfText(n)
+		for p := v; p.isObj() && Obj(p).kind() != KProxy; p = Obj(p).shape(vm).proto() {
+			var d Desc
+			if vm.ownOrdinary(Obj(p), k, &d) {
+				if d.has&DValue != 0 && d.value == f.Fn || d.isAccessor() && (d.get == f.Fn || d.set == f.Fn) {
+					return n
+				}
+				break
+			}
+		}
+	}
+	name := ""
+	for p := v; p.isObj() && Obj(p).kind() != KProxy; p = Obj(p).shape(vm).proto() {
+		q := Obj(p)
+		s := q.shape(vm)
+		if s.flags()&SLazy != 0 {
+			continue
+		}
+		t := s.props()
+		for i := 0; i < s.count(); i++ {
+			k := prKey(t, i)
+			at := prAttrs(t, i)
+			if at&AE == 0 || k == 0 || Value(k) == Empty || k.isSym() {
+				continue
+			}
+			x := q.slot(s, prSlot(t, i))
+			if at&AA != 0 {
+				if accGet(x) != f.Fn && accSet(x) != f.Fn {
+					continue
+				}
+			} else if x != f.Fn {
+				continue
+			}
+			y := vm.keyText(k)
+			if name != "" && name != y {
+				return ""
+			}
+			name = y
+		}
+	}
+	return name
+}
+
+func identifier(s string) bool {
+	for i, r := range s {
+		if i == 0 && !unicodex.IsIDStart(r) && r != '$' && r != '_' || !unicodex.IsIDContinue(r) && r != '$' {
+			return false
+		}
+	}
+	return s != ""
+}
+
+func (vm VM) functionName(f *const FrameInfo) string { return f.Function }
+
+// evalOrigin says where the text of an eval came from.
+func (sc *const Script) evalOrigin() string {
+	if sc.name() != "" {
+		return sc.name()
+	}
+	out := "eval at "
+	if sc.evalName != "" {
+		out += sc.evalName
+	} else {
+		out += "<anonymous>"
+	}
+	p := sc.evalFrom
+	if p == nil {
+		return out
+	}
+	out += " ("
+	if p.dynamic {
+		out += p.evalOrigin()
+	} else if n := p.name(); n != "" {
+		l, c := p.place(sc.evalPos)
+		out += n + ":" + strconv.Itoa(l+1) + ":" + strconv.Itoa(c+1)
+	} else {
+		out += "unknown source"
+	}
+	return out + ")"
+}
+
+func (vm VM) frameScript(f *const FrameInfo) ?shared.Ptr[Script] {
+	if f.Native || f.Wasm != 0 || !f.Fn.isKind(KFunc) {
+		return nil
+	}
+	return vm.scriptOf(Obj(f.Fn).info())
+}
+
+func (vm VM) fileLocation(f *const FrameInfo) string {
+	out := ""
+	if f.URL == "" && f.Eval {
+		if sc := vm.frameScript(f); sc != nil {
+			out = sc.evalOrigin() + ", "
+		}
+	}
+	if f.URL != "" {
+		out += f.URL
+	} else {
+		out += "<anonymous>"
+	}
+	if !f.Native {
+		out += ":" + strconv.Itoa(f.Line) + ":" + strconv.Itoa(f.Column)
+	}
+	return out
+}
+
+// frameText is SerializeCallSiteInfo.
+func (vm VM) frameText(f *const FrameInfo) string {
+	if f.Wasm > 0 {
+		u := f.URL
+		if u == "" {
+			u = "<anonymous>"
+		}
+		u += ":wasm-function[" + strconv.Itoa(f.Wasm-1) + "]:0x" + strconv.FormatInt(int64(f.Column), 16)
+		if f.Function == "" {
+			return u
+		}
+		return f.Function + " (" + u + ")"
+	}
+	out := ""
+	fn := vm.functionName(f)
+	if f.Async {
+		out = "async "
+		if f.flags&tfCombine != 0 {
+			return out + "Promise." + fn + " (index " + strconv.Itoa(int(f.pc)) + ")"
+		}
+	}
+	if vm.methodCall(f) {
+		t := vm.typeName(f)
+		m := vm.methodName(f)
+		if fn != "" {
+			if t != "" && identifier(fn) && fn != t {
+				out += t + "."
+			}
+			out += fn
+			if m != "" && !endsWithName(fn, m) {
+				out += " [as " + m + "]"
+			}
+		} else {
+			if t != "" {
+				out += t + "."
+			}
+			if m != "" {
+				out += m
+			} else {
+				out += "<anonymous>"
+			}
+		}
+	} else if f.New {
+		out += "new "
+		if fn != "" {
+			out += fn
+		} else {
+			out += "<anonymous>"
+		}
+	} else if fn != "" {
+		out += fn
+	} else {
+		return out + vm.fileLocation(f)
+	}
+	return out + " (" + vm.fileLocation(f) + ")"
+}
+
+func endsWithName(s, name string) bool {
+	if s == name {
+		return true
+	}
+	n := len(s) - len(name)
+	return n > 0 && s[n:] == name && (s[n-1] == '.' || s[n-1] == ' ')
+}
+
+// --- the stack property ---
+
+func (vm VM) setTrace(o Obj, skip Value) {
+	n := vm.stackLimit()
+	o.setF(vm, errFrames, vm.stackFrames(max(n, 1), skip))
+	o.setF(vm, errShown, intV(int32(n)))
+	stv(uintptr(o)+objFields+errStack*8, Undefined)
+}
+
+func (vm VM) captureStack(o Obj, skip Value) {
+	vm.setTrace(o, skip)
+	vm.putStack(o)
+}
+
+func (vm VM) putStack(o Obj) {
+	d := Desc{Undefined, vm.in(rStackGetter), vm.in(rStackSetter), DGet | DSet | AE | AC, AC}
+	if vm.in(rStackGetter) != Undefined {
+		_ = vm.defineOrdinary(o, vm.nm(nStack), &d)
+	}
+}
+
+func errorCapture(vm VM, a Args) Value {
+	v := a.at(0)
+	if !v.isObj() {
+		return vm.throwType("invalid_argument")
+	}
+	o := Obj(v)
+	skip := a.at(1)
+	if !skip.isKind(KFunc) {
+		skip = skipFirst
+	}
+	d := Desc{Undefined, vm.in(rStackGetter), vm.in(rStackSetter), DGet | DSet | AE | AC, AC}
+	if !vm.defineOrThrow(o, vm.nm(nStack), &d) {
+		return Exc
+	}
+	if o.kind() == KError {
+		vm.setTrace(o, skip)
+		return Undefined
+	}
+	if o.kind() == KProxy {
+		return Undefined
+	}
+	// Other objects have one with the trace, under a key script cannot see.
+	h := vm.newObj(KError, Null, errCount)
+	vm.setTrace(h, skip)
+	k := vm.s().lenRO
+	s := o.shape(vm)
+	if i := s.find(k); i >= 0 {
+		vm.replace(o, s, prSlot(s.props(), i), h.v())
+	} else {
+		vm.addProp(o, k, h.v(), 0)
+	}
+	return Undefined
+}
+
+// traceOf finds what has the trace for the stack property of an object: it, or
+// one it inherits from; 0 if there is none.
+func (vm VM) traceOf(t Value) (owner, trace Obj) {
+	for t.isObj() && !t.isKind(KProxy) {
+		o := Obj(t)
+		if o.kind() == KError {
+			return o, o
+		}
+		s := o.shape(vm)
+		if s.flags()&SLazy == 0 {
+			if i := s.find(vm.s().lenRO); i >= 0 {
+				if h := o.slot(s, prSlot(s.props(), i)); h.isKind(KError) {
+					return o, Obj(h)
+				}
+			}
+		}
+		t = o.shape(vm).proto()
+	}
+	return 0, 0
+}
+
+func stackGet(vm VM, a Args) Value {
+	o, h := vm.traceOf(a.this())
+	if o == 0 {
+		return Undefined
+	}
+	return vm.stackText(o, h)
+}
+
+// stackOf is the stack property of an error; it is made when first read.
+func (vm VM) stackOf(o Obj) Value { return vm.stackText(o, o) }
+
+func (vm VM) stackText(o, h Obj) Value {
+	if s := h.f(errStack); s != Undefined {
+		if s == Empty {
+			return Undefined
+		}
+		return s
+	}
+	if n := h.f(errShown); n == Undefined || n.int() < 0 {
+		return Undefined
+	}
+	s := vm.formatStack(o, h)
+	if s == Exc {
+		return Exc
+	}
+	if h.f(errStack) == Undefined {
+		v := s
+		if v == Undefined {
+			v = Empty
+		}
+		h.setF(vm, errStack, v)
+	}
+	return s
+}
+
+func stackSet(vm VM, a Args) Value {
+	o, h := vm.traceOf(a.this())
+	if o != 0 && o.v() == a.this() {
+		v := a.at(0)
+		if v == Undefined {
+			v = Empty
+		}
+		h.setF(vm, errStack, v)
+		return Undefined
+	}
+	if a.this().isObj() {
+		_ = vm.createDataProp(Obj(a.this()), vm.nm(nStack), a.at(0))
+	}
+	return Undefined
+}
+
+// errorHead is the first line: the error as a string, with the message it was
+// made with.
+func (vm VM) errorHead(o Obj) Value {
+	h := vm.errorStringOf(o, o.kind() == KError)
+	if h != Exc {
+		return h
+	}
+	if vm.s().interrupt&intTerminate != 0 {
+		return Exc
+	}
+	e := vm.takeExc()
+	if e.isObj() {
+		h = vm.errorStringOf(Obj(e), Obj(e).kind() == KError)
+	} else {
+		h = vm.toStr(e)
+	}
+	if h != Exc {
+		return vm.str("<error: " + vm.goStr(Str(h)) + ">").v()
+	}
+	if vm.s().interrupt&intTerminate != 0 {
+		return Exc
+	}
+	_ = vm.takeExc()
+	return vm.str("<error>").v()
+}
+
+// formatStack writes a stack trace, or asks Error.prepareStackTrace.
+func (vm VM) formatStack(o, h Obj) Value {
+	fs := vm.frameInfos(h.f(errFrames))
+	fs.Truncate(min(len(fs), int(h.f(errShown).int())))
+	e := vm.in(rError)
+	if e.isObj() && !vm.x().extra.inPrepare && !vm.stackLowNow() {
+		pf := vm.getK(Obj(e), vm.atomKey("prepareStackTrace"))
+		if pf == Exc {
+			return Exc
+		}
+		if isCallable(pf) {
+			l := vm.newArray(0)
+			for i := 0; i < len(fs); i++ {
+				vm.push(l, vm.callSite(&fs[i]))
+			}
+			vm.x().extra.inPrepare = true
+			r := vm.call(pf, e, o.v(), l.v())
+			vm.x().extra.inPrepare = false
+			return r
+		}
+	}
+	head := vm.errorHead(o)
+	if head == Exc {
+		return Exc
+	}
+	out := vm.wtf8(Str(head), false)
+	if o.kind() == KError && o.f(errPlace) != Undefined && len(fs) == 0 && h.f(errShown).int() > 0 {
+		r := uintptr(o.f(errPlace))
+		out = append(out, "\n    at "+vm.goStr(Str(recAt(r, 0)))+":"+vm.goStr(vm.intStr(recAt(r, 1).int()))+":"+vm.goStr(vm.intStr(recAt(r, 2).int()))...)
+	}
+	for i := 0; i < len(fs); i++ {
+		out = append(out, "\n    at "+vm.frameText(&fs[i])...)
+	}
+	return vm.strUTF8(out[:]).v()
+}
+
+// --- call sites ---
+
+const callSiteNames = "getColumnNumber|getEnclosingColumnNumber|getEnclosingLineNumber|getEvalOrigin|getFileName|getFunction|getFunctionName|getLineNumber|getMethodName|getPosition|getPromiseIndex|getScriptNameOrSourceURL|getThis|getTypeName|isAsync|isConstructor|isEval|isNative|isPromiseAll|isToplevel|toString"
+
+// callSite is the object prepareStackTrace gets for a frame.
+func (vm VM) callSite(f *const FrameInfo) Value {
+	p := vm.in(rCallSiteProto)
+	if p == Undefined {
+		q := vm.newPlainProto(vm.in(rObjectProto))
+		for i := 0; ; i++ {
+			n := wordAt(callSiteNames, i)
+			if n == "" {
+				break
+			}
+			g := vm.fn(q, n, 0, callSiteFn)
+			g.setF(vm, fnFields, Value(vm.newRec(intV(int32(i)))))
+		}
+		c := vm.ctor("CallSite", 0, callSiteCtor, q.v())
+		_ = c
+		p = q.v()
+		vm.setIn(rCallSiteProto, p)
+	}
+	o := vm.newObj(KObject, p, 0)
+	a := vm.newVals(traceWords, traceWords, Undefined)
+	putTrace(a, 0, f.Fn, f.pc, f.flags, f.this)
+	if f.Wasm != 0 {
+		stv(a+valsHdr, f.this)
+	}
+	vm.addProp(o, vm.s().lenRO, Value(a), 0)
+	return o.v()
+}
+
+func callSiteCtor(vm VM, a Args) Value { return vm.throwType("Illegal constructor") }
+
+func strOrNull(vm VM, s string) Value {
+	if s == "" {
+		return Null
+	}
+	return vm.str(s).v()
+}
+
+func callSiteFn(vm VM, a Args) Value {
+	what := wordAt(callSiteNames, int(closed(a, 0).int()))
+	rec := Undefined
+	if a.this().isObj() && !a.this().isKind(KProxy) {
+		o := Obj(a.this())
+		s := o.shape(vm)
+		if j := s.find(vm.s().lenRO); j >= 0 {
+			rec = o.slot(s, prSlot(s.props(), j))
+		}
+	}
+	if !rec.isKind(KVals) {
+		return vm.throwType("CallSite method " + what + " expects CallSite as receiver")
+	}
+	l := vm.frameInfos(rec)
+	if len(l) == 0 {
+		return Undefined
+	}
+	f := &l[0]
+	strict := uint32(valsAt(uintptr(rec), 2).int())&tfStrict != 0
+	sc := vm.frameScript(f)
+	switch what {
+	case "getColumnNumber":
+		if f.Wasm != 0 {
+			return intV(int32(f.Column + 1))
+		}
+		if f.Column > 0 {
+			return intV(int32(f.Column))
+		}
+		return Null
+	case "getLineNumber":
+		if f.Line > 0 {
+			return intV(int32(f.Line))
+		}
+		return Null
+	case "getEnclosingLineNumber", "getEnclosingColumnNumber":
+		if sc == nil {
+			return Null
+		}
+		y, x := sc.place(vm.infoData(Obj(f.Fn).info()).pos)
+		if what == "getEnclosingLineNumber" {
+			return intV(int32(y + 1))
+		}
+		return intV(int32(x + 1))
+	case "getEvalOrigin":
+		if sc != nil && sc.dynamic {
+			return vm.str(sc.evalOrigin()).v()
+		}
+		return Undefined
+	case "getFileName":
+		if f.Wasm != 0 {
+			return vm.str(f.URL).v()
+		}
+		if sc == nil {
+			return Null
+		}
+		if sc.url == "" {
+			return Undefined
+		}
+		return vm.str(sc.url).v()
+	case "getScriptNameOrSourceURL":
+		if f.Wasm == 0 && sc == nil {
+			return Null
+		}
+		if f.URL == "" {
+			return Undefined
+		}
+		return vm.str(f.URL).v()
+	case "getFunction":
+		if strict || sc != nil && vm.infoData(Obj(f.Fn).info()).fnFlags&syntax.FnProgram != 0 || !vm.sameOrigin(f.Fn) {
+			return Undefined
+		}
+		return f.Fn
+	case "getThis":
+		if strict || !vm.sameOrigin(f.this) {
+			return Undefined
+		}
+		return f.this
+	case "getFunctionName":
+		return strOrNull(vm, f.Function)
+	case "getMethodName":
+		return strOrNull(vm, vm.methodName(f))
+	case "getTypeName":
+		return strOrNull(vm, vm.typeName(f))
+	case "getPosition":
+		if sc == nil {
+			return intV(0)
+		}
+		return intV(sc.unitsTo(codeOf(Obj(f.Fn).info()).dataRef().posOf(uint32(f.pc))))
+	case "getPromiseIndex":
+		if f.flags&tfCombine != 0 {
+			return intV(f.pc)
+		}
+		return Null
+	case "isAsync":
+		return boolV(f.Async)
+	case "isConstructor":
+		return boolV(f.New)
+	case "isEval":
+		return boolV(f.Eval)
+	case "isNative":
+		return False
+	case "isPromiseAll":
+		return boolV(f.flags&tfCombine != 0 && f.Fn == vm.in(rPromiseAllFn))
+	case "isToplevel":
+		return boolV(f.Wasm == 0 && vm.topLevel(f))
+	}
+	return vm.str(vm.frameText(f)).v()
+}
+
+// LikeChrome chooses what Chrome does where the specification or a proposal
+// wants something else and the difference can matter to pages:
+//
+//   - classes may add private fields to objects that are not extensible;
+//   - RegExp.$1 and the like have setters, that do nothing, and work on
+//     subclasses of RegExp and everything else;
+//   - Intl names time zones as CLDR does, Asia/Calcutta for Asia/Kolkata, and
+//     takes ICU's old names, such as PST;
+//   - Iterator.concat closes an iterator whose next throws;
+//   - a with statement asks a proxy once whether it has a name;
+//   - %TypedArray%.prototype.map throws if its result is resized away.
+func (vm VM) LikeChrome(yes bool) {
+	x := &vm.x().extra
+	x.privAny = yes
+	if x.likeChrome == yes {
+		return
+	}
+	x.likeChrome = yes
+	if vm.s().realm == 0 {
+		return
+	}
+	c := vm.in(rRegExp)
+	if !c.isObj() {
+		return
+	}
+	for _, name := range [17]string{"lastMatch", "$&", "lastParen", "$+", "leftContext", "$`", "rightContext", "$'", "$1", "$2", "$3", "$4", "$5", "$6", "$7", "$8", "$9"} {
+		var d Desc
+		if vm.ownOrdinary(Obj(c), vm.keyOfText(name), &d) && d.get != 0 {
+			set := Undefined
+			if yes {
+				set = vm.native("set "+name, 1, legacyIgnore).v()
+			}
+			d.set = set
+			_ = vm.defineOrThrow(Obj(c), vm.keyOfText(name), &d)
+		}
+	}
+}
+
+// SetPrivateOnSealed is LikeChrome.
+func (vm VM) SetPrivateOnSealed(yes bool) { vm.LikeChrome(yes) }
+
+// sameOrigin: an object that the running script may see.
+func (vm VM) sameOrigin(v Value) bool { return true }
+
+// unitsTo is an offset in the text in UTF-16 units.
+func (s *const Script) unitsTo(pos uint32) int32 {
+	n := int32(0)
+	for i := 0; i < int(pos) && i < len(s.src); i++ {
+		if s.src[i]&0xc0 != 0x80 {
+			n++
+			if s.src[i] >= 0xf0 {
+				n++
+			}
+		}
+	}
+	return n
+}

@@ -1,0 +1,71 @@
+package shell
+
+import (
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/qizhanchan/goc-jsvm/vm"
+)
+
+func runTier(text string, name string, opts vm.Options) string {
+	m := vm.New(opts)
+	_ = m.NewRealm()
+	Install(m)
+	Capture()
+	r := m.Run(vm.Source{Text: append(Vec[byte]{}, text...), URL: name})
+	thrown := ""
+	if r == vm.Exc {
+		thrown = "Uncaught " + m.Describe(m.TakeException())
+	} else {
+		FinishJobs(m, -1)
+	}
+	out := Captured() + thrown
+	m.Close()
+	return out
+}
+
+// TestTiers runs each script in testdata/tiers with the interpreter and with
+// each way of using machine code: they have to print the same.
+func TestTiers(t *testing.T) {
+	dir := "testdata/tiers"
+	list, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+	modes := [8]vm.Options{{NoOpt: true}, {Eager: true}, {}, {Eager: true, EagerOpt: true}, {Eager: true, EagerOpt: true, Stress: 50, Verify: true}, {Stress: 3, Verify: true},
+		{EagerOpt: true, BgOpt: true}, {EagerOpt: true, BgOpt: true, Stress: 3, Verify: true, MarkAll: true}}
+	names := [8]string{"base", "eager", "default", "opt", "opt+stress", "stress", "background", "background+stress"}
+	// TIERS=k/n does every n-th of the runs, from the k-th on, for n processes side by side.
+	part, parts := 0, 1
+	if p := strings.Split(os.Getenv("TIERS"), "/"); len(p) == 2 {
+		part, _ = strconv.Atoi(p[0])
+		parts, _ = strconv.Atoi(p[1])
+	}
+	for at, e := range list {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".js") {
+			continue
+		}
+		b, err := os.ReadFile(dir + "/" + name)
+		if err != nil {
+			t.Fatal(err)
+			return
+		}
+		text := string(b)
+		want := runTier(text, name, vm.Options{NoJIT: true})
+		if want == "" {
+			t.Errorf("%s: no output", name)
+		}
+		for i := 0; i < len(modes); i++ {
+			if (at*3+i)%max(parts, 1) != part {
+				continue
+			}
+			if got := runTier(text, name, modes[i]); got != want {
+				t.Errorf("%s, %s:\n%s\nthe interpreter:\n%s", name, names[i], got, want)
+			}
+		}
+	}
+}

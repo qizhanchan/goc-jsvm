@@ -1,0 +1,889 @@
+package wasm
+
+import (
+	"slices"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+)
+
+const (
+	secCustom = 0 + iota
+	secType
+	secImport
+	secFunction
+	secTable
+	secMemory
+	secGlobal
+	secExport
+	secStart
+	secElement
+	secCode
+	secData
+	secDataCount
+	secTag
+)
+
+var secNames = [...]string{"Unknown", "Type", "Import", "Function", "Table", "Memory", "Global", "Export", "Start", "Element", "Code", "Data", "DataCount", "Tag"}
+
+// decoder fills a module from its bytes. Function bodies are only located.
+type decoder struct {
+	r        reader
+	m        Module
+	next     int // the section kinds before it may not come any more
+	seen     uint32
+	hasCode  bool
+	defFuncs int
+}
+
+func newModule(move bytes Vec[byte]) Module {
+	return Module{bytes: move bytes, start: -1, dataCount: -1, nameSec: -1, id: moduleIDs.Add(1), code: newCodeState()}
+}
+
+// decode reads the module's structure. Function bodies are not looked at.
+func decode(move bytes Vec[byte]) (Module, error) {
+	n := len(bytes)
+	d := decoder{m: newModule(move bytes), next: secType}
+	d.r = reader{base: addrOf(d.m.bytes[:]), end: n}
+	if n > maxModuleSize {
+		return _, Box(CompileError{Msg: "size > maximum module size (" + strconv.Itoa(maxModuleSize) + "): " + strconv.Itoa(n), Func: -1})
+	}
+	d.header()
+	for d.r.more() {
+		d.section(n)
+	}
+	if !d.r.failed {
+		d.r.pos, d.r.end = n, n
+		d.finish()
+	}
+	if d.r.failed {
+		return _, Box(CompileError{Msg: d.r.errMsg, Offset: d.r.errOff, Func: -1})
+	}
+	d.m.layout = layoutOf(&d.m)
+	d.m.code.init(len(d.m.funcs))
+	return move d.m, nil
+}
+
+func hexBytes(v uint32) string {
+	s := ""
+	for i := range 4 {
+		b := v >> uint(8*i) & 0xff
+		if i > 0 {
+			s += " "
+		}
+		s += hex2(b)
+	}
+	return s
+}
+
+func hex2(b uint32) string {
+	s := strconv.FormatUint(uint64(b), 16)
+	if len(s) < 2 {
+		s = "0" + s
+	}
+	return s
+}
+
+func itoa(n int) string { return strconv.Itoa(n) }
+
+func (d *decoder) header() {
+	v := d.r.fixed32()
+	if v != 0x6d736100 && !d.r.failed {
+		d.r.fail(0, "expected magic word 00 61 73 6d, found "+hexBytes(v))
+	}
+	v = d.r.fixed32()
+	if v != 1 && !d.r.failed {
+		d.r.fail(4, "expected version 01 00 00 00, found "+hexBytes(v))
+	}
+}
+
+func (d *decoder) section(total int) {
+	start := d.r.pos
+	code := int(d.r.u8())
+	size := int(d.r.u32("section length"))
+	if d.r.failed {
+		return
+	}
+	body := d.r.pos
+	if size > d.r.end-d.r.pos {
+		name := "<unknown>"
+		if code < len(secNames) {
+			name = secNames[code]
+		}
+		d.r.fail(start, "section (code "+itoa(code)+", \""+name+"\") extends past end of the module (length "+itoa(size)+", remaining bytes "+itoa(d.r.end-d.r.pos)+")")
+		return
+	}
+	if code >= len(secNames) {
+		d.r.fail(body, "unknown section code #0x"+hex2(uint32(code)))
+		return
+	}
+	d.r.end = body + size
+	if code == secCustom {
+		name := d.str("section name")
+		if d.r.failed {
+			return
+		}
+		if name == "name" && d.m.nameSec < 0 {
+			d.m.nameSec = len(d.m.customs)
+		}
+		d.m.customs = append(d.m.customs, customSec{name: name, pos: uint32(d.r.pos), size: uint32(d.r.end - d.r.pos)})
+		d.r.pos, d.r.end = d.r.end, total
+		return
+	}
+	if !d.order(code) {
+		return
+	}
+	switch code {
+	case secType:
+		d.typeSection()
+	case secImport:
+		d.importSection()
+	case secFunction:
+		d.functionSection()
+	case secTable:
+		d.tableSection()
+	case secMemory:
+		d.memorySection()
+	case secGlobal:
+		d.globalSection()
+	case secExport:
+		d.exportSection()
+	case secStart:
+		d.startSection()
+	case secElement:
+		d.elementSection()
+	case secCode:
+		d.codeSection()
+	case secData:
+		d.dataSection()
+	case secDataCount:
+		d.m.dataCount = d.count("data segments count", maxDataSegs)
+	case secTag:
+		n := d.count("tag count", maxTags)
+		for i := 0; i < n && !d.r.failed; i++ {
+			d.m.tags = append(d.m.tags, d.tagType())
+		}
+	}
+	if !d.r.failed && d.r.pos != body+size {
+		d.r.fail(d.r.pos, "section was shorter than expected size ("+itoa(size)+" bytes expected, "+itoa(d.r.pos-body)+" decoded)")
+	}
+	d.r.end = total
+	if d.r.failed {
+		d.r.pos = total
+	}
+}
+
+func (d *decoder) order(code int) bool {
+	if code < secDataCount {
+		if code < d.next {
+			d.r.fail(d.r.pos, "unexpected section <"+secNames[code]+">")
+			return false
+		}
+		d.next = code + 1
+		return true
+	}
+	if d.seen>>uint(code)&1 != 0 {
+		d.r.fail(d.r.pos, "Multiple "+secNames[code]+" sections not allowed")
+		return false
+	}
+	d.seen |= 1 << uint(code)
+	before, after := secElement, secCode
+	if code == secTag {
+		before, after = secMemory, secGlobal
+	}
+	if d.next > after {
+		d.r.fail(d.r.pos, "The "+secNames[code]+" section must appear before the "+secNames[after]+" section")
+		return false
+	}
+	d.next = max(d.next, before+1)
+	return true
+}
+
+func (d *decoder) count(name string, limit int) int {
+	at := d.r.pos
+	n := int(d.r.u32(name))
+	if n > limit {
+		d.r.fail(at, name+" of "+itoa(n)+" exceeds internal limit of "+itoa(limit))
+		return 0
+	}
+	return n
+}
+
+func (d *decoder) str(name string) string {
+	n := int(d.r.u32("length"))
+	at := d.r.pos
+	if !d.r.avail(n) {
+		return ""
+	}
+	s := string(d.m.bytes[at : at+n])
+	d.r.pos += n
+	if !utf8.ValidString(s) {
+		d.r.fail(at, name+": no valid UTF-8 string")
+	}
+	return s
+}
+
+// Types.
+
+func (d *decoder) typeSection() {
+	n := d.count("types count", maxTypes)
+	for i := 0; i < n && !d.r.failed; i++ {
+		group := 1
+		if !d.r.more() {
+			d.r.fail(d.r.pos, "type kind")
+			return
+		}
+		if d.r.at(d.r.pos) == 0x4e {
+			d.r.pos++
+			group = d.count("recursive group size", maxTypes)
+		}
+		first := len(d.m.types)
+		if first+group > maxTypes {
+			d.r.fail(d.r.pos, "Type definition count exceeds maximum "+itoa(maxTypes))
+			return
+		}
+		for j := 0; j < group && !d.r.failed; j++ {
+			t := d.subType(first+j, first+group)
+			d.m.types = append(d.m.types, move t)
+		}
+		if d.r.failed {
+			return
+		}
+		canonize(&d.m.types, group)
+		for j := first; j < first+group; j++ {
+			d.checkSuper(j)
+		}
+	}
+}
+
+func (d *decoder) checkSuper(i int) {
+	up := int(d.m.types[i].super)
+	if up < 0 {
+		return
+	}
+	depth := d.m.types[up].depth + 1
+	d.m.types[i].depth = depth
+	at := d.r.pos
+	name := "type " + itoa(i)
+	if depth > maxSubDepth {
+		d.r.fail(at, name+": subtyping depth is greater than allowed")
+		return
+	}
+	if d.m.types[up].final {
+		d.r.fail(at, name+" extends final type "+itoa(up))
+		return
+	}
+	if !validSuper(d.m.types[:], &d.m.types[i], &d.m.types[up]) {
+		d.r.fail(at, name+" has invalid explicit supertype "+itoa(up))
+	}
+}
+
+func validSuper(types []const typeDef, a, b *const typeDef) bool {
+	if a.kind != b.kind {
+		return false
+	}
+	switch a.kind {
+	case defFunc:
+		if len(a.sig.Params) != len(b.sig.Params) || len(a.sig.Results) != len(b.sig.Results) {
+			return false
+		}
+		for i, t := range a.sig.Params {
+			if !valSub(types, b.sig.Params[i], t) {
+				return false
+			}
+		}
+		for i, t := range a.sig.Results {
+			if !valSub(types, t, b.sig.Results[i]) {
+				return false
+			}
+		}
+	default:
+		if len(a.fields) < len(b.fields) {
+			return false
+		}
+		for i, f := range b.fields {
+			g := a.fields[i]
+			if f.mut != g.mut || !valSub(types, g.t, f.t) || f.mut && !valSub(types, f.t, g.t) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (d *decoder) subType(index, visible int) typeDef {
+	t := typeDef{final: true, super: -1}
+	if d.r.more() && (d.r.at(d.r.pos) == 0x50 || d.r.at(d.r.pos) == 0x4f) {
+		t.final = d.r.at(d.r.pos) == 0x4f
+		d.r.pos++
+		if d.count("supertype count", 1) == 1 {
+			up := d.r.u32("supertype")
+			if int(up) >= index {
+				d.r.fail(d.r.pos, "type "+itoa(index)+": invalid supertype "+itoa(int(up)))
+				return t
+			}
+			t.super = int32(up)
+		}
+	}
+	at := d.r.pos
+	kind := d.r.u8()
+	if d.r.failed {
+		return t
+	}
+	switch kind {
+	case 0x60:
+		n := d.count("param count", maxParams)
+		for i := 0; i < n && !d.r.failed; i++ {
+			t.sig.Params = append(t.sig.Params, d.r.valType(visible))
+		}
+		n = d.count("return count", maxParams)
+		for i := 0; i < n && !d.r.failed; i++ {
+			t.sig.Results = append(t.sig.Results, d.r.valType(visible))
+		}
+	case 0x5f:
+		t.kind = defStruct
+		n := d.count(", field count", maxFields)
+		for i := 0; i < n && !d.r.failed; i++ {
+			t.fields = append(t.fields, d.field(visible))
+		}
+	case 0x5e:
+		t.kind = defArray
+		t.fields = append(t.fields, d.field(visible))
+	default:
+		d.r.fail(at, "unknown type form: "+itoa(int(kind)))
+	}
+	return t
+}
+
+func (d *decoder) field(visible int) fieldType {
+	var f fieldType
+	r := &d.r
+	if r.more() && (r.at(r.pos) == uint8(I8) || r.at(r.pos) == uint8(I16)) {
+		f.t = ValType(r.u8())
+	} else {
+		f.t = r.valType(visible)
+	}
+	m := r.u8()
+	if m > 1 {
+		r.fail(r.pos-1, "invalid mutability")
+	}
+	f.mut = m != 0
+	return f
+}
+
+func (d *decoder) valType() ValType { return d.r.valType(len(d.m.types)) }
+
+func (d *decoder) sigIndex() uint32 {
+	at := d.r.pos
+	i := d.r.u32("signature index")
+	if !d.r.failed && (int(i) >= len(d.m.types) || d.m.types[int(i)].kind != defFunc) {
+		d.r.fail(at, "no signature at index "+itoa(int(i))+" ("+itoa(len(d.m.types))+" types)")
+		return 0
+	}
+	return i
+}
+
+func (d *decoder) tagType() uint32 {
+	at := d.r.pos
+	if a := d.r.u32("exception attribute"); a != 0 {
+		d.r.fail(at, "exception attribute "+itoa(int(a))+" not supported")
+		return 0
+	}
+	at = d.r.pos
+	i := d.sigIndex()
+	if !d.r.failed && len(d.m.types[int(i)].sig.Results) != 0 {
+		d.r.fail(at, "tag signature "+itoa(int(i))+" has non-void return")
+	}
+	return i
+}
+
+func (d *decoder) limits(mem bool) limits {
+	r := &d.r
+	var l limits
+	name, units := "table", "elements"
+	if mem {
+		name, units = "memory", "pages"
+	}
+	flags := r.u8()
+	if flags&^7 != 0 {
+		r.fail(r.pos-1, "invalid "+name+" limits flags 0x"+strconv.FormatUint(uint64(flags), 16))
+		return l
+	}
+	l.hasMax = flags&1 != 0
+	l.shared = flags&2 != 0
+	l.is64 = flags&4 != 0
+	if l.shared {
+		if !mem {
+			r.fail(r.pos-1, "invalid table limits flags")
+		} else if !l.hasMax {
+			r.fail(r.pos-1, "shared memory must have a maximum defined")
+		}
+	}
+	top := uint64(maxTableSize)
+	maxTop := ^uint64(0)
+	if mem {
+		top = maxPages32
+		if l.is64 {
+			top = maxPages64
+		}
+		maxTop = top
+	}
+	at := r.pos
+	l.min = r.size("initial size", l.is64)
+	if l.min > top {
+		r.fail(at, "initial "+name+" size ("+strconv.FormatUint(l.min, 10)+" "+units+") is larger than implementation limit ("+strconv.FormatUint(top, 10)+" "+units+")")
+	}
+	l.max = ^uint64(0)
+	if l.hasMax && !r.failed {
+		at = r.pos
+		l.max = r.size("maximum size", l.is64)
+		if l.max > maxTop {
+			r.fail(at, "maximum "+name+" size ("+strconv.FormatUint(l.max, 10)+" "+units+") is larger than implementation limit ("+strconv.FormatUint(maxTop, 10)+" "+units+")")
+		}
+		if l.max < l.min {
+			r.fail(at, "maximum "+name+" size ("+strconv.FormatUint(l.max, 10)+" "+units+") is less than initial ("+strconv.FormatUint(l.min, 10)+" "+units+")")
+		}
+	}
+	return l
+}
+
+func (r *reader) size(name string, is64 bool) uint64 {
+	if is64 {
+		return r.u64(name)
+	}
+	return uint64(r.u32(name))
+}
+
+func (d *decoder) globalType() globalDecl {
+	var g globalDecl
+	g.t = d.valType()
+	if d.r.failed {
+		return g
+	}
+	f := d.r.u8()
+	if f > 1 {
+		d.r.fail(d.r.pos-1, "invalid global flags 0x"+strconv.FormatUint(uint64(f), 16))
+	}
+	g.mut = f == 1
+	return g
+}
+
+func (d *decoder) importSection() {
+	n := d.count("imports count", maxImports)
+	for i := 0; i < n && !d.r.failed; i++ {
+		from := d.r.pos
+		module := d.str("module name")
+		field := d.str("field name")
+		at := d.r.pos
+		kind := d.r.u8()
+		if d.r.failed {
+			return
+		}
+		index := 0
+		switch kind {
+		case 0:
+			index = len(d.m.funcs)
+			d.m.funcs = append(d.m.funcs, funcDecl{typ: d.sigIndex()})
+			d.m.impFuncs++
+		case 1:
+			index = len(d.m.tables)
+			at := d.r.pos
+			var t tableDecl
+			t.elem = d.valType()
+			if !d.r.failed && !t.elem.IsRef() {
+				d.r.fail(at, "Invalid table type "+t.elem.String())
+			}
+			t.lim = d.limits(false)
+			d.m.tables = append(d.m.tables, t)
+			d.m.impTables++
+		case 2:
+			index = len(d.m.mems)
+			d.m.mems = append(d.m.mems, memDecl{lim: d.limits(true)})
+			d.m.impMems++
+		case 3:
+			index = len(d.m.globals)
+			g := d.globalType()
+			g.boxed = true
+			d.m.globals = append(d.m.globals, g)
+			d.m.impGlobals++
+		case 4:
+			index = len(d.m.tags)
+			d.m.tags = append(d.m.tags, d.tagType())
+			d.m.impTags++
+		default:
+			d.r.fail(at+1, "unknown import kind 0x"+hex2(uint32(kind)))
+			return
+		}
+		d.m.imports = append(d.m.imports, importDecl{module: module, name: field, kind: ExternKind(kind), index: uint32(index), pos: uint32(from)})
+	}
+}
+
+func (d *decoder) functionSection() {
+	n := d.count("functions count", maxFuncs)
+	d.defFuncs = n
+	for i := 0; i < n && !d.r.failed; i++ {
+		d.m.funcs = append(d.m.funcs, funcDecl{typ: d.sigIndex()})
+	}
+}
+
+func (d *decoder) tableSection() {
+	n := d.count("table count", maxTables)
+	for i := 0; i < n && !d.r.failed; i++ {
+		at := d.r.pos
+		init := false
+		if !d.r.more() {
+			d.r.fail(at, "table-with-initializer byte")
+			return
+		}
+		if d.r.at(d.r.pos) == 0x40 {
+			init = true
+			d.r.pos++
+			if d.r.u8() != 0 {
+				d.r.fail(at+1, "Reserved byte must be 0x00")
+				return
+			}
+			at += 2
+		}
+		var t tableDecl
+		t.elem = d.valType()
+		if d.r.failed {
+			return
+		}
+		if !t.elem.IsRef() {
+			d.r.fail(at, "Only reference types can be used as table types")
+			return
+		}
+		if !init && !t.elem.defaultable() {
+			d.r.fail(at, "Table of non-defaultable table "+t.elem.String()+" needs initial value")
+			return
+		}
+		t.lim = d.limits(false)
+		if init {
+			t.init = d.constExpr(t.elem)
+		}
+		d.m.tables = append(d.m.tables, t)
+	}
+}
+
+func (d *decoder) memorySection() {
+	at := d.r.pos
+	n := d.count("memory count", maxMemories)
+	if imported := len(d.m.mems); n > maxMemories-imported {
+		d.r.fail(at, "Exceeding maximum number of memories ("+itoa(maxMemories)+"; declared "+itoa(n)+", imported "+itoa(imported)+")")
+	}
+	for i := 0; i < n && !d.r.failed; i++ {
+		d.m.mems = append(d.m.mems, memDecl{lim: d.limits(true)})
+	}
+}
+
+func (d *decoder) globalSection() {
+	n := d.count("globals count", maxGlobals)
+	for i := 0; i < n && !d.r.failed; i++ {
+		g := d.globalType()
+		if d.r.failed {
+			return
+		}
+		g.init = d.constExpr(g.t)
+		d.m.globals = append(d.m.globals, g)
+	}
+}
+
+func (d *decoder) index(name string, n int) int {
+	at := d.r.pos
+	i := int(d.r.u32("index"))
+	if i >= n && !d.r.failed {
+		many := " entries)"
+		if n == 1 {
+			many = " entry)"
+		}
+		d.r.fail(at, name+" index "+itoa(i)+" out of bounds ("+itoa(n)+many)
+		return 0
+	}
+	return i
+}
+
+func (d *decoder) exportSection() {
+	n := d.count("exports count", maxExports)
+	var at Vec[uint32]
+	for i := 0; i < n && !d.r.failed; i++ {
+		start := d.r.pos
+		name := d.str("field name")
+		pos := uint32(d.r.pos - len(name))
+		_ = start
+		kindAt := d.r.pos
+		kind := d.r.u8()
+		if d.r.failed {
+			return
+		}
+		index := 0
+		switch kind {
+		case 0:
+			index = d.index("function", len(d.m.funcs))
+			if d.r.failed {
+				return
+			}
+			d.m.funcs[index].declared = true
+		case 1:
+			index = d.index("table", len(d.m.tables))
+		case 2:
+			iat := d.r.pos
+			index = int(d.r.u32("index"))
+			if k := len(d.m.mems); index >= k && !d.r.failed {
+				many := " memories)"
+				if k == 1 {
+					many = " memory)"
+				}
+				d.r.fail(iat, "invalid exported memory index "+itoa(index)+" (having "+itoa(k)+many)
+			}
+		case 3:
+			index = d.index("global", len(d.m.globals))
+			if d.r.failed {
+				return
+			}
+			d.m.globals[index].boxed = true
+		case 4:
+			index = d.index("tag", len(d.m.tags))
+		default:
+			d.r.fail(kindAt, "invalid export kind 0x"+hex2(uint32(kind)))
+			return
+		}
+		d.m.exports = append(d.m.exports, exportDecl{name: name, kind: ExternKind(kind), index: uint32(index)})
+		at = append(at, pos)
+	}
+	if d.r.failed || n < 2 {
+		return
+	}
+	// Duplicates, found in the order in which V8 finds them.
+	var order Vec[int32]
+	for i := range n {
+		order = append(order, int32(i))
+	}
+	var ex []const exportDecl = d.m.exports[:]
+	slices.SortStableFunc(order[:], func(i, j int32) int {
+		a, b := &ex[int(i)], &ex[int(j)]
+		if len(a.name) != len(b.name) {
+			return len(a.name) - len(b.name)
+		}
+		return strings.Compare(a.name, b.name)
+	})
+	for i := 1; i < n; i++ {
+		a, b := d.m.exports[int(order[i-1])], d.m.exports[int(order[i])]
+		if a.name == b.name {
+			d.r.fail(int(at[int(order[i])]), "Duplicate export name '"+shortName(a.name)+"' for "+a.kind.String()+" "+itoa(int(a.index))+" and "+b.kind.String()+" "+itoa(int(b.index)))
+			return
+		}
+	}
+}
+
+func (d *decoder) startSection() {
+	at := d.r.pos
+	i := d.index("function", len(d.m.funcs))
+	if d.r.failed {
+		return
+	}
+	s := d.m.sigOf(uint32(i))
+	if len(s.Params) > 0 || len(s.Results) > 0 {
+		d.r.fail(at, "invalid start function: non-zero parameter or return count")
+	}
+	d.m.start = i
+}
+
+func (d *decoder) elementSection() {
+	n := d.count("segment count", maxTableSize)
+	for i := 0; i < n && !d.r.failed; i++ {
+		d.elemSegment()
+	}
+}
+
+func (d *decoder) elemSegment() {
+	at := d.r.pos
+	flag := d.r.u32("flag")
+	if d.r.failed {
+		return
+	}
+	if flag > 7 {
+		d.r.fail(at, "illegal flag value "+itoa(int(flag)))
+		return
+	}
+	s := elemSeg{exprs: flag&4 != 0}
+	explicit := flag&2 != 0
+	if flag&1 != 0 {
+		s.mode = segPassive
+		if explicit {
+			s.mode = segDeclarative
+		}
+	}
+	active := s.mode == segActive
+	if active && explicit {
+		s.table = d.r.u32("table index")
+	}
+	if active {
+		if int(s.table) >= len(d.m.tables) {
+			word := " implicit"
+			if explicit {
+				word = ""
+			}
+			d.r.fail(at, "out of bounds"+word+" table index "+itoa(int(s.table)))
+			return
+		}
+		want := I32
+		if d.m.tables[int(s.table)].lim.is64 {
+			want = I64
+		}
+		s.offset = d.constExpr(want)
+		if d.r.failed {
+			return
+		}
+	}
+	short := active && !explicit
+	if s.exprs {
+		s.t = FuncRef
+		if !short {
+			s.t = d.valType()
+		}
+	} else {
+		if !short {
+			kat := d.r.pos
+			if k := d.r.u8(); k != 0 && !d.r.failed {
+				d.r.fail(kat, "illegal element kind 0x"+strconv.FormatUint(uint64(k), 16)+". Must be 0x0")
+			}
+		}
+		s.t = FuncRef.nonNull()
+	}
+	if d.r.failed {
+		return
+	}
+	if active {
+		if tt := d.m.tables[int(s.table)].elem; !valSub(d.m.types[:], s.t, tt) {
+			d.r.fail(at, "Element segment of type "+s.t.String()+" is not a subtype of referenced table "+itoa(int(s.table))+" (of type "+tt.String()+")")
+			return
+		}
+	}
+	n := d.count(" number of elements", maxTableSize)
+	s.count = uint32(n)
+	s.pos = uint32(d.r.pos)
+	t := s.t
+	exprs := s.exprs
+	for i := 0; i < n && !d.r.failed; i++ {
+		if exprs {
+			_ = d.constExpr(t)
+			continue
+		}
+		f := d.index("function", len(d.m.funcs))
+		if !d.r.failed {
+			d.m.funcs[f].declared = true
+		}
+	}
+	d.m.elems = append(d.m.elems, s)
+}
+
+func (d *decoder) codeSection() {
+	at := d.r.pos
+	n := d.count("functions count", maxFuncs)
+	d.hasCode = true
+	if n != d.defFuncs && !d.r.failed {
+		d.r.fail(at, "function body count "+itoa(n)+" mismatch ("+itoa(d.defFuncs)+" expected)")
+		return
+	}
+	for i := 0; i < n && !d.r.failed; i++ {
+		at := d.r.pos
+		size := int(d.r.u32("body size"))
+		if size > maxFuncSize {
+			d.r.fail(at, "size "+itoa(size)+" > maximum function size "+itoa(maxFuncSize))
+			return
+		}
+		start := d.r.pos
+		d.r.skip(size)
+		if !d.r.failed {
+			f := &d.m.funcs[d.m.impFuncs+i]
+			f.start = uint32(start)
+			f.end = uint32(start + size)
+		}
+	}
+}
+
+func (d *decoder) checkDataCount(n int) bool {
+	if d.m.dataCount >= 0 && n != d.m.dataCount {
+		d.r.fail(d.r.pos, "data segments count "+itoa(n)+" mismatch ("+itoa(d.m.dataCount)+" expected)")
+		return false
+	}
+	return true
+}
+
+func (d *decoder) dataSection() {
+	n := d.count("data segments count", maxDataSegs)
+	if d.r.failed || !d.checkDataCount(n) {
+		return
+	}
+	for i := 0; i < n && !d.r.failed; i++ {
+		at := d.r.pos
+		flag := d.r.u32("flag")
+		if d.r.failed {
+			return
+		}
+		if flag > 2 {
+			dot := ""
+			if flag >= 8 && flag < 12 {
+				dot = "." // V8's text for shared segments
+			}
+			d.r.fail(at, "illegal flag value "+itoa(int(flag))+dot)
+			return
+		}
+		var s dataSeg
+		if flag == 1 {
+			s.mode = segPassive
+		} else {
+			if flag == 2 {
+				s.mem = d.r.u32("memory index")
+			}
+			if k := len(d.m.mems); int(s.mem) >= k {
+				many := " memories)"
+				if k == 1 {
+					many = " memory)"
+				}
+				d.r.fail(at, "invalid memory index "+itoa(int(s.mem))+" for data section (having "+itoa(k)+many)
+				return
+			}
+			want := I32
+			if d.m.mems[int(s.mem)].lim.is64 {
+				want = I64
+			}
+			s.offset = d.constExpr(want)
+		}
+		s.size = d.r.u32("source size")
+		s.pos = uint32(d.r.pos)
+		d.r.skip(int(s.size))
+		d.m.datas = append(d.m.datas, s)
+	}
+}
+
+func (d *decoder) finish() {
+	if d.defFuncs != 0 && !d.hasCode {
+		d.r.fail(d.r.pos, "function count is "+itoa(d.defFuncs)+", but code section is absent")
+		return
+	}
+	_ = d.checkDataCount(len(d.m.datas))
+}
+
+// constExpr checks a constant expression and marks the functions it names.
+func (d *decoder) constExpr(want ValType) constExpr {
+	start := d.r.pos
+	if d.r.failed {
+		return constExpr{}
+	}
+	if !d.r.more() {
+		d.r.fail(start, "Beyond end of code")
+		return constExpr{}
+	}
+	v := newValidator(d.r.base)
+	v.constant(&d.m, start, d.r.end, want)
+	if v.r.failed {
+		d.r.fail(v.r.errOff, v.r.errMsg)
+		return constExpr{}
+	}
+	for _, f := range v.refFuncs {
+		d.m.funcs[int(f)].declared = true
+	}
+	d.r.pos = v.r.pos
+	return constExpr{start: uint32(start), end: uint32(v.r.pos)}
+}

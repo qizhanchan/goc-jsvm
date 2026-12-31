@@ -1,0 +1,1042 @@
+package vm
+
+import (
+	"math"
+	"mem"
+	"strconv"
+)
+
+// Structured clone (HTML § 2.7) in V8's format, version 15: data that a V8
+// embedder stored stays readable, and the other way round.
+
+const cloneVersion = 15
+
+// CloneWriter is a message being written. Embedders use it for the data of host
+// objects.
+type CloneWriter struct {
+	vm    VM
+	b     Vec[byte]
+	ids   map[uint64]uint32
+	keep  Box[List] // the objects of ids
+	move_ Vec[Value] // the transferred buffers
+	host  int  // -1 unknown, 0 the embedder clones no objects, 1 it does
+}
+
+func (w *CloneWriter) VM() VM { return w.vm }
+
+func (w *CloneWriter) Varint(x uint64) {
+	for x >= 0x80 {
+		w.b = append(w.b, byte(x)|0x80)
+		x >>= 7
+	}
+	w.b = append(w.b, byte(x))
+}
+
+func (w *CloneWriter) Bytes(p []const byte) { w.b = append(w.b, p...) }
+
+func (w *CloneWriter) tag(c byte) { w.b = append(w.b, c) }
+
+func (w *CloneWriter) u64(x uint64) {
+	for i := 0; i < 8; i++ {
+		w.b = append(w.b, byte(x>>uint(i*8)))
+	}
+}
+
+func (w *CloneWriter) double(f float64) { w.u64(math.Float64bits(f)) }
+
+func varintLen(x uint64) int {
+	n := 1
+	for x >= 0x80 {
+		x >>= 7
+		n++
+	}
+	return n
+}
+
+func (w *CloneWriter) str(s Str) {
+	t := w.vm.textOf(s)
+	if !t.two {
+		w.tag('"')
+		w.Varint(uint64(t.n))
+		w.Bytes(t.b8())
+		return
+	}
+	n := uint64(t.n) * 2
+	if (len(w.b)+1+varintLen(n))&1 != 0 {
+		w.tag(0)
+	}
+	w.tag('c')
+	w.Varint(n)
+	w.Bytes(bytesAt(t.p, int(n)))
+}
+
+func (w *CloneWriter) big(v Value) {
+	n := bigLen(v)
+	w.Varint(uint64(n*8)<<1 | uint64(b2i(bigNeg(v))))
+	for i := 0; i < n; i++ {
+		w.u64(bigLimb(v, i))
+	}
+}
+
+// cloneError throws a DataCloneError.
+func (vm VM) cloneError(msg string) bool {
+	h := vm.hst()
+	e := Empty
+	if h.env != nil && h.env.Clones() {
+		e = h.env.CloneError(vm, msg)
+		h.pend = Empty
+	}
+	if e == Empty {
+		e = vm.newError(rErrorProto, "DataCloneError: "+msg).v()
+	}
+	_ = vm.throw(e)
+	return false
+}
+
+func (w *CloneWriter) refuse(v Value) bool {
+	return w.vm.cloneError(w.vm.describe(v) + " could not be cloned.")
+}
+
+// Value writes any value; false if it threw.
+func (w *CloneWriter) Value(v Value) bool {
+	switch {
+	case v == Undefined:
+		w.tag('_')
+	case v == Null:
+		w.tag('0')
+	case v == True:
+		w.tag('T')
+	case v == False:
+		w.tag('F')
+	case v.isInt():
+		w.tag('I')
+		i := v.int()
+		w.Varint(uint64(uint32(i<<1 ^ i>>31)))
+	case v.isNum():
+		w.tag('N')
+		w.double(v.num())
+	case v.isStr():
+		w.str(Str(v))
+	case v.isBig():
+		w.tag('Z')
+		w.big(v)
+	case v.isSym():
+		return w.refuse(v)
+	default:
+		if w.vm.stackLowNow() {
+			_ = w.vm.throwOverflow()
+			return false
+		}
+		return w.object(Obj(v))
+	}
+	return true
+}
+
+func (w *CloneWriter) object(o Obj) bool {
+	vm := w.vm
+	k := o.kind()
+	if k == KTyped || k == KDataView {
+		if _, ok := w.ids[uint64(o)]; !ok && !w.object(Obj(o.f(tyBuf))) {
+			return false
+		}
+	}
+	if id, ok := w.ids[uint64(o)]; ok {
+		w.tag('^')
+		w.Varint(uint64(id))
+		return true
+	}
+	w.ids[uint64(o)] = uint32(len(w.ids))
+	w.keep.add(o.v())
+	if k == KHost || k == KGlobal {
+		return w.hostObject(o)
+	}
+	if o.has(OFCallable) {
+		return w.refuse(o.v())
+	}
+	if k == KObject || k == KError {
+		if w.host < 0 {
+			h := vm.hst()
+			w.host = b2i(h.env != nil && h.env.Clones())
+		}
+		if w.host > 0 {
+			h := vm.hst()
+			yes := h.env != nil && h.env.IsHostObject(vm, o.v())
+			h.pend = Empty
+			if yes {
+				return w.hostObject(o)
+			}
+		}
+	}
+	switch k {
+	case KObject:
+		w.tag('o')
+		n, ok := w.props(o, false)
+		if !ok {
+			return false
+		}
+		w.tag('{')
+		w.Varint(uint64(n))
+	case KArray:
+		return w.array(o)
+	case KDate:
+		w.tag('D')
+		w.double(o.f(0).num())
+	case KBooleanObj:
+		if o.f(0) == True {
+			w.tag('y')
+		} else {
+			w.tag('x')
+		}
+	case KNumberObj:
+		w.tag('n')
+		w.double(o.f(0).num())
+	case KBigIntObj:
+		w.tag('z')
+		w.big(o.f(0))
+	case KStringObj:
+		w.tag('s')
+		w.str(Str(o.f(0)))
+	case KRegExp:
+		w.tag('R')
+		w.str(Str(o.f(reSource)))
+		w.Varint(uint64(regExpBits(vm.goStr(Str(o.f(reFlags))))))
+	case KMap, KSet:
+		// First a copy: getters may change it.
+		l := vm.newArray(0)
+		var it hashCursor
+		for {
+			e := vm.hashNext(o, &it)
+			if e == 0 {
+				break
+			}
+			vm.push(l, ldv(e))
+			if k == KMap {
+				vm.push(l, ldv(e+8))
+			}
+		}
+		if k == KMap {
+			w.tag(';')
+		} else {
+			w.tag('\'')
+		}
+		n := int(l.arrLen())
+		for i := 0; i < n; i++ {
+			if !w.Value(valsAt(l.elems(), i)) {
+				return false
+			}
+		}
+		if k == KMap {
+			w.tag(':')
+		} else {
+			w.tag(',')
+		}
+		w.Varint(uint64(n))
+	case KError:
+		return w.errorObj(o)
+	case KBuffer:
+		for i, t := range w.move_ {
+			if t == o.v() {
+				w.tag('t')
+				w.Varint(uint64(i))
+				return true
+			}
+		}
+		if o.detached() {
+			return vm.cloneError("An ArrayBuffer is detached and could not be cloned.")
+		}
+		n := o.bufLen()
+		if o.f(bfMax) != Undefined {
+			w.tag('~')
+			w.Varint(uint64(n))
+			w.Varint(uint64(rawP(o.f(bfMax))))
+		} else {
+			w.tag('B')
+			w.Varint(uint64(n))
+		}
+		w.Bytes(bytesAt(o.bufData(), n))
+	case KTyped, KDataView:
+		n := vm.typedReal(o)
+		if n < 0 {
+			return w.refuse(o.v())
+		}
+		t := byte('?')
+		if k == KTyped {
+			e := int(o.f(tyKind).int())
+			t = viewTags[e]
+			n <<= elemShift[e]
+		}
+		w.tag('V')
+		w.Varint(uint64(t))
+		w.Varint(uint64(rawP(o.f(tyOff))))
+		w.Varint(uint64(n))
+		fl := uint64(0)
+		if o.f(tyFixed) == Undefined {
+			fl |= 1
+		}
+		if Obj(o.f(tyBuf)).f(bfMax) != Undefined {
+			fl |= 2
+		}
+		w.Varint(fl)
+	default:
+		return w.refuse(o.v())
+	}
+	return true
+}
+
+const viewTags = "bBCwWdDhfFqQ" // by element kind
+
+func regExpBits(f string) uint32 {
+	b := uint32(0)
+	for i := 0; i < len(f); i++ {
+		switch f[i] {
+		case 'g':
+			b |= 1
+		case 'i':
+			b |= 2
+		case 'm':
+			b |= 4
+		case 'y':
+			b |= 8
+		case 'u':
+			b |= 16
+		case 's':
+			b |= 32
+		case 'd':
+			b |= 128
+		case 'v':
+			b |= 256
+		default:
+		}
+	}
+	return b
+}
+
+const regExpLetters = "gimyus.dv"
+
+func (w *CloneWriter) hostObject(o Obj) bool {
+	vm := w.vm
+	h := vm.hst()
+	if h.env != nil && h.env.Clones() {
+		w.tag('\\')
+		ok := h.env.WriteHostObject(vm, o.v(), w)
+		if vm.Stopped() {
+			vm.s().exc = vm.in(rTerminated)
+			return false
+		}
+		if vm.HasPending() {
+			vm.rethrow()
+			return false
+		}
+		if ok {
+			return true
+		}
+	}
+	return vm.cloneError("#<" + vm.className(o) + "> could not be cloned.")
+}
+
+// props writes the enumerable string-keyed properties; skipIdx leaves out array
+// indexes.
+func (w *CloneWriter) props(o Obj, skipIdx bool) (int, bool) {
+	vm := w.vm
+	keys := vm.newArray(0)
+	if !vm.ownKeys(o, keys, kStrings) {
+		return 0, false
+	}
+	n := 0
+	var d Desc
+	for i := 0; i < int(keys.arrLen()); i++ {
+		kv := valsAt(keys.elems(), i)
+		k, _ := vm.toKey(kv)
+		if skipIdx && k.isIdx() {
+			continue
+		}
+		f, ok := vm.getOwn(o, k, &d)
+		if !ok {
+			return 0, false
+		}
+		if !f || d.attrs&AE == 0 {
+			continue
+		}
+		v := d.value
+		if d.isAccessor() {
+			v = vm.get(o, k, o.v())
+			if v == Exc {
+				return 0, false
+			}
+		}
+		if k.isIdx() {
+			kv = u32V(k.idx())
+		}
+		if !w.Value(kv) || !w.Value(v) {
+			return 0, false
+		}
+		n++
+	}
+	return n, true
+}
+
+func (w *CloneWriter) array(o Obj) bool {
+	vm := w.vm
+	n := int(o.arrLen())
+	dense := !o.has(OFSparse) && valsLen(o.elems()) == n
+	for i := 0; dense && i < n; i++ {
+		dense = valsAt(o.elems(), i) != Empty
+	}
+	if !dense {
+		w.tag('a')
+		w.Varint(uint64(n))
+		p, ok := w.props(o, false)
+		if !ok {
+			return false
+		}
+		w.tag('@')
+		w.Varint(uint64(p))
+		w.Varint(uint64(n))
+		return true
+	}
+	w.tag('A')
+	w.Varint(uint64(n))
+	for i := 0; i < n; i++ {
+		v := vm.getIdx(o, uint32(i))
+		if v == Exc || !w.Value(v) {
+			return false
+		}
+	}
+	p := 0
+	if o.shape(vm).count() > 0 {
+		q, ok := w.props(o, true)
+		if !ok {
+			return false
+		}
+		p = q
+	}
+	w.tag('$')
+	w.Varint(uint64(p))
+	w.Varint(uint64(n))
+	return true
+}
+
+var cloneErrors = [6]string{"EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError"}
+
+const cloneErrorTags = "ERFSTU"
+
+func (w *CloneWriter) errorObj(o Obj) bool {
+	vm := w.vm
+	nv := vm.getN(o, nName)
+	if nv == Exc {
+		return false
+	}
+	nv = vm.toStr(nv)
+	if nv == Exc {
+		return false
+	}
+	name := vm.goStr(Str(nv))
+	w.tag('r')
+	for i := 0; i < len(cloneErrors); i++ {
+		if name == cloneErrors[i] {
+			w.tag(cloneErrorTags[i])
+		}
+	}
+	var d Desc
+	if vm.ownOrdinary(o, vm.nm(nMessage), &d) && !d.isAccessor() {
+		s := vm.toStr(d.value)
+		if s == Exc {
+			return false
+		}
+		w.tag('m')
+		w.str(Str(s))
+	}
+	if vm.ownOrdinary(o, vm.nm(nCause), &d) && !d.isAccessor() {
+		w.tag('c')
+		if !w.Value(d.value) {
+			return false
+		}
+	}
+	s := vm.stackOf(o)
+	if s == Exc {
+		return false
+	}
+	if s.isStr() {
+		w.tag('s')
+		w.str(Str(s))
+	}
+	w.tag('.')
+	return true
+}
+
+// Serialize clones v. The buffers in transfer are detached and their contents
+// appended to buffers; nothing is detached if it fails. false if it threw.
+func (vm VM) Serialize(v Value, transfer []const Value, out *Vec[byte], buffers *Vec[Vec[byte]]) bool {
+	for i, t := range transfer {
+		ok := t.isKind(KBuffer) && !Obj(t).detached() && Obj(t).f(bfKey) == Undefined && !Obj(t).immutable()
+		for j := 0; j < i; j++ {
+			ok = ok && transfer[j] != t
+		}
+		if !ok {
+			return vm.cloneError("Value at index " + strconv.Itoa(i) + " of the transfer list is not transferable.")
+		}
+	}
+	w := CloneWriter{vm: vm, keep: vm.newList(), host: -1}
+	defer w.keep.drop()
+	for _, t := range transfer {
+		w.move_ = append(w.move_, t)
+		w.keep.add(t)
+	}
+	w.tag(0xff)
+	w.tag(cloneVersion)
+	if !w.Value(v) {
+		return false
+	}
+	for _, t := range transfer {
+		o := Obj(t)
+		*buffers = append(*buffers, append(Vec[byte]{}, bytesAt(o.bufData(), o.bufLen())...))
+		_ = vm.Detach(t)
+	}
+	*out = mem.Take(&w.b)
+	return true
+}
+
+// --- reading ---
+
+// CloneReader reads a message; embedders read back what they wrote.
+type CloneReader struct {
+	vm   VM
+	b    []const byte
+	i    int
+	ids  Box[List]
+	move_ []const Value
+}
+
+func (r *const CloneReader) VM() VM { return r.vm }
+
+func (r *CloneReader) Varint() ?uint64 {
+	x := uint64(0)
+	s := uint(0)
+	for {
+		if r.i >= len(r.b) || s > 63 {
+			return nil
+		}
+		c := r.b[r.i]
+		r.i++
+		x |= uint64(c&0x7f) << s
+		s += 7
+		if c < 0x80 {
+			return x
+		}
+	}
+}
+
+func (r *CloneReader) Bytes(n uint64) ?[]const byte from r {
+	if n > uint64(len(r.b)-r.i) {
+		return nil
+	}
+	p := r.b[r.i : r.i+int(n)]
+	r.i += int(n)
+	return p
+}
+
+func (r *CloneReader) tag() int {
+	for r.i < len(r.b) && r.b[r.i] == 0 {
+		r.i++
+	}
+	if r.i >= len(r.b) {
+		return -1
+	}
+	r.i++
+	return int(r.b[r.i-1])
+}
+
+func (r *CloneReader) peek() int {
+	i := r.i
+	t := r.tag()
+	r.i = i
+	return t
+}
+
+func (r *CloneReader) u64() ?uint64 {
+	p := r.Bytes(8)
+	if p == nil {
+		return nil
+	}
+	x := uint64(0)
+	for i := 0; i < 8; i++ {
+		x |= uint64(p[i]) << uint(i*8)
+	}
+	return x
+}
+
+// bad throws for damaged data, unless something else was thrown.
+func (r *CloneReader) bad() Value {
+	if r.vm.s().exc != Empty {
+		return Exc
+	}
+	return r.vm.throw(r.vm.newError(rErrorProto, "Unable to deserialize cloned data.").v())
+}
+
+func (r *CloneReader) str() Value {
+	switch r.tag() {
+	case '"':
+		n := r.Varint()
+		if n == nil {
+			return r.bad()
+		}
+		p := r.Bytes(n)
+		if p == nil {
+			return r.bad()
+		}
+		return r.vm.strFrom8(p).v()
+	case 'c':
+		n := r.Varint()
+		if n == nil || n&1 != 0 {
+			return r.bad()
+		}
+		p := r.Bytes(n)
+		if p == nil {
+			return r.bad()
+		}
+		u := make(Vec[uint16], len(p)/2)
+		for i := 0; i < len(u); i++ {
+			u[i] = uint16(p[i*2]) | uint16(p[i*2+1])<<8
+		}
+		return r.vm.strFrom16(u[:]).v()
+	case 'S':
+		n := r.Varint()
+		if n == nil {
+			return r.bad()
+		}
+		p := r.Bytes(n)
+		if p == nil {
+			return r.bad()
+		}
+		return r.vm.strUTF8(p).v()
+	default:
+		return r.bad()
+	}
+}
+
+func (r *CloneReader) big() Value {
+	f := r.Varint()
+	if f == nil || f>>1&7 != 0 || f>>4 > bigMaxLimbs || f>>1 > uint64(len(r.b)-r.i) {
+		return r.bad()
+	}
+	n := int(f >> 4)
+	limbs := Vec[uint64]{}
+	for i := 0; i < n; i++ {
+		limbs = append(limbs, r.u64() ?? 0)
+	}
+	for len(limbs) > 0 && limbs[len(limbs)-1] == 0 {
+		limbs.Truncate(len(limbs) - 1)
+	}
+	v := r.vm.newBig(len(limbs), f&1 != 0 && len(limbs) > 0)
+	for i := 0; i < len(limbs); i++ {
+		st64(uintptr(v)+16+uintptr(i)*8, limbs[i])
+	}
+	return v
+}
+
+func (r *CloneReader) add(o Value) Value {
+	r.ids.add(o)
+	return o
+}
+
+// Value reads the next value; Exc if it threw.
+func (r *CloneReader) Value() Value {
+	if r.vm.stackLowNow() {
+		return r.vm.throwOverflow()
+	}
+	v := r.one()
+	if v.isKind(KBuffer) && r.peek() == 'V' {
+		_ = r.tag()
+		return r.view(Obj(v))
+	}
+	return v
+}
+
+func (r *CloneReader) one() Value {
+	vm := r.vm
+	t := r.tag()
+	switch t {
+	case '?':
+		if r.Varint() == nil {
+			return r.bad()
+		}
+		return r.Value()
+	case '_':
+		return Undefined
+	case '0':
+		return Null
+	case 'T':
+		return True
+	case 'F':
+		return False
+	case 'I':
+		x := r.Varint()
+		if x == nil {
+			return r.bad()
+		}
+		u := uint32(x)
+		return intV(int32(u>>1) ^ -int32(u&1))
+	case 'U':
+		x := r.Varint()
+		if x == nil {
+			return r.bad()
+		}
+		return u32V(uint32(x))
+	case 'N':
+		x := r.u64()
+		if x == nil {
+			return r.bad()
+		}
+		return numV(math.Float64frombits(x))
+	case 'Z':
+		return r.big()
+	case '"', 'c', 'S':
+		r.i--
+		return r.str()
+	case '^':
+		x := r.Varint()
+		if x == nil || x >= uint64(r.ids.len()) || !r.ids.at_(int(x)).isObj() {
+			return r.bad()
+		}
+		return r.ids.at_(int(x))
+	case 'o':
+		o := vm.newPlain()
+		_ = r.add(o.v())
+		n := r.props(o, '{')
+		x := r.Varint()
+		if n < 0 || x == nil || x != uint64(n) {
+			return r.bad()
+		}
+		return o.v()
+	case 'a', 'A':
+		return r.array(t == 'A')
+	case 'D':
+		x := r.u64()
+		if x == nil {
+			return r.bad()
+		}
+		o := vm.newObj(KDate, vm.in(rDateProto), 1)
+		o.setF(vm, 0, numV(math.Float64frombits(x)))
+		return r.add(o.v())
+	case 'y':
+		return r.add(vm.toObj(True))
+	case 'x':
+		return r.add(vm.toObj(False))
+	case 'n':
+		x := r.u64()
+		if x == nil {
+			return r.bad()
+		}
+		return r.add(vm.toObj(numV(math.Float64frombits(x))))
+	case 'z':
+		v := r.big()
+		if v == Exc {
+			return Exc
+		}
+		return r.add(vm.toObj(v))
+	case 's':
+		v := r.str()
+		if v == Exc {
+			return Exc
+		}
+		return r.add(vm.toObj(v))
+	case 'R':
+		p := r.str()
+		if p == Exc {
+			return Exc
+		}
+		f := r.Varint()
+		if f == nil {
+			return r.bad()
+		}
+		fl := ""
+		for i := 0; i < len(regExpLetters); i++ {
+			if f>>uint(i)&1 != 0 {
+				fl += regExpLetters[i : i+1]
+			}
+		}
+		o := vm.newRegExp(Str(p), vm.str(fl), vm.in(rRegExpProto))
+		if o == Exc {
+			_ = vm.takeExc()
+			return r.bad()
+		}
+		return r.add(o)
+	case ';', '\'':
+		return r.coll(t == ';')
+	case 'r':
+		return r.errorObj()
+	case 'B', '~':
+		n := r.Varint()
+		limit := int64(-1)
+		if t == '~' {
+			m := r.Varint()
+			if m == nil || n == nil || m < n || m > maxBuffer {
+				return r.bad()
+			}
+			limit = int64(m)
+		}
+		if n == nil {
+			return r.bad()
+		}
+		if n > uint64(len(r.b)-r.i) {
+			return r.bad()
+		}
+		o := vm.makeBuffer(int64(n), limit, 0, vm.in(rArrayBufferProto))
+		if o == Exc {
+			return Exc
+		}
+		if p := r.Bytes(n); p != nil && n > 0 {
+			copyMem(Obj(o).bufData(), unsafe.Of(&p[0]).Addr(), int(n))
+		}
+		return r.add(o)
+	case 't':
+		x := r.Varint()
+		if x == nil || x >= uint64(len(r.move_)) {
+			return r.bad()
+		}
+		return r.add(r.move_[int(x)])
+	case '\\':
+		h := vm.hst()
+		// Its number comes before those of the objects in it.
+		at := r.ids.len()
+		_ = r.add(Undefined)
+		v := Empty
+		if h.env != nil && h.env.Clones() {
+			v = h.env.ReadHostObject(vm, r)
+		}
+		if vm.Stopped() {
+			vm.s().exc = vm.in(rTerminated)
+			return Exc
+		}
+		if vm.HasPending() {
+			vm.rethrow()
+			return Exc
+		}
+		if v == Empty || !v.isObj() {
+			return vm.throw(vm.newError(rErrorProto, "DataCloneError: unreadable host object").v())
+		}
+		r.ids.v[at] = v
+		return v
+	default:
+		return r.bad()
+	}
+}
+
+// props reads properties up to a tag and returns their number, -1 if it failed.
+func (r *CloneReader) props(o Obj, end int) int {
+	vm := r.vm
+	n := 0
+	for {
+		t := r.peek()
+		if t < 0 {
+			return -1
+		}
+		if t == end {
+			_ = r.tag()
+			return n
+		}
+		kv := r.Value()
+		if kv == Exc || !kv.isStr() && !kv.isNum() {
+			return -1
+		}
+		k, _ := vm.toKey(kv)
+		v := r.Value()
+		if v == Exc || !vm.createDataProp(o, k, v) {
+			return -1
+		}
+		n++
+	}
+}
+
+func (r *CloneReader) array(dense bool) Value {
+	vm := r.vm
+	n := r.Varint()
+	if n == nil || n > 1<<32-1 || dense && n > uint64(len(r.b)-r.i) {
+		return r.bad()
+	}
+	end := int('@')
+	o := vm.newArray(0)
+	_ = r.add(o.v())
+	if dense {
+		end = '$'
+		if n > 0 {
+			stp(uintptr(o)+objElems, vm.newVals(int(n), int(n), Empty))
+			vm.barrier(uintptr(o))
+		}
+	}
+	o.setArrLen(uint32(n))
+	if dense {
+		for i := 0; i < int(n); i++ {
+			if r.peek() == '-' {
+				_ = r.tag()
+				continue
+			}
+			v := r.Value()
+			if v == Exc {
+				return Exc
+			}
+			vm.setElemRaw(o, uint32(i), v)
+		}
+	}
+	p := r.props(o, end)
+	x := r.Varint()
+	y := r.Varint()
+	if p < 0 || x == nil || y == nil || x != uint64(p) || y != n {
+		return r.bad()
+	}
+	return o.v()
+}
+
+func (r *CloneReader) coll(isMap bool) Value {
+	vm := r.vm
+	k := KSet
+	p := rSetProto
+	end := int(',')
+	if isMap {
+		k = KMap
+		p = rMapProto
+		end = ':'
+	}
+	o := vm.newObj(k, vm.in(p), 1)
+	o.setF(vm, 0, Value(vm.newHash(4, 0)))
+	_ = r.add(o.v())
+	n := uint64(0)
+	for {
+		t := r.peek()
+		if t < 0 {
+			return r.bad()
+		}
+		if t == end {
+			_ = r.tag()
+			break
+		}
+		a := r.Value()
+		if a == Exc {
+			return Exc
+		}
+		b := Undefined
+		n++
+		if isMap {
+			b = r.Value()
+			if b == Exc {
+				return Exc
+			}
+			n++
+		}
+		vm.hashPut(o, a, b)
+	}
+	if x := r.Varint(); x == nil || x != n {
+		return r.bad()
+	}
+	return o.v()
+}
+
+func (r *CloneReader) errorObj() Value {
+	vm := r.vm
+	at := r.ids.len()
+	_ = r.add(Undefined)
+	protos := [6]int{rEvalErrorProto, rRangeErrorProto, rReferenceErrorProto, rSyntaxErrorProto, rTypeErrorProto, rURIErrorProto}
+	proto := rErrorProto
+	msg, cause, stack := Empty, Empty, Empty
+loop:
+	for {
+		t := r.Varint()
+		if t == nil {
+			return r.bad()
+		}
+		switch t {
+		case 'm':
+			msg = r.str()
+			if msg == Exc {
+				return Exc
+			}
+		case 'c':
+			cause = r.Value()
+			if cause == Exc {
+				return Exc
+			}
+		case 's':
+			stack = r.str()
+			if stack == Exc {
+				return Exc
+			}
+		case '.':
+			break loop
+		default:
+			known := false
+			for i := 0; i < 6; i++ {
+				if uint64(cloneErrorTags[i]) == t {
+					proto = protos[i]
+					known = true
+				}
+			}
+			if !known {
+				return r.bad()
+			}
+		}
+	}
+	o := vm.newObj(KError, vm.in(proto), errCount)
+	vm.putStack(o)
+	if msg != Empty {
+		vm.putA(o, vm.nm(nMessage), msg, AWC)
+	}
+	if cause != Empty {
+		vm.putA(o, vm.nm(nCause), cause, AWC)
+	}
+	if stack != Empty {
+		o.setF(vm, errStack, stack)
+	}
+	r.ids.v[at] = o.v()
+	return o.v()
+}
+
+func (r *CloneReader) view(b Obj) Value {
+	t := r.Varint()
+	off := r.Varint()
+	n := r.Varint()
+	fl := r.Varint()
+	if t == nil || off == nil || n == nil || fl == nil {
+		return r.bad()
+	}
+	elem := -2
+	if t == '?' {
+		elem = -1
+	}
+	for i := 0; i < len(viewTags); i++ {
+		if uint64(viewTags[i]) == t {
+			elem = i
+		}
+	}
+	size := uint64(b.bufLen())
+	if elem == -2 || off > size || fl&1 == 0 && n > size-off {
+		return r.bad()
+	}
+	sh := uint8(0)
+	if elem >= 0 {
+		sh = elemShift[elem]
+	}
+	if off&(1<<sh-1) != 0 || n&(1<<sh-1) != 0 {
+		return r.bad()
+	}
+	c := int64(n >> sh)
+	if fl&1 != 0 {
+		c = -1
+	}
+	return r.add(r.vm.newView(b, elem, int64(off), c))
+}
+
+// Deserialize rebuilds a message in the current context; transfer are the
+// ArrayBuffers made of its buffers. Exc if it threw.
+func (vm VM) Deserialize(data []const byte, transfer []const Value) Value {
+	r := CloneReader{vm: vm, b: data, ids: vm.newList(), move_: transfer}
+	defer r.ids.drop()
+	if len(data) >= 2 && data[0] == 0xff {
+		r.i = 1
+		if v := r.Varint(); v == nil || v > cloneVersion || v < 13 {
+			return r.bad()
+		}
+	} else {
+		return r.bad()
+	}
+	return r.Value()
+}

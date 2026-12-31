@@ -1,0 +1,405 @@
+package vm
+
+import (
+	"shared"
+
+	"github.com/qizhanchan/goc-jsvm/syntax"
+)
+
+// The bytecode (docs/design.md §5). An instruction is 8 bytes:
+// op u16 | a u16 | b u16 | c u16. rA, rB, rC are the registers a, b, c;
+// bc is b and c as one 32-bit number. Jumps are relative to the next
+// instruction. "x:" says that an opExt instruction follows with more operands.
+const (
+	opNop = iota
+	opExt
+	// Loads.
+	opConst // rA = consts[bc]
+	opInt   // rA = int32 bc
+	opUndef
+	opNull
+	opTrue
+	opFalse
+	opEmpty
+	opMove    // rA = rB
+	opThis    // rA = this as passed
+	opSloppyThis // rA = this, converted for sloppy code
+	opFunc    // rA = the running function
+	opNewTarget
+	// Variables.
+	opNewEnv  // rA = new environment, parent rB (noReg: the function's), c slots, all Empty
+	opCopyEnv // rA = copy of the environment rA
+	opGetEnv  // rA = rB.slots[c]
+	opSetEnv  // rA.slots[b] = rC
+	opGetUp   // rA = slot c of the environment b steps out from the function's
+	opSetUp   // slot b, a steps out, = rC
+	opTDZ     // throw if rA is Empty; bc: const of the name
+	opGetRef  // rA = *rB (a KRef)
+	opSetRef  // *rA = rB
+	opNewRef  // rA = new KRef, Empty
+	opThrowConst // assignment to constant bc; A 1: to a using variable
+	opGetGlobal  // rA = global, IC bc
+	opTypeofGlobal
+	opSetGlobal // rA to global, IC bc
+	opDeclGlobals // instantiate the declarations of the script or eval
+	opDeclFunc // define the global function const bc = rA
+	opInitGlobalLex // rA initializes the script's let/const/class, name const bc
+	opWithHas // rA = whether object rB has the name const c (Symbol.unscopables honoured)
+	opNewVarObj // rA = an object for the variables sloppy evals add
+	opVarHas  // rA = whether the eval-variables object rB has the name const c
+	// Properties.
+	opGetProp // rA = rB.key; c IC
+	opGetLen  // the same for the key length
+	opSetProp // rA.key = rB; c IC
+	opDefField // define rA.key = rB (object literals); c IC
+	opGetElem // rA = rB[rC]
+	opSetElem // rA[rB] = rC
+	opDefElem // define rA[rB] = rC, a default data property
+	opDef     // x: define rA[rB] with rC as ext.a flags (defGet, defSet, defEnum, defName)
+	opDelElem // rA = delete rB[rC]
+	// The next three are for strict code in functions that are not: the heritage
+	// and the computed keys of classes.
+	opSetElemS   // rA[rB] = rC
+	opDelElemS   // rA = delete rB[rC]
+	opSetGlobalS // global bc IC = rA
+	opDelName // rA = delete global const bc
+	opGetSuper // x: rA = super[rC] with home of function rB, this = ext.a; ext.b: rB is that object
+	opSetSuper // x: super[rB] = rC with home of function rA, this = ext.a; ext.b: rA is that object; ext.c: strictly
+	opSuperBase // rA = the object super means with home of function rB
+	opToKey   // rA = ToPropertyKey(rB)
+	opIn      // rA = rB in rC
+	opInstanceOf
+	opNewPriv  // rA = new private name, description const bc
+	opGetPriv  // x: rA = rB.#rC; ext.bc IC or -1
+	opSetPriv  // x: rA.#rB = rC; ext.bc IC or -1
+	opDefPriv  // x: add #rB to rA with value rC; ext.a: 0 field, 1 method, 2 getter, 3 setter, 4 the accessor; ext.bc IC or -1
+	opHasPriv  // rA = #rB in rC
+	opCheckObj // throw a TypeError if rA is undefined or null (destructuring)
+	// Operators.
+	opAdd
+	opSub
+	opMul
+	opDiv
+	opMod
+	opExp
+	opAnd
+	opOr
+	opXor
+	opShl
+	opSar
+	opShr
+	opAddI // rA = rB + int16 c
+	opSubI
+	opAndI
+	opOrI
+	opShlI
+	opSarI
+	opShrI
+	opInc // rA = rB + 1, numeric
+	opDec
+	opNeg
+	opPlus // ToNumber
+	opToNumeric
+	opBitNot
+	opNot
+	opTypeof
+	opEq
+	opNe
+	opSEq
+	opSNe
+	opLt
+	opLe
+	opGt
+	opGe
+	opToStr    // rA = ToString(rB) (templates)
+	opConcat   // rA = strings rB … rB+c-1 joined
+	// Jumps.
+	opJmp  // bc
+	opLoop // the head of a loop: interrupt check and heat
+	opJT   // if rA, bc
+	opJF
+	opJNullish
+	opJNotNullish
+	opJUndef
+	opJNotUndef
+	opJLt // if rA < rB, int16 c
+	opJLe
+	opJGt
+	opJGe
+	opJNLt // if !(rA < rB)
+	opJNLe
+	opJNGt
+	opJNGe
+	opJEq
+	opJNe
+	opJSEq
+	opJSNe
+	// A switch over int32 literals. x: rA is compared with the labels bc … bc +
+	// ext.a - 1. ext.a more opExt words follow, one for each label, and bc of
+	// each is the jump when rA is that number, relative to the word behind
+	// it; ext.bc is the jump for everything else.
+	opSwitchInt
+	// A switch with labels that may be constants of scripts: ext.a pairs of
+	// a load and an opJSEq with rA follow, then the opJmp for when none is
+	// equal. consts[bc] is undefined, or the table that switchVals made of them
+	// to jump right to where they would get.
+	opSwitchVals
+	// Calls. rA callee, rA+1 this, then b arguments; the result goes to rC.
+	opCall     // x: ext.bc IC
+	opNew      // x
+	opCallSpread // rA callee, rA+1 this, rA+2 array of arguments
+	opNewSpread
+	opSuperCall   // rA the running function (its prototype is called), rA+1 new.target, arguments
+	opSuperSpread
+	opEvalCall // x: opCall, a direct eval if the callee is eval; ext.bc static scope (evalStrict: in strict code), ext.a environment register
+	opRet
+	opRetUndef
+	opThrow
+	opThrowMsg // a error kind, bc const message
+	opImport // x: rA = import(rB, options rC); ext.a phase
+	opImportMeta
+	// Objects.
+	opNewObject // rA = {}, b inline slots
+	opNewArray  // rA = [], room for bc
+	opArrPush   // append rB to rA
+	opArrHole   // length++ of rA
+	opArrSpread // append all of iterable rB to rA
+	opArrayLit  // rA = copy of the KVals consts[bc] as an array
+	opCopyData  // copy own enumerable properties of rB to rA, except the keys in array rC (noReg: none)
+	opClosure   // rA = closure of infos const bc; x: ext.a environment register (noReg: the function's)
+	opSetHome   // home object of function rA = rB
+	opSetName   // name of function rA = key rB; c: 0, 1 get, 2 set
+	opClass     // x: rA = constructor from KInfo const ext.bc in environment ext.a, rA+1 = prototype; rB superclass or noReg
+	opSetFields // instance elements of class rA = array rB, see setFields
+	opFieldsOf  // rA = the function that makes the fields of what rB constructs, or undefined
+	opInitField // define a field: rA.key = rB, c IC
+	opInitElem  // x: define a field: rA[rB] = rC; ext.a: elField or elFieldNamed
+	opInitFields // run the list rC of static elements on the class rA
+	opTemplate  // rA = template object bc of the code
+	opRegExp    // rA = /const b/ flags const c
+	opRegExpOnce // the same where only test or exec is called on it: may be the one of before
+	opRegExpArg  // x: the same as the first argument of s.match, replace or search (ext.b: which), with the callee in ext.a
+	opArgs      // rA = arguments
+	opRest      // rA = arguments from b on
+	opCheckThis // throw if rA (this of a derived constructor) is Empty
+	opBindThis  // throw if rA is not Empty (super() called twice)
+	opCtorRet   // return from a derived constructor: rA result, rB this
+	opCheckSuper
+	// Iteration. An iterator takes three registers: iterator, next, state.
+	opGetIter   // rA… = iterator of rB
+	opGetAsyncIter
+	opIterNext  // rB…: rA = next value (C 1: it is not read); x: ext.bc jump when done
+	opIterStep  // rA = the raw result of next(rC or nothing) on rB… (async loops, yield*)
+	opIterResult // rA = value of result rB; x: ext.bc jump if done
+	opIterClose // IteratorClose of rA…, for a normal completion
+	opIterCloseThrow // the same when an exception is on its way: errors are dropped
+	opIterReturn // rA = result of calling return() on rB…, undefined if there is none; c=1: throw if it is not an object
+	opGetMethod  // rA = method consts-name c of rB, undefined if nullish
+	opForIn     // rA = enumerator of rB
+	opForInNext // rA = next key of rB; x: ext.bc jump when done
+	// Coroutines.
+	opGenStart // the initial suspension of a generator
+	opYield    // rA out, then in; rB = how it was resumed: 0 next, 1 return, 2 throw; c: ycRaw, ycThrow
+	opAwait    // rA out, then in
+	opAsyncFromSync
+	opDebugger
+	opPos // reserved
+	opUsing     // x: rA disposable stack (made if undefined), rB value, c=1 await
+	opDispose   // rA stack, rB exception so far (or Empty), c: 0
+	opBreak     // in place of another instruction: the debugger wants to know (debug.goc)
+	opCount
+)
+
+const noReg = 0xffff
+
+const (
+	ycRaw   = 1 // rA is an iterator result already
+	ycThrow = 2 // report throw() in rB instead of throwing
+)
+
+const (
+	defGet  = 1
+	defSet  = 2
+	defEnum = 4
+	defName = 8 // SetFunctionName from the key
+	defFrozen = 16
+)
+
+func ins(op, a, b, c int) uint64 {
+	return uint64(uint16(op)) | uint64(uint16(a))<<16 | uint64(uint16(b))<<32 | uint64(uint16(c))<<48
+}
+
+func insBC(op, a int, bc int32) uint64 {
+	return uint64(uint16(op)) | uint64(uint16(a))<<16 | uint64(uint32(bc))<<32
+}
+
+func iop(w uint64) int   { return int(w & 0xffff) }
+func iA(w uint64) int    { return int(w >> 16 & 0xffff) }
+func iB(w uint64) int    { return int(w >> 32 & 0xffff) }
+func iC(w uint64) int    { return int(w >> 48) }
+func iBC(w uint64) int32 { return int32(w >> 32) }
+
+// Code is what a function compiles to. Its layout is C's; JIT code reads it.
+type Code struct {
+	ins     uintptr // u64
+	consts  uintptr // KVals
+	ics     uintptr // IC
+	prof    uintptr // a byte for each instruction: what its slow paths saw (pf…)
+	nins    uint32
+	nregs   uint32
+	nparams uint32
+	flags   uint32
+	nics    uint32
+	heat    int32 // counts down to the next tier
+	entry   uintptr // machine code that calls go to, 0 if none
+	osr     uintptr // baseline: machine address of each instruction (u32 offsets), for entry at loops
+	base    uintptr // the first tier's machine code
+	info    uintptr // the KInfo
+	data    uintptr // *CodeData
+	jitState uint32
+	deopts  uint32
+	cleared uint32 // State.color when its frame was cleared last, see cg.clearFrame
+	res     uintptr // generators: the second tier's code to go on in at each instruction (see setRes), or 0
+}
+
+// Code flags.
+const (
+	cfStrict uint32 = 1 << iota
+	cfExtras // arguments beyond the parameters are used: keep them below the registers
+	cfGenerator
+	cfAsync
+	cfCtorBase  // a base constructor (function or class): makes this
+	cfDerived
+	cfPlainArgs // its arguments object has no callee
+	cfClassCtor // cannot be called without new
+	cfArrow
+	cfMethod
+	cfHasFields
+	cfSloppyThis
+	cfProgram
+	cfHasTry
+	cfNoCtor
+)
+
+// What profile bytes record.
+const (
+	pfDouble uint8 = 1 // a double came in or out
+	pfOther  uint8 = 2 // something else than numbers
+	pfOverflow uint8 = 4
+	pfString uint8 = 8
+	pfHole   uint8 = 16
+	pfGeneric uint8 = 32
+	pfOdd    uint8 = 64 // undefined, null or a boolean in a bit operation, nothing worse
+	// For === and !==, of operands that are not both int32.
+	pfSeen uint8 = 128
+	pfNotX uint8 = 1 // the first one was no object
+	pfNotY uint8 = 2 // nor the second
+	pfLooseX uint8 = 8 // the same for == and !=, where pfOther has its meaning
+	pfLooseY uint8 = 16
+	// For elements; the upper half is 1 + the type of a typed array.
+	pfTyped  uint8 = 1
+	pfAppend uint8 = 4
+	pfMiss   uint8 = 8 // no element of a plain array: undefined; with pfTyped: elements of plain arrays, too
+	// For opGetIter: not an array but a map or set, or an iterator of one, that iterates as made; both: a
+	// generator.
+	pfMap uint8 = 8
+	pfSet uint8 = 16
+	// For opIterNext: such an iterator. The second gives entries of a map.
+	pfColl    uint8 = 32
+	pfEntries uint8 = 64
+)
+
+type handler struct {
+	start, end, target uint32
+	reg                int32
+	catches            bool // by a catch clause; else it is thrown again
+}
+
+type posEntry struct{ pc, pos uint32 }
+
+// CodeData is the part of a Code only goc code uses.
+type CodeData struct {
+	lastDeopt int32 // where the second tier's code gave up last, and how often in a row
+	sameDeopt int32
+	relearn   int32 // see noteDeopt
+	bgGen     uint32 // bumped on deopt to discard stale background compiles
+	noArgs    bool   // retry with whyNoArgs after bailArgs
+	handlers  Vec[handler]
+	pos       Vec[posEntry] // ascending pc
+	scopes    Vec[shared.Ptr[SScope]] // for direct eval
+	templates Vec[int32] // const indexes of template objects or 0
+	decl      ?Box[globalDecl]
+	thisReg   int32
+	apart     bool // not to be inlined: a constructor that returns something
+	argsAt    int32 // where the only thing that uses arguments is an opArgs without a mapping, or -1
+	restAt    int32 // where the only opRest is, or -1; what uses arguments otherwise cannot be inlined
+	// For the debugger: the scopes, inner ones first, their variables, and the
+	// first instruction of each statement.
+	dscopes   Vec[debugScope]
+	dvars     Vec[debugVar]
+	stmts     Vec[posEntry]
+	callText  Vec[posEntry]
+	errs      Vec[errEntry]
+	loops     Vec[loopCode]
+	kept      Vec[uintptr] // cells the second tier's code has in it
+}
+
+// debugScope is a scope as the debugger sees it.
+type debugScope struct {
+	start, end uint32 // instructions
+	env        int32  // the register of its environment, -1 if it has none
+	first, n   int32  // CodeData.dvars
+	kind       uint8  // ss…
+	pseudo     uint8  // see fnc.enter
+}
+
+// debugVar is a variable. Its name is in the text at pos; bit 31: it is
+// constant pos.
+type debugVar struct {
+	pos   uint32
+	idx   int32 // a slot of the scope's environment if dvEnv, else a register
+	flags uint16 // sv…, dvEnv
+	kind  syntax.VarKind
+}
+
+const (
+	dvEnv   uint16 = 1 << 8
+	dvConst uint32 = 1 << 31
+)
+
+// IC is an inline cache. key is fixed by the compiler. The first entry is in
+// the array of the code; others that saw other shapes hang on next.
+type IC struct {
+	// Machine code compares the shape and the kind in one go.
+	shape    uint32
+	kind     uint8
+	set      uint8 // it is for assignments: the shared cache must not mix the two
+	pad1     uint16
+	key      Value
+	newShape uint32  // after an addition
+	off      int32   // byte offset from the object or from its slots
+	epoch    uint32  // the entry holds while State.epoch is this (kinds that say so)
+	flag     uint8
+	seen     uint8 // it was needed, even if there was nothing to remember
+	n        uint16  // entries in the chain
+	holder   uintptr // the object that has the property; a getter, setter or KRef
+	next     uintptr
+}
+
+const icSize = 48
+
+const (
+	icNone uint8 = iota
+	icInline      // at off in the object
+	icSlots       // at off in the object's slots
+	icProtoInline // the same in holder; epoch
+	icProtoSlots
+	icMissing // undefined; epoch
+	icGetter  // call holder; epoch if flag is 1
+	icAddInline // store: the object moves to newShape; epoch
+	icAddSlots
+	icSetter // call holder; epoch if flag is 1
+	icRef    // a global let or const: holder is its KRef
+	icMega   // look in the stub cache
+	icOwnGet // call the getter of the accessor at off, in the slots if flag is 1
+)

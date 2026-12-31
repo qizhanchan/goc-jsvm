@@ -1,0 +1,601 @@
+package vm
+
+// Proxies (ECMA-262 §10.5) and bound functions.
+
+const (
+	prxTarget  = iota // null once revoked
+	prxHandler
+	prxCount
+)
+
+const (
+	boundTarget = iota
+	boundThis
+	boundArgs // an engine array
+	boundCount
+)
+
+// proxyTrap finds a trap: undefined if the handler has none. A native recursion
+// check is here, since chains of proxies recurse without calling script.
+func (vm VM) proxyTrap(p Obj, name int) (trap, target, handler Value) {
+	// The trap may be a getter that revokes the proxy.
+	g, h := p.f(prxTarget), p.f(prxHandler)
+	if vm.stackLowNow() {
+		return vm.throwOverflow(), g, h
+	}
+	if h == Null {
+		return vm.throwTypeK("Cannot perform '%k' on a proxy that has been revoked", vm.nm(name), 0), g, h
+	}
+	f := vm.getN(Obj(h), name)
+	if f == Exc {
+		return Exc, g, h
+	}
+	if f.isNullish() {
+		return Undefined, g, h
+	}
+	if !isCallable(f) {
+		return vm.throwTypeK("'%v' returned for property '%k' of object '#<Object>' is not a function", vm.nm(name), f), g, h
+	}
+	return f, g, h
+}
+
+func (vm VM) proxyFail(trap string, k Key, what string) {
+	_ = vm.throwTypeK("'"+trap+"' on proxy: "+what, k, 0)
+}
+
+func (vm VM) proxyGetProto(p Obj) Value {
+	t, tgt, hnd := vm.proxyTrap(p, nGetPrototypeOf)
+	if t == Exc {
+		return Exc
+	}
+	g := Obj(tgt)
+	if t == Undefined {
+		return vm.getProto(g)
+	}
+	r := vm.call(t, hnd, g.v())
+	if r == Exc {
+		return Exc
+	}
+	if !r.isObj() && r != Null {
+		vm.proxyFail("getPrototypeOf", 0, "trap returned neither object nor null")
+		return Exc
+	}
+	e, ok := vm.isExtensible(g)
+	if !ok {
+		return Exc
+	}
+	if e {
+		return r
+	}
+	q := vm.getProto(g)
+	if q == Exc {
+		return Exc
+	}
+	if q != r {
+		vm.proxyFail("getPrototypeOf", 0, "proxy target is non-extensible but the trap did not return its actual prototype")
+		return Exc
+	}
+	return r
+}
+
+func (vm VM) proxySetProto(p Obj, v Value) (done, ok bool) {
+	t, tgt, hnd := vm.proxyTrap(p, nSetPrototypeOf)
+	if t == Exc {
+		return false, false
+	}
+	g := Obj(tgt)
+	if t == Undefined {
+		return vm.setProto(g, v)
+	}
+	r := vm.call(t, hnd, g.v(), v)
+	if r == Exc {
+		return false, false
+	}
+	if !vm.truthy(r) {
+		return false, true
+	}
+	e, good := vm.isExtensible(g)
+	if !good {
+		return false, false
+	}
+	if e {
+		return true, true
+	}
+	q := vm.getProto(g)
+	if q == Exc {
+		return false, false
+	}
+	if q != v {
+		vm.proxyFail("setPrototypeOf", 0, "trap returned truish for setting a new prototype on the non-extensible proxy target")
+		return false, false
+	}
+	return true, true
+}
+
+func (vm VM) proxyIsExtensible(p Obj) (yes, ok bool) {
+	t, tgt, hnd := vm.proxyTrap(p, nIsExtensible)
+	if t == Exc {
+		return false, false
+	}
+	g := Obj(tgt)
+	if t == Undefined {
+		return vm.isExtensible(g)
+	}
+	r := vm.call(t, hnd, g.v())
+	if r == Exc {
+		return false, false
+	}
+	e, good := vm.isExtensible(g)
+	if !good {
+		return false, false
+	}
+	if e != vm.truthy(r) {
+		vm.proxyFail("isExtensible", 0, "trap result does not reflect extensibility of proxy target")
+		return false, false
+	}
+	return e, true
+}
+
+func (vm VM) proxyPreventExt(p Obj) (done, ok bool) {
+	t, tgt, hnd := vm.proxyTrap(p, nPreventExtensions)
+	if t == Exc {
+		return false, false
+	}
+	g := Obj(tgt)
+	if t == Undefined {
+		return vm.preventExt(g)
+	}
+	r := vm.call(t, hnd, g.v())
+	if r == Exc {
+		return false, false
+	}
+	if !vm.truthy(r) {
+		return false, true
+	}
+	e, good := vm.isExtensible(g)
+	if !good {
+		return false, false
+	}
+	if e {
+		vm.proxyFail("preventExtensions", 0, "trap returned truish but the proxy target is extensible")
+		return false, false
+	}
+	return true, true
+}
+
+func (vm VM) proxyGetOwn(p Obj, k Key, d *Desc) (found, ok bool) {
+	t, tgt, hnd := vm.proxyTrap(p, nGetOwnPropertyDescriptor)
+	if t == Exc {
+		return false, false
+	}
+	g := Obj(tgt)
+	if t == Undefined {
+		return vm.getOwn(g, k, d)
+	}
+	r := vm.call(t, hnd, g.v(), vm.keyValue(k))
+	if r == Exc {
+		return false, false
+	}
+	const trap = "getOwnPropertyDescriptor"
+	if !r.isObj() && r != Undefined {
+		vm.proxyFail(trap, k, "trap returned neither object nor undefined for property '%k'")
+		return false, false
+	}
+	var cur Desc
+	f, good := vm.getOwn(g, k, &cur)
+	if !good {
+		return false, false
+	}
+	if r == Undefined {
+		if !f {
+			return false, true
+		}
+		if cur.attrs&AC == 0 {
+			vm.proxyFail(trap, k, "trap returned undefined for property '%k' which is non-configurable in the proxy target")
+			return false, false
+		}
+		e, good := vm.isExtensible(g)
+		if !good {
+			return false, false
+		}
+		if !e {
+			vm.proxyFail(trap, k, "trap returned undefined for property '%k' which exists in the non-extensible proxy target")
+			return false, false
+		}
+		return false, true
+	}
+	e, good := vm.isExtensible(g)
+	if !good {
+		return false, false
+	}
+	if !vm.toDesc(r, d) {
+		return false, false
+	}
+	// CompletePropertyDescriptor.
+	if !d.isAccessor() {
+		d.has |= DValue | AW
+	} else {
+		d.has |= DGet | DSet
+	}
+	d.has |= AE | AC
+	if !f && !e || f && !validate(&cur, d) {
+		vm.proxyFail(trap, k, "trap returned descriptor for property '%k' that is incompatible with the existing property in the proxy target")
+		return false, false
+	}
+	if d.attrs&AC == 0 {
+		if !f || cur.attrs&AC != 0 {
+			vm.proxyFail(trap, k, "trap reported non-configurability for property '%k' which is either non-existent or configurable in the proxy target")
+			return false, false
+		}
+		if d.isData() && d.attrs&AW == 0 && cur.attrs&AW != 0 {
+			vm.proxyFail(trap, k, "trap reported non-configurable and writable for property '%k' which is non-configurable, non-writable in the proxy target")
+			return false, false
+		}
+	}
+	return true, true
+}
+
+func (vm VM) proxyDefine(p Obj, k Key, d *const Desc) (done, ok bool) {
+	t, tgt, hnd := vm.proxyTrap(p, nDefineProperty)
+	if t == Exc {
+		return false, false
+	}
+	g := Obj(tgt)
+	if t == Undefined {
+		return vm.defineOwn(g, k, d)
+	}
+	dv := vm.fromDesc(d)
+	r := vm.call(t, hnd, g.v(), vm.keyValue(k), dv)
+	if r == Exc {
+		return false, false
+	}
+	if !vm.truthy(r) {
+		return false, true
+	}
+	var cur Desc
+	f, good := vm.getOwn(g, k, &cur)
+	if !good {
+		return false, false
+	}
+	e, good := vm.isExtensible(g)
+	if !good {
+		return false, false
+	}
+	const trap = "defineProperty"
+	fixed := d.has&AC != 0 && d.attrs&AC == 0
+	if !f {
+		if !e {
+			vm.proxyFail(trap, k, "trap returned truish for adding property '%k'  to the non-extensible proxy target")
+			return false, false
+		}
+		if fixed {
+			vm.proxyFail(trap, k, "trap returned truish for defining non-configurable property '%k' which is either non-existent or configurable in the proxy target")
+			return false, false
+		}
+		return true, true
+	}
+	if !validate(&cur, d) {
+		vm.proxyFail(trap, k, "trap returned truish for adding property '%k'  that is incompatible with the existing property in the proxy target")
+		return false, false
+	}
+	if fixed && cur.attrs&AC != 0 {
+		vm.proxyFail(trap, k, "trap returned truish for defining non-configurable property '%k' which is either non-existent or configurable in the proxy target")
+		return false, false
+	}
+	if cur.isData() && cur.attrs&(AC|AW) == AW && d.has&AW != 0 && d.attrs&AW == 0 {
+		vm.proxyFail(trap, k, "trap returned truish for defining non-configurable property '%k' which cannot be non-writable, unless there exists a corresponding non-configurable, non-writable own property of the target object.")
+		return false, false
+	}
+	return true, true
+}
+
+func (vm VM) proxyHas(p Obj, k Key) (found, ok bool) {
+	t, tgt, hnd := vm.proxyTrap(p, nHas)
+	if t == Exc {
+		return false, false
+	}
+	g := Obj(tgt)
+	if t == Undefined {
+		return vm.has(g, k)
+	}
+	r := vm.call(t, hnd, g.v(), vm.keyValue(k))
+	if r == Exc {
+		return false, false
+	}
+	if vm.truthy(r) {
+		return true, true
+	}
+	var cur Desc
+	f, good := vm.getOwn(g, k, &cur)
+	if !good {
+		return false, false
+	}
+	if f {
+		if cur.attrs&AC == 0 {
+			vm.proxyFail("has", k, "trap returned falsish for property '%k' which exists in the proxy target as non-configurable")
+			return false, false
+		}
+		e, good := vm.isExtensible(g)
+		if !good {
+			return false, false
+		}
+		if !e {
+			vm.proxyFail("has", k, "trap returned falsish for property '%k' but the proxy target is not extensible")
+			return false, false
+		}
+	}
+	return false, true
+}
+
+func (vm VM) proxyGet(p Obj, k Key, recv Value) Value {
+	t, tgt, hnd := vm.proxyTrap(p, nGet)
+	if t == Exc {
+		return Exc
+	}
+	g := Obj(tgt)
+	if t == Undefined {
+		return vm.get(g, k, recv)
+	}
+	r := vm.call(t, hnd, g.v(), vm.keyValue(k), recv)
+	if r == Exc {
+		return Exc
+	}
+	var cur Desc
+	f, good := vm.getOwn(g, k, &cur)
+	if !good {
+		return Exc
+	}
+	if f && cur.attrs&AC == 0 {
+		if !cur.isAccessor() && cur.attrs&AW == 0 && !sameValue(r, cur.value) {
+			vm.proxyFail("get", k, "property '%k' is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value (expected '"+vm.describe(cur.value)+"' but got '"+vm.describe(r)+"')")
+			return Exc
+		}
+		if cur.isAccessor() && cur.get == Undefined && r != Undefined {
+			vm.proxyFail("get", k, "property '%k' is a non-configurable accessor property on the proxy target and does not have a getter function, but the trap did not return 'undefined' (got '"+vm.describe(r)+"')")
+			return Exc
+		}
+	}
+	return r
+}
+
+func (vm VM) proxySet(p Obj, k Key, v, recv Value) (done, ok bool) {
+	t, tgt, hnd := vm.proxyTrap(p, nSet)
+	if t == Exc {
+		return false, false
+	}
+	g := Obj(tgt)
+	if t == Undefined {
+		return vm.set(g, k, v, recv)
+	}
+	r := vm.call(t, hnd, g.v(), vm.keyValue(k), v, recv)
+	if r == Exc {
+		return false, false
+	}
+	if !vm.truthy(r) {
+		return false, true
+	}
+	var cur Desc
+	f, good := vm.getOwn(g, k, &cur)
+	if !good {
+		return false, false
+	}
+	if f && cur.attrs&AC == 0 {
+		if !cur.isAccessor() && cur.attrs&AW == 0 && !sameValue(v, cur.value) {
+			vm.proxyFail("set", k, "trap returned truish for property '%k' which exists in the proxy target as a non-configurable and non-writable data property with a different value")
+			return false, false
+		}
+		if cur.isAccessor() && cur.set == Undefined {
+			vm.proxyFail("set", k, "trap returned truish for property '%k' which exists in the proxy target as a non-configurable and non-writable accessor property without a setter")
+			return false, false
+		}
+	}
+	return true, true
+}
+
+func (vm VM) proxyDel(p Obj, k Key) (done, ok bool) {
+	t, tgt, hnd := vm.proxyTrap(p, nDeleteProperty)
+	if t == Exc {
+		return false, false
+	}
+	g := Obj(tgt)
+	if t == Undefined {
+		return vm.del(g, k)
+	}
+	r := vm.call(t, hnd, g.v(), vm.keyValue(k))
+	if r == Exc {
+		return false, false
+	}
+	if !vm.truthy(r) {
+		return false, true
+	}
+	var cur Desc
+	f, good := vm.getOwn(g, k, &cur)
+	if !good {
+		return false, false
+	}
+	if !f {
+		return true, true
+	}
+	if cur.attrs&AC == 0 {
+		vm.proxyFail("deleteProperty", k, "trap returned truish for property '%k' which is non-configurable in the proxy target")
+		return false, false
+	}
+	e, good := vm.isExtensible(g)
+	if !good {
+		return false, false
+	}
+	if !e {
+		vm.proxyFail("deleteProperty", k, "trap returned truish for property '%k' but the proxy target is non-extensible")
+		return false, false
+	}
+	return true, true
+}
+
+func (vm VM) proxyOwnKeys(p Obj, out Obj, what uint8) bool {
+	t, tgt, hnd := vm.proxyTrap(p, nOwnKeys)
+	if t == Exc {
+		return false
+	}
+	g := Obj(tgt)
+	if t == Undefined {
+		return vm.ownKeys(g, out, what)
+	}
+	r := vm.call(t, hnd, g.v())
+	if r == Exc {
+		return false
+	}
+	if !r.isObj() {
+		_ = vm.throwTypeK("CreateListFromArrayLike called on non-object", 0, r)
+		return false
+	}
+	n, ok := vm.lenOf(Obj(r))
+	if !ok {
+		return false
+	}
+	if n > maxDense {
+		_ = vm.throwRange("Invalid array length")
+		return false
+	}
+	list := vm.newArray(0)
+	seen := map[uint64]int32{}
+	for i := int64(0); i < n; i++ {
+		v := vm.getAt(Obj(r), i)
+		if v == Exc {
+			return false
+		}
+		if !v.isStr() && !v.isSym() {
+			_ = vm.throwTypeK("%v is not a valid property name", 0, v)
+			return false
+		}
+		k, _ := vm.toKey(v)
+		if _, dup := seen[uint64(k)]; dup {
+			vm.proxyFail("ownKeys", k, "trap returned duplicate entries")
+			return false
+		}
+		seen[uint64(k)] = 1
+		vm.push(list, vm.keyValue(k))
+	}
+	e, ok := vm.isExtensible(g)
+	if !ok {
+		return false
+	}
+	own := vm.newArray(0)
+	if !vm.ownKeys(g, own, kStrings|kSymbols) {
+		return false
+	}
+	var d Desc
+	found := 0
+	m := int(own.arrLen())
+	fixed := vm.newArray(0)
+	for i := 0; i < m; i++ {
+		k, _ := vm.toKey(valsAt(own.elems(), i))
+		f, ok := vm.getOwn(g, k, &d)
+		if !ok {
+			return false
+		}
+		if f && d.attrs&AC == 0 {
+			vm.push(fixed, valsAt(own.elems(), i))
+		}
+	}
+	if !e || fixed.arrLen() > 0 {
+		check := fixed
+		if !e {
+			check = own
+		}
+		for i := 0; i < int(check.arrLen()); i++ {
+			k, _ := vm.toKey(valsAt(check.elems(), i))
+			if _, has := seen[uint64(k)]; !has {
+				vm.proxyFail("ownKeys", k, "trap result did not include '%k'")
+				return false
+			}
+			found++
+		}
+		if !e && found != int(list.arrLen()) {
+			vm.proxyFail("ownKeys", 0, "trap returned extra keys but proxy target is non-extensible")
+			return false
+		}
+	}
+	for i := 0; i < int(list.arrLen()); i++ {
+		v := valsAt(list.elems(), i)
+		if v.isSym() && what&kSymbols != 0 || !v.isSym() && what&kStrings != 0 {
+			vm.push(out, v)
+		}
+	}
+	return true
+}
+
+// proxyCall is [[Call]] and [[Construct]]; see invoke.
+func (vm VM) proxyCall(o Obj, base uintptr, argc int, newTarget Value) Value {
+	if !o.has(OFCallable) {
+		return vm.throwNotFunction(o.v())
+	}
+	name := nApply
+	if newTarget != Undefined {
+		name = nConstruct
+	}
+	t, tgt, hnd := vm.proxyTrap(o, name)
+	if t == Exc {
+		return Exc
+	}
+	g := tgt
+	if t == Undefined {
+		stv(base, g)
+		if newTarget == o.v() {
+			newTarget = g
+			// The target sees the proxy as new.target.
+			newTarget = o.v()
+		}
+		return vm.invoke(base, argc, newTarget)
+	}
+	a := vm.newArray(argc)
+	copyMem(a.elems()+valsHdr, base+16, argc*8)
+	h := hnd
+	if newTarget == Undefined {
+		return vm.call(t, h, g, ldv(base+8), a.v())
+	}
+	r := vm.call(t, h, g, a.v(), newTarget)
+	if r != Exc && !r.isObj() {
+		vm.proxyFail("construct", 0, "trap returned non-object ('"+vm.describe(r)+"')")
+		return Exc
+	}
+	return r
+}
+
+// newProxy is ProxyCreate.
+func (vm VM) newProxy(target, handler Value) Value {
+	if !target.isObj() || !handler.isObj() {
+		return vm.throwType("Cannot create proxy with a non-object as target or handler")
+	}
+	o := vm.newExotic(KProxy, Null, prxCount)
+	o.setF(vm, prxTarget, target)
+	o.setF(vm, prxHandler, handler)
+	addFlags(uintptr(o), Obj(target).flags()&(OFCallable|OFCtor))
+	return o.v()
+}
+
+// callBound shifts the bound arguments in.
+func (vm VM) callBound(o Obj, base uintptr, argc int, newTarget Value) Value {
+	s := vm.s()
+	args := Obj(o.f(boundArgs))
+	n := int(args.arrLen())
+	if base+uintptr(argc+n+2)*8 > s.spLimit || vm.stackLowNow() {
+		return vm.throwOverflow()
+	}
+	if n > 0 {
+		moveMem(base+16+uintptr(n)*8, base+16, argc*8)
+		copyMem(base+16, args.elems()+valsHdr, n*8)
+	}
+	t := o.f(boundTarget)
+	stv(base, t)
+	if newTarget == Undefined {
+		stv(base+8, o.f(boundThis))
+	} else {
+		if newTarget == o.v() {
+			newTarget = t
+		}
+		if !isCtor(t) {
+			return vm.throwTypeK("%v is not a constructor", 0, t)
+		}
+	}
+	return vm.invoke(base, argc+n, newTarget)
+}

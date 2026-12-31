@@ -1,0 +1,433 @@
+// Package syntax parses JavaScript. A Tree is flat: nodes live in one array
+// and refer to each other by index, so building one is a series of appends and
+// dropping it is a few frees. The parser also builds the scopes and resolves
+// identifiers, since early errors need both.
+//
+// Text is WTF-8: UTF-8 in which a lone surrogate is encoded as three bytes.
+// Offsets are bytes of the source.
+package syntax
+
+// NodeID indexes Tree.Nodes; 0 is "none" (an elided part, an array hole). A
+// few nodes belong to nothing (labels, the async of an arrow function): walk
+// the tree from Funcs, not the array.
+type NodeID = int32
+
+// StrID indexes Tree.Strs (each text once); 0 is the empty string.
+type StrID = int32
+
+// VarID indexes Tree.Vars; 0 is "none".
+type VarID = int32
+
+// ScopeID indexes Tree.Scopes; 0 is "none".
+type ScopeID = int32
+
+// FuncID indexes Tree.Funcs; 0 is "none". Funcs[1] is the program (script,
+// module, eval code) or, from ParseFunction, the function asked for.
+type FuncID = int32
+
+// Node is any piece of syntax. What A, B, C, D, the list, Str, Num and Op mean
+// depends on Kind and is written at the kinds. List returns the children at
+// Tree.Lists[L : L+N].
+type Node struct {
+	Kind       Kind
+	Op         Op
+	Flags      uint16
+	Pos, End   uint32
+	A, B, C, D NodeID
+	L, N       int32
+	Str        StrID
+	Scope      ScopeID // the scope the node opens, if any
+	Num        float64
+}
+
+type Kind uint8
+
+const (
+	KNone Kind = iota
+
+	// --- expressions ---
+
+	KIdent  // Str name; A VarID it resolves to, 0 if none here (global, an outer function's when reparsed, dynamic); FDynamic if a with or a sloppy direct eval may shadow it; FBinding where it declares, FStore where it is assigned, FTDZ if this use needs the initialization check
+	KNumber // Num
+	KString // Str
+	KBigInt // Str: decimal digits
+	KRegExp // Str pattern; A StrID of the flags
+	KTemplate       // list: KTemplateStr, expr, KTemplateStr, … (odd count)
+	KTemplateStr    // Str cooked, -1 if it has an invalid escape (tagged only); A StrID raw (line ends normalized)
+	KTagged         // A tag, B KTemplate
+	KNull
+	KTrue
+	KFalse
+	KThis
+	KSuper      // only as A of KMember, KIndex, KCall; A 1 when called
+	KNewTarget
+	KImportMeta
+	KArray      // list: expr, KSpread, or 0 for a hole
+	KObject     // list: KProperty, KSpread
+	KProperty   // A key (KString, KNumber, KBigInt, or any expr with FComputed), B value; Op PropInit, PropGet, PropSet, PropMethod, PropShorthand, PropProto (__proto__: v)
+	KFunction   // A FuncID: function and arrow expressions, methods; FAnonFunc, see there
+	KClass      // Str name; A VarID of the outer binding (declarations), B superclass, C FuncID of the constructor (0: default), D VarID of the inner name binding; list: KClassMember; Scope: the class scope (holds the name and private names)
+	KClassMember // A key as in KProperty or KPrivateName (0: static block); B KFunction (methods, accessors; field initializer or static block as a function), 0 for a field without initializer; Op PropMethod, PropGet, PropSet, PropField, PropBlock, PropAccessor; FStatic, FComputed
+	KPrivateName // Str without '#'; A VarID; B StrID with the '#'
+	KUnary      // Op TNot TTilde TPlus TMinus TTypeof TVoid TDelete; A
+	KUpdate     // Op TInc TDec; A target; FPrefix
+	KBinary     // Op; A, B
+	KLogical    // Op TAndAnd TOrOr TQuestQuest; A, B
+	KAssign     // Op TAssign or the binary/logical operator of a compound one; A target or pattern, B value
+	KCond       // A ? B : C
+	KCall       // A callee, C as in KMember, list args (expr, KSpread); FOptional for f?.(); FEval: a direct eval candidate (callee is the name eval), then B is 1 if the code around is strict
+	KNew        // A callee, list args
+	KMember     // A object, Str name, C the offset of the name (KIndex: of the bracket), where errors are reported; FOptional for a?.b
+	KIndex      // A object, B key; FOptional
+	KPrivateMember // A object, B KPrivateName; FOptional
+	KPrivateIn  // A KPrivateName, B object
+	KOptChain   // A: the whole chain; a nullish FOptional link inside ends the chain here with undefined
+	KSeq        // list
+	KSpread     // A
+	KYield      // A (or 0); FDelegate for yield*
+	KAwait      // A
+	KImportCall // A specifier, B options (or 0); Op 0, or ImportSource / ImportDefer
+	KParen      // never produced: parentheses only set FParen; the naming of functions is decided by FAnonFunc
+
+	// --- patterns; a target is KIdent, KMember, KIndex, KPrivateMember, or a pattern ---
+	// In sloppy code the target of KAssign, KUpdate, KForIn and KForOf may also be a
+	// KCall: call it, then throw a ReferenceError (Annex B.3.8).
+
+	KArrayPattern  // list: target, KDefault, KRest, or 0
+	KObjectPattern // list: KPropPattern, KRest
+	KPropPattern   // A key as in KProperty (FComputed), B target or KDefault
+	KDefault       // A target, B default value
+	KRest          // A target
+
+	// --- statements ---
+
+	KVar        // Op TVar TLet TConst TUsing; FAwait for await using; list: KDeclarator
+	KDeclarator // A target, B init (or 0)
+	KExprStmt   // A; FDirective for a directive prologue
+	KBlock      // list; Scope if it declares anything
+	KEmpty
+	KIf       // A test, B then, C else
+	KFor      // A init (KVar or expr), B test, C update, D body; Scope for let/const heads
+	KForIn    // A KVar with one declarator, or target; B object; D body; Scope: the head's bindings (also the TDZ scope of B)
+	KForOf    // as KForIn; FAwait
+	KWhile    // A test, D body
+	KDoWhile  // A test, D body
+	KReturn   // A
+	KBreak    // Str label, 0 if none
+	KContinue // Str label
+	KThrow    // A
+	KTry      // A block, B KCatch, C finally block
+	KCatch    // A param target (or 0), B block; Scope: the parameter's
+	KSwitch   // A discriminant; list: KCase; Scope
+	KCase     // A test, 0 for default; list: statements
+	KLabeled  // Str label, A statement
+	KWith     // A object, D body; Scope of kind ScopeWith
+	KDebugger
+	KFuncDecl // A FuncID, B VarID; C VarID of the var binding Annex B.3.3 copies it to, 0 if none. As the body of an if it is wrapped in a KBlock of its own
+	// KClass is also a statement (A != 0).
+	KExportDefault // A: expr, KFuncDecl or KClass; B VarID of *default* (expression, anonymous function or class)
+)
+
+// Op is an operator or a refinement of a node: one of the operator tokens (T…)
+// or one of these.
+type Op uint8
+
+const (
+	PropInit Op = 200 + iota
+	PropGet
+	PropSet
+	PropMethod
+	PropShorthand
+	PropProto
+	PropField
+	PropBlock
+	PropAccessor
+	ImportSource
+	ImportDefer
+)
+
+// Node flags.
+const (
+	FComputed uint16 = 1 << iota
+	FStatic
+	FPrefix
+	FOptional
+	FDelegate
+	FAwait
+	FDirective
+	FDynamic
+	FEval
+	FParen    // the expression was in parentheses
+	FTrailing // reserved
+	// FAnonFunc: an anonymous function, arrow or class named by where it
+	// stands (IsFunctionDefinition and NamedEvaluation). When that name is
+	// known here, Func.Name (KClass: Str) has it already, "default" and "#x"
+	// included; it is 0 when the key is computed or a number, and the
+	// compiler names it at run time. The same holds for methods, without the
+	// flag. "get " and "set " are not part of Name.
+	FAnonFunc
+	FEscaped // reserved
+	FBinding // a KIdent that declares: not a use
+	FStore   // a KIdent that is written: an assignment, ++, or a var with an initializer
+	FTDZ     // a KIdent whose binding may be uninitialized at this use: check it
+)
+
+// Var is a binding.
+type Var struct {
+	Name  StrID
+	Kind  VarKind
+	Scope ScopeID
+	Flags uint16
+	Pos   uint32
+	// Slot is for the compiler: a register or an environment slot.
+	Slot int32
+}
+
+type VarKind uint8
+
+const (
+	VarVar      VarKind = iota // var, and functions at function level
+	VarParam
+	VarLet
+	VarConst
+	VarClass    // class declaration (let-like)
+	VarFunc     // function declared in a block (let-like, initialized at block entry)
+	VarCatch    // simple catch parameter
+	VarFuncName // a named function expression's own name (assignment is ignored, or throws in strict code)
+	VarClassName // the inner name of a class (const)
+	VarImport   // imported binding (const, lives in another module)
+	VarPrivate  // private name
+	VarUsing
+	VarArguments // the implicit arguments object, made only if referenced
+	VarDefault   // *default*
+)
+
+// Var flags.
+const (
+	VCaptured  uint16 = 1 << iota // referenced from an inner function (or could be, through eval)
+	// VAssigned: assigned after its declaration. Without it a let, const or
+	// class keeps the value of its declaration, and a var, parameter or
+	// function the one it has at entry: a var with an initializer is assigned.
+	VAssigned
+	// VNeedsTDZ: some use may run before initialization, so the binding must
+	// start out empty; the uses to check have FTDZ. Always set for exported
+	// and script-level lexical bindings, which code elsewhere can reach, for
+	// what a direct eval can see, and for imports (but not namespaces).
+	VNeedsTDZ
+	VIsFunc                       // a VarVar whose value is a function declaration's
+	VLexicalParam                 // reserved
+	VPrivStatic                   // private name of a static member
+	VPrivMethod
+	VPrivGet
+	VPrivSet
+	VExported
+	VReferenced
+	VBlockFunc // a VarVar that is there only for a function declared in a block (Annex B)
+)
+
+type ScopeKind uint8
+
+const (
+	ScopeNone ScopeKind = iota
+	ScopeScript
+	ScopeModule
+	ScopeEval
+	ScopeFunc     // parameters, and the body when there are no parameter expressions
+	// ScopeBody: the body's vars, apart from parameters that have expressions.
+	// A VarVar here starts with the value of the ScopeFunc variable of its name.
+	ScopeBody
+	ScopeLexical  // unused: the body's let/const are in ScopeFunc or ScopeBody
+	ScopeBlock
+	ScopeFor
+	ScopeCatch
+	ScopeSwitch
+	ScopeWith
+	ScopeClass
+	ScopeFuncName // holds only a function expression's own name; its Func is that function
+)
+
+// Scope is a scope that declares something (or a with, or a function's).
+// Scopes that turned out empty have Kind ScopeNone and are not referred to.
+type Scope struct {
+	Kind   ScopeKind
+	Flags  uint16
+	Parent ScopeID
+	Func   FuncID
+	// Vars are Tree.ScopeVars[L : L+N], in declaration order.
+	L, N int32
+}
+
+// Scope flags.
+const (
+	SHasEval     uint16 = 1 << iota // a sloppy or strict direct eval is inside (in this function or an inner one): every visible variable is captured
+	SSloppyEval                     // a sloppy direct eval directly in this function may add vars
+	SHasCaptured                    // some variable of the scope is captured, so it needs an environment
+	SInWith
+)
+
+// Func is a function, or the program.
+type Func struct {
+	Name       StrID
+	Flags      uint32
+	Parent     FuncID
+	Pos, End   uint32 // the source text for toString, methods and classes from their first token
+	ParamsPos  uint32 // where ParseFunction starts again: the parameter list, or an arrow's parameters
+	Length     int32  // the length property
+	NameScope  ScopeID // ScopeFuncName or 0
+	Scope      ScopeID // ScopeFunc (or the program's scope)
+	BodyScope  ScopeID // ScopeBody when separate, else 0
+	Params     int32   // Tree.Lists index of the parameters: target, KDefault, KRest
+	NParams    int32
+	Body       int32 // Tree.Lists index of the statements; for an arrow with an expression body, one KReturn
+	NBody      int32
+	Class      NodeID // for constructors, field initializers, static blocks: the class
+	This       VarID  // reserved
+	// Arguments is the variable to initialize with the arguments object, 0 if
+	// none is needed: a VarArguments, or the VarVar of a `var arguments`.
+	Arguments  VarID
+	NNodes     int32  // how many nodes the function has, inner functions included: its weight for lazy compilation
+}
+
+// Func flags.
+const (
+	FnArrow uint32 = 1 << iota
+	FnAsync
+	FnGenerator
+	FnStrict
+	FnMethod
+	FnGetter
+	FnSetter
+	FnCtor
+	FnDerived
+	FnFieldInit
+	FnStaticBlock
+	FnExprBody
+	FnSimpleParams
+	FnUsesThis      // this, or an arrow or eval inside that uses it
+	FnUsesArguments
+	FnUsesNewTarget
+	FnUsesSuper     // super property access here or in an arrow inside: it needs a home object
+	FnSuperCall     // super() here or in an arrow inside
+	FnHasEval       // a direct eval here
+	FnHasDirectives // it has a "use strict" of its own
+	FnDecl
+	FnExpr
+	FnProgram
+	FnModule
+	FnHasAwait  // top-level await (modules)
+	FnInnerFunc // it contains functions
+	FnCapturesThis // an inner arrow, field or eval uses this/super/new.target of this function
+	FnHasTry
+	FnParamExprs // some parameter has an expression (default or computed key)
+	FnClassFieldArrow // reserved
+)
+
+// Import is one import binding or one star import.
+// Import requests are kept in source order, each (specifier, attributes, phase)
+// once.
+type Import struct {
+	Request int32 // index into Module.Requests
+	Name    StrID // the exported name wanted; "*" for a namespace, "" for import source
+	Var     VarID
+	Pos     uint32
+}
+
+// Export is one export entry. Exporting an imported binding is a re-export, as
+// in the specification, unless it is a namespace or a source.
+type Export struct {
+	Name    StrID // the exported name; "" for export * from
+	Var     VarID // a local binding, or 0
+	Request int32 // >= 0: re-exported from there
+	From    StrID // the name there; "*" for a namespace or a star
+	Pos     uint32
+}
+
+type Request struct {
+	Specifier StrID
+	// Attrs are key, value pairs of import attributes: Module.Attrs[L : L+N].
+	L, N  int32
+	Phase Op // 0, ImportSource, ImportDefer
+	Pos   uint32
+}
+
+type Module struct {
+	Requests Vec[Request]
+	Attrs    Vec[StrID]
+	Imports  Vec[Import]
+	Exports  Vec[Export]
+}
+
+// Tree is the result of a parse. Element 0 of Nodes, Vars, Scopes and Funcs is
+// unused.
+type Tree struct {
+	Tagged bool // it has a tagged template
+	Nodes     Vec[Node]
+	Lists     Vec[int32]
+	Strs      Vec[string]
+	Vars      Vec[Var]
+	Scopes    Vec[Scope]
+	ScopeVars Vec[VarID]
+	Funcs     Vec[Func]
+	Module    Module
+	// RegExps are the KRegExp nodes: their patterns are not checked here (the
+	// flags are), the caller does that.
+	RegExps Vec[NodeID]
+	Callers bool // mentions x.arguments, x.caller or one of these as a string
+	// SourceURL and SourceMapURL come from //# comments.
+	SourceURL, SourceMapURL string
+	events Vec[int32] // only for its memory, see Recycle
+}
+
+// Error is an early error.
+type Error struct {
+	Msg       string
+	Pos, End  uint32
+	Reference bool // a ReferenceError, not a SyntaxError
+}
+
+func (e *const Error) Error() string { return e.Msg }
+
+// Context is what the surroundings of eval code, of a function parsed again, or
+// of `new Function` code allow.
+type Context struct {
+	Strict      bool
+	InFunction  bool // new.target is allowed
+	InMethod    bool // super.x is allowed
+	InDerived   bool // super() is allowed
+	InField     bool // arguments is not allowed (class field initializers, static blocks)
+	InAsync     bool
+	InGenerator bool
+	Module      bool // code of a module: for ParseFunction
+	// Private are the private names visible outside, without '#'. ParseEval
+	// needs them; ParseFunction takes for granted that they exist.
+	Private Vec[string]
+	// Dynamic: a with or a sloppy direct eval around may add names, so those not
+	// resolved here get FDynamic.
+	Dynamic bool
+	// Name is, for ParseFunction, the function expression's own name: it is
+	// before paramsPos, and gives NameScope. Empty if it has none.
+	Name string
+	// StackBytes is how much native stack the parser may use, 0 for 1 MiB.
+	StackBytes int
+	// Flags are the function's own (FnArrow, FnAsync, FnMethod, FnCtor, …) for
+	// ParseFunction.
+	Flags uint32
+}
+
+// The entry points, in parse.goc:
+//
+//	func ParseScript(src []const byte) (Tree, ?Error)
+//	func ParseModule(src []const byte) (Tree, ?Error)
+//	func ParseEval(src []const byte, cx *const Context) (Tree, ?Error)
+//	// ParseFunction parses again the function whose Func had these ParamsPos
+//	// and End. The rest of the source is not looked at. Its scopes, their
+//	// variables and flags come out as in the first parse, but functions may be
+//	// numbered differently: match them by ParamsPos and FnArrow (a field
+//	// initializer that is an arrow function starts where that one does).
+//	func ParseFunction(src []const byte, paramsPos, end uint32, cx *const Context) (Tree, ?Error)
+//	// For the context of an arrow function, InAsync and InGenerator are about
+//	// the function directly around it.
+//	// ParseDynamicFunction checks the pieces of new Function(params, body) and
+//	// friends on their own, then together; flags are FnAsync, FnGenerator.
+//	// Funcs[1] of the tree is the function, which src is the text of.
+//	func ParseDynamicFunction(params, body []const byte, flags uint32) (src Vec[byte], tree Tree, err ?Error)

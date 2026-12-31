@@ -1,0 +1,412 @@
+package vm
+
+import (
+	"mem"
+	"os"
+	"sync"
+	"sync/atomic"
+	"thread"
+
+	"github.com/qizhanchan/goc-jsvm/asm"
+)
+
+// Background Tier-2 compilation.
+//
+// Building the IR graph (o.build) reads live ICs, shapes and profiles, so it
+// runs on the VM thread (fast single pass over bytecode). All heavy backend
+// stages (o.passes, o.allocate, o.assemble) run on a dedicated helper thread
+// with its own ograph and asm.Asm, touching only immutable VM tables and
+// snapshotted IC/realm data. Before handing a job off, every referenced cell
+// and shape is pinned in CodeData.kept and Code.info is rooted in bgOpt.inFlight
+// so GC cannot collect them while the helper runs. Finished machine code is
+// installed into jitState.space on the VM thread in drainOpt.
+
+var bgOptOff = os.Getenv("GOCJS_BG_OPT") == "0"
+
+const (
+	bgMaxInFlight = 8
+	bgMaxPool     = 1 // 3 MB each
+)
+
+type bgJob struct {
+	og    ograph
+	as    asm.Asm
+	code  uintptr // *Code
+	info  uintptr
+	entry int32
+	gen   uint32
+	nodes int
+	bail  string
+	ok    bool
+}
+
+type bgTrack struct {
+	code  uintptr // *Code
+	info  uintptr
+	entry int32
+	gen   uint32
+}
+
+type bgQueues struct {
+	pending Vec[uintptr] // *bgJob
+	ready   Vec[uintptr] // *bgJob
+	pool    Vec[uintptr] // *bgJob
+	quit    bool
+}
+
+type bgOpt struct {
+	mu        sync.Mutex[bgQueues]
+	gate      sync.WaitGroup
+	armed     atomic.Uint32
+	wake      atomic.Uint32
+	readyFlag atomic.Uint32
+	gone      atomic.Uint32
+	// Main-thread only: keeps KInfo/Code rooted while compiling.
+	inFlight Vec[bgTrack]
+}
+
+func bgAt(p uintptr) *bgOpt { return unsafe(unsafe.FromAddr[bgOpt](p).Raw()) }
+func jobAt(p uintptr) *bgJob { return unsafe(unsafe.FromAddr[bgJob](p).Raw()) }
+
+func (vm VM) bgOptEnabled() bool {
+	return !bgOptOff && (!vm.x().opts.EagerOpt || vm.x().opts.BgOpt) && optTrace == "" && !perfAsm && optOnly == "" && optFrom == 0 && optTo == 1<<30
+}
+
+func (bg *bgOpt) signal() {
+	bg.wake.Store(1)
+	if bg.armed.CompareAndSwap(1, 0) {
+		bg.gate.Done()
+	}
+}
+
+func (vm VM) ensureBgOpt() *bgOpt {
+	j := vm.j()
+	if j.bg != 0 {
+		return bgAt(j.bg)
+	}
+	b := Box(bgOpt{mu: sync.NewMutex(bgQueues{})})
+	b.gate.Add(1)
+	b.armed.Store(1)
+	p := unsafe.Leak(move b).Addr()
+	j.bg = p
+	h := thread.SpawnStack(4<<20, Box(move func() { optWorker(vm, p) }))
+	h.Detach()
+	return bgAt(p)
+}
+
+func optWorker(vm VM, p uintptr) {
+	bg := bgAt(p)
+	for {
+		bg.gate.Wait()
+		bg.gate.Add(1)
+		bg.armed.Store(1)
+		if bg.wake.Swap(0) == 0 {
+			continue
+		}
+		for {
+			jobPtr := uintptr(0)
+			quit := false
+			bg.mu.With(func(q *bgQueues) {
+				if len(q.pending) > 0 {
+					jobPtr = q.pending.Remove(0)
+				} else if q.quit {
+					quit = true
+				}
+			})
+			if jobPtr == 0 {
+				if quit {
+					bg.gone.Store(1)
+					return
+				}
+				break
+			}
+			job := jobAt(jobPtr)
+			o := og(unsafe.Of(&job.og).Addr())
+			o.passes(vm)
+			if !o.failed() {
+				o.allocate()
+			}
+			ok := false
+			if !o.failed() {
+				ok = o.assemble(vm, unsafe(unsafe.FromAddr[Code](job.code).Raw()), unsafe.Of(&job.as).Addr())
+			}
+			job.ok = ok
+			job.bail = o.g().bail
+			job.nodes = len(o.g().n)
+			bg.mu.With(func(q *bgQueues) {
+				q.ready = append(q.ready, jobPtr)
+			})
+			bg.readyFlag.Store(1)
+		}
+	}
+}
+
+func (bg *bgOpt) takeJob() uintptr {
+	p := uintptr(0)
+	bg.mu.With(func(q *bgQueues) {
+		if n := len(q.pool); n > 0 {
+			p = q.pool[n-1]
+			q.pool.Truncate(n - 1)
+		}
+	})
+	if p != 0 {
+		return p
+	}
+	b := Box(bgJob{})
+	b.og.n = make(Vec[onode], 0, maxNodes)
+	return unsafe.Leak(move b).Addr()
+}
+
+func (bg *bgOpt) putJob(p uintptr) {
+	job := jobAt(p)
+	job.as.Reset()
+	job.code = 0
+	job.info = 0
+	job.bail = ""
+	kept := false
+	bg.mu.With(func(q *bgQueues) {
+		if len(q.pool) < bgMaxPool {
+			q.pool = append(q.pool, p)
+			kept = true
+		}
+	})
+	if !kept {
+		j := unsafe(unsafe.Adopt(unsafe.FromAddr[bgJob](p)))
+		j.og.n.Clear()
+	}
+}
+
+// dropPool frees the graphs that wait for the next job, 3 MB each.
+func (bg *bgOpt) dropPool() {
+	var old Vec[uintptr]
+	bg.mu.With(func(q *bgQueues) { old = mem.Take(&q.pool) })
+	for _, p := range old {
+		_ = unsafe(unsafe.Adopt(unsafe.FromAddr[bgJob](p)))
+	}
+}
+
+// drainOpt installs all completed background Tier-2 jobs on the main thread.
+func (vm VM) drainOpt() {
+	j := vm.j()
+	if j.bg == 0 {
+		return
+	}
+	bg := bgAt(j.bg)
+	bg.readyFlag.Store(0)
+	var done Vec[uintptr]
+	bg.mu.With(func(q *bgQueues) {
+		for i := 0; i < len(q.ready); i++ {
+			done = append(done, q.ready[i])
+		}
+		q.ready.Clear()
+	})
+	for i := 0; i < len(done); i++ {
+		jobPtr := done[i]
+		job := jobAt(jobPtr)
+		cp := job.code
+		c := unsafe(unsafe.FromAddr[Code](cp).Raw())
+		// Remove from inFlight.
+		for k := 0; k < len(bg.inFlight); k++ {
+			t := bg.inFlight[k]
+			if t.code == cp && t.entry == job.entry && t.gen == job.gen {
+				bg.inFlight[k] = bg.inFlight[len(bg.inFlight)-1]
+				bg.inFlight.Truncate(len(bg.inFlight) - 1)
+				break
+			}
+		}
+		d := c.dataRef()
+		if job.gen != d.bgGen || j.full || vm.s().jitOn < 0 {
+			bg.putJob(jobPtr)
+			continue
+		}
+		if job.ok {
+			p := j.space.Install(&job.as)
+			if p == 0 {
+				j.full = true
+			} else {
+				j.optWork += job.nodes
+				if job.entry == 0 {
+					c.entry = p
+				} else {
+					replaced := false
+					for k := 0; k < len(d.loops); k++ {
+						if d.loops[k].pc == job.entry {
+							d.loops[k].at = p
+							replaced = true
+							break
+						}
+					}
+					if !replaced {
+						d.loops = append(d.loops, loopCode{job.entry, p})
+					}
+					c.setRes(job.entry, p)
+				}
+				mapCode("opt", vm.codeLabel(c.info), p, j.space.SizeOf(p))
+			}
+		} else if job.bail == bailArgs && !d.noArgs {
+			d.noArgs = true
+			c.heat = 64
+		} else if job.entry == 0 {
+			c.jitState |= vm.noStart(c)
+		} else {
+			d.loops = append(d.loops, loopCode{job.entry, 0})
+			c.setRes(job.entry, 0)
+		}
+		bg.putJob(jobPtr)
+	}
+}
+
+// noStart is what to note of a function that cannot be entered at its start in
+// the second tier: code that one of its loops has stays in use.
+func (vm VM) noStart(c *Code) uint32 {
+	d := c.dataRef()
+	for i := 0; i < len(d.loops); i++ {
+		if d.loops[i].at != 0 {
+			return jsNoStart
+		}
+	}
+	return jsNoOpt
+}
+
+// queueOpt builds the Tier-2 IR on the main thread and offloads passes,
+// register allocation, and codegen to the background worker.
+func (vm VM) queueOpt(c *Code, entry int32) uintptr {
+	j := vm.j()
+	if j.full || j.busy || vm.s().jitOn < 0 {
+		return 0
+	}
+	bg := vm.ensureBgOpt()
+	if bg.readyFlag.Load() != 0 {
+		vm.drainOpt()
+		if entry == 0 && c.entry != c.base {
+			return c.entry
+		}
+		if entry > 0 {
+			d := c.dataRef()
+			for i := 0; i < len(d.loops); i++ {
+				if d.loops[i].pc == entry {
+					return d.loops[i].at
+				}
+			}
+		}
+	}
+	cp := unsafe.Of(c).Addr()
+	for i := 0; i < len(bg.inFlight); i++ {
+		if bg.inFlight[i].code == cp && bg.inFlight[i].entry == entry {
+			c.heat = 64
+			return 0
+		}
+	}
+	if len(bg.inFlight) >= bgMaxInFlight {
+		c.heat = 400
+		return 0
+	}
+	j.busy = true
+	vm.loadOptLib()
+	jobPtr := bg.takeJob()
+	job := jobAt(jobPtr)
+	o := og(unsafe.Of(&job.og).Addr())
+	why := uint32(0)
+	if c.dataRef().noArgs {
+		why |= whyNoArgs
+	}
+	vm.s().gcOff++
+	for tries := 0; tries < 5; tries++ {
+		o.resetFor(vm, c, entry, why)
+		o.build(vm, c, entry)
+		if !o.failed() {
+			break
+		}
+		switch o.g().bail {
+		case bailArgs:
+			why |= whyNoArgs
+		case bailLoop:
+			why |= whyAllPhis
+		case bailCtor:
+		default:
+			tries = 5
+		}
+	}
+	failed := o.failed()
+	if !failed {
+		o.keepNodes(vm, c)
+	}
+	vm.s().gcOff--
+	j.busy = false
+	if failed {
+		bg.putJob(jobPtr)
+		if entry == 0 {
+			c.jitState |= vm.noStart(c)
+		} else {
+			d := c.dataRef()
+			d.loops = append(d.loops, loopCode{entry, 0})
+			c.setRes(entry, 0)
+		}
+		return 0
+	}
+	gen := c.dataRef().bgGen
+	job.code = cp
+	job.info = c.info
+	job.entry = entry
+	job.gen = gen
+	job.ok = false
+	job.bail = ""
+	bg.inFlight = append(bg.inFlight, bgTrack{code: cp, info: c.info, entry: entry, gen: gen})
+	bg.mu.With(func(q *bgQueues) {
+		q.pending = append(q.pending, jobPtr)
+	})
+	bg.signal()
+	c.heat = 64
+	return 0
+}
+
+func (vm VM) markOptRoots() {
+	if vm.x().jit == 0 {
+		return
+	}
+	j := vm.j()
+	if j.bg == 0 {
+		return
+	}
+	bg := bgAt(j.bg)
+	for i := 0; i < len(bg.inFlight); i++ {
+		if info := bg.inFlight[i].info; info != 0 {
+			vm.mark(info)
+		}
+	}
+}
+
+func (vm VM) bgOptClose() {
+	j := vm.j()
+	if j.bg == 0 {
+		return
+	}
+	bg := bgAt(j.bg)
+	bg.mu.With(func(q *bgQueues) {
+		q.quit = true
+	})
+	bg.signal()
+	for bg.gone.Load() == 0 {
+		_ = unsafe(cYield())
+	}
+	bg.mu.With(func(q *bgQueues) {
+		for _, p := range q.pending {
+			job := unsafe(unsafe.Adopt(unsafe.FromAddr[bgJob](p)))
+			job.og.n.Clear()
+		}
+		for _, p := range q.ready {
+			job := unsafe(unsafe.Adopt(unsafe.FromAddr[bgJob](p)))
+			job.og.n.Clear()
+		}
+		for _, p := range q.pool {
+			job := unsafe(unsafe.Adopt(unsafe.FromAddr[bgJob](p)))
+			job.og.n.Clear()
+		}
+		q.pending.Clear()
+		q.ready.Clear()
+		q.pool.Clear()
+	})
+	b := unsafe(unsafe.Adopt(unsafe.FromAddr[bgOpt](j.bg)))
+	j.bg = 0
+	b.inFlight.Clear()
+}

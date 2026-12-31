@@ -1,0 +1,115 @@
+package vm
+
+import (
+	"mem"
+
+	"github.com/qizhanchan/goc-jsvm/syntax"
+)
+
+// Functions are compiled when they are first called. The tree of the script is
+// kept for some time for that, or each would be parsed again, along with all that
+// is in it: most of what runs at the start of a program does so soon.
+
+type keptTree struct {
+	t  syntax.Tree
+	ts treeState
+}
+
+type treeEntry struct {
+	id   uint32
+	p    uintptr // *keptTree
+	size int
+	age  int // collections since it was used
+}
+
+type treeCache struct {
+	e    Vec[treeEntry]
+	next uint32
+	size int
+	busy int // one of them is being compiled from
+	spare int // full collections since a tree went
+}
+
+const (
+	maxTreeBytes = 128 << 20
+	maxTreeAge   = 2
+)
+
+// newTreeID marks the functions that will be made from a tree.
+func (vm VM) newTreeID() uint32 {
+	x := &vm.x().trees
+	x.next++
+	return x.next
+}
+
+// keepTree is called after what t is the tree of was compiled with ts.
+func (vm VM) keepTree(move t syntax.Tree, move ts treeState) {
+	if ts.id == 0 || len(t.Funcs) <= 2 {
+		syntax.Recycle(move t)
+		return
+	}
+	x := &vm.x().trees
+	n := len(t.Nodes)*56 + len(t.Lists)*4 + len(t.Vars)*32 + len(t.Funcs)*80 + len(t.Strs)*16
+	if n > maxTreeBytes {
+		return
+	}
+	for x.busy == 0 && len(x.e) > 0 && x.size+n > maxTreeBytes {
+		vm.dropTree(0)
+	}
+	id := ts.id
+	p := unsafe.Leak(Box(keptTree{t: move t, ts: move ts})).Addr()
+	x.e = append(x.e, treeEntry{id: id, p: p, size: n})
+	x.size += n
+}
+
+func (vm VM) dropTree(i int) {
+	x := &vm.x().trees
+	b := unsafe(unsafe.Adopt(unsafe.FromAddr[keptTree](x.e[i].p)))
+	syntax.Recycle(mem.Take(&b.t))
+	x.spare = 0
+	x.size -= x.e[i].size
+	_ = x.e.Remove(i)
+}
+
+// ageTrees runs after a collection.
+func (vm VM) ageTrees(full bool) {
+	x := &vm.x().trees
+	if full {
+		if x.spare++; x.spare == 4 {
+			syntax.DropSpare()
+		}
+	}
+	if x.busy != 0 {
+		return
+	}
+	for i := len(x.e) - 1; i >= 0; i-- {
+		x.e[i].age++
+		if x.e[i].age > maxTreeAge {
+			vm.dropTree(i)
+		}
+	}
+}
+
+// fromTree compiles a function from the tree it was found in; false if that is
+// gone. ok is whether the function could be compiled.
+func (vm VM) fromTree(info uintptr) (done, ok bool) {
+	d := vm.infoData(info)
+	if d.tree == 0 {
+		return false, false
+	}
+	x := &vm.x().trees
+	for i := len(x.e) - 1; i >= 0; i-- {
+		if x.e[i].id != d.tree {
+			continue
+		}
+		x.e[i].age = 0
+		k := unsafe(unsafe.FromAddr[keptTree](x.e[i].p).Raw())
+		script := d.script
+		o := compileOpts{outer: d.outer, hasFields: infoFlags(info)&ifHasFields != 0}
+		x.busy++
+		ok = vm.compileFunc(&k.t, &k.ts, &script, syntax.FuncID(d.fn), &o, info)
+		vm.x().trees.busy--
+		return true, ok
+	}
+	return false, false
+}

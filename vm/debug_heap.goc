@@ -1,0 +1,727 @@
+package vm
+
+import (
+	"mem"
+	"shared"
+	"slices"
+	"strconv"
+	"strings"
+	"unicode/utf16"
+)
+
+// The heap as DevTools' Memory panel reads it: V8's snapshot format, and
+// samples of where memory that is still in use was allocated.
+
+type heapSampler struct {
+	sampling bool
+	wantRoots bool
+	rootCells Vec[uintptr]
+	nodes    Vec[profNode] // hits are not used
+	samples  Vec[heapSample]
+	ordinal  int
+}
+
+type heapSample struct {
+	cell uintptr
+	size int
+	node int
+	at   int
+}
+
+// noteRoots keeps what a collection starts from; it runs before drain.
+func (vm VM) noteRoots() {
+	d := vm.dbg()
+	d.rootCells.Clear()
+	d.rootCells = append(d.rootCells, vm.h().marks[:]...)
+}
+
+const (
+	ndHidden = iota
+	ndArray
+	ndString
+	ndObject
+	ndCode
+	ndClosure
+	ndRegExp
+	ndNumber
+	ndNative
+	ndSynthetic
+	ndConcat
+	ndSliced
+	ndSymbol
+	ndBigInt
+	ndShape
+)
+
+const (
+	egContext = iota
+	egElement
+	egProperty
+	egInternal
+	egHidden
+	egShortcut
+	egWeak
+)
+
+const snapshotMeta = `{"node_fields":["type","name","id","self_size","edge_count","detachedness"],"node_types":[["hidden","array","string","object","code","closure","regexp","number","native","synthetic","concatenated string","sliced string","symbol","bigint","object shape"],"string","number","number","number","number"],"edge_fields":["type","name_or_index","to_node"],"edge_types":[["context","element","property","internal","hidden","shortcut","weak"],"string_or_number","node"],"trace_function_info_fields":["function_id","name","script_name","script_id","line","column"],"trace_node_fields":["id","function_info_index","count","size","children"],"sample_fields":["timestamp_us","last_assigned_id"],"location_fields":["object_index","script_id","line","column"]}`
+
+type snapshot struct {
+	vm     VM
+	cells  Vec[uintptr]
+	strs   Vec[string]
+	index  map[string]int
+	edges  Vec[byte]
+	nodes  Vec[byte]
+	nedge  int // in all
+	mine   int // of the node being written
+	seen   Vec[uintptr] // its targets, for the scan of what is left
+	scopes map[uintptr]shared.Ptr[SScope]
+	places Vec[fnPlace]
+	names  map[uint32]int // class names by shape
+}
+
+type fnPlace struct {
+	script, node int
+	pos          uint32
+	sc           shared.Ptr[Script]
+}
+
+func (x *snapshot) str(s string) int {
+	if i, ok := x.index[s]; ok {
+		return i
+	}
+	i := len(x.strs)
+	x.strs = append(x.strs, s)
+	x.index[s] = i
+	return i
+}
+
+func (x *const snapshot) find(c uintptr) int {
+	lo, hi := 0, len(x.cells)
+	for lo < hi {
+		m := (lo + hi) / 2
+		if x.cells[m] < c {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	if lo < len(x.cells) && x.cells[lo] == c {
+		return lo + syntheticNodes
+	}
+	return -1
+}
+
+const syntheticNodes = 2 // the root and (GC roots)
+
+func (x *snapshot) edgeTo(kind, name, node int) {
+	if x.nedge > 0 {
+		x.edges = append(x.edges, ',')
+	}
+	x.edges = strconv.AppendInt(move x.edges, int64(kind), 10)
+	x.edges = append(x.edges, ',')
+	x.edges = strconv.AppendInt(move x.edges, int64(name), 10)
+	x.edges = append(x.edges, ',')
+	x.edges = strconv.AppendInt(move x.edges, int64(node*6), 10)
+	x.nedge++
+	x.mine++
+}
+
+func (x *snapshot) edge(kind, name int, c uintptr) {
+	if n := x.find(c); n >= 0 {
+		x.edgeTo(kind, name, n)
+		x.seen = append(x.seen, c)
+	}
+}
+
+func (x *snapshot) edgeV(kind, name int, v Value) {
+	if v.isCell() {
+		x.edge(kind, name, uintptr(v))
+	}
+}
+
+func (x *snapshot) named(kind int, name string, v Value) {
+	n := x.str(name)
+	x.edgeV(kind, n, v)
+}
+
+func (x *snapshot) node(kind, name, id, size int) {
+	if len(x.nodes) > 0 {
+		x.nodes = append(x.nodes, ',', '\n')
+	}
+	for i, n := range [5]int{kind, name, id, size, x.mine} {
+		if i > 0 {
+			x.nodes = append(x.nodes, ',')
+		}
+		x.nodes = strconv.AppendInt(move x.nodes, int64(n), 10)
+	}
+	x.nodes = append(x.nodes, ',', '0')
+	x.mine = 0
+	x.seen.Clear()
+}
+
+// ownText is a string data property, read without making anything.
+func (vm VM) ownData(o Obj, k Key) Value {
+	s := o.shape(vm)
+	if s.flags()&SLazy != 0 {
+		return Undefined
+	}
+	i := s.find(k)
+	if i < 0 || prAttrs(s.props(), i)&AA != 0 {
+		return Undefined
+	}
+	return o.slot(s, prSlot(s.props(), i))
+}
+
+func (vm VM) quietName(f Value) string {
+	if !f.isObj() {
+		return ""
+	}
+	o := Obj(f)
+	n := vm.ownData(o, vm.nm(nName))
+	if !n.isStr() && o.kind() == KFunc {
+		n = ldv(o.info() + inName)
+	}
+	if n.isStr() {
+		return vm.shortText(Str(n))
+	}
+	return ""
+}
+
+func (vm VM) shortText(s Str) string {
+	if s.flags()&SFRope != 0 {
+		return "(concatenated string)"
+	}
+	if s.len() <= 1024 {
+		return vm.goStr(s)
+	}
+	t := vm.textOf(s)
+	u := make(Vec[uint16], 1024)
+	for i := 0; i < 1024; i++ {
+		u[i] = t.at(i)
+	}
+	return string(utf16.Decode(u[:])[:])
+}
+
+// classText is a class name found without making anything.
+func (vm VM) classText(o Obj) string {
+	k := vm.nm(nConstructor)
+	at := o
+	for i := 0; i < 100; i++ {
+		if at.kind() == KProxy {
+			break
+		}
+		if c := vm.ownData(at, k); c.isObj() {
+			if n := vm.quietName(c); n != "" {
+				return n
+			}
+		}
+		p := at.shape(vm).proto()
+		if !p.isObj() {
+			break
+		}
+		at = Obj(p)
+	}
+	return "Object"
+}
+
+func (x *snapshot) nameOfClass(o Obj) int {
+	id := o.shapeID()
+	if n, ok := x.names[id]; ok {
+		return n
+	}
+	n := x.str(x.vm.classText(o))
+	x.names[id] = n
+	return n
+}
+
+// HeapSnapshot gives out the heap as JSON, piece by piece.
+func (vm VM) HeapSnapshot(chunk func(text string)) {
+	d := vm.dbg()
+	s := vm.s()
+	if vm.h().marking {
+		vm.collect(true) // or what is marked so far would count as roots
+	}
+	d.wantRoots = true
+	vm.collect(true)
+	d.wantRoots = false
+	vm.finishSweep()
+	s.gcOff++
+	x := snapshot{vm: vm}
+	_ = x.str("")
+	h := vm.h()
+	for p := uint32(0); p < h.top; p++ {
+		pg := s.heapBase + uintptr(p)<<pageShift
+		switch h.pages[p] {
+		case pageSmall:
+			size := uintptr(ld32(pg + pgSize))
+			c := pg + pageHdr
+			for n := ld32(pg + pgCells); n > 0; n-- {
+				if ld64(c) != 0 && kindOf(c) != KFree {
+					x.cells = append(x.cells, c)
+				}
+				c += size
+			}
+		case pageLarge:
+			if c := pg + pageHdr; kindOf(c) != KFree {
+				x.cells = append(x.cells, c)
+			}
+		default:
+		}
+	}
+	// Whose variables an environment has, for their names.
+	for i := 0; i < len(x.cells); i++ {
+		if c := x.cells[i]; kindOf(c) == KFunc && infoFlags(Obj(c).info())&(ifNative|ifHost) == 0 {
+			x.nameEnvs(Obj(c))
+		}
+	}
+	// The root, then what a collection starts from.
+	x.edgeTo(egElement, 1, 1)
+	for _, r := range vm.x().realms {
+		if r.isKind(KVals) {
+			x.named(egShortcut, "global", valsAt(uintptr(r), rGlobalThis))
+		}
+	}
+	x.node(ndSynthetic, 0, 1, 0)
+	n := 0
+	slices.Sort(d.rootCells[:])
+	last := uintptr(0)
+	for i := 0; i < len(d.rootCells); i++ {
+		if c := d.rootCells[i]; c != last {
+			last = c
+			x.edge(egElement, n, c)
+			n++
+		}
+	}
+	d.rootCells.Clear()
+	gc := x.str("(GC roots)")
+	x.node(ndSynthetic, gc, 3, 0)
+	for i := 0; i < len(x.cells); i++ {
+		x.cell(x.cells[i], i+syntheticNodes)
+	}
+	total := len(x.cells) + syntheticNodes
+	chunk(`{"snapshot":{"meta":` + snapshotMeta + `,"node_count":` + strconv.Itoa(total) + `,"edge_count":` + strconv.Itoa(x.nedge) + `,"trace_function_count":0,"extra_native_bytes":0},"nodes":[`)
+	pieces(x.nodes[:], chunk)
+	chunk(`],"edges":[`)
+	pieces(x.edges[:], chunk)
+	chunk(`],"trace_function_infos":[],"trace_tree":[],"samples":[],"locations":[`)
+	x.locations(chunk)
+	chunk(`],"strings":[`)
+	var b strings.Builder
+	for i := 0; i < len(x.strs); i++ {
+		if i > 0 {
+			b.WriteString(",\n")
+		}
+		jsonText(&b, x.strs[i])
+		if b.Len() > 100000 {
+			chunk(b.String())
+			b.Reset()
+		}
+	}
+	b.WriteString("]}")
+	chunk(b.String())
+	s.gcOff--
+}
+
+func pieces(b []const byte, chunk func(text string)) {
+	for i := 0; i < len(b); i += 100000 {
+		chunk(string(b[i:min(i+100000, len(b))]))
+	}
+}
+
+func (x *snapshot) nameEnvs(f Obj) {
+	s := x.vm.infoData(f.info()).outer
+	env := f.f(fnEnv)
+	for s != nil && env.isCell() {
+		if s.hasEnv {
+			if _, have := x.scopes[uintptr(env)]; have {
+				return
+			}
+			x.scopes[uintptr(env)] = s
+			env = ldv(uintptr(env) + 8)
+		}
+		s = parentOf(s)
+	}
+}
+
+func (x *snapshot) locations(chunk func(text string)) {
+	slices.SortFunc(x.places[:], func(a, b fnPlace) int {
+		if a.script != b.script {
+			return a.script - b.script
+		}
+		return int(a.pos) - int(b.pos)
+	})
+	out := ""
+	script := -1
+	var p placer
+	for i := 0; i < len(x.places); i++ {
+		q := &x.places[i]
+		if q.script != script {
+			script = q.script
+			p = placer{}
+		}
+		sc := q.sc
+		l, c := p.to(&sc, q.pos)
+		if i > 0 {
+			out += ","
+		}
+		out += strconv.Itoa(q.node*6) + "," + strconv.Itoa(script) + "," + strconv.Itoa(l) + "," + strconv.Itoa(c)
+		if len(out) > 50000 {
+			chunk(out)
+			out = ""
+		}
+	}
+	chunk(out)
+}
+
+// placer is Script.place for ascending offsets.
+type placer struct{ at, line, col int }
+
+func (p *placer) to(s *const Script, pos uint32) (int, int) {
+	src := s.src[:]
+	n := min(int(pos), len(src))
+	for p.at < n {
+		c := src[p.at]
+		p.at++
+		switch {
+		case c == '\n' || c == '\r' && !(p.at < len(src) && src[p.at] == '\n'):
+			p.line++
+			p.col = 0
+		case c == 0xe2 && p.at+1 < len(src) && src[p.at] == 0x80 && src[p.at+1]&0xfe == 0xa8:
+			p.line++
+			p.at += 2
+			p.col = 0
+		case c&0xc0 != 0x80:
+			p.col++
+			if c >= 0xf0 {
+				p.col++
+			}
+		default:
+		}
+	}
+	if p.line == s.skip {
+		return p.line + s.line, p.col + s.col
+	}
+	return p.line + s.line, p.col
+}
+
+// cell writes the node of a cell and its edges.
+func (x *snapshot) cell(c uintptr, node int) {
+	vm := x.vm
+	size := vm.cellSize(c)
+	kind, name := ndHidden, 0
+	k := kindOf(c)
+	v := Value(c)
+	switch {
+	case k >= KObject:
+		o := Obj(c)
+		kind = ndObject
+		switch k {
+		case KFunc:
+			kind = ndClosure
+			name = x.str(vm.quietName(v))
+			if i := o.info(); infoFlags(i)&(ifNative|ifHost) == 0 {
+				d := vm.infoData(i)
+				x.places = append(x.places, fnPlace{d.script.id, node, d.paramsPos, d.script})
+			}
+		case KBound:
+			kind = ndClosure
+			name = x.str("native_bind")
+		case KRegExp:
+			kind = ndRegExp
+			if t := o.f(reSource); t.isStr() {
+				name = x.str(vm.shortText(Str(t)))
+			}
+		case KBuffer, KShared:
+			name = x.nameOfClass(o)
+			size += o.bufLen()
+		case KHost, KGlobal:
+			kind = ndNative
+			name = x.nameOfClass(o)
+			if k == KGlobal {
+				kind = ndObject
+			}
+		default:
+			name = x.nameOfClass(o)
+		}
+		x.object(o)
+	case k == KStr:
+		kind = ndString
+		if f := flagsOf(c); f&SFRope != 0 {
+			kind = ndConcat
+		} else if f&SFSlice != 0 {
+			kind = ndSliced
+		}
+		name = x.str(vm.shortText(Str(c)))
+	case k == KSym:
+		kind = ndSymbol
+		name = x.str("symbol")
+		if t := Sym(v).desc(); t.isStr() {
+			name = x.str(vm.shortText(Str(t)))
+		}
+	case k == KBig:
+		kind = ndBigInt
+		name = x.str("bigint")
+	case k == KShape:
+		kind = ndShape
+		name = x.str("system / Map")
+	case k == KProps, k == KTrans:
+		kind = ndShape
+		name = x.str("system / DescriptorArray")
+	case k == KVals, k == KSparse, k == KHash, k == KEphemeron:
+		kind = ndArray
+		name = x.str("")
+	case k == KRaw:
+		kind = ndHidden
+		name = x.str("system / ByteArray")
+	case k == KEnv:
+		kind = ndObject
+		name = x.str("system / Context")
+		x.named(egInternal, "previous", ldv(c+8))
+		var sc ?shared.Ptr[SScope] = nil
+		if s := &x.scopes[c]; s != nil {
+			sc = *s
+		}
+		if s := sc; s != nil {
+			for i := range s.vars {
+				w := &s.vars[i]
+				if at := c + envHdr + uintptr(w.slot)*8; w.slot < int32(ld32(c)) {
+					n := w.name
+					if n != "" && n[0] == '%' {
+						n = n[1:]
+					}
+					x.named(egContext, n, ldv(at))
+				}
+			}
+		}
+	case k == KRef:
+		name = x.str("system / Cell")
+		x.named(egInternal, "value", ldv(c+8))
+	case k == KAccessor:
+		kind = ndCode
+		name = x.str("system / AccessorPair")
+		x.named(egInternal, "getter", ldv(c+8))
+		x.named(egInternal, "setter", ldv(c+16))
+	case k == KInfo:
+		kind = ndCode
+		name = x.str(vm.quietInfo(c))
+		x.named(egInternal, "name", ldv(c+inName))
+		if ldp(c+inCode) != 0 {
+			q := codeOf(c)
+			size += int(q.nins)*9 + int(q.nics)*icSize
+			x.named(egInternal, "constants", Value(q.consts))
+		}
+	default:
+		name = x.str("system / Struct")
+	}
+	// Whatever else it refers to.
+	if !isLeaf(k) || k == KStr && flagsOf(c)&(SFRope|SFSlice) != 0 {
+		n := (vm.cellSize(c)) / 8
+		if k == KVals {
+			n = min(n, valsHdr/8+int(ld32(c+8)))
+		}
+		at := 0
+		for i := 1; i < n; i++ {
+			w := ldp(c + uintptr(i)*8)
+			if w&7 != 0 || w < vm.s().heapBase || w >= vm.s().heapEnd {
+				continue
+			}
+			t := vm.cellAt(w)
+			if t == 0 || t == c {
+				continue
+			}
+			known := false
+			for j := 0; j < min(len(x.seen), 64); j++ {
+				if x.seen[j] == t {
+					known = true
+				}
+			}
+			if known {
+				continue
+			}
+			at++
+			if e := x.find(t); e >= 0 {
+				x.edgeTo(egHidden, at, e)
+			}
+		}
+	}
+	x.node(kind, name, int((c-vm.s().heapBase)/8)|1, size)
+}
+
+func (vm VM) quietInfo(i uintptr) string {
+	if n := ldv(i + inName); n.isStr() {
+		return vm.shortText(Str(n))
+	}
+	return ""
+}
+
+func (x *snapshot) object(o Obj) {
+	vm := x.vm
+	s := o.shape(vm)
+	x.named(egInternal, "map", Value(uintptr(s)))
+	x.named(egProperty, "__proto__", s.proto())
+	if s.flags()&SLazy == 0 {
+		t := s.props()
+		for i := 0; i < s.count(); i++ {
+			k := prKey(t, i)
+			if k == 0 {
+				continue
+			}
+			v := o.slot(s, prSlot(t, i))
+			if !v.isCell() {
+				continue
+			}
+			n := x.keyName(k)
+			x.edgeV(egProperty, n, v)
+		}
+	}
+	if p := o.slots(); p != 0 {
+		x.named(egInternal, "properties", Value(p))
+	}
+	if e := o.elems(); e != 0 && e != vm.s().noElems {
+		x.named(egInternal, "elements", Value(vm.cellAt(e)))
+		if kindOf(e) == KVals {
+			for i := 0; i < valsLen(e); i++ {
+				x.edgeV(egElement, i, valsAt(e, i))
+			}
+		}
+	}
+	if o.kind() == KFunc {
+		x.named(egInternal, "shared", o.f(fnInfo))
+		x.named(egInternal, "context", o.f(fnEnv))
+	}
+}
+
+func (x *snapshot) keyName(k Key) int {
+	if k.isIdx() {
+		return x.str(strconv.Itoa(int(k.idx())))
+	}
+	if k.isSym() {
+		if d := Sym(k).desc(); d.isStr() {
+			return x.str("<symbol " + x.vm.shortText(Str(d)) + ">")
+		}
+		return x.str("<symbol>")
+	}
+	return x.str(x.vm.shortText(Str(k)))
+}
+
+// HeapID is the number a snapshot has for an object, HeapValue the other way
+// round: undefined if it is gone.
+func (vm VM) HeapID(v Value) int { return int((uintptr(v)-vm.s().heapBase)/8) | 1 }
+
+func (vm VM) HeapValue(id int) Value {
+	s := vm.s()
+	c := s.heapBase + uintptr(id&^1)*8
+	if id <= 0 || c >= s.heapEnd {
+		return Undefined
+	}
+	if vm.cellAt(c) != c || kindOf(c) < KObject {
+		if vm.cellAt(c) == c && kindOf(c) == KStr {
+			return Value(c)
+		}
+		return Undefined
+	}
+	return Value(c)
+}
+
+// --- samples ---
+
+// SampleHeap starts to note where memory is allocated. A sample stands for the
+// cells one refill of a free list gives.
+func (vm VM) SampleHeap() {
+	d := vm.dbg()
+	d.nodes.Clear()
+	d.samples.Clear()
+	d.ordinal = 0
+	d.nodes = append(d.nodes, profNode{fn: "(root)", parent: -1})
+	d.sampling = true
+}
+
+func (vm VM) sampleAlloc(c uintptr, size int) {
+	d := vm.dbg()
+	s := vm.s()
+	d.sampling = false
+	s.gcOff++
+	l := vm.StackTrace(32)
+	s.gcOff--
+	at := 0
+	for i := len(l) - 1; i >= 0; i-- {
+		f := &l[i]
+		key := strconv.Itoa(f.Script) + ":" + strconv.Itoa(f.Line) + ":" + strconv.Itoa(f.Column) + ":" + f.Function
+		next := -1
+		for _, k := range d.nodes[at].kids {
+			if d.nodes[k].key == key {
+				next = k
+			}
+		}
+		if next < 0 {
+			next = len(d.nodes)
+			d.nodes = append(d.nodes, profNode{key: key, fn: f.Function, url: f.URL, line: f.Line - 1, col: f.Column - 1, script: f.Script, parent: at})
+			d.nodes[at].kids = append(d.nodes[at].kids, next)
+		}
+		at = next
+	}
+	d.ordinal++
+	d.samples = append(d.samples, heapSample{c, size, at, d.ordinal})
+	d.sampling = true
+}
+
+// dropSamples forgets the samples of cells that did not survive.
+func (vm VM) dropSamples() {
+	d := vm.dbg()
+	n := 0
+	for i := range d.samples {
+		if g := gcOf(d.samples[i].cell); g == vm.s().color || g == 1 {
+			d.samples[n] = d.samples[i]
+			n++
+		}
+	}
+	d.samples.Truncate(n)
+}
+
+// HeapSamples is the protocol's SamplingHeapProfile; with stop no more samples
+// are taken. "" if none are.
+func (vm VM) HeapSamples(stop bool) string {
+	d := vm.dbg()
+	if !d.sampling {
+		return ""
+	}
+	vm.collect(true)
+	self := make(Vec[int], len(d.nodes))
+	for i := range d.samples {
+		self[d.samples[i].node] += d.samples[i].size
+	}
+	var b strings.Builder
+	b.WriteString(`{"head":`)
+	sampleNode(&b, d.nodes[:], self[:], 0)
+	b.WriteString(`,"samples":[`)
+	for i := range d.samples {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(`{"size":` + strconv.Itoa(d.samples[i].size) + `,"nodeId":` + strconv.Itoa(d.samples[i].node+1) + `,"ordinal":` + strconv.Itoa(d.samples[i].at) + `}`)
+	}
+	b.WriteString(`]}`)
+	if stop {
+		d.sampling = false
+		_ = mem.Take(&d.nodes)
+		_ = mem.Take(&d.samples)
+	}
+	return b.String()
+}
+
+func sampleNode(b *strings.Builder, nodes []const profNode, self []const int, i int) {
+	n := &nodes[i]
+	b.WriteString(`{"callFrame":{"functionName":`)
+	jsonText(b, n.fn)
+	b.WriteString(`,"scriptId":"` + strconv.Itoa(n.script) + `","url":`)
+	jsonText(b, n.url)
+	b.WriteString(`,"lineNumber":` + strconv.Itoa(n.line) + `,"columnNumber":` + strconv.Itoa(n.col) + `},"selfSize":` + strconv.Itoa(self[i]) + `,"id":` + strconv.Itoa(i+1) + `,"children":[`)
+	for k := range n.kids {
+		if k > 0 {
+			b.WriteByte(',')
+		}
+		sampleNode(b, nodes, self, n.kids[k])
+	}
+	b.WriteString(`]}`)
+}

@@ -1,0 +1,809 @@
+package vm
+
+import (
+	"shared"
+
+	"github.com/qizhanchan/goc-jsvm/syntax"
+)
+
+// Operations of an embedder: their exceptions, scripts, functions made of text,
+// modules and promises.
+
+// --- exceptions ---
+
+// An operation that fails leaves Exc in the VM. Fail takes it out and keeps it as
+// the pending exception, so that the embedder may go on using the VM.
+func (vm VM) Fail() {
+	h := vm.hst()
+	s := vm.s()
+	v := s.exc
+	s.exc = Empty
+	if s.interrupt&intTerminate != 0 {
+		h.pend = Empty
+		h.stopped = true
+		return
+	}
+	if v == Empty {
+		v = vm.newError(rErrorProto, "operation failed").v()
+	}
+	h.stopped = false
+	h.pend = v
+	h.pendAt = h.thrownAt
+	h.thrownAt = Undefined
+}
+
+// Stopped: script was ended (Terminate) and may not run until ClearTerminate; it
+// is the pending exception then.
+func (vm VM) Stopped() bool {
+	if vm.s().interrupt&intTerminate == 0 {
+		return false
+	}
+	h := vm.hst()
+	h.pend = Empty
+	h.stopped = true
+	return true
+}
+
+// ClearTerminate lets script run again.
+func (vm VM) ClearTerminate() {
+	h := vm.hst()
+	atomicAnd32(uintptr(vm)+interruptOffset, ^intTerminate)
+	h.stopped = false
+	vm.x().extra.limitReached = false
+}
+
+// SetPending makes v the pending exception.
+func (vm VM) SetPending(v Value) {
+	h := vm.hst()
+	if vm.s().interrupt&intTerminate != 0 {
+		return
+	}
+	h.stopped = false
+	h.pend = v
+	h.pendAt = Undefined
+}
+
+// PendUncaught makes an exception that ended a job the pending one, for
+// Host.Uncaught.
+func (vm VM) PendUncaught(v Value) {
+	vm.s().exc = v
+	vm.Fail()
+}
+
+func (vm VM) HasPending() bool {
+	h := vm.hst()
+	return h.pend != Empty || h.stopped
+}
+
+func (vm VM) DropPending() {
+	h := vm.hst()
+	h.pend = Empty
+	h.stopped = false
+}
+
+// noteThrow remembers where a value that is no error, and so has no stack, was
+// thrown.
+func (vm VM) noteThrow(v Value) {
+	if vm.s().jitOn < 0 {
+		vm.debugThrow(v)
+	}
+	h := vm.hst()
+	if !h.on || v.isKind(KError) {
+		return
+	}
+	f := frameAt(vm.s().frame)
+	if f.code == 0 {
+		h.thrownAt = Undefined
+		return
+	}
+	if w := ld64(f.pc - 8); vm.realOp(f.pc-8, w) == opThrow && iB(w) == 1 {
+		return // the end of a finally block
+	}
+	h.thrownAt = vm.stackFrames(1, 0)
+}
+
+// ExcInfo describes an exception.
+type ExcInfo struct {
+	Value       Value
+	Message     string // "Uncaught TypeError: …"
+	Stack       string // of an error
+	Script      string
+	Line        int // from 1, 0 unknown
+	Column      int
+	Frames      Vec[FrameInfo]
+	Interrupted bool
+}
+
+// TakePending takes the pending exception; false if there is none.
+func (vm VM) TakePending(x *ExcInfo) bool {
+	h := vm.hst()
+	x.Value = Undefined
+	if h.stopped {
+		h.stopped = false
+		h.pend = Empty
+		x.Interrupted = true
+		x.Message = "script interrupted"
+		return true
+	}
+	v := h.pend
+	if v == Empty {
+		return false
+	}
+	at := h.pendAt
+	h.pend = Empty
+	x.Value = v
+	x.Message = "Uncaught " + vm.excText(v)
+	if v.isKind(KError) {
+		o := Obj(v)
+		x.Frames = vm.scriptFrames(o.f(errFrames))
+		if len(x.Frames) > 0 {
+			x.Script = x.Frames[0].URL
+			x.Line = x.Frames[0].Line
+			x.Column = x.Frames[0].Column
+		}
+		if p := o.f(errPlace); p != Undefined {
+			r := uintptr(p)
+			x.Script = vm.goStr(Str(recAt(r, 0)))
+			x.Line = int(recAt(r, 1).int())
+			x.Column = int(recAt(r, 2).int())
+		}
+		s := vm.stackOf(o)
+		if s == Exc {
+			_ = vm.takeExc()
+		} else if s.isStr() {
+			x.Stack = vm.goStr(Str(s))
+		}
+		return true
+	}
+	x.Frames = vm.scriptFrames(at)
+	if len(x.Frames) > 0 {
+		x.Script = x.Frames[0].URL
+		x.Line = x.Frames[0].Line
+		x.Column = x.Frames[0].Column
+	}
+	return true
+}
+
+// excText is a thrown value as messages show it; it runs no script.
+func (vm VM) excText(v Value) string {
+	if v.isObj() && !v.isKind(KError) && !v.isKind(KProxy) && !Obj(v).has(OFCallable) && vm.s().realm != 0 {
+		k := vm.nm(nToString)
+		if f := vm.plainGet(Obj(v), k); f.isObj() && Obj(f).kind() == KFunc && ldp(Obj(f).info()+inNative) == rawFn(errToString) {
+			return vm.errorText(Obj(v))
+		}
+	}
+	return vm.describe(v)
+}
+
+func (vm VM) scriptFrames(frames Value) Vec[FrameInfo] {
+	var out Vec[FrameInfo]
+	l := vm.frameInfos(frames)
+	for i := range l {
+		if !l[i].Native {
+			out = append(out, l[i])
+		}
+	}
+	return out
+}
+
+// StackTrace is the running script's stack, innermost first, without built-ins.
+func (vm VM) StackTrace(limit int) Vec[FrameInfo] {
+	l := vm.scriptFrames(vm.stackFrames(limit*2+8, 0))
+	l.Truncate(min(limit, len(l)))
+	return l
+}
+
+// Display describes a value for a log, without running script.
+func (vm VM) Display(v Value) string {
+	t := vm.excText(v)
+	if v.isKind(KError) {
+		l := vm.scriptFrames(Obj(v).f(errFrames))
+		for i := range l {
+			t += "\n    at " + vm.frameText(&l[i])
+		}
+	}
+	return t
+}
+
+// NewError makes an error: 0 Error, 1 TypeError, 2 RangeError, 3 ReferenceError,
+// 4 SyntaxError.
+func (vm VM) NewError(kind int, msg string) Value {
+	p := rErrorProto
+	switch kind {
+	case 1:
+		p = rTypeErrorProto
+	case 2:
+		p = rRangeErrorProto
+	case 3:
+		p = rReferenceErrorProto
+	case 4:
+		p = rSyntaxErrorProto
+	default:
+	}
+	return vm.newError(p, msg).v()
+}
+
+// --- scripts ---
+
+// hostScript is a text that runs in any context: compiled code belongs to one
+// realm, so each has its own.
+type hostScript struct {
+	sc    shared.Ptr[Script]
+	infos Vec[Value]
+}
+
+// CompileScript returns the number of a script, to be freed with FreeGlobal; 0
+// if it has an error, which is pending in the VM.
+func (vm VM) CompileScript(move src Source) uint64 {
+	info := vm.compileScript(&src, true)
+	if info == 0 {
+		return 0
+	}
+	id := vm.NewGlobal(Null)
+	s := hostScript{sc: vm.scriptOf(info)}
+	s.infos = append(s.infos, Value(info))
+	vm.hst().scripts[int(id)] = move s
+	return id
+}
+
+// RunScript runs a script in the current context; Exc if it threw.
+func (vm VM) RunScript(id uint64) Value {
+	h := vm.hst()
+	r := vm.s().realm
+	info := uintptr(0)
+	var sc ?shared.Ptr[Script] = nil
+	if s := &h.scripts[int(id)]; s != nil {
+		for _, i := range s.infos {
+			if ldp(uintptr(i)+inRealm) == r {
+				info = uintptr(i)
+			}
+		}
+		sc = s.sc
+	}
+	if sc == nil {
+		return vm.throwType("no such script")
+	}
+	if info == 0 {
+		src := Source{Text: append(Vec[byte]{}, sc.src[:]...), URL: sc.url, Line: sc.line, Column: sc.col, Host: sc.host, Hidden: sc.hidden}
+		info = vm.compileScript(&src, true)
+		if info == 0 {
+			return Exc
+		}
+		if s := &h.scripts[int(id)]; s != nil {
+			s.infos = append(s.infos, Value(info))
+		}
+	}
+	return vm.runInfo(info)
+}
+
+// ScriptText is the source of a script.
+func (vm VM) ScriptText(id uint64) string {
+	if s := &vm.hst().scripts[int(id)]; s != nil {
+		return string(s.sc.src[:])
+	}
+	return ""
+}
+
+// CompileFunction makes a function of parameter names and a body. Each object of
+// scopes is on its scope chain, the last innermost, as with `with`. Exc if the
+// text has an error.
+func (vm VM) CompileFunction(move src Source, params []const string, scopes []const Value) Value {
+	var ps Vec[byte]
+	for i := range params {
+		if i > 0 {
+			ps = append(ps, ',')
+		}
+		ps = append(ps, params[i]...)
+	}
+	text, t, err := syntax.ParseDynamicFunction(ps[:], src.Text[:], 0)
+	if len(text) > 0 {
+		src.Text = move text
+		src.skip = 2
+		src.Line -= 2
+	}
+	sc := vm.newScript(&src, false, &t)
+	if !vm.checkTree(&t, &err, &sc) {
+		return Exc
+	}
+	vm.noteScript(&sc, &t)
+	var outer ?shared.Ptr[SScope] = nil
+	env := Undefined
+	for _, v := range scopes {
+		if !v.isObj() {
+			continue
+		}
+		outer = shared.NewPtr(SScope{parent: outer, kind: ssWith, hasEnv: true})
+		e := vm.newEnv(env, 1)
+		stv(e+envHdr, v)
+		env = Value(e)
+	}
+	o := compileOpts{outer: outer}
+	info := vm.compileProgram(&t, &sc, &o)
+	if info == 0 {
+		return Exc
+	}
+	stv(info+inName, vm.s().empty.v())
+	return vm.makeFunc(info, env).v()
+}
+
+// --- modules ---
+
+type hostMod struct {
+	m   Value // Empty once its context is closed
+	ctx uint32
+}
+
+const hostModule uint64 = 1 << 63 // in Source.Host: the rest is a module's number
+
+// ModuleOf is the module number in the referrer of Host.Import, 0 for a script.
+func ModuleOf(referrer uint64) uint32 {
+	if referrer&hostModule == 0 {
+		return 0
+	}
+	return uint32(referrer)
+}
+
+// CompileHostModule compiles a module of the current context and returns its
+// number, 0 if it threw.
+func (vm VM) CompileHostModule(move src Source) uint32 {
+	h := vm.hst()
+	id := uint32(len(h.mods) + 1)
+	h.mods = append(h.mods, hostMod{Empty, vm.Context()})
+	src.Host = hostModule | uint64(id)
+	m := vm.compileModule(&src)
+	if m == 0 {
+		return 0
+	}
+	h.mods[int(id)-1].m = Value(m)
+	return id
+}
+
+func (vm VM) mod(id uint32) uintptr {
+	h := vm.hst()
+	if id == 0 || int(id) > len(h.mods) || h.mods[int(id)-1].m == Empty {
+		return 0
+	}
+	return uintptr(h.mods[int(id)-1].m)
+}
+
+// ModuleNumber is the number of a module the engine passed to Host.Meta.
+func (vm VM) ModuleNumber(m Value) uint32 { return uint32(rawP(recAt(uintptr(m), mdHost))) }
+
+func (vm VM) dropModules(ctx uint32) {
+	h := vm.hst()
+	x := &vm.x().extra
+	for i := range h.mods {
+		if h.mods[i].ctx != ctx || h.mods[i].m == Empty {
+			continue
+		}
+		m := uintptr(h.mods[i].m)
+		h.mods[i].m = Empty
+		sc := vm.scriptOf(uintptr(recAt(m, mdInfo)))
+		if k, ok := x.moduleScripts[sc.id]; ok {
+			vm.drop(k)
+			delete(x.moduleScripts, sc.id)
+		}
+	}
+}
+
+// ModuleReq is an import of a module.
+type ModuleReq struct {
+	Specifier, Type string
+	Line, Column    int // from 1
+}
+
+func (vm VM) moduleReq(m uintptr, i int) ModuleReq {
+	e := Obj(recAt(m, mdRequests)).elems()
+	r := ModuleReq{Specifier: vm.goStr(Str(valsAt(e, i*5))), Type: vm.typeAttr(Obj(valsAt(e, i*5+1)))}
+	sc := vm.scriptOf(uintptr(recAt(m, mdInfo)))
+	l, c := sc.place(uint32(valsAt(e, i*5+4).int()))
+	r.Line = l + 1
+	r.Column = c + 1
+	return r
+}
+
+// typeAttr is the import attribute "type" of an array of names and values.
+func (vm VM) typeAttr(a Obj) string {
+	for i := 0; i+1 < int(a.arrLen()); i += 2 {
+		if vm.goStr(Str(valsAt(a.elems(), i))) == "type" {
+			return vm.goStr(Str(valsAt(a.elems(), i+1)))
+		}
+	}
+	return ""
+}
+
+// TypeAttribute is typeAttr for Host.Import.
+func (vm VM) TypeAttribute(attrs Value) string { return vm.typeAttr(Obj(attrs)) }
+
+func (vm VM) HostModuleRequests(id uint32) Vec[ModuleReq] {
+	var out Vec[ModuleReq]
+	m := vm.mod(id)
+	if m == 0 {
+		return out
+	}
+	n := int(Obj(recAt(m, mdRequests)).arrLen()) / 5
+	for i := 0; i < n; i++ {
+		out = append(out, vm.moduleReq(m, i))
+	}
+	return out
+}
+
+// loadRequests gives the modules of a graph what they import. resolve returns
+// the module for a request, 0 if there is none.
+func (vm VM) loadRequests(m uintptr, seen *Vec[uintptr], resolve func(referrer uint32, r *const ModuleReq) uint32) bool {
+	*seen = append(*seen, m)
+	n := int(Obj(recAt(m, mdRequests)).arrLen()) / 5
+	for i := 0; i < n; i++ {
+		if valsAt(Obj(recAt(m, mdRequests)).elems(), i*5+3) != Undefined {
+			continue
+		}
+		r := vm.moduleReq(m, i)
+		q := vm.mod(resolve(vm.ModuleNumber(Value(m)), &r))
+		if vm.HasPending() {
+			vm.rethrow()
+			return false
+		}
+		if q == 0 {
+			_ = vm.throwType("Failed to resolve module specifier \"" + r.Specifier + "\"")
+			return false
+		}
+		vm.valsSet(Obj(recAt(m, mdRequests)).elems(), i*5+3, Value(q))
+	}
+	for i := 0; i < n; i++ {
+		q := vm.mdRequest(m, int32(i))
+		if mdState(q) == msUnlinked && indexOfAddr(seen, q) < 0 && !vm.loadRequests(q, seen, resolve) {
+			return false
+		}
+	}
+	return true
+}
+
+// LinkHostModule links a module and what it imports; false if it threw.
+func (vm VM) LinkHostModule(id uint32, resolve func(referrer uint32, r *const ModuleReq) uint32) bool {
+	m := vm.mod(id)
+	if m == 0 {
+		_ = vm.throwType("no such module")
+		return false
+	}
+	if e := recAt(m, mdError); e != Empty {
+		_ = vm.throw(e)
+		return false
+	}
+	if mdState(m) != msUnlinked {
+		return true
+	}
+	var seen Vec[uintptr]
+	return vm.loadRequests(m, &seen, resolve) && vm.link(m)
+}
+
+// EvaluateHostModule returns the promise of a linked module's evaluation.
+func (vm VM) EvaluateHostModule(id uint32) Value {
+	m := vm.mod(id)
+	if m == 0 || mdState(m) == msUnlinked {
+		return vm.throw(vm.newError(rErrorProto, "module is not linked").v())
+	}
+	return vm.evaluate(m)
+}
+
+// HostModuleStatus: 0 unlinked, 1 linking, 2 linked, 3 evaluating, 4 evaluated
+// (or waiting for a top-level await), 5 errored.
+func (vm VM) HostModuleStatus(id uint32) int {
+	m := vm.mod(id)
+	if m == 0 {
+		return 0
+	}
+	if recAt(m, mdError) != Empty {
+		return 5
+	}
+	return min(int(mdState(m)), 4)
+}
+
+func (vm VM) HostModuleError(id uint32) Value {
+	m := vm.mod(id)
+	if m == 0 || recAt(m, mdError) == Empty {
+		return Undefined
+	}
+	return recAt(m, mdError)
+}
+
+func (vm VM) HostModuleNamespace(id uint32) Value {
+	m := vm.mod(id)
+	if m == 0 || mdState(m) < msLinked {
+		return Undefined
+	}
+	return vm.namespace(m)
+}
+
+// FinishHostImport ends an import() with a module, which is linked and evaluated
+// as needed.
+func (vm VM) FinishHostImport(promise Value, id uint32, resolve func(referrer uint32, r *const ModuleReq) uint32) {
+	m := vm.mod(id)
+	if m == 0 {
+		vm.settle(Obj(promise), vm.newError(rTypeErrorProto, "Failed to load module").v(), false)
+		return
+	}
+	if recAt(m, mdError) != Empty {
+		vm.settle(Obj(promise), recAt(m, mdError), false)
+		return
+	}
+	if !vm.LinkHostModule(id, resolve) {
+		if vm.s().interrupt&intTerminate == 0 {
+			vm.settle(Obj(promise), vm.takeExc(), false)
+		}
+		return
+	}
+	vm.finishImport(Obj(promise), m, 0)
+}
+
+// --- promises ---
+
+func (vm VM) NewPromise() Value { return vm.newPromise(vm.in(rPromiseProto)).v() }
+
+// Settle resolves or rejects a promise from NewPromise.
+func (vm VM) Settle(p, v Value, resolve bool) {
+	if Obj(p).f(prState) != intV(0) {
+		return
+	}
+	if resolve {
+		vm.resolvePromise(Obj(p), v)
+	} else {
+		vm.settle(Obj(p), v, false)
+	}
+}
+
+func (vm VM) MarkHandled(p Value) { Obj(p).setF(vm, prHandled, True) }
+
+// Then registers reactions (functions or undefined) and returns the derived
+// promise.
+func (vm VM) Then(p, ok, bad Value) Value {
+	if !p.isKind(KPromise) {
+		return vm.throwType("not a promise")
+	}
+	d := vm.newPromise(vm.in(rPromiseProto))
+	if !isCallable(ok) {
+		ok = Undefined
+	}
+	if !isCallable(bad) {
+		bad = Undefined
+	}
+	vm.addReaction(Obj(p), rcThen, d.v(), ok, bad)
+	return d.v()
+}
+
+func (vm VM) QueueMicrotask(f Value) {
+	if isCallable(f) {
+		vm.enqueue(jbCall, f, Undefined, Undefined)
+	}
+}
+
+// Checkpoint runs the microtasks. When script is stopped meanwhile, those that
+// are left are forgotten.
+func (vm VM) Checkpoint() {
+	if vm.s().frame > vm.s().frames {
+		return // script waits below
+	}
+	vm.RunJobs()
+	x := vm.x()
+	if vm.s().interrupt&intTerminate != 0 && !x.jobs.running {
+		vm.dropJobs()
+	}
+}
+
+// --- JSON and the rest ---
+
+func (vm VM) ParseJSON(text string) Value { return vm.call(vm.in(rJSONParse), Undefined, vm.str(text).v()) }
+
+func (vm VM) StringifyJSON(v Value) Value { return vm.call(vm.in(rJSONStringify), Undefined, v) }
+
+// The operations of objects, for any value: undefined and null throw, other
+// primitives answer as their objects do.
+
+func (vm VM) KeyFor(v Value) (Key, bool) { return vm.toKey(v) }
+
+// IndexKey is the key of any uint32: the last is no array index.
+func (vm VM) IndexKey(i uint32) Key {
+	if i == 1<<32-1 {
+		return vm.KeyOf("4294967295")
+	}
+	return idxKey(i)
+}
+
+func (vm VM) KeyValue(k Key) Value { return vm.keyValue(k) }
+
+// GlobalThis is the global object of the current context.
+func (vm VM) GlobalThis() Value { return vm.in(rGlobalThis) }
+
+func CopyMemory(dst, src uintptr, n int) { copyMem(dst, src, n) }
+
+func (vm VM) GetProp(v Value, k Key) Value { return vm.getKey(v, k) }
+
+// SetProp is v[k] = x in sloppy code; false if it threw.
+func (vm VM) SetProp(v Value, k Key, x Value) bool { return vm.setKey(v, k, x, false) }
+
+func (vm VM) ToObject(v Value) Value { return vm.toObj(v) }
+
+func (vm VM) ToStr(v Value) Value { return vm.toStr(v) }
+
+func (vm VM) ToNumber(v Value) (float64, bool) { return vm.toNum(v) }
+
+func (vm VM) HasProp(o Value, k Key, own bool) (yes, ok bool) {
+	if own {
+		var d Desc
+		return vm.getOwn(Obj(o), k, &d)
+	}
+	return vm.has(Obj(o), k)
+}
+
+func (vm VM) DeleteProp(o Value, k Key) (done, ok bool) { return vm.del(Obj(o), k) }
+
+// DefineValue makes an own data property; false if it threw.
+func (vm VM) DefineValue(o Value, k Key, v Value, attrs uint32) bool {
+	d := dataDesc(v, attrs)
+	return vm.defineOrThrow(Obj(o), k, &d)
+}
+
+func (vm VM) DefineAccessor(o Value, k Key, get, set Value, attrs uint32) bool {
+	d := Desc{Undefined, get, set, DGet | DSet | AE | AC, attrs & (AE | AC)}
+	return vm.defineOrThrow(Obj(o), k, &d)
+}
+
+func (vm VM) Descriptor(o Value, k Key) Value { return vm.ownDescV(Obj(o), k) }
+
+// Keys: 0 the enumerable strings, 1 all strings, 2 all keys.
+func (vm VM) Keys(o Value, which int) Value {
+	switch which {
+	case 0:
+		return vm.enumOwn(o, 0)
+	case 1:
+		return vm.keysOf(o, kStrings)
+	default:
+		return vm.keysOf(o, kStrings|kSymbols)
+	}
+}
+
+func (vm VM) SetProto(o, p Value) bool { return vm.setProtoOrThrow(Obj(o), p) }
+
+// ProtoOf is the prototype, null for a proxy.
+func (vm VM) ProtoOf(o Value) Value {
+	if o.isKind(KProxy) {
+		return Null
+	}
+	return vm.getProto(Obj(o))
+}
+
+func (vm VM) NewObjectWith(proto Value) Value { return vm.newPlainProto(proto).v() }
+
+func (vm VM) NewSymbol(desc string) Value { return Value(vm.newSymbol(vm.str(desc).v(), symPlain)) }
+
+func (vm VM) NewStringUTF16(u []const uint16) Value { return vm.strFrom16(u).v() }
+
+// Construct is new f(…).
+func (vm VM) Construct(f Value, args []const Value) Value {
+	if !isCtor(f) {
+		return vm.throwTypeK("%v is not a constructor", 0, f)
+	}
+	return vm.construct(f, f, args...)
+}
+
+// CallWith is Call with a slice.
+func (vm VM) CallWith(f, this Value, args []const Value) Value {
+	if !isCallable(f) {
+		return vm.throwNotFunction(f)
+	}
+	return vm.call(f, this, args...)
+}
+
+func (vm VM) Truthy(v Value) bool         { return vm.truthy(v) }
+func (vm VM) StrictEquals(a, b Value) bool { return vm.strictEq(a, b) }
+func SameValue(a, b Value) bool           { return sameValue(a, b) }
+func (vm VM) Text(v Value) string         { return vm.goStr(Str(v)) }
+func StringLen(v Value) int               { return Str(v).len() }
+
+func (vm VM) UTF16(v Value) Vec[uint16] {
+	t := vm.textOf(Str(v))
+	return t.units()
+}
+
+// ClassName is the name of an object's constructor, without running script.
+func (vm VM) ClassName(v Value) string { return vm.className(Obj(v)) }
+
+// Kind is the K… constant of a cell, 0 for other values.
+func (v Value) Kind() uint8 {
+	if !v.isCell() {
+		return 0
+	}
+	return kindOf(uintptr(v))
+}
+
+func (v Value) IsCallable() bool { return isCallable(v) }
+func (v Value) IsInt() bool      { return v.isInt() }
+func (v Value) Int() int32       { return v.int() }
+
+// --- buffers ---
+
+// NewBufferOwned makes an ArrayBuffer of memory of the embedder; release(owner,
+// data) is called when nobody uses it any more, on any thread.
+func (vm VM) NewBufferOwned(data uintptr, n int, owner uintptr, release unsafe.Ptr[func(owner, data uintptr)]) Value {
+	q := unsafe(cCalloc(storeRoom, 1))
+	initStore(q, data, uint64(n), uint64(n), stForeign)
+	s := storeAt(q)
+	s.owner = owner
+	s.release = release
+	return vm.newBufferOf(q, vm.in(rArrayBufferProto)).v()
+}
+
+// BufferView is the memory of an ArrayBuffer, typed array or DataView.
+type BufferView struct {
+	Store          uintptr // with a reference, for DropStore; 0 if detached
+	Data           uintptr
+	Offset, Length int
+	Elem           int // -1 for a DataView, else the kind: Int8, Uint8, Uint8Clamped, Int16, …
+	Shared         bool
+}
+
+func (vm VM) ViewOf(v Value, x *BufferView) bool {
+	o := Obj(v)
+	b := o
+	x.Elem = int(etU8)
+	x.Offset = 0
+	switch v.Kind() {
+	case KBuffer, KShared:
+		x.Length = o.bufLen()
+	case KTyped, KDataView:
+		b = Obj(o.f(tyBuf))
+		n := vm.typedReal(o)
+		x.Elem = -1
+		if o.kind() == KTyped {
+			x.Elem = int(o.f(tyKind).int())
+			n <<= elemShift[x.Elem]
+		}
+		if n >= 0 {
+			x.Offset = int(rawP(o.f(tyOff)))
+			x.Length = n
+		}
+	default:
+		return false
+	}
+	x.Shared = b.kind() == KShared
+	x.Store = rawP(b.f(bfStore))
+	x.Data = b.bufData()
+	if x.Store != 0 {
+		_ = storeAt(x.Store).refs.Add(1)
+	}
+	return true
+}
+
+// StoreLen is the present length of a store.
+func StoreLen(p uintptr) int { return int(storeAt(p).len.Load()) }
+
+// NewView makes a typed array (elem as in BufferView) or DataView (-1) on an
+// ArrayBuffer; n counts elements.
+func (vm VM) NewView(buffer Value, elem int, off, n int) Value {
+	sh := uint8(0)
+	if elem >= 0 {
+		sh = elemShift[elem]
+	}
+	if !buffer.isKind(KBuffer) || off < 0 || n < 0 || off&(1<<sh-1) != 0 || off > Obj(buffer).bufLen() || n > (Obj(buffer).bufLen()-off)>>sh {
+		return vm.throwRange("Invalid typed array range")
+	}
+	return vm.newView(Obj(buffer), elem, int64(off), int64(n))
+}
+
+func (vm VM) newView(b Obj, elem int, off, n int64) Value {
+	if elem >= 0 {
+		return vm.newTyped(int32(elem), b, off, n, vm.in(typedProtos[elem])).v()
+	}
+	o := vm.newObj(KDataView, vm.in(rDataViewProto), tyCount)
+	vm.fillView(o, b, off, n)
+	vm.typedUpdate(o)
+	vm.addView(b, o)
+	return o.v()
+}
+
+// DetachBuffer detaches an ArrayBuffer; false if v is none or refuses.
+func (vm VM) DetachBuffer(v Value) bool {
+	if !v.isKind(KBuffer) || Obj(v).f(bfKey) != Undefined || Obj(v).immutable() {
+		return false
+	}
+	return vm.Detach(v)
+}

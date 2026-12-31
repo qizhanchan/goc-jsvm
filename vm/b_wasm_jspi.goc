@@ -1,0 +1,391 @@
+package vm
+
+import (
+	"strconv"
+
+	"github.com/qizhanchan/goc-jsvm/wasm"
+)
+
+// JavaScript Promise Integration. A function made by WebAssembly.promising runs
+// on a stack of its own, and so does the JavaScript it calls. When an import
+// that is a WebAssembly.Suspending has returned, the stack is left as it is, the
+// promising function returns its promise, and a reaction of the import's promise
+// goes on.
+//
+// Only wasm frames can be suspended, so the stack of the VM (State.sp, State.frame)
+// holds nothing of a suspended call. The record of a call is a KWasm object of
+// class wcCall, which the reaction refers to; if it is collected, nobody can go
+// on with the stack, and that is freed. What a suspended stack refers to is
+// marked with the record in full collections, and by the first minor collection
+// after the suspension, as it does not change until it runs again.
+
+const (
+	callStack = 2 << 20
+	callGuard = 64 << 10
+	callsKept = 8 // free stacks
+)
+
+const (
+	jsRunning uint8 = 0 + iota
+	jsSuspended
+	jsDone
+)
+
+type wasmCo struct {
+	lo, hi   uintptr // the stack
+	sp       uintptr // when suspended
+	callerSP uintptr // of the stack that runs it, when running
+	parent   uintptr // *wasmCo that was running before
+	frame    uintptr // State.frame when it was started or resumed
+	entry    uintptr // the wasm entry frame, when suspended
+	args     uintptr // words for arguments and results, at the end of the stack
+	f        uintptr // wasm.Func
+	self     Value   // the record
+	status   wasm.Status
+	state    uint8
+	ok       bool // the promise it waited for was fulfilled
+	seen     bool // by a collection since it was suspended
+}
+
+unsafe @asm
+unsafe func wasmSwitch(save, to uintptr)
+
+unsafe @asm
+unsafe func wasmStackStart() uintptr
+
+unsafe @extern("mmap")
+unsafe func jspiMmap(addr uintptr, n uint, prot, flags, fd int32, off int64) uintptr
+
+unsafe @extern("munmap")
+unsafe func jspiMunmap(addr uintptr, n uint) int32
+
+unsafe @extern("mprotect")
+unsafe func jspiMprotect(addr uintptr, n uint, prot int32) int32
+
+func coAt(p uintptr) *wasmCo { return unsafe(unsafe.FromAddr[wasmCo](p).Raw()) }
+
+func (vm VM) setupSuspending(w Obj) {
+	if unsafe(wasmStackStart()) == 0 || wasm.EnterRegs() == 0 {
+		// The interpreter has a stack of its own that would have to be split.
+		return
+	}
+	_ = vm.wasmClass(w, wcSuspending, 1, wasmSuspendingCtor)
+	vm.wasmMethod(w, "promising", 1, wasmPromising)
+	q := vm.protoObj(rWasmSuspendErrorProto, vm.in(rErrorProto))
+	d := vm.ctor("SuspendError", 1, wasmSuspendErrorCtor, q.v())
+	vm.changeProto(d, vm.in(rError))
+	vm.putA(q, vm.nm(nName), vm.atomValue("SuspendError"), AWC)
+	vm.putA(q, vm.nm(nMessage), vm.s().empty.v(), AWC)
+	vm.putA(w, vm.atomKey("SuspendError"), d.v(), AWC)
+}
+
+func wasmSuspendingCtor(vm VM, a Args) Value {
+	const what = "WebAssembly.Suspending()"
+	if a.newTarget() == Undefined {
+		return vm.wasmTypeErr(what, "WebAssembly.Suspending must be invoked with 'new'")
+	}
+	if !isCallable(a.at(0)) {
+		return vm.wasmTypeErr(what, "Argument 0 must be a function")
+	}
+	if wasmFnOf(a.at(0)) != 0 {
+		return vm.wasmTypeErr(what, "Argument 0 must not be a WebAssembly function")
+	}
+	p := vm.protoFrom(a.newTarget(), rWasmSuspendingProto)
+	if p == Exc {
+		return Exc
+	}
+	o := vm.newWasm(wcSuspending, 0, p)
+	o.setF(vm, wfAux, a.at(0))
+	return o.v()
+}
+
+// wasmPromising makes a function that calls an exported one on its own stack. Its
+// fields are those of an exported function but for fnHome, so that wasmFnOf does
+// not take it for one.
+func wasmPromising(vm VM, a Args) Value {
+	const what = "WebAssembly.promising()"
+	if !isCallable(a.at(0)) {
+		return vm.wasmTypeErr(what, "Argument 0 must be a function")
+	}
+	f := wasmFnOf(a.at(0))
+	if f == 0 {
+		return vm.wasmTypeErr(what, "Argument 0 must be a WebAssembly exported function")
+	}
+	g := wsigAt(vm.wasmSig(f.SigID()))
+	x := vm.nativeV(vm.atomValue(strconv.Itoa(f.Index())), int32(len(g.params)), wasmCallPromising, 0)
+	x.setF(vm, fnFields, Obj(a.at(0)).f(fnFields))
+	return x.v()
+}
+
+func wasmCallPromising(vm VM, a Args) Value {
+	r := Obj(a.fn().f(fnFields))
+	g := wsigAt(rawP(r.f(wfAux)))
+	if g.bad {
+		return vm.throwWasmTypes()
+	}
+	c := vm.newCo(max(g.pw, g.rw, 1))
+	if c == 0 {
+		return vm.throwRange("Out of memory: Cannot allocate a stack")
+	}
+	o := vm.newWasm(wcCall, c, Null)
+	co := coAt(c)
+	co.self = o.v()
+	co.f = wasmPtr(r.v())
+	p := vm.newPromise(vm.in(rPromiseProto))
+	o.setF(vm, wfAux, p.v())
+	for i := 0; i < len(g.params); i++ {
+		// The words are not seen by the collector yet.
+		if !vm.wasmFromJS(g.params[i], a.at(i), co.args+uintptr(i)*8) {
+			vm.freeCo(o)
+			return Exc
+		}
+	}
+	return vm.runCo(o, g)
+}
+
+// wasmResumed goes on with a suspended call: (record, value, whether it was
+// fulfilled). It is called as a function for its frame, which stands for the
+// wasm functions in stack traces.
+func wasmResumed(vm VM, a Args) Value {
+	o := Obj(a.at(0))
+	co := coAt(wasmPtr(o.v()))
+	o.setF(vm, wfValue, a.at(1))
+	co.ok = a.at(2) == True
+	return vm.runCo(o, wsigAt(rawP(Obj(a.fn().f(fnFields)).f(wfAux))))
+}
+
+// runCo starts or resumes a call and returns its promise when it is suspended
+// or done. Exc comes from the end of the script only.
+func (vm VM) runCo(o Obj, g *const wsig) Value {
+	s := vm.s()
+	w := vm.ws()
+	c := wasmPtr(o.v())
+	co := coAt(c)
+	sp, low, high, entry := s.sp, s.stackLow, s.stackHigh, w.store.EntryFrame()
+	co.parent = w.co
+	co.frame = s.frame
+	co.state = jsRunning
+	if co.entry != 0 {
+		w.store.Relink(co.entry)
+		co.entry = 0
+	}
+	w.co = c
+	s.stackLow = co.lo + callGuard + 256<<10
+	s.stackHigh = co.hi
+	w.store.SetStackLimit(s.stackLow)
+	unsafe(wasmSwitch(unsafe.Of(&co.callerSP).Addr(), co.sp))
+	w.co = co.parent
+	s.stackLow = low
+	s.stackHigh = high
+	w.store.SetStackLimit(low)
+	s.sp = sp
+	p := Obj(o.f(wfAux))
+	if co.state == jsSuspended {
+		w.store.SetEntryFrame(entry)
+		return p.v()
+	}
+	r := Exc
+	if co.status == wasm.OK {
+		r = vm.wasmResults(g, co.args)
+	} else {
+		r = vm.wasmFailed(co.status)
+	}
+	vm.freeCo(o)
+	if r == Exc {
+		if s.interrupt&intTerminate != 0 {
+			return Exc
+		}
+		vm.settle(p, vm.takeExc(), false)
+	} else {
+		vm.resolvePromise(p, r)
+	}
+	return p.v()
+}
+
+// wasmCoMain is the outermost function of a stack.
+func wasmCoMain(c uintptr) {
+	co := coAt(c)
+	co.status = wasm.Func(co.f).Call(co.args, co.args)
+	co.state = jsDone
+	unsafe(wasmSwitch(unsafe.Of(&co.sp).Addr(), co.callerSP))
+}
+
+// wasmSuspendImport is wasmImport for a WebAssembly.Suspending. No value with a
+// destructor may be alive in it when it leaves the stack.
+func wasmSuspendImport(ctx uintptr, id uint64, args, results unsafe.Ptr[uint64]) uint32 {
+	x := wasm.Func(ctx).Extra()
+	vm := VM(ldp(x + weVM))
+	g := wsigAt(ldp(x + weSig))
+	r := Exc
+	if vm.canSuspend() {
+		r = vm.wasmCallJS(Value(id), g, args.Addr())
+	}
+	if r != Exc {
+		r = vm.jspiWait(r)
+	}
+	if r == Exc || !vm.wasmReturn(g, r, results.Addr()) {
+		return vm.wasmRaise()
+	}
+	return 0
+}
+
+// canSuspend throws if there is something else than wasm frames on the stack.
+func (vm VM) canSuspend() bool {
+	c := vm.ws().co
+	msg := "trying to suspend JS frames"
+	if c == 0 {
+		msg = "trying to suspend without WebAssembly.promising"
+	} else if vm.s().frame == coAt(c).frame {
+		return true
+	}
+	_ = vm.throw(vm.newError(rWasmSuspendErrorProto, msg).v())
+	return false
+}
+
+// jspiWait waits for a promise, or for a value as await does.
+func (vm VM) jspiWait(v Value) Value {
+	w := vm.ws()
+	co := coAt(w.co)
+	p := vm.promiseResolve(v)
+	if p == Exc {
+		return Exc
+	}
+	o := Obj(co.self)
+	vm.addReaction(Obj(p), rcNative, Value(vm.newRec(intV(ncWasmResume), o.v())), Undefined, Undefined)
+	Obj(p).setF(vm, prHandled, True)
+	co.entry = w.store.EntryFrame()
+	co.state = jsSuspended
+	co.seen = false
+	unsafe(wasmSwitch(unsafe.Of(&co.sp).Addr(), co.callerSP))
+	r := o.f(wfValue)
+	o.setF(vm, wfValue, Undefined)
+	if !co.ok {
+		return vm.throw(r)
+	}
+	return r
+}
+
+func (vm VM) jspiResume(r uintptr, v Value, ok bool) {
+	o := Obj(recAt(r, 1))
+	co := coAt(wasmPtr(o.v()))
+	x := vm.nativeV(vm.s().empty.v(), 0, wasmResumed, 0)
+	x.setF(vm, fnFields, vm.wasmFnRec(wasm.Func(co.f)))
+	if vm.call(x.v(), Undefined, o.v(), v, boolV(ok)) == Exc {
+		// The end of the script, or no room to go on.
+		if vm.s().interrupt&intTerminate == 0 {
+			vm.settle(Obj(o.f(wfAux)), vm.takeExc(), false)
+		}
+	}
+}
+
+// wasmFnRec is the record of a function that has been exported.
+func (vm VM) wasmFnRec(f wasm.Func) Value { return Obj(vm.wasmFn(f)).f(fnFields) }
+
+// newCo makes a stack with so many words at its end, 0 if there is no memory.
+func (vm VM) newCo(words int) uintptr {
+	w := vm.ws()
+	lo := uintptr(0)
+	if n := len(w.stacks); n > 0 {
+		lo = w.stacks.Remove(n - 1)
+	} else {
+		lo = unsafe(jspiMmap(0, uint(callStack), 3, coMapFlags, -1, 0))
+		if lo+1 == 0 {
+			return 0
+		}
+		if unsafe(jspiMprotect(lo, uint(callGuard), 0)) != 0 {
+			_ = unsafe(jspiMunmap(lo, uint(callStack)))
+			return 0
+		}
+	}
+	// A pause of the script does not count its stacks; they are small, though.
+	vm.s().budget -= 32 << 10
+	hi := lo + callStack
+	args := (hi - uintptr(words)*8) &^ 15
+	zeroMem(args, words*8)
+	sp := args - 160
+	zeroMem(sp, 160)
+	co := wasmCo{lo: lo, hi: hi, sp: sp, args: args}
+	c := unsafe.Leak(Box(co)).Addr()
+	stp(sp, c)
+	stp(sp+8, rawFn(wasmCoMain))
+	stp(sp+152, unsafe(wasmStackStart()))
+	w.calls = append(w.calls, c)
+	w.store.KeepExns(true)
+	return c
+}
+
+// freeCo ends the call of a record.
+func (vm VM) freeCo(o Obj) {
+	c := rawP(o.f(wfObj))
+	if c == 0 {
+		return
+	}
+	stv(uintptr(o)+objFields+wfObj*8, rawV(0))
+	w := vm.ws()
+	for i := len(w.calls) - 1; i >= 0; i-- {
+		if w.calls[i] == c {
+			_ = w.calls.Remove(i)
+			break
+		}
+	}
+	w.store.KeepExns(len(w.calls) > 0)
+	w.freeStack(c, callsKept)
+}
+
+func (w *wasmState) freeStack(c uintptr, keep int) {
+	b := unsafe(unsafe.Adopt(unsafe.FromAddr[wasmCo](c)))
+	if len(w.stacks) < keep {
+		w.stacks = append(w.stacks, b.lo)
+		return
+	}
+	_ = unsafe(jspiMunmap(b.lo, uint(callStack)))
+}
+
+func (w *wasmState) closeStacks() {
+	for i := 0; i < len(w.calls); i++ {
+		w.freeStack(w.calls[i], 0)
+	}
+	for _, lo := range w.stacks {
+		_ = unsafe(jspiMunmap(lo, uint(callStack)))
+	}
+}
+
+// stackPart is a part of a stack that is in use.
+type stackPart struct{ lo, hi uintptr }
+
+// wasmStacks lists the stacks that are in use below the current one and, for a
+// minor collection, those that were suspended since the last one.
+func (vm VM) wasmStacks(full bool) Vec[stackPart] {
+	var r Vec[stackPart]
+	w := vm.ws()
+	for c := w.co; c != 0; c = coAt(c).parent {
+		hi := w.mainHigh
+		if p := coAt(c).parent; p != 0 {
+			hi = coAt(p).hi
+		}
+		r = append(r, stackPart{coAt(c).callerSP, hi})
+	}
+	for _, c := range w.calls {
+		co := coAt(c)
+		if co.state == jsSuspended {
+			if !full && !co.seen {
+				r = append(r, stackPart{co.sp, co.hi})
+			}
+			co.seen = true
+		}
+	}
+	return move r
+}
+
+// traceCo marks what a suspended stack refers to.
+func (vm VM) traceCo(c uintptr) {
+	co := coAt(c)
+	if co.state == jsSuspended {
+		vm.markStack(stackPart{co.sp, co.hi})
+	}
+}
+
+func (vm VM) markStack(p stackPart) {
+	vm.markWords(p.lo, p.hi)
+	vm.store().MarkWords(p.lo, p.hi, func(v uint64) { vm.wasmRef_(v) }, func(o wasm.Object) { vm.wasmReached(o) })
+}

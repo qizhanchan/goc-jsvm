@@ -1,0 +1,1414 @@
+package wasm
+
+import (
+	"github.com/qizhanchan/goc-jsvm/asm"
+	"mem"
+	"slices"
+)
+
+// From nodes with registers to code.
+
+// lArg is a location of a parameter: its word in the caller's frame.
+const lArg uint8 = 100
+
+type locMove struct{ dst, src vslot }
+
+// emit makes the code in g.b.a.
+func (g *graph) emit(m *const Module, osr ?*const osrLoop) {
+	g.b.finishState()
+	d := m.funcs[g.root]
+	g.b.index = g.root
+	g.b.locals = 0
+	g.b.memsAt = m.layout.mems
+	g.b.r = reader{base: addrOf(m.bytes[:]), pos: int(d.start), end: int(d.end)}
+	g.b.pos = int(d.start)
+	g.b.frame = g.ra.frame
+	g.self = g.b.a.NewLabel()
+	self := g.self
+	g.b.a.Bind(self)
+	g.bare = g.frameless(m)
+	g.loopOnly = osr != nil
+	if osr != nil {
+		// The frame is there, and ours comes below it.
+		g.bare = false
+		g.b.frame += osr.frame
+		g.b.frameSP()
+	} else if !g.bare {
+		g.b.a.Stp(asm.X29, asm.X30, asm.PreIdx(asm.SP, -16))
+		g.b.a.Mov(asm.X29, asm.SP)
+		g.b.a.Str(asm.X28, asm.Ptr(asm.X29, -8))
+		g.b.frameSP()
+	}
+	if len(g.ra.clob) > 0 || g.ra.frame > 4096 || g.tails {
+		// The limit leaves room for functions that call nothing.
+		g.b.a.Ldr(asm.X17, asm.Ptr(asm.X28, iLimit))
+		g.b.a.Cmp(asm.SP, asm.X17)
+		l := g.b.trapLabel(TrapStackOverflow)
+		g.b.a.Bcond(asm.LO, l)
+	}
+	g.params(m)
+	g.labels.Clear()
+	for range len(g.blocks) {
+		l := g.b.a.NewLabel()
+		g.labels = append(g.labels, l)
+	}
+	next := 0 // in ra.reload
+	for b := range len(g.blocks) {
+		l := g.labels[b]
+		g.b.a.Bind(l)
+		for k := g.blocks[b].first; k < g.blocks[b].last; k++ {
+			g.k = k
+			i := g.order[int(k)]
+			g.b.pos = int(g.nodes[int(i)].pos)
+			g.b.inl = g.nodes[int(i)].inl
+			for next < len(g.ra.reload) && g.ra.pieces[int(g.ra.reload[next])].start <= 4*k {
+				p := g.ra.pieces[int(g.ra.reload[next])]
+				next++
+				if p.reg == regNone || p.start != 4*k {
+					continue // given up later
+				}
+				if n := g.nodes[int(p.node)]; n.op == nConst {
+					g.b.loadConst(p.reg, n.kind, n.imm)
+				} else {
+					g.b.loadReg(p.reg, n.kind, g.ra.slot[int(p.node)])
+				}
+			}
+			g.b.try = g.tryOf(b, i)
+			g.instr(m, b, i)
+			g.b.try = -1
+		}
+	}
+	g.pads(m)
+	g.b.outOfLine()
+	size := (g.b.frame + 16 + 15) &^ 15
+	for k := range len(g.b.frames) {
+		at := g.b.frames[k]
+		g.b.setFrame(int(at), size)
+	}
+	g.b.a.Finish()
+}
+
+// frameless reports whether the code needs no frame: it calls nothing, cannot
+// trap and has everything in registers.
+func (g *graph) frameless(m *const Module) bool {
+	sig := m.sigOf(uint32(g.root))
+	if g.ra.frame > 0 || len(g.ra.clob) > 0 || assignLocs(sig.Params[:], &g.b.locs) > 0 || assignLocs(sig.Results[:], &g.b.locs) > 0 {
+		return false
+	}
+	for _, i := range g.order {
+		n := g.nodes[int(i)]
+		if n.op == nIsA || n.op == nIntern || n.op == nBr && g.nodes[int(n.a)].flag&fFolded != 0 && g.nodes[int(n.a)].op == nIsA {
+			return false // may call
+		}
+		if n.flag&fPure == 0 && n.op != nParam && n.op != nPhi && n.op != nJump && n.op != nBr && n.op != nTable && n.op != nRet {
+			return false
+		}
+	}
+	return true
+}
+
+func (g *graph) params(m *const Module) {
+	sig := m.sigOf(uint32(g.root))
+	res := assignLocs(sig.Results[:], &g.b.locs)
+	g.b.incoming = max(res, assignLocs(sig.Params[:], &g.b.locs))
+	g.mv.Clear()
+	for k := range len(g.order) {
+		i := g.order[k]
+		n := g.nodes[int(i)]
+		if n.op == nSlot {
+			g.define(i, vslot{kind: n.kind, loc: lArg, off: int32(int64(n.imm)) - 16})
+			continue
+		}
+		if n.op != nParam {
+			break
+		}
+		l := g.b.locs[int(n.imm)]
+		src := vslot{kind: n.kind, loc: lReg, reg: l.reg}
+		if l.reg == regNone {
+			src = vslot{kind: n.kind, loc: lArg, off: l.off}
+		}
+		g.define(i, src)
+	}
+	g.moves()
+}
+
+// define adds the move that brings a value defined at the start of a block, or by
+// a call, to its first place, and to its slot if it has one.
+func (g *graph) define(i int32, src vslot) {
+	dst := g.loc(i, g.ra.lo[int(i)])
+	g.mv = append(g.mv, locMove{dst: dst, src: src})
+	if dst.loc == lReg && g.ra.spills[int(i)] {
+		g.mv = append(g.mv, locMove{dst: vslot{kind: dst.kind, loc: lMem, off: g.ra.slot[int(i)]}, src: src})
+	}
+}
+
+func samePlace(x, y vslot) bool {
+	return x.loc == y.loc && (x.loc == lReg && x.reg == y.reg || (x.loc == lMem || x.loc == lArg) && x.off == y.off)
+}
+
+// moves does those in g.mv at once.
+func (g *graph) moves() {
+	for len(g.mv) > 0 {
+		n := 0
+		done := false
+		for i := range len(g.mv) {
+			x := g.mv[i]
+			if samePlace(x.dst, x.src) {
+				done = true
+				continue
+			}
+			free := true
+			for j := range len(g.mv) {
+				if j != i && (j < n || j > i) && samePlace(g.mv[j].src, x.dst) && !samePlace(g.mv[j].dst, g.mv[j].src) {
+					free = false
+					break
+				}
+			}
+			if free {
+				g.move1(x)
+				done = true
+				continue
+			}
+			g.mv[n] = x
+			n++
+		}
+		g.mv.Truncate(n)
+		if !done {
+			// Only cycles are left: put one value aside.
+			x := g.mv[0].src
+			t := vslot{kind: x.kind, loc: lReg, reg: rScratch}
+			if isFP(x.kind) {
+				t.reg = 63
+			}
+			g.move1(locMove{dst: t, src: x})
+			for i := range len(g.mv) {
+				if samePlace(g.mv[i].src, x) {
+					k := g.mv[i].src.kind
+					g.mv[i].src = t
+					g.mv[i].src.kind = k
+				}
+			}
+		}
+	}
+}
+
+// move1 uses x16 and v30 on the way.
+func (g *graph) move1(x locMove) {
+	d, s := x.dst, x.src
+	r := d.reg
+	if d.loc != lReg {
+		r = 16
+		if s.kind == tV128 {
+			r = 62
+		}
+		if s.loc == lReg {
+			r = s.reg
+		}
+	}
+	switch s.loc {
+	case lReg:
+		if r != s.reg {
+			g.b.moveReg(r, s.reg)
+		}
+	case lConst:
+		if d.loc == lMem {
+			g.b.storeConst(d.kind, s.c, d.off)
+			return
+		}
+		g.b.loadConst(r, s.kind, s.c)
+	case lArg:
+		at := asm.Ptr(asm.X29, int64(16+s.off))
+		if r >= 32 {
+			g.b.a.LdrF(fr(r, s.kind), at)
+		} else {
+			// The word of an i32 may have anything in its upper half.
+			g.b.a.Ldr(wordReg(r, s.kind), at)
+		}
+	default:
+		if r >= 32 {
+			g.b.loadReg(r, s.kind, s.off)
+		} else {
+			at := g.b.slotAt(s.off)
+			g.b.a.Ldr(wordReg(r, s.kind), at)
+		}
+	}
+	if d.loc == lMem {
+		if r >= 32 {
+			g.b.storeReg(r, s.kind, d.off)
+		} else {
+			at := g.b.slotAt(d.off)
+			g.b.a.Str(gr(r, tI64), at)
+		}
+	}
+}
+
+// wordReg is a general register for the word of any scalar.
+func wordReg(r, kind uint8) asm.Reg {
+	if kind == tI32 || kind == tF32 {
+		return gr(r, tI32)
+	}
+	return gr(r, tI64)
+}
+
+// edge collects the moves for an edge and reports whether there are any.
+func (g *graph) edge(e int32) bool {
+	x := g.edges[int(e)]
+	g.mv.Clear()
+	from := 4*g.blocks[int(x.from)].last - 3
+	to := 4 * g.blocks[int(x.to)].first
+	for k := g.blocks[int(x.to)].first; k < g.blocks[int(x.to)].last; k++ {
+		i := g.order[int(k)]
+		n := g.nodes[int(i)]
+		if n.op != nPhi {
+			break
+		}
+		src := g.loc(g.list[int(x.vals)+int(n.imm)], from)
+		g.define(i, src)
+	}
+	at := int(x.to) * g.ra.words
+	for w := range g.ra.words {
+		for s := g.ra.live[at+w] & g.ra.split[w]; s != 0; s &= s - 1 {
+			v := g.ra.nodeOf[w*64+int(lowBit(s))]
+			dst := g.loc(v, to)
+			if dst.loc != lReg {
+				continue // stored where it was defined
+			}
+			src := g.loc(v, from)
+			g.mv = append(g.mv, locMove{dst: dst, src: src})
+		}
+	}
+	for _, y := range g.mv {
+		if !samePlace(y.dst, y.src) {
+			return true
+		}
+	}
+	g.mv.Clear()
+	return false
+}
+
+// target is the label an edge leads to; blocks that only jump on are left out.
+func (g *graph) target(e int32) asm.Label {
+	to := int(g.edges[int(e)].to)
+	for range 8 {
+		if g.blocks[to].last-g.blocks[to].first != 1 {
+			break
+		}
+		n := g.nodes[int(g.order[int(g.blocks[to].first)])]
+		if n.op != nJump {
+			break
+		}
+		keep := mem.Take(&g.mv)
+		some := g.edge(n.b)
+		g.mv = move keep
+		if some {
+			break
+		}
+		to = int(g.edges[int(n.b)].to)
+	}
+	return g.labels[to]
+}
+
+// here is where an operand of the current instruction is.
+func (g *const graph) here(v int32) vslot { return g.loc(v, 4*g.k+1) }
+
+// reg is the register of an operand; that of zero may be the zero register.
+func (g *const graph) reg(v int32, kind uint8) asm.Reg {
+	l := g.here(v)
+	if l.loc != lReg {
+		if l.loc == lConst && l.c == 0 {
+			if kind == tI32 {
+				return asm.WZR
+			}
+			return asm.XZR
+		}
+		panic("wasm: operand not in a register: " + g.describe(v))
+	}
+	return gr(l.reg, kind)
+}
+
+// describe is for messages about mistakes in here.
+func (g *const graph) describe(v int32) string {
+	n := g.nodes[int(v)]
+	u := g.nodes[int(g.order[int(g.k)])]
+	s := "op " + itoa(int(u.op)) + " flags " + itoa(int(u.flag)) + " of " + itoa(int(u.a)) + " " + itoa(int(u.b)) + " " + itoa(int(u.c)) + " in function " + itoa(g.root) + " place " + itoa(int(g.k)) + " node " + itoa(int(v)) + " op " + itoa(int(n.op)) + " flags " + itoa(int(n.flag)) + " kind " + itoa(int(n.kind)) + " imm " + itoa(int(int64(n.imm)))
+	for p := g.ra.first[int(v)]; p >= 0; p = g.ra.pieces[int(p)].next {
+		x := g.ra.pieces[int(p)]
+		s += " [" + itoa(int(x.start)) + "," + itoa(int(x.end)) + " r" + itoa(int(x.reg)) + "]"
+	}
+	return s
+}
+
+func (g *const graph) freg(v int32, kind uint8) asm.FReg {
+	l := g.here(v)
+	if l.loc != lReg || l.reg < 32 {
+		panic("wasm: operand not in a register")
+	}
+	return fr(l.reg, kind)
+}
+
+func (g *const graph) dest(i int32) uint8 {
+	l := g.loc(i, g.ra.lo[int(i)])
+	if l.loc != lReg {
+		panic("wasm: result without a register")
+	}
+	return l.reg
+}
+
+func (g *graph) instr(m *const Module, b int, i int32) {
+	n := g.nodes[int(i)]
+	switch n.op {
+	case nPhi, nParam, nSlot, nProj:
+		return
+	case nJump:
+		if g.edge(n.b) {
+			g.moves()
+		}
+		if int(g.edges[int(n.b)].to) != b+1 {
+			l := g.target(n.b)
+			g.b.a.B(l)
+		}
+		return
+	case nBr:
+		g.branch2(m, b, n)
+		return
+	case nTable:
+		g.switchNode(n)
+		return
+	case nMayThrow:
+		if n.b >= 0 {
+			if g.edge(n.b) {
+				g.moves()
+			}
+			if int(g.edges[int(n.b)].to) != b+1 {
+				l := g.target(n.b)
+				g.b.a.B(l)
+			}
+		}
+		return
+	case nThrow, nThrowRef:
+		g.throwNode(m, i, n)
+		return
+	case nDead:
+		l := g.b.trapLabel(TrapUnreachable)
+		g.b.a.B(l)
+		return
+	case nRet:
+		_ = assignLocs(m.sigOf(uint32(g.root)).Results[:], &g.b.locs)
+		g.slotsFor(n, 4*g.k+1)
+		g.b.place(int(n.b), asm.X29, 16)
+		if !g.bare {
+			g.b.leave()
+		}
+		g.b.a.Ret()
+		return
+	case nCall:
+		g.callNode(m, i, n)
+		return
+	case nPoll:
+		x := g.reg(n.a, tI64)
+		g.b.a.Ldr(asm.W17, asm.Ptr(x, 0))
+		poll := g.b.a.NewLabel()
+		back := g.b.a.NewLabel()
+		o := ool{kind: oolPollAll, label: poll, back: back, pos: int32(g.b.pos), try: -1, inl: g.b.inl}
+		g.b.ools = append(g.b.ools, o)
+		g.b.a.Cbnz(asm.W17, poll)
+		g.b.a.Bind(back)
+		return
+	case nNull:
+		l := g.b.trapLabel(Trap(n.imm))
+		x := g.reg(n.a, tI64)
+		g.b.a.Cbz(x, l)
+		return
+	case nBulk:
+		g.bulkNode(m, i, n)
+	default:
+		if n.flag&fRaw != 0 {
+			g.rawNode(m, i, n)
+		} else if !g.gcNode(m, i, n) {
+			g.compute(m, i, n)
+		}
+	}
+	if n.kind != tNone && n.op != nConst && g.ra.spills[int(i)] {
+		d := g.dest(i)
+		at := g.ra.slot[int(i)]
+		g.b.storeReg(d, n.kind, at)
+	}
+}
+
+func kindOfOp(op int16) uint8 {
+	if is64Op(op) {
+		return tI64
+	}
+	return tI32
+}
+
+// condition emits a comparison and returns when it holds.
+func (g *graph) condition(c int32) asm.Cond {
+	n := g.nodes[int(c)]
+	op := int(n.op)
+	if isCompareF(op) {
+		kind, base := tF32, opF32Eq
+		if op >= opF64Eq {
+			kind, base = tF64, opF64Eq
+		}
+		x, y := g.freg(n.a, kind), g.freg(n.b, kind)
+		g.b.a.Fcmp(x, y)
+		return floatConds[op-base]
+	}
+	kind := kindOfOp(n.op)
+	cond := intConds[op-compareBase(op)]
+	if n.flag&fImmB == 0 {
+		x, y := g.reg(n.a, kind), g.reg(n.b, kind)
+		g.b.a.Cmp(x, y)
+		return cond
+	}
+	if a := g.nodes[int(n.a)]; a.flag&fFolded != 0 {
+		x := g.reg(a.a, kind)
+		if a.flag&fImmB != 0 {
+			v := g.value(a.b)
+			g.b.a.TstI(x, v)
+		} else if y := g.nodes[int(a.b)]; y.flag&fFolded != 0 {
+			z := g.reg(y.a, kind)
+			by := uint(g.value(y.b) & (32<<uint(kind-tI32) - 1))
+			g.b.a.TstSh(x, z, shiftOf(y.op), by)
+		} else {
+			z := g.reg(a.b, kind)
+			g.b.a.Tst(x, z)
+		}
+		return cond
+	}
+	x := g.reg(n.a, kind)
+	if v := signed(kind, g.value(n.b)); asm.IsAddImm(v) {
+		g.b.a.CmpI(x, v)
+	} else {
+		g.b.a.CmnI(x, -v)
+	}
+	return cond
+}
+
+func (g *graph) jumpZero(x asm.Reg, zero bool, l asm.Label) {
+	if zero {
+		g.b.a.Cbz(x, l)
+	} else {
+		g.b.a.Cbnz(x, l)
+	}
+}
+
+// jumpIf goes to a label if the condition is want.
+func (g *graph) jumpIf(m *const Module, c int32, want bool, l asm.Label) {
+	n := g.nodes[int(c)]
+	if n.flag&fFolded == 0 {
+		x := g.reg(c, tI32)
+		g.jumpZero(x, !want, l)
+		return
+	}
+	if n.op == nIs {
+		x := g.reg(n.a, tI64)
+		g.b.a.LoadConst(asm.X16, uint64(m.codeSpace().jumps+uintptr(int(n.imm)-m.impFuncs)*4))
+		g.b.a.Ldr(asm.X17, asm.Ptr(x, fEntry))
+		g.b.a.Cmp(asm.X17, asm.X16)
+		g.b.a.Ldr(asm.X17, asm.Ptr(x, fCtx))
+		g.b.a.Ccmp(asm.X17, asm.X28, 0, asm.EQ)
+		if want {
+			g.b.a.Bcond(asm.EQ, l)
+		} else {
+			g.b.a.Bcond(asm.NE, l)
+		}
+		return
+	}
+	if n.op == nIsA {
+		fall := g.b.a.NewLabel()
+		if want {
+			g.b.typeTest(g.regOf(n.a), ValType(uint32(n.imm)), g.isObject(n.a), l, fall)
+			g.b.a.B(l)
+		} else {
+			g.b.typeTest(g.regOf(n.a), ValType(uint32(n.imm)), g.isObject(n.a), fall, l)
+		}
+		g.b.a.Bind(fall)
+		return
+	}
+	if op := int(n.op); n.flag&fImmB != 0 && g.value(n.b) == 0 && (op == opI32Eq || op == opI32Ne || op == opI64Eq || op == opI64Ne) {
+		kind := kindOfOp(n.op)
+		zero := want == (op == opI32Eq || op == opI64Eq)
+		a := g.nodes[int(n.a)]
+		if a.flag&fFolded == 0 {
+			x := g.reg(n.a, kind)
+			g.jumpZero(x, zero, l)
+			return
+		}
+		if a.flag&fImmB != 0 && g.nodes[int(a.a)].flag&fFolded == 0 {
+			if k := log2(g.value(a.b)); k >= 0 {
+				x := g.reg(a.a, kind)
+				if zero {
+					g.b.a.Tbz(x, uint(k), l)
+				} else {
+					g.b.a.Tbnz(x, uint(k), l)
+				}
+				return
+			}
+		}
+	}
+	cond := g.condition(c)
+	if !want {
+		cond = cond.Not()
+	}
+	g.b.a.Bcond(cond, l)
+}
+
+func (g *graph) branch2(m *const Module, b int, n node) {
+	yes, no := n.b, n.c
+	want := true
+	if int(g.edges[int(yes)].to) == b+1 {
+		yes, no = no, yes
+		want = false
+	}
+	l := g.target(yes)
+	if !g.edge(yes) {
+		g.jumpIf(m, n.a, want, l)
+	} else {
+		skip := g.b.a.NewLabel()
+		g.jumpIf(m, n.a, !want, skip)
+		g.moves()
+		g.b.a.B(l)
+		g.b.a.Bind(skip)
+	}
+	if g.edge(no) {
+		g.moves()
+	}
+	if int(g.edges[int(no)].to) != b+1 {
+		l = g.target(no)
+		g.b.a.B(l)
+	}
+}
+
+func (g *graph) switchNode(n node) {
+	var labels Vec[asm.Label]
+	var pads Vec[int32]
+	for k := int(n.b); k < int(n.b+n.c); k++ {
+		e := g.list[k]
+		l := asm.Label(-1)
+		for j := int(n.b); j < k; j++ {
+			if g.list[j] == e {
+				l = labels[j-int(n.b)]
+				break
+			}
+		}
+		if l == asm.Label(-1) {
+			if g.edge(e) {
+				l = g.b.a.NewLabel()
+				pads = append(pads, e, int32(len(labels)))
+			} else {
+				l = g.target(e)
+			}
+		}
+		labels = append(labels, l)
+	}
+	last := len(labels) - 1
+	if last > 0 {
+		x := g.here(n.a).reg
+		g.b.a.LoadConst(asm.X17, uint64(last))
+		g.b.a.Cmp(gr(x, tI32), asm.W17)
+		g.b.a.Bcond(asm.HS, labels[last])
+		if g.kindOf(n.a) == tI64 {
+			// The index of an instruction that reads half of it.
+			g.b.a.Mov(asm.W16, gr(x, tI32))
+			x = 16
+		}
+		g.b.a.Switch(gr(x, tI64), asm.X17, labels[:last])
+	} else {
+		g.b.a.B(labels[0])
+	}
+	for i := 0; i < len(pads); i += 2 {
+		g.b.a.Bind(labels[int(pads[i+1])])
+		_ = g.edge(pads[i])
+		g.moves()
+		l := g.target(pads[i])
+		g.b.a.B(l)
+	}
+}
+
+// slotsFor puts the operands of a node with a list into the baseline compiler's
+// stack.
+func (g *graph) slotsFor(n node, pos int32) {
+	g.b.s.Clear()
+	for k := int(n.a); k < int(n.a+n.b); k++ {
+		v := g.list[k]
+		s := vslot{kind: g.kindOf(v), loc: lConst, c: g.value(v)}
+		if !g.isConst(v) {
+			s = g.loc(v, pos)
+		}
+		g.b.s = append(g.b.s, s)
+	}
+}
+
+func (g *graph) callNode(m *const Module, i int32, n node) {
+	sig := g.sigOfCall(m, n)
+	count := int(n.b)
+	kind := callDirect
+	switch uint8(n.c) {
+	case uint8(callImport):
+		kind = callImport
+	case uint8(callRef):
+		kind = callRef
+		count--
+		// Out of the way of the arguments.
+		x := g.reg(g.list[int(n.a)+count], tI64)
+		g.b.a.Mov(asm.X16, x)
+	}
+	saved, wide, size := uint64(0), uint64(0), int32(0)
+	if n.c&callCold != 0 {
+		at, _ := slices.BinarySearch(g.ra.cold[:], 4*g.k+2)
+		saved, wide = g.ra.saves[at], g.ra.wide[at]
+		for r := saved; r != 0; r &= r - 1 {
+			size += 16
+		}
+		g.b.a.SubI(asm.SP, asm.SP, int64(size))
+		g.b.adj += size
+		g.saveRegs(saved, wide, 0, false)
+		if n.c&callNote != 0 {
+			g.note(g.notes[int(g.list[int(n.a)+count+1])], saved, wide)
+		}
+	}
+	n.b = int32(count)
+	g.slotsFor(n, 4*g.k+1)
+	args := assignLocs(sig.Params[:], &g.b.locs)
+	tail := n.c&256 != 0
+	if tail && args <= g.b.incoming {
+		g.b.place(count, asm.X29, 16)
+		g.b.leave()
+		g.b.target(m, kind, int(n.imm), 16, true)
+		return
+	}
+	area := max(args, assignLocs(sig.Results[:], &g.b.locs))
+	_ = assignLocs(sig.Params[:], &g.b.locs)
+	if area > 0 {
+		g.b.a.SubI(asm.SP, asm.SP, int64(area))
+		g.b.adj += area
+	}
+	g.b.place(count, asm.SP, 0)
+	if kind == callDirect && int(n.imm) == g.root && !g.loopOnly {
+		self := g.self
+		g.b.a.Bl(self)
+	} else {
+		g.b.target(m, kind, int(n.imm), 16, false)
+	}
+	g.b.callSite()
+	if (kind != callDirect || m.tailsOut.Load()) && !tail {
+		g.b.reload()
+	}
+	_ = assignLocs(sig.Results[:], &g.b.locs)
+	if tail {
+		// There was no room for a jump: return what it returned.
+		g.b.s.Clear()
+		for k := range len(g.b.locs) {
+			l := g.b.locs[k]
+			v := vslot{kind: l.kind, loc: lReg, reg: l.reg}
+			if l.reg == regNone {
+				v = vslot{kind: l.kind, loc: lMem, off: l.off - g.b.adj}
+			}
+			g.b.s = append(g.b.s, v)
+		}
+		g.b.place(len(g.b.locs), asm.X29, 16)
+		g.b.adj -= area
+		g.b.leave()
+		g.b.a.Ret()
+		return
+	}
+	g.mv.Clear()
+	off := area - g.b.adj
+	for r := saved; r != 0; r &= r - 1 {
+		x := uint8(lowBit(r))
+		kind := tI64
+		if wide>>x&1 != 0 {
+			kind = tV128
+		} else if x >= 32 {
+			kind = tF64
+		}
+		g.mv = append(g.mv, locMove{dst: vslot{kind: kind, loc: lReg, reg: x}, src: vslot{kind: kind, loc: lMem, off: off}})
+		off += 16
+	}
+	for k := g.k + 1; int(k) < len(g.order); k++ {
+		p := g.order[int(k)]
+		x := g.nodes[int(p)]
+		if x.op != nProj || x.a != i {
+			break
+		}
+		l := g.b.locs[int(x.imm)]
+		src := vslot{kind: x.kind, loc: lReg, reg: l.reg}
+		if l.reg == regNone {
+			src = vslot{kind: x.kind, loc: lMem, off: l.off - g.b.adj}
+		}
+		g.define(p, src)
+	}
+	g.moves()
+	if area > 0 {
+		g.b.a.AddI(asm.SP, asm.SP, int64(area))
+		g.b.adj -= area
+	}
+	if size > 0 {
+		g.b.a.AddI(asm.SP, asm.SP, int64(size))
+		g.b.adj -= size
+	}
+}
+
+// saveRegs stores registers from the stack pointer on, or loads them.
+func (g *graph) saveRegs(saved, wide uint64, off int64, load bool) {
+	for r := saved; r != 0; r &= r - 1 {
+		x := uint8(lowBit(r))
+		at := asm.Ptr(asm.SP, off)
+		off += 16
+		if x < 32 {
+			if load {
+				g.b.a.Ldr(gr(x, tI64), at)
+			} else {
+				g.b.a.Str(gr(x, tI64), at)
+			}
+			continue
+		}
+		kind := tF64
+		if wide>>x&1 != 0 {
+			kind = tV128
+		}
+		if load {
+			g.b.a.LdrF(fr(x, kind), at)
+		} else {
+			g.b.a.StrF(fr(x, kind), at)
+		}
+	}
+}
+
+// note tells of a callee, which is in x16, unless there was one before.
+func (g *graph) note(word uintptr, saved, wide uint64) {
+	known := g.b.a.NewLabel()
+	g.b.feedWord(word, 8)
+	g.b.a.Cbnz(asm.X17, known)
+	g.b.a.Mov(asm.X3, asm.X16)
+	g.b.a.Mov(asm.X0, asm.X28)
+	g.b.a.MovImm(asm.W1, uint64(g.root))
+	g.b.a.LoadConst(asm.X2, uint64(word))
+	g.b.a.Str(asm.X16, asm.PreIdx(asm.SP, -16))
+	g.b.helper(asm.FuncAddr(unsafe.FuncOf(rtNewCallee)))
+	g.b.a.Ldr(asm.X16, asm.PostIdx(asm.SP, 16))
+	g.saveRegs(saved, wide, 0, true)
+	g.b.a.Bind(known)
+}
+
+// tryOf makes the table entry for a call whose block ends with handlers.
+func (g *graph) tryOf(b int, i int32) int32 {
+	op := g.op(i)
+	if op != nCall && op != nThrow && op != nThrowRef {
+		return -1
+	}
+	t := g.nodes[int(g.order[int(g.blocks[b].last)-1])]
+	if t.op != nMayThrow || t.c == 0 {
+		return -1
+	}
+	for k := g.k + 1; k < g.blocks[b].last-1; k++ {
+		if x := g.nodes[int(g.order[int(k)])]; x.op != nProj || x.a != i {
+			return -1 // one before the try
+		}
+	}
+	g.b.tries = append(g.b.tries, itry{parent: -1, first: int32(len(g.b.clauses)), count: t.c})
+	for k := range int(t.c) {
+		// The target is the edge until its pad is made.
+		g.b.clauses = append(g.b.clauses, iclause{tag: g.list[int(t.a)+2*k], target: g.list[int(t.a)+2*k+1]})
+	}
+	return int32(len(g.b.tries) - 1)
+}
+
+// pads makes what the unwinder jumps to: it leaves the stack pointer and the
+// registers of the instance to us, and the exception is in x0.
+func (g *graph) pads(m *const Module) {
+	for i := range len(g.b.clauses) {
+		e := g.b.clauses[i].target
+		g.b.clauses[i].target = int32(g.b.a.Pos() * 4)
+		g.b.frameSP()
+		g.b.reload()
+		if g.edge(e) {
+			g.moves()
+		}
+		l := g.target(e)
+		g.b.a.B(l)
+	}
+}
+
+func (g *graph) throwNode(m *const Module, i int32, n node) {
+	if n.op == nThrowRef {
+		x := g.reg(n.a, tI64)
+		g.b.a.Mov(asm.X1, x)
+		g.b.a.Mov(asm.X0, asm.X28)
+		l := g.b.trapLabel(TrapNullExn)
+		g.b.a.Cbz(asm.X1, l)
+		g.b.helper(asm.FuncAddr(unsafe.FuncOf(rtThrowRef)))
+	} else {
+		g.slotsFor(n, 4*g.k+1)
+		sig := &m.types[int(m.tags[int(n.imm)])].sig
+		size := int32(sig.ParamWords()*8+15) &^ 15
+		if size > 0 {
+			g.b.a.SubI(asm.SP, asm.SP, int64(size))
+			g.b.adj += size
+		}
+		g.b.locs.Clear()
+		off := int32(0)
+		for _, t := range sig.Params {
+			g.b.locs = append(g.b.locs, argLoc{kind: codeOf(t), reg: regNone, off: off})
+			off += slotSize(codeOf(t))
+		}
+		g.b.place(int(n.b), asm.SP, 0)
+		g.b.a.Mov(asm.X0, asm.X28)
+		g.b.a.MovImm(asm.W1, n.imm)
+		g.b.a.Mov(asm.X2, asm.SP)
+		g.b.helper(asm.FuncAddr(unsafe.FuncOf(rtThrow)))
+		g.b.adj -= size
+	}
+	g.b.a.CallCode(g.b.stubs.unwind)
+	g.b.callSite()
+}
+
+// bulkNode is an instruction that the baseline compiler makes a call for.
+func (g *graph) bulkNode(m *const Module, i int32, n node) {
+	g.slotsFor(n, 4*g.k+1)
+	free := gpMask | fpMask
+	for k := range len(g.b.s) {
+		if g.b.s[k].loc == lReg {
+			free &^= 1 << g.b.s[k].reg
+		}
+	}
+	g.byBaseline(m, i, n, int(n.c), free)
+}
+
+// rawNode has the baseline compiler make an instruction. The registers it may use
+// are that of the result and those kept free for this.
+func (g *graph) rawNode(m *const Module, i int32, n node) {
+	g.b.s.Clear()
+	free := uint64(3) << 60
+	if g.temps {
+		free |= 0xf000
+	}
+	if n.kind != tNone {
+		free |= 1 << g.dest(i)
+	}
+	for _, v := range [3]int32{n.a, n.b, n.c} {
+		if v >= 0 {
+			l := g.here(v)
+			g.b.s = append(g.b.s, l)
+			free &^= 1 << l.reg
+		}
+	}
+	g.byBaseline(m, i, n, int(n.op), free)
+}
+
+func (g *graph) byBaseline(m *const Module, i int32, n node, op int, free uint64) {
+	for r := range 64 {
+		g.b.uses[r] = 0
+	}
+	g.b.free = free
+	g.b.pins = 0
+	g.b.next = 0
+	g.b.dead = false
+	g.b.hasCond = false
+	frame := g.b.frame
+	d := regNone
+	if n.kind != tNone {
+		d = g.dest(i)
+	}
+	for k := range len(g.b.s) {
+		if g.b.s[k].loc == lReg {
+			r := g.b.s[k].reg
+			g.b.hold(r)
+			// It may be overwritten only if it is to be.
+			if n.op != nBulk && r != d {
+				g.b.hold(r)
+			}
+		}
+	}
+	if n.imm != 0 {
+		r := reader{base: g.b.r.base, pos: int(n.imm), end: 1 << 40}
+		_ = r.opcode()
+		r.skipImm(op, len(m.types))
+		g.b.r.pos = int(n.imm)
+		g.b.r.end = r.pos
+		g.b.step(m)
+	} else {
+		// No immediates, and nothing behind to join it with.
+		g.b.r.pos = g.b.r.end
+		if !g.b.scalar(op) {
+			g.b.simd(op)
+		}
+	}
+	g.b.frame = frame
+	if d == regNone {
+		return
+	}
+	v := g.b.popSlot()
+	switch v.loc {
+	case lReg:
+		if v.reg != d {
+			g.b.moveReg(d, v.reg)
+		}
+	case lConst:
+		g.b.loadConst(d, n.kind, v.c)
+	default:
+		panic("wasm: result in memory")
+	}
+}
+
+// compute emits an instruction that makes a value, or a memory access.
+func (g *graph) compute(m *const Module, i int32, n node) {
+	op := int(n.op)
+	switch n.op {
+	case nConst:
+		return // see place1
+	case nAddr:
+		d, x := gr(g.dest(i), tI64), g.reg(n.a, tI64)
+		g.b.a.Add(d, asm.X27, x)
+		return
+	case nPayload:
+		x := g.reg(n.a, tI64)
+		d := g.dest(i)
+		at := asm.Ptr(x, int64(n.imm))
+		if isFP(n.kind) {
+			g.b.a.LdrF(fr(d, n.kind), at)
+		} else {
+			g.b.a.Ldr(gr(d, n.kind), at)
+		}
+		return
+	case nIs:
+		x := g.reg(n.a, tI64)
+		g.b.a.LoadConst(asm.X16, uint64(m.codeSpace().jumps+uintptr(int(n.imm)-m.impFuncs)*4))
+		g.b.a.Ldr(asm.X17, asm.Ptr(x, fEntry))
+		g.b.a.Cmp(asm.X17, asm.X16)
+		g.b.a.Ldr(asm.X17, asm.Ptr(x, fCtx))
+		g.b.a.Ccmp(asm.X17, asm.X28, 0, asm.EQ)
+		d := gr(g.dest(i), tI32)
+		g.b.a.Cset(d, asm.EQ)
+		return
+	case nFlag:
+		d := gr(g.dest(i), tI64)
+		g.b.a.Ldr(d, asm.Ptr(asm.X28, iFlag))
+		return
+	case nUmulh:
+		d, x, y := gr(g.dest(i), tI64), g.reg(n.a, tI64), g.reg(n.b, tI64)
+		g.b.a.Umulh(d, x, y)
+		return
+	case nIndirect:
+		g.indirect(m, i, n)
+		return
+	}
+	if isCompareI(op) || isCompareF(op) {
+		cond := g.condition(i)
+		d := gr(g.dest(i), tI32)
+		g.b.a.Cset(d, cond)
+		return
+	}
+	if op == opSelect {
+		g.selectNode(i, n)
+		return
+	}
+	if t := opTab[op]; t.cls == clsLoad || t.cls == clsStore {
+		g.memory(i, n, t)
+		return
+	}
+	d := g.dest(i)
+	switch {
+	case op >= opI32Clz && op <= opI32Ror:
+		g.intOp(op, tI32, gr(d, tI32), n)
+	case op >= opI64Clz && op <= opI64Ror:
+		g.intOp(op-opI64Clz+opI32Clz, tI64, gr(d, tI64), n)
+	case op >= opF32Abs && op <= opF32Max:
+		x := g.freg(n.a, tF32)
+		g.floatOp(op-opF32Abs+opF64Abs, fr(d, tF32), x, n, tF32)
+	case op >= opF64Abs && op <= opF64Max:
+		x := g.freg(n.a, tF64)
+		g.floatOp(op, fr(d, tF64), x, n, tF64)
+	default:
+		g.convert(op, d, n)
+	}
+}
+
+func (g *graph) selectNode(i int32, n node) {
+	cond := asm.NE
+	if g.nodes[int(n.c)].flag&fFolded != 0 {
+		cond = g.condition(n.c)
+	} else {
+		c := g.reg(n.c, tI32)
+		g.b.a.CmpI(c, 0)
+	}
+	d := g.dest(i)
+	switch {
+	case n.kind == tV128:
+		x, y := g.here(n.a).reg, g.here(n.b).reg
+		if d == y {
+			x, y = y, x
+			cond = cond.Not()
+		}
+		if d != x {
+			g.b.moveReg(d, x)
+		}
+		skip := g.b.a.NewLabel()
+		g.b.a.Bcond(cond, skip)
+		g.b.moveReg(d, y)
+		g.b.a.Bind(skip)
+	case isFP(n.kind):
+		x, y := g.freg(n.a, n.kind), g.freg(n.b, n.kind)
+		g.b.a.Fcsel(fr(d, n.kind), x, y, cond)
+	default:
+		x, y := g.reg(n.a, n.kind), g.reg(n.b, n.kind)
+		g.b.a.Csel(gr(d, n.kind), x, y, cond)
+	}
+}
+
+func (g *graph) memory(i int32, n node, t opMeta) {
+	at := asm.Ptr(asm.X27, int64(n.imm))
+	if n.flag&fAddrMod != 0 {
+		at = asm.Ptr(g.reg(n.a, tI64), int64(n.imm))
+	} else if n.a >= 0 {
+		at = asm.Idx(asm.X27, g.reg(n.a, tI64), 0)
+	}
+	op := int(n.op)
+	if t.cls == clsStore {
+		if k := uint8(t.sig >> 8 & 15); isFP(k) {
+			r := g.freg(n.b, k)
+			g.b.memSite()
+			g.b.a.StrF(r, at)
+			return
+		}
+		r := g.reg(n.b, tI32)
+		g.b.memSite()
+		switch t.size {
+		case 0:
+			g.b.a.Strb(r, at)
+		case 1:
+			g.b.a.Strh(r, at)
+		case 2:
+			g.b.a.Str(r, at)
+		default:
+			g.b.a.Str(r.X(), at)
+		}
+		return
+	}
+	d := g.dest(i)
+	g.b.memSite()
+	if isFP(n.kind) {
+		g.b.a.LdrF(fr(d, n.kind), at)
+		return
+	}
+	r := gr(d, n.kind)
+	switch op {
+	case opI32LoadMem8S, opI64LoadMem8S:
+		g.b.a.Ldrsb(r, at)
+	case opI32LoadMem16S, opI64LoadMem16S:
+		g.b.a.Ldrsh(r, at)
+	case opI64LoadMem32S:
+		g.b.a.Ldrsw(r, at)
+	case opI32LoadMem8U, opI64LoadMem8U:
+		g.b.a.Ldrb(r.W(), at)
+	case opI32LoadMem16U, opI64LoadMem16U:
+		g.b.a.Ldrh(r.W(), at)
+	case opI64LoadMem32U:
+		g.b.a.Ldr(r.W(), at)
+	default:
+		g.b.a.Ldr(r, at)
+	}
+}
+
+func shiftOf(op int16) asm.Shift {
+	switch int(op) {
+	case opI32Shl, opI64Shl:
+		return asm.LSL
+	case opI32ShrU, opI64ShrU:
+		return asm.LSR
+	}
+	return asm.ASR
+}
+
+// intOp emits integer arithmetic; op is that of the i32 form.
+func (g *graph) intOp(op int, kind uint8, d asm.Reg, n node) {
+	bits := uint64(32)
+	if kind == tI64 {
+		bits = 64
+	}
+	if n.b >= 0 {
+		if y := g.nodes[int(n.b)]; y.flag&fFolded != 0 {
+			x, z := g.reg(n.a, kind), g.reg(y.a, kind)
+			if int(y.op) == opI32Mul || int(y.op) == opI64Mul {
+				w := g.reg(y.b, kind)
+				if op == opI32Add {
+					g.b.a.Madd(d, z, w, x)
+				} else {
+					g.b.a.Msub(d, z, w, x)
+				}
+				return
+			}
+			s := shiftOf(y.op)
+			by := uint(g.value(y.b) & (bits - 1))
+			switch op {
+			case opI32Add:
+				g.b.a.AddSh(d, x, z, s, by)
+			case opI32Sub:
+				g.b.a.SubSh(d, x, z, s, by)
+			case opI32And:
+				g.b.a.AndSh(d, x, z, s, by)
+			case opI32Ior:
+				g.b.a.OrrSh(d, x, z, s, by)
+			default:
+				g.b.a.EorSh(d, x, z, s, by)
+			}
+			return
+		}
+	}
+	if n.flag&fImmB != 0 {
+		c := g.value(n.b)
+		if y := g.nodes[int(n.a)]; y.flag&fFolded != 0 {
+			x := g.reg(y.a, kind)
+			by := uint(g.value(y.b) & (bits - 1))
+			g.b.a.Ubfx(d, x, by, uint(lowMask(c)))
+			return
+		}
+		x := g.reg(n.a, kind)
+		switch op {
+		case opI32Add:
+			if v := signed(kind, c); asm.IsAddImm(v) {
+				g.b.a.AddI(d, x, v)
+			} else {
+				g.b.a.SubI(d, x, -v)
+			}
+		case opI32And:
+			g.b.a.AndI(d, x, c)
+		case opI32Ior:
+			g.b.a.OrrI(d, x, c)
+		case opI32Xor:
+			g.b.a.EorI(d, x, c)
+		case opI32Shl:
+			g.b.a.LslI(d, x, uint(c))
+		case opI32ShrS:
+			g.b.a.AsrI(d, x, uint(c))
+		case opI32ShrU:
+			g.b.a.LsrI(d, x, uint(c))
+		default:
+			g.b.a.RorI(d, x, uint(c))
+		}
+		return
+	}
+	x := g.reg(n.a, kind)
+	switch op {
+	case opI32Clz:
+		g.b.a.Clz(d, x)
+		return
+	case opI32Ctz:
+		g.b.a.Rbit(d, x)
+		g.b.a.Clz(d, d)
+		return
+	}
+	y := g.reg(n.b, kind)
+	switch op {
+	case opI32Add:
+		g.b.a.Add(d, x, y)
+	case opI32Sub:
+		g.b.a.Sub(d, x, y)
+	case opI32Mul:
+		g.b.a.Mul(d, x, y)
+	case opI32And:
+		g.b.a.And(d, x, y)
+	case opI32Ior:
+		g.b.a.Orr(d, x, y)
+	case opI32Xor:
+		g.b.a.Eor(d, x, y)
+	case opI32Shl:
+		g.b.a.Lsl(d, x, y)
+	case opI32ShrS:
+		g.b.a.Asr(d, x, y)
+	case opI32ShrU:
+		g.b.a.Lsr(d, x, y)
+	case opI32Ror:
+		g.b.a.Ror(d, x, y)
+	case opI32Rol:
+		t := gr(rScratch, kind)
+		g.b.a.Neg(t, y)
+		g.b.a.Ror(d, x, t)
+	default:
+		g.division(op, kind, d, x, y, n)
+	}
+}
+
+func (g *graph) division(op int, kind uint8, d, x, y asm.Reg, n node) {
+	rem := op == opI32RemS || op == opI32RemU
+	sign := op == opI32RemS || op == opI32DivS
+	known := g.isConst(n.b)
+	c := int64(0)
+	if known {
+		c = signed(kind, g.value(n.b))
+	}
+	if !known || c == 0 {
+		t := TrapDivByZero
+		if rem {
+			t = TrapRemByZero
+		}
+		l := g.b.trapLabel(t)
+		g.b.a.Cbz(y, l)
+	}
+	if sign && !rem && (!known || c == -1) {
+		l := g.b.trapLabel(TrapDivOverflow)
+		// The zero register is no operand of these two.
+		if x.Same(asm.XZR) {
+			g.b.a.MovImm(asm.X16, 0)
+			x = gr(16, kind)
+		}
+		if y.Same(asm.XZR) {
+			g.b.a.MovImm(asm.X17, 0)
+			y = gr(17, kind)
+		}
+		g.b.a.CmnI(y, 1)
+		g.b.a.CcmpI(x, 1, 0, asm.EQ)
+		g.b.a.Bcond(asm.VS, l)
+	}
+	q := d
+	if rem {
+		q = gr(rScratch, kind)
+	}
+	if sign {
+		g.b.a.Sdiv(q, x, y)
+	} else {
+		g.b.a.Udiv(q, x, y)
+	}
+	if rem {
+		g.b.a.Msub(d, q, y, x)
+	}
+}
+
+// floatOp emits arithmetic; op is that of the f64 form.
+func (g *graph) floatOp(op int, d, x asm.FReg, n node, kind uint8) {
+	switch op {
+	case opF64Abs:
+		g.b.a.Fabs(d, x)
+		return
+	case opF64Neg:
+		g.b.a.Fneg(d, x)
+		return
+	case opF64Ceil:
+		g.b.a.Frintp(d, x)
+		return
+	case opF64Floor:
+		g.b.a.Frintm(d, x)
+		return
+	case opF64Trunc:
+		g.b.a.Frintz(d, x)
+		return
+	case opF64NearestInt:
+		g.b.a.Frintn(d, x)
+		return
+	case opF64Sqrt:
+		g.b.a.Fsqrt(d, x)
+		return
+	}
+	y := g.freg(n.b, kind)
+	switch op {
+	case opF64Add:
+		g.b.a.Fadd(d, x, y)
+	case opF64Sub:
+		g.b.a.Fsub(d, x, y)
+	case opF64Mul:
+		g.b.a.Fmul(d, x, y)
+	case opF64Div:
+		g.b.a.Fdiv(d, x, y)
+	case opF64Min:
+		g.b.a.Fmin(d, x, y)
+	default:
+		g.b.a.Fmax(d, x, y)
+	}
+}
+
+func (g *graph) convert(op int, d uint8, n node) {
+	src := g.here(n.a)
+	w, x := asm.WZR, asm.XZR // only zero is left out of the registers
+	if src.loc == lReg && src.reg < 32 {
+		w, x = gr(src.reg, tI32), gr(src.reg, tI64)
+	}
+	switch op {
+	case opI32ConvertI64, opI64UConvertI32:
+		g.b.a.OrrSh(gr(d, tI32), asm.WZR, w, asm.LSL, 0)
+	case opI64SConvertI32, opI64SExtendI32:
+		g.b.a.Sxtw(gr(d, tI64), w)
+	case opI32SExtendI8:
+		g.b.a.Sxtb(gr(d, tI32), w)
+	case opI64SExtendI8:
+		g.b.a.Sxtb(gr(d, tI64), w)
+	case opI32SExtendI16:
+		g.b.a.Sxth(gr(d, tI32), w)
+	case opI64SExtendI16:
+		g.b.a.Sxth(gr(d, tI64), w)
+	case opF32SConvertI32:
+		g.b.a.Scvtf(fr(d, tF32), w)
+	case opF32UConvertI32:
+		g.b.a.Ucvtf(fr(d, tF32), w)
+	case opF32SConvertI64:
+		g.b.a.Scvtf(fr(d, tF32), x)
+	case opF32UConvertI64:
+		g.b.a.Ucvtf(fr(d, tF32), x)
+	case opF64SConvertI32:
+		g.b.a.Scvtf(fr(d, tF64), w)
+	case opF64UConvertI32:
+		g.b.a.Ucvtf(fr(d, tF64), w)
+	case opF64SConvertI64:
+		g.b.a.Scvtf(fr(d, tF64), x)
+	case opF64UConvertI64:
+		g.b.a.Ucvtf(fr(d, tF64), x)
+	case opF32ConvertF64:
+		g.b.a.Fcvt(fr(d, tF32), fr(src.reg, tF64))
+	case opF64ConvertF32:
+		g.b.a.Fcvt(fr(d, tF64), fr(src.reg, tF32))
+	case opI32ReinterpretF32:
+		g.b.a.FmovToGP(gr(d, tI32), fr(src.reg, tF32))
+	case opI64ReinterpretF64:
+		g.b.a.FmovToGP(gr(d, tI64), fr(src.reg, tF64))
+	case opF32ReinterpretI32:
+		g.b.a.FmovFromGP(fr(d, tF32), w)
+	case opF64ReinterpretI64:
+		g.b.a.FmovFromGP(fr(d, tF64), x)
+	default:
+		panic("wasm: instruction not known to the optimizer: " + opName(op))
+	}
+}
+
+// indirect finds the function for an indirect call.
+func (g *graph) indirect(m *const Module, i int32, n node) {
+	ty, tab := int(uint32(n.imm)), int(n.imm>>32)
+	x := g.reg(n.a, tI64)
+	d := gr(g.dest(i), tI64)
+	r := d
+	final := m.types[ty].final
+	if !final {
+		r = asm.X26 // kept by the call
+	}
+	// The result may be in the register of the index.
+	g.b.a.Ldr(asm.X16, asm.Ptr(asm.X28, int64(m.layout.tables+8*tab)))
+	g.b.a.Ldr(asm.X17, asm.Ptr(asm.X16, tLen))
+	g.b.a.Cmp(asm.X17, x)
+	l := g.b.trapLabel(TrapTable)
+	g.b.a.Bcond(asm.LS, l)
+	g.b.a.Ldr(asm.X16, asm.Ptr(asm.X16, tBase))
+	g.b.a.Ldr(r, asm.Idx(asm.X16, x, 3))
+	l = g.b.trapLabel(TrapNullFunc)
+	g.b.a.Cbz(r, l)
+	want := m.types[ty].canon
+	bad := g.b.trapLabel(TrapSignature)
+	g.b.a.Ldr(asm.W17, asm.Ptr(r, fSig))
+	if asm.IsAddImm(int64(want)) {
+		g.b.a.CmpI(asm.W17, int64(want))
+	} else {
+		g.b.a.MovImm(asm.W16, uint64(want))
+		g.b.a.Cmp(asm.W17, asm.W16)
+	}
+	if final {
+		g.b.a.Bcond(asm.NE, bad)
+		return
+	}
+	ok := g.b.a.NewLabel()
+	g.b.a.Bcond(asm.EQ, ok)
+	g.b.a.Mov(asm.W0, asm.W17)
+	g.b.a.MovImm(asm.W1, uint64(want))
+	g.b.a.CallAbs(asm.FuncAddr(unsafe.FuncOf(rtIsSub)))
+	g.b.a.Cbz(asm.W0, bad)
+	g.b.a.Bind(ok)
+	g.b.a.Mov(d, r)
+}

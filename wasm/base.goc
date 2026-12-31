@@ -1,0 +1,725 @@
+package wasm
+
+import "github.com/qizhanchan/goc-jsvm/asm"
+
+// The baseline compiler: one pass over the function, emitting code as it goes.
+// The operand stack and the locals are tracked at compile time: each value is
+// a constant, in a register, in its slot of the frame, or in a register with a
+// copy in the slot.
+//
+// Registers. x28 is the instance, x27 the base of memory 0. x16 and x17 are
+// scratch (the assembler's macros use x16), x18 the platform's. Everything
+// else holds values, and v30 and v31 are scratch. A call preserves nothing.
+//
+// Frame, from the top:
+//
+//	x29 -> caller's x29, return address
+//	x29-8  the instance
+//	sp ..  slots: locals, then operands, 8 bytes each, 16 for a v128
+//
+// Calling convention between wasm functions: x28 is the callee's instance.
+// Arguments go to x0-x7 and v0-v7 by kind; those that find no register go to
+// 8-byte words (two for a v128) from the caller's sp up. Results are returned
+// the same way, in the same words: the caller makes room for the longer of
+// the two. No register survives a call, x27 and x28 only in calls that stay
+// in the instance.
+
+const (
+	lMem uint8 = 0 + iota
+	lReg
+	lConst
+)
+
+// Registers are numbered 0-31 general, 32-63 vector.
+const (
+	gpMask   uint64 = 0x07f8ffff &^ (1 << 27) // x0-x15, x19-x26
+	fpMask   uint64 = 0x3fffffff << 32
+	regNone  uint8  = 255
+	rScratch uint8  = 17
+)
+
+type vslot struct {
+	c    uint64 // lConst
+	off  int32  // of the slot from sp
+	kind uint8
+	loc  uint8
+	mem  bool // the slot has the value too
+	reg  uint8
+}
+
+func slotSize(kind uint8) int32 {
+	if kind == tV128 {
+		return 16
+	}
+	return 8
+}
+
+type bctl struct {
+	kind   uint8
+	bt     blockType
+	base   int32 // operands below the block's
+	label  asm.Label
+	other  asm.Label // of the else
+	set    bool      // state is that of the label
+	dead0  bool      // the block itself is in dead code: only for errors
+	state  Vec[vslot]
+	saved  Vec[vslot] // at the if, for the else; at the try, for handlers
+	try    int32
+	outer  int32
+	hidden int32 // index in s of the exception of a catch
+}
+
+type oolKind uint8
+
+const (
+	oolTrap oolKind = 0 + iota
+	oolPoll
+	oolUnwind
+	oolTrapW0
+	oolTier
+	oolOSR // x17 is where the function goes on
+	oolBarrier // to: register of the object
+	oolNewCell // from: size, to: register
+	oolIntern  // to: register of the value
+	oolCallee // a call_indirect has another callee than before; to: register of the function, imm: the word
+	oolPollAll // with every register saved
+)
+
+type ool struct {
+	kind  oolKind
+	trap  Trap
+	label asm.Label
+	back  asm.Label
+	pos   int32
+	try   int32
+	inl   int32
+	from, to int32 // of polls: what is in registers there
+	word     uintptr
+}
+
+type baseline struct {
+	a      asm.Asm
+	r      reader
+	s      Vec[vslot] // locals, then operands
+	locals int
+	uses   [64]uint16
+	free   uint64 // registers without a value
+	pins   uint64 // used by the instruction being compiled
+	next   int    // where the search for a victim goes on
+	adj    int32  // how far sp is below its usual place
+	frame  int32  // the most slots
+	ctl    Vec[bctl]
+	pool   Vec[Vec[vslot]]
+	try    int32
+	tries  Vec[itry]
+	clauses Vec[iclause]
+	sites  Vec[site]
+	ools   Vec[ool]
+	cond   asm.Cond
+	hasCond bool
+	pos    int // of the instruction
+	inl    int32 // of the instruction, see site
+	start  int // of the body
+	frames Vec[int32] // instructions to patch with the frame size
+	moves  Vec[move2]
+	locs   Vec[argLoc]
+	guard  bool
+	osr    Vec[osrLoop]
+	feeds  Vec[callFeed]
+	tiering bool // the code counts, see tier.goc
+	stubs  stubAddrs
+	memsAt int // offset of the memories in the instance
+	index    int
+	dead     bool
+	incoming int32   // bytes of stack that the caller made room for
+	jumps    uintptr // jump table
+	counts   Vec[int32] // uses of locals in a loop; -1: kept in a register
+	polls    Vec[vslot]
+}
+
+// site ties a place in the code, a return address or a memory access, to the
+// bytes of the function.
+type site struct {
+	off uint32 // bytes from the start of the code
+	pos uint32 // in the module
+	try int32
+	inl int32 // in the code of an inlined function: see fcode.inls; -1: no
+	null bool // a fault there is that of a null reference
+}
+
+type move2 struct{ dst, src uint8 }
+
+func gr(r uint8, kind uint8) asm.Reg {
+	if kind == tI32 {
+		return asm.XReg(int(r)).W()
+	}
+	return asm.XReg(int(r))
+}
+
+func fr(r uint8, kind uint8) asm.FReg {
+	d := asm.DReg(int(r - 32))
+	switch kind {
+	case tF32:
+		return d.S()
+	case tV128:
+		return d.Q()
+	}
+	return d
+}
+
+func isFP(kind uint8) bool { return kind >= tF32 && kind <= tV128 }
+
+func maskFor(kind uint8) uint64 {
+	if isFP(kind) {
+		return fpMask
+	}
+	return gpMask
+}
+
+// Registers.
+
+func (b *baseline) hold(r uint8) {
+	b.uses[int(r)]++
+	b.free &^= 1 << r
+}
+
+func (b *baseline) drop(r uint8) {
+	b.uses[int(r)]--
+	if b.uses[int(r)] == 0 {
+		b.free |= 1 << r
+	}
+}
+
+func (b *baseline) pin(r uint8) { b.pins |= 1 << r }
+
+func lowBit(x uint64) uint8 {
+	n := uint8(0)
+	if x&0xffffffff == 0 {
+		n += 32
+		x >>= 32
+	}
+	if x&0xffff == 0 {
+		n += 16
+		x >>= 16
+	}
+	if x&0xff == 0 {
+		n += 8
+		x >>= 8
+	}
+	if x&15 == 0 {
+		n += 4
+		x >>= 4
+	}
+	if x&3 == 0 {
+		n += 2
+		x >>= 2
+	}
+	return n + uint8(^x&1)
+}
+
+// alloc returns a register that holds nothing and is not pinned, and pins it.
+func (b *baseline) alloc(kind uint8) uint8 { return b.allocIn(maskFor(kind)) }
+
+func (b *baseline) allocIn(mask uint64) uint8 {
+	c := b.free & mask &^ b.pins
+	if c == 0 {
+		c = mask &^ b.pins
+		if c == 0 {
+			panic("wasm: out of registers")
+		}
+		// Take turns, so that a value just loaded is not the next to go.
+		hi := c &^ (1<<uint(b.next&63) - 1)
+		if hi == 0 {
+			hi = c
+		}
+		r := lowBit(hi)
+		b.next = int(r) + 1
+		b.evict(r)
+		b.pin(r)
+		return r
+	}
+	r := lowBit(c)
+	b.pin(r)
+	return r
+}
+
+func (b *baseline) evict(r uint8) {
+	for i := len(b.s) - 1; i >= 0 && b.uses[int(r)] > 0; i-- {
+		if b.s[i].loc == lReg && b.s[i].reg == r {
+			b.toMem(i)
+		}
+	}
+}
+
+func (b *const baseline) slotAt(off int32) asm.Mem { return asm.Ptr(asm.SP, int64(off+b.adj)) }
+
+func (b *baseline) storeReg(r, kind uint8, off int32) {
+	if isFP(kind) {
+		b.a.StrF(fr(r, kind), b.slotAt(off))
+	} else {
+		b.a.Str(gr(r, kind), b.slotAt(off))
+	}
+}
+
+func (b *baseline) loadReg(r, kind uint8, off int32) {
+	if isFP(kind) {
+		b.a.LdrF(fr(r, kind), b.slotAt(off))
+	} else {
+		b.a.Ldr(gr(r, kind), b.slotAt(off))
+	}
+}
+
+func (b *baseline) loadConst(r, kind uint8, v uint64) {
+	switch kind {
+	case tI32:
+		b.a.MovImm(gr(r, tI32), uint64(uint32(v)))
+	case tF32, tF64:
+		b.a.LoadFloatBits(fr(r, kind), v)
+	case tV128:
+		b.a.VMoviBytes(fr(r, kind), 0) // the only vector constant there is
+	default:
+		b.a.LoadConst(gr(r, tI64), v)
+	}
+}
+
+func (b *baseline) storeConst(kind uint8, v uint64, off int32) {
+	if kind == tV128 {
+		x := b.pairAt(off)
+		b.a.Stp(asm.XZR, asm.XZR, x)
+		return
+	}
+	wide := kind != tI32 && kind != tF32
+	r := asm.WZR
+	if wide {
+		r = asm.XZR
+	}
+	if v != 0 {
+		r = asm.X17
+		if !wide {
+			r = asm.W17
+			v = uint64(uint32(v))
+		}
+		b.a.MovImm(r, v)
+	}
+	b.a.Str(r, b.slotAt(off))
+}
+
+// pairAt is slotAt for a pair, whose offsets reach less far.
+func (b *baseline) pairAt(off int32) asm.Mem {
+	o := int64(off + b.adj)
+	if o <= 504 {
+		return asm.Ptr(asm.SP, o)
+	}
+	b.a.AddI(asm.X17, asm.SP, o)
+	return asm.Ptr(asm.X17, 0)
+}
+
+// save makes sure that the slot has the value.
+func (b *baseline) save(i int) {
+	v := b.s[i]
+	if v.mem {
+		return
+	}
+	if v.loc == lReg {
+		b.storeReg(v.reg, v.kind, v.off)
+	} else {
+		b.storeConst(v.kind, v.c, v.off)
+	}
+	b.s[i].mem = true
+}
+
+// toMem leaves a value in its slot only.
+func (b *baseline) toMem(i int) {
+	b.save(i)
+	if b.s[i].loc == lReg {
+		b.drop(b.s[i].reg)
+	}
+	b.s[i].loc = lMem
+}
+
+// flush puts everything in registers into the slots. Constants stay, but if
+// saveLocals is set the slots of locals have them too.
+func (b *baseline) flush(saveLocals bool) {
+	for i := range len(b.s) {
+		if b.s[i].loc == lReg {
+			b.toMem(i)
+		} else if saveLocals && i < b.locals && !b.s[i].mem {
+			b.save(i)
+		}
+	}
+}
+
+// saveConsts stores locals that are constants where control flow starts to
+// branch: paths can then agree on the slot without code.
+func (b *baseline) saveConsts() {
+	for i := range b.locals {
+		if b.s[i].loc == lConst && !b.s[i].mem {
+			b.save(i)
+		}
+	}
+}
+
+// The stack.
+
+func (b *const baseline) top() int32 {
+	n := len(b.s)
+	if n == 0 {
+		return 0
+	}
+	return b.s[n-1].off + slotSize(b.s[n-1].kind)
+}
+
+func (b *baseline) pushSlot(v vslot) {
+	off := b.top()
+	if v.kind == tV128 {
+		off = (off + 15) &^ 15
+	}
+	v.off = off
+	v.mem = false
+	b.frame = max(b.frame, off+slotSize(v.kind))
+	b.s = append(b.s, v)
+}
+
+func (b *baseline) pushReg(kind, r uint8) {
+	b.hold(r)
+	b.pushSlot(vslot{kind: kind, loc: lReg, reg: r})
+}
+
+func (b *baseline) pushConst(kind uint8, v uint64) { b.pushSlot(vslot{kind: kind, loc: lConst, c: v}) }
+
+// popSlot takes the top away; a register it was in may be free then.
+func (b *baseline) popSlot() vslot {
+	v := b.s.Pop() ?? panic("wasm: empty stack")
+	if v.loc == lReg {
+		b.drop(v.reg)
+	}
+	return v
+}
+
+// inReg brings a popped value into a register, which is pinned.
+func (b *baseline) inReg(v vslot) uint8 {
+	if v.loc == lReg {
+		b.pin(v.reg)
+		return v.reg
+	}
+	r := b.alloc(v.kind)
+	if v.loc == lMem {
+		b.loadReg(r, v.kind, v.off)
+	} else {
+		b.loadConst(r, v.kind, v.c)
+	}
+	return r
+}
+
+func (b *baseline) popReg() uint8 {
+	// Pinned before anything is evicted for it.
+	n := len(b.s) - 1
+	if b.s[n].loc == lReg {
+		b.pin(b.s[n].reg)
+	}
+	x := b.popSlot()
+	return b.inReg(x)
+}
+
+// into returns a register for a result: that of an operand nobody needs any
+// more, if there is one. Only for code that reads its operands first.
+func (b *baseline) into(kind uint8, x uint8) uint8 {
+	if x != regNone && b.uses[int(x)] == 0 && maskFor(kind)>>x&1 != 0 {
+		return x
+	}
+	return b.alloc(kind)
+}
+
+// callSite notes the return address of the call just emitted.
+func (b *baseline) callSite() {
+	b.sites = append(b.sites, site{off: uint32(b.a.Pos() * 4), pos: uint32(b.pos), try: b.try, inl: b.inl})
+}
+
+// memSite notes that the next instruction may fault. The low bit keeps it
+// apart from a return address at the same place.
+func (b *baseline) memSite() {
+	b.a.Contig(2)
+	b.sites = append(b.sites, site{off: uint32(b.a.Pos()*4) | 1, pos: uint32(b.pos), try: b.try, inl: b.inl})
+}
+
+func (b *const baseline) regsInUse() uint64 { return (gpMask | fpMask) &^ b.free }
+
+// trapIf returns a label that code jumps to for a trap.
+func (b *baseline) trapLabel(t Trap) asm.Label {
+	l := b.a.NewLabel()
+	b.ools = append(b.ools, ool{kind: oolTrap, trap: t, label: l, pos: int32(b.pos), try: b.try, inl: b.inl})
+	return l
+}
+
+// Moves between registers that happen at once.
+
+func (b *baseline) moveReg(dst, src uint8) {
+	if dst >= 32 {
+		b.a.VMov(fr(dst, tV128), fr(src, tV128))
+	} else {
+		b.a.Mov(gr(dst, tI64), gr(src, tI64))
+	}
+}
+
+func (b *baseline) doMoves() {
+	for len(b.moves) > 0 {
+		n := 0
+		srcs := uint64(0)
+		for _, m := range b.moves {
+			if m.dst != m.src {
+				srcs |= 1 << m.src
+			}
+		}
+		done := false
+		for i := range len(b.moves) {
+			m := b.moves[i]
+			if m.dst == m.src {
+				done = true
+				continue
+			}
+			if srcs>>m.dst&1 == 0 {
+				b.moveReg(m.dst, m.src)
+				done = true
+				continue
+			}
+			b.moves[n] = m
+			n++
+		}
+		b.moves.Truncate(n)
+		if !done {
+			// Only cycles are left: put one register aside.
+			m := b.moves[0]
+			tmp := rScratch
+			if m.src >= 32 {
+				tmp = 63
+			}
+			b.moveReg(tmp, m.src)
+			for i := range len(b.moves) {
+				if b.moves[i].src == m.src {
+					b.moves[i].src = tmp
+				}
+			}
+		}
+	}
+}
+
+// Control flow.
+
+func (b *baseline) newState() Vec[vslot] {
+	v := b.pool.Pop()
+	if v == nil {
+		return Vec[vslot]{}
+	}
+	return move v
+}
+
+func (b *baseline) recycle(move v Vec[vslot]) {
+	v.Clear()
+	b.pool = append(b.pool, move v)
+}
+
+func (b *baseline) copyState() Vec[vslot] {
+	v := b.newState()
+	v = append(v, b.s...)
+	return move v
+}
+
+// adoptRegs counts the registers after the state was replaced.
+func (b *baseline) adoptRegs() {
+	for i := range 64 {
+		b.uses[i] = 0
+	}
+	b.free = gpMask | fpMask
+	b.pins = 0
+	for i := range len(b.s) {
+		if b.s[i].loc == lReg {
+			b.hold(b.s[i].reg)
+		}
+	}
+}
+
+// defineLabel makes the state of a label from the current one, for a branch
+// that carries n values.
+func (b *baseline) defineLabel(k, n int) {
+	keep := b.locals + int(b.ctl[k].base)
+	st := b.newState()
+	used := uint64(0)
+	for i := range keep {
+		v := b.s[i]
+		if v.loc == lConst && i < b.locals {
+			v.loc = lMem
+			v.mem = true
+		}
+		if v.loc == lReg {
+			// A register shared by two values now need not be shared on the
+			// other paths, so each gets its own.
+			if used>>v.reg&1 != 0 {
+				if c := maskFor(v.kind) &^ used &^ b.regsInUse(); c != 0 {
+					v.reg = lowBit(c)
+					v.mem = false
+				} else {
+					v.loc = lMem
+					v.mem = true
+				}
+			}
+			if v.loc == lReg {
+				used |= 1 << v.reg
+			}
+		}
+		st = append(st, v)
+	}
+	off := int32(0)
+	if keep > 0 {
+		off = st[keep-1].off + slotSize(st[keep-1].kind)
+	}
+	first := len(b.s) - n
+	for i := range n {
+		v := b.s[first+i]
+		if v.kind == tV128 {
+			off = (off + 15) &^ 15
+		}
+		if v.loc != lReg || used>>v.reg&1 != 0 {
+			c := (gpMask | fpMask) & maskFor(v.kind) &^ used
+			// Not one that another result is in: that would need a swap.
+			for j := range n {
+				if o := b.s[first+j]; o.loc == lReg {
+					c &^= 1 << o.reg
+				}
+			}
+			if c != 0 {
+				v.loc = lReg
+				v.reg = lowBit(c)
+			} else {
+				v.loc = lMem
+			}
+		}
+		v.mem = v.loc == lMem
+		if v.loc == lReg {
+			used |= 1 << v.reg
+		}
+		v.off = off
+		off += slotSize(v.kind)
+		b.frame = max(b.frame, off)
+		st = append(st, v)
+	}
+	b.ctl[k].state = move st
+	b.ctl[k].set = true
+}
+
+// source is the index of the value that goes to place i of a label's state.
+func (b *const baseline) source(i, keep, n int) int {
+	if i < keep {
+		return i
+	}
+	return len(b.s) - n + i - keep
+}
+
+// needsMoves reports whether a branch to the label needs code before it.
+func (b *baseline) needsMoves(k, n int) bool {
+	keep := b.locals + int(b.ctl[k].base)
+	for i := range len(b.ctl[k].state) {
+		t := b.ctl[k].state[i]
+		v := b.s[b.source(i, keep, n)]
+		if t.loc == lReg && !v.mem {
+			b.ctl[k].state[i].mem = false
+		}
+		switch t.loc {
+		case lMem:
+			if !v.mem || v.off != t.off {
+				return true
+			}
+		case lReg:
+			if v.loc != lReg || v.reg != t.reg {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// mergeTo emits what brings the current values to where the label wants them.
+// The current state is not changed.
+func (b *baseline) mergeTo(k, n int) {
+	keep := b.locals + int(b.ctl[k].base)
+	hard := false
+	for i := keep; i < keep+n; i++ {
+		t := b.ctl[k].state[i]
+		if b.s[b.source(i, keep, n)].loc == lMem && t.loc == lReg {
+			hard = true
+		}
+	}
+	for i := range keep + n {
+		if b.ctl[k].state[i].loc == lReg && !b.s[b.source(i, keep, n)].mem {
+			b.ctl[k].state[i].mem = false // nothing relied on it yet
+		}
+	}
+	if hard {
+		// First everything goes to its own slot, which no other value uses;
+		// from then on registers are only written.
+		for i := range keep + n {
+			t := b.ctl[k].state[i]
+			v := b.s[b.source(i, keep, n)]
+			if v.loc == lReg && !v.mem && !(t.loc == lReg && t.reg == v.reg) {
+				b.storeReg(v.reg, v.kind, v.off)
+			}
+		}
+	}
+	// Results only move down, so in this order no slot is overwritten that is
+	// still to be read.
+	for i := range keep + n {
+		t := b.ctl[k].state[i]
+		v := b.s[b.source(i, keep, n)]
+		if t.loc == lReg {
+			if !hard || v.loc == lReg && v.reg == t.reg {
+				continue
+			}
+			if v.loc == lConst {
+				b.loadConst(t.reg, t.kind, v.c)
+			} else {
+				b.loadReg(t.reg, t.kind, v.off)
+			}
+			continue
+		}
+		if t.loc != lMem || v.off == t.off && (v.mem || hard && v.loc == lReg) {
+			continue
+		}
+		switch {
+		case v.loc == lConst:
+			b.storeConst(v.kind, v.c, t.off)
+		case v.loc == lReg && !hard:
+			b.storeReg(v.reg, v.kind, t.off)
+		default:
+			// Slot to slot: a scalar goes through a general register.
+			tmp, kind := rScratch, tI64
+			if v.kind == tV128 {
+				tmp, kind = 63, tV128
+			}
+			b.loadReg(tmp, kind, v.off)
+			b.storeReg(tmp, kind, t.off)
+		}
+	}
+	if hard {
+		return
+	}
+	b.moves.Clear()
+	for i := range keep + n {
+		t := b.ctl[k].state[i]
+		v := b.s[b.source(i, keep, n)]
+		if t.loc == lReg && v.loc == lReg && t.reg != v.reg {
+			b.moves = append(b.moves, move2{dst: t.reg, src: v.reg})
+		}
+	}
+	b.doMoves()
+	for i := range keep + n {
+		t := b.ctl[k].state[i]
+		v := b.s[b.source(i, keep, n)]
+		if t.loc != lReg || v.loc == lReg {
+			continue
+		}
+		if v.loc == lConst {
+			b.loadConst(t.reg, t.kind, v.c)
+		} else {
+			b.loadReg(t.reg, t.kind, v.off)
+		}
+	}
+}

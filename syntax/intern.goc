@@ -1,0 +1,162 @@
+package syntax
+
+import (
+	"bytes"
+	"mem"
+)
+
+// The string table: open addressing with linear probing. A text of up to 8
+// bytes is its own key, so finding one again never looks at the string.
+
+type internEntry struct {
+	key uint64
+	n   uint32 // length of the text
+	id  StrID  // 0: empty
+}
+
+const internBits = 9 // of the initial size
+
+type internTable struct {
+	entries Vec[internEntry]
+	shift   uint // 64 - log2(len(entries))
+	used    int
+}
+
+const (
+	mix1 = 0x9E3779B97F4A7C15
+	mix2 = 0xD6E8FEB86659FD93
+)
+
+// knownTable holds the texts of knownStrs; each parse starts with a copy.
+var knownTable internTable = mkKnownTable()
+
+func mkKnownTable() internTable {
+	t := internTable{entries: make(Vec[internEntry], 1<<internBits), shift: 64 - internBits}
+	for i, s := range knownStrs {
+		if i == 0 {
+			continue
+		}
+		b := []const byte(s)
+		key := textKey(b, 0, uint32(len(b)))
+		at := t.slot(key, uint32(len(b)))
+		for t.entries[at].id != 0 {
+			at = (at + 1) & (len(t.entries) - 1)
+		}
+		t.entries[at] = internEntry{key: key, n: uint32(len(b)), id: StrID(i)}
+		t.used++
+	}
+	return t
+}
+
+func (t *const internTable) slot(key uint64, n uint32) int {
+	h := (key ^ uint64(n)*mix2) * mix1
+	h ^= h >> 32
+	return int((h * mix1) >> t.shift)
+}
+
+func (t *internTable) grow() {
+	old := mem.Take(&t.entries)
+	t.entries = make(Vec[internEntry], len(old)*2)
+	t.shift--
+	mask := len(t.entries) - 1
+	for _, e := range old {
+		if e.id == 0 {
+			continue
+		}
+		at := t.slot(e.key, e.n)
+		for t.entries[at].id != 0 {
+			at = (at + 1) & mask
+		}
+		t.entries[at] = e
+	}
+}
+
+// load8 reads 8 bytes, little-endian.
+func load8(b []const byte, at uint32) uint64 {
+	s := b[at : at+8]
+	return uint64(s[0]) | uint64(s[1])<<8 | uint64(s[2])<<16 | uint64(s[3])<<24 |
+		uint64(s[4])<<32 | uint64(s[5])<<40 | uint64(s[6])<<48 | uint64(s[7])<<56
+}
+
+// textKey is src[a:b] itself when it is at most 8 bytes, else a hash of it.
+func textKey(src []const byte, a, b uint32) uint64 {
+	n := b - a
+	if n <= 8 {
+		if n == 0 {
+			return 0
+		}
+		if uint64(a)+8 <= uint64(len(src)) {
+			return load8(src, a) << (64 - 8*n) >> (64 - 8*n)
+		}
+		v := uint64(0)
+		for i := b; i > a; i-- {
+			v = v<<8 | uint64(src[i-1])
+		}
+		return v
+	}
+	h := uint64(n)
+	i := a
+	for i+8 <= b {
+		h = (h ^ load8(src, i)) * mix1
+		h ^= h >> 29
+		i += 8
+	}
+	if i < b {
+		h = (h ^ load8(src, b-8)) * mix2
+		h ^= h >> 32
+	}
+	return h
+}
+
+func (p *parser) internSrc(a, b uint32) StrID { return p.internIn(p.src, a, b) }
+
+func (p *parser) internIn(src []const byte, a, b uint32) StrID {
+	n := b - a
+	if n == 0 {
+		return 0
+	}
+	var key uint64
+	if n <= 8 && uint64(a)+8 <= uint64(len(src)) {
+		key = load8(src, a) << (64 - 8*n) >> (64 - 8*n)
+	} else {
+		key = textKey(src, a, b)
+	}
+	mask := len(p.strs.entries) - 1
+	at := p.strs.slot(key, n)
+	for {
+		e := p.strs.entries[at]
+		if e.id == 0 {
+			break
+		}
+		if e.key == key && e.n == n {
+			if n <= 8 || bytes.Equal([]const byte(p.tree.Strs[e.id]), src[a:b]) {
+				return e.id
+			}
+		}
+		at = (at + 1) & mask
+	}
+	id := StrID(len(p.tree.Strs))
+	p.tree.Strs = append(p.tree.Strs, string(src[a:b]))
+	p.top = append(p.top, 0)
+	p.strs.entries[at] = internEntry{key: key, n: n, id: id}
+	p.strs.used++
+	if p.strs.used*2 > len(p.strs.entries) {
+		p.strs.grow()
+	}
+	return id
+}
+
+func (p *parser) intern(s string) StrID {
+	return p.internIn([]const byte(s), 0, uint32(len(s)))
+}
+
+func (p *parser) internBytes(b []const byte) StrID {
+	return p.internIn(b, 0, uint32(len(b)))
+}
+
+func (p *parser) internBuf() StrID {
+	b := mem.Take(&p.buf)
+	id := p.internIn(b, 0, uint32(len(b)))
+	p.buf = move b
+	return id
+}

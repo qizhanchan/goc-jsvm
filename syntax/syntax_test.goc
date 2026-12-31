@@ -1,0 +1,388 @@
+package syntax
+
+import (
+	"strings"
+	"testing"
+)
+
+func script(t *testing.T, src string) Tree {
+	tree, err := ParseScript([]const byte(src))
+	if err != nil {
+		t.Errorf("%s: %s at %d", src, err.Msg, err.Pos)
+	}
+	return tree
+}
+
+// uses describes the references to name, in source order: the kind of the
+// variable, or "free", with t if the use is checked for initialization and d
+// if it is dynamic.
+func uses(tree *const Tree, name string) string {
+	out := Vec[string]{}
+	for i := 1; i < len(tree.Nodes); i++ {
+		n := tree.Nodes[i]
+		if n.Kind != KIdent || tree.Strs[n.Str] != name || n.Flags&FBinding != 0 {
+			continue
+		}
+		s := "free"
+		if n.A != 0 {
+			s = varKindNames[tree.Vars[n.A].Kind]
+		}
+		if n.Flags&FTDZ != 0 {
+			s += "+t"
+		}
+		if n.Flags&FDynamic != 0 {
+			s += "+d"
+		}
+		out = append(out, s)
+	}
+	return strings.Join(out, " ")
+}
+
+// variable describes the variables called name, in the order of declaration.
+func variable(tree *const Tree, name string) string {
+	out := Vec[string]{}
+	for i := 1; i < len(tree.Vars); i++ {
+		v := tree.Vars[i]
+		if tree.Strs[v.Name] != name {
+			continue
+		}
+		s := varKindNames[v.Kind]
+		if v.Flags&VCaptured != 0 {
+			s += "+captured"
+		}
+		if v.Flags&VAssigned != 0 {
+			s += "+assigned"
+		}
+		if v.Flags&VNeedsTDZ != 0 {
+			s += "+tdz"
+		}
+		out = append(out, s)
+	}
+	return strings.Join(out, " ")
+}
+
+func TestUses(t *testing.T) {
+	for _, c := range []const [3]string{
+		{"function f(){ let x = 1; x; x = 2 }", "x", "let let"},
+		{"function f(){ x; let x = 1; }", "x", "let+t"},
+		{"function f(){ let x = x }", "x", "let+t"},
+		{"function f(){ let x = () => x }", "x", "let"},
+		{"function f(){ let x = g(() => x) }", "x", "let+t"},
+		{"function f(){ let x = 1; return () => x }", "x", "let"},
+		{"function f(){ let g = () => x; let x = 1 }", "x", "let+t"},
+		{"function f(){ let x = 1; function g(){ return x } }", "x", "let+t"},
+		{"function f(){ let x = 1; { function g(){ return x } } }", "x", "let"},
+		{"function f(){ switch (1) { case 0: let x = 1; x; break; case 1: x } }", "x", "let let+t"},
+		{"function f(){ for (;;) { let x = 1; x } }", "x", "let"},
+		{"function f(){ for (const x of x) x }", "x", "const+t const"},
+		{"function f(){ class C extends C { m(){ C } static s = C; [C](){} } C }", "C", "classname+t classname classname classname+t class"},
+		{"function f(a, b = a, c = d, d){ return a + d }", "a", "param param"},
+		{"function f(a, b = a, c = d, d){ return a + d }", "d", "param+t param"},
+		{"x; var x", "x", "var"},
+		{"function f(){ with (o) { x; let y; y } } ", "x", "free+d"},
+		{"function f(){ with (o) { x; let y; y } } ", "y", "let"},
+		{"function f(y){ with (o) { () => y } } ", "y", "param+d"},
+		{"function f(y){ x; y; eval(''); () => x } ", "x", "free+d free+d"},
+		{"function f(y){ x; y; eval(''); () => x } ", "y", "param"},
+		{"'use strict'; function f(y){ x; y; eval(''); } ", "x", "free"},
+		{"(function f(){ f; f = 1 })", "f", "funcname funcname"},
+		{"(function f(f){ f })", "f", "param"},
+		{"try {} catch (e) { var e = 1; e }", "e", "catch"},
+		{"((a, b = a) => a + b)", "a", "param param"},
+		{"a, (a, b = () => a) => a", "a", "free param param"},
+		{"(a) + ((a) => a)", "a", "free param"},
+		{"async (a) => a; async(a)", "a", "param free"},
+		{"[a, {b: a = c}] = d", "a", "free free"},
+		{"function f(c, a = c) { var c; c }", "c", "param var"},
+		{"function f(a = c) { var c; c }", "c", "free var"},
+	} {
+		tree := script(t, c[0])
+		if got := uses(&tree, c[1]); got != c[2] {
+			t.Errorf("%s: uses of %s: %s, want %s", c[0], c[1], got, c[2])
+		}
+	}
+}
+
+func TestVars(t *testing.T) {
+	for _, c := range []const [3]string{
+		{"function f(){ let x = 1; x }", "x", "let"},
+		{"function f(){ let x; x = 1 }", "x", "let+assigned"},
+		{"function f(){ let x; x++ }", "x", "let+assigned"},
+		{"function f(){ let x; [x] = 1 }", "x", "let+assigned"},
+		{"function f(){ let x; for (x of 1); }", "x", "let+assigned"},
+		{"function f(){ var x = 1 }", "x", "var+assigned"},
+		{"function f(){ var x }", "x", "var"},
+		{"function f(){ let x = 1; () => x }", "x", "let+captured"},
+		{"function f(x){ eval('') }", "x", "param+captured+assigned"},
+		{"function f(x){ return () => eval('') }", "x", "param+captured+assigned"},
+		{"{ function f(){} }", "f", "func var+assigned"},
+		{"'use strict'; { function f(){} }", "f", "func"},
+		{"let f; { function f(){} }", "f", "let+tdz func"},
+		{"{ let f; { function f(){} } }", "f", "let func"},
+		{"function g(f){ { function f(){} } }", "f", "param func"},
+		{"function g(){ { function f(){} } f }", "f", "func var+assigned"},
+		{"try {} catch (f) { { function f(){} } }", "f", "catch func var+assigned"},
+		{"try {} catch ({f}) { { function f(){} } }", "f", "let func"},
+		{"{ async function f(){} }", "f", "func"},
+		{"function g(){ arguments }", "arguments", "arguments"},
+		{"function g(){ () => arguments }", "arguments", "arguments+captured"},
+		{"function g(){ eval('') }", "arguments", "arguments+captured+assigned"},
+		{"function g(arguments){ arguments }", "arguments", "param"},
+		{"(function arguments(){ arguments })", "arguments", "funcname arguments"},
+		{"function g(){ var arguments; arguments }", "arguments", "var"},
+		{"arguments; () => arguments", "arguments", ""},
+	} {
+		tree := script(t, c[0])
+		if got := variable(&tree, c[1]); got != c[2] {
+			t.Errorf("%s: %s: %s, want %s", c[0], c[1], got, c[2])
+		}
+	}
+}
+
+func TestFuncFlags(t *testing.T) {
+	for _, c := range []const struct {
+		src       string
+		fn        int
+		has, hasn uint32
+	}{
+		{"function f(){ this }", 2, FnUsesThis, FnCapturesThis},
+		{"function f(){ () => () => this }", 2, FnUsesThis | FnCapturesThis | FnInnerFunc, 0},
+		{"function f(){ (a = this) => 1 }", 3, FnUsesThis | FnArrow | FnParamExprs, FnSimpleParams},
+		{"function f(){ function g(){ this } }", 2, FnInnerFunc, FnUsesThis},
+		{"function f(){ eval('') }", 2, FnHasEval | FnUsesThis | FnUsesArguments | FnUsesNewTarget, FnUsesSuper},
+		{"({ m(){ () => super.x } })", 2, FnMethod | FnUsesSuper | FnCapturesThis, FnSuperCall},
+		{"class A extends B { constructor(){ super() } }", 2, FnCtor | FnDerived | FnSuperCall | FnStrict, 0},
+		{"class A { x = this }", 2, FnFieldInit | FnUsesThis | FnExprBody, 0},
+		{"function f(){ 'use strict'; try {} finally {} }", 2, FnStrict | FnHasDirectives | FnHasTry, 0},
+		{"function f({a}){}", 2, 0, FnSimpleParams | FnParamExprs},
+		{"function f({a = 1}){}", 2, FnParamExprs, FnSimpleParams},
+	} {
+		tree := script(t, c.src)
+		if len(tree.Funcs) <= c.fn {
+			continue
+		}
+		if fl := tree.Funcs[c.fn].Flags; fl&c.has != c.has || fl&c.hasn != 0 {
+			t.Errorf("%s: flags %x, want %x and not %x", c.src, fl, c.has, c.hasn)
+		}
+	}
+}
+
+func TestNames(t *testing.T) {
+	for _, c := range []const [2]string{
+		{"x = function(){}", "x"},
+		{"x = (() => 1)", "x"},
+		{"(x) = function(){}", ""},
+		{"x ||= function(){}", "x"},
+		{"x += function(){}", ""},
+		{"var {a = () => 1} = b", "a"},
+		{"[a = () => 1] = b", "a"},
+		{"({a: () => 1})", "a"},
+		{"({__proto__: () => 1})", ""},
+		{"({get a(){}})", "a"},
+		{"({[a](){}})", ""},
+		{"x = (0, function(){})", ""},
+		{"class A { #a(){} }", "#a"},
+		{"x = class { constructor(){} }", "x"},
+		{"x = function y(){}", "y"},
+	} {
+		tree := script(t, c[0])
+		if got := tree.Strs[tree.Funcs[2].Name]; got != c[1] {
+			t.Errorf("%s: name %q, want %q", c[0], got, c[1])
+		}
+	}
+}
+
+func TestLiterals(t *testing.T) {
+	for _, c := range []const struct {
+		src  string
+		want float64
+	}{
+		{"0", 0}, {"1.5", 1.5}, {".5", .5}, {"5.", 5}, {"1e3", 1000}, {"1e-7", 1e-7}, {"0x1F", 31}, {"0b101", 5}, {"0o17", 15},
+		{"017", 15}, {"089", 89}, {"1_000.5_5", 1000.55}, {"123456789012345678901234567890", 123456789012345678901234567890.0},
+		{"0.1", 0.1}, {"0.30000000000000004", 0.30000000000000004}, {"1.7976931348623157e308", 1.7976931348623157e308},
+		{"9007199254740993", 9007199254740992}, {"0x20000000000001", 9007199254740992}, {"0x20000000000003", 9007199254740996},
+		{"0x200000000000010000000001", 9903520314283044398216249344.0}, {"5e-324", 5e-324},
+	} {
+		tree := script(t, c.src)
+		if n := tree.Nodes[1]; n.Kind != KNumber || n.Num != c.want {
+			t.Errorf("%s: %v", c.src, n.Num)
+		}
+	}
+	for _, c := range []const [2]string{
+		{`"a\n\x41\u0042\u{43}\0"`, "a\nABC\x00"},
+		{`"\uD83D\uDE00"`, "\xF0\x9F\x98\x80"},
+		{`"\uD83D"`, "\xED\xA0\xBD"},
+		{"'a\\\r\nb'", "ab"},
+		{`"\101\7"`, "A\x07"},
+		{"0xFFFFFFFFFFFFFFFFFFFFn", "1208925819614629174706175"},
+		{"1_0n", "10"},
+	} {
+		tree := script(t, c[0])
+		if got := tree.Strs[tree.Nodes[1].Str]; got != c[1] {
+			t.Errorf("%s: %q, want %q", c[0], got, c[1])
+		}
+	}
+}
+
+func TestErrors(t *testing.T) {
+	for _, c := range []const [2]string{
+		{"foo(1", "missing ) after argument list"},
+		{"var a = ;", "Unexpected token ';'"},
+		{"let x; let x", "Identifier 'x' has already been declared"},
+		{"var \x01", "Invalid or unexpected token"},
+		{"(", "Unexpected end of input"},
+		{"1 = 2", "Invalid left-hand side in assignment"},
+		{"({a = 1})", "Invalid shorthand property initializer"},
+		{"import x from 'y'", "Cannot use import statement outside a module"},
+		{"function f() { await x }", "await is only valid in async functions and the top level bodies of modules"},
+		{"class A { m(){ this.#y } }", "Private field '#y' must be declared in an enclosing class"},
+		{"class A { x = () => arguments }", hasArguments},
+	} {
+		_, err := ParseScript([]const byte(c[0]))
+		if err == nil {
+			t.Errorf("%s: no error", c[0])
+		} else if err.Msg != c[1] {
+			t.Errorf("%s: %s, want %s", c[0], err.Msg, c[1])
+		}
+	}
+}
+
+// TestDeep: source nested deeply is an error, not a crash.
+func TestDeep(t *testing.T) {
+	const n = 200000
+	for _, s := range []const string{
+		"(", "[", "x={a:", "!", "- ", "x=>", "(x)=>", "async x=>", "(a=", "function f(){", "x=function(){", "if(1)", "if(1);else ",
+		"{", "class A{static{", "x=class extends ", "x=class{[", "new ", "`${", "a**", "a?", "a?b:", "a=", "a[", "f(", "let [", "for(;;)", "while(1)",
+		"do ", "with(a)", "switch(1){case ", "try{", "delete ", "++", "x={a(){", "a=>{", "a??(", "/*", "...", "[...", "var {a:", "yield ",
+	} {
+		_, err := ParseScript([]const byte(strings.Repeat(s, n)))
+		if err == nil {
+			t.Errorf("%s: no error", s)
+		}
+	}
+	// These are fine at any length.
+	for _, s := range []const string{"a+", "a.b.", "a,", "a||"} {
+		script(t, strings.Repeat(s, n)+"a")
+	}
+	// Patterns are converted from expressions by recursion of their own.
+	src := strings.Repeat("[", n) + "a" + strings.Repeat("]", n) + "=1"
+	if _, err := ParseScript([]const byte(src)); err == nil {
+		t.Errorf("no error for a deep pattern")
+	}
+	// Moderate depth is no error, and takes linear time.
+	const m = 700
+	script(t, strings.Repeat("(a = ", m)+"1"+strings.Repeat(")", m))
+	script(t, strings.Repeat("(a = ", m)+"1"+strings.Repeat(") => 1", m))
+	script(t, strings.Repeat("[", m)+"a"+strings.Repeat("] = 1", m))
+}
+
+func TestFunctionAgain(t *testing.T) {
+	src := "let y; (function f(a, b = () => a){ var x; { let z = x + y; g = async z => { with (z) x } } return f })"
+	tree := script(t, src)
+	for i := 2; i < len(tree.Funcs); i++ {
+		f := tree.Funcs[i]
+		cx := Context{Flags: f.Flags}
+		if f.NameScope != 0 {
+			cx.Name = tree.Strs[f.Name]
+		}
+		again, err := ParseFunction([]const byte(src), f.ParamsPos, f.End, &cx)
+		if err != nil {
+			t.Errorf("function %d: %s", i, err.Msg)
+			continue
+		}
+		g := again.Funcs[1]
+		if g.Flags != f.Flags || g.End != f.End || g.NNodes != f.NNodes {
+			t.Errorf("function %d: flags %x end %d nodes %d, again %x %d %d", i, f.Flags, f.End, f.NNodes, g.Flags, g.End, g.NNodes)
+		}
+		if i == 2 && uses(&again, "y") != "free" {
+			t.Errorf("y: %s", uses(&again, "y"))
+		}
+	}
+}
+
+func TestDynamicFunction(t *testing.T) {
+	for _, c := range []const [3]string{
+		{"a,b", "return a", ""},
+		{"a //", "return a", ""},
+		{"", "yield 1", ""},
+		{"/*", "*/){", "Invalid or unexpected token"},
+		{"a", "}, function(){", "Unexpected token '}'"},
+		{"a){", "", "Unexpected token ')'"},
+		{"a = 1", "'use strict'", "Illegal 'use strict' directive in function with non-simple parameter list"},
+		{"a", "super()", "'super' keyword unexpected here"},
+	} {
+		src, tree, err := ParseDynamicFunction([]const byte(c[0]), []const byte(c[1]), FnGenerator)
+		msg := ""
+		if err != nil {
+			msg = err.Msg
+		} else if want := "function* anonymous(" + c[0] + "\n) {\n" + c[1] + "\n}"; string(src) != want || int(tree.Funcs[1].End) != len(src) {
+			t.Errorf("source %s", string(src))
+		}
+		if msg != c[2] {
+			t.Errorf("%s | %s: %s, want %s", c[0], c[1], msg, c[2])
+		}
+	}
+}
+
+func TestEvalContext(t *testing.T) {
+	for _, c := range []const struct {
+		src string
+		cx  Context
+		ok  bool
+	}{
+		{"new.target", Context{}, false},
+		{"new.target", Context{InFunction: true}, true},
+		{"super.x", Context{InMethod: true}, true},
+		{"super()", Context{InMethod: true}, false},
+		{"super()", Context{InDerived: true}, true},
+		{"arguments", Context{InField: true}, false},
+		{"() => arguments", Context{InField: true}, false},
+		{"function f(){ arguments }", Context{InField: true}, true},
+		{"this.#a", Context{}, false},
+		{"this.#a", Context{Private: Vec[string]{"a"}}, true},
+		{"010", Context{Strict: true}, false},
+	} {
+		_, err := ParseEval([]const byte(c.src), &c.cx)
+		if (err == nil) != c.ok {
+			t.Errorf("%s: ok %v", c.src, err == nil)
+		}
+	}
+}
+
+func TestModule(t *testing.T) {
+	src := `import d, {a as b, "x y" as c} from "m"; import * as ns from "m"; import source s from "w";
+		export {b, ns, v as w}; export * from "n"; export * as q from "n" with {type: "json"};
+		export default function(){} export let v = await 1; export const {p, r: [z]} = v;`
+	tree, err := ParseModule([]const byte(src))
+	if err != nil {
+		t.Errorf("%s at %d", err.Msg, err.Pos)
+		return
+	}
+	m := &tree.Module
+	if len(m.Requests) != 4 || len(m.Imports) != 5 {
+		t.Errorf("%d requests, %d imports", len(m.Requests), len(m.Imports))
+	}
+	out := Vec[string]{}
+	for _, e := range m.Exports {
+		s := tree.Strs[e.Name]
+		if e.Var != 0 {
+			s += "=" + tree.Strs[tree.Vars[e.Var].Name]
+		} else {
+			s += "<" + tree.Strs[m.Requests[e.Request].Specifier] + "." + tree.Strs[e.From]
+		}
+		out = append(out, s)
+	}
+	if got := strings.Join(out, " "); got != "b<m.a ns=ns w=v <n.* q<n.* default=*default* v=v p=p z=z" {
+		t.Errorf("exports %s", got)
+	}
+	if tree.Funcs[1].Flags&FnHasAwait == 0 {
+		t.Errorf("no await")
+	}
+}
+
+func TestSourceURL(t *testing.T) {
+	tree := script(t, "a\n//# sourceURL=x.js\n//# sourceMappingURL=x.map \n")
+	if tree.SourceURL != "x.js" || tree.SourceMapURL != "x.map" {
+		t.Errorf("%q %q", tree.SourceURL, tree.SourceMapURL)
+	}
+}

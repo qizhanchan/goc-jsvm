@@ -1,0 +1,10 @@
+#const M=new Map();for(let i=0;i<100;i++)M.set(i,i+1);const T=new Set(M.keys());const E=new Map;const A=[];for(let i=0;i<100;i++)A.push([i,i+1]);
+mapentries: let c=0;for(let i=0;i<n/10;i++)for(const [k,v] of M)c+=v
+mapentnod: let c=0;for(let i=0;i<n/10;i++)for(const e of M)c+=e[1]
+mapvalues: let c=0;for(let i=0;i<n/10;i++)for(const v of M.values())c+=v
+mapkeys: let c=0;for(let i=0;i<n/10;i++)for(const v of M.keys())c+=v
+setof: let c=0;for(let i=0;i<n/10;i++)for(const v of T)c+=v
+mapforeach: let c=0;for(let i=0;i<n/10;i++)M.forEach(v=>{c+=v})
+arrentries: let c=0;for(let i=0;i<n/10;i++)for(const [k,v] of A)c+=v
+empty: let c=0;for(let i=0;i<n;i++)for(const v of E)c+=v
+spread: let c=0;for(let i=0;i<n/10;i++)c+=[...M.values()].length

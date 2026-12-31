@@ -1,0 +1,1778 @@
+package vm
+
+import (
+	"shared"
+
+	"github.com/qizhanchan/goc-jsvm/syntax"
+)
+
+// The bytecode compiler: from the syntax tree of one function to a Code.
+//
+// Registers: the parameters come first, then variables, then temporaries,
+// which are used like a stack (next). An environment is a value in a register
+// too, so leaving a scope, also by an exception, needs no instruction.
+
+// vloc is where a variable of the function being compiled lives.
+type vloc struct {
+	kind uint8
+	idx  int32 // register, or slot
+	env  int32 // index of the cscope with the environment
+	fn   syntax.FuncID // whose compilation this is about
+}
+
+const (
+	vlNone uint8 = iota
+	vlReg
+	vlEnv
+	vlRef    // the environment slot has a KRef
+	vlGlobal // by name
+)
+
+type cscope struct {
+	id     syntax.ScopeID
+	env    int32 // register of its environment, -1 if it has none
+	kind   uint8 // ss…
+	pseudo uint8
+	static ?shared.Ptr[SScope] // made when needed
+	base   int32               // registers to give back
+	top    int32               // the first temporary
+	from   int32
+	noPriv bool // of a class whose heritage is being compiled: that does not see its private names
+}
+
+type cscopeInfo struct {
+	id     syntax.ScopeID
+	env    int32
+	kind   uint8
+	pseudo uint8
+}
+
+type label struct {
+	pos  int32
+	refs Vec[int32] // instructions to patch
+}
+
+const (
+	ctLoop uint8 = iota
+	ctSwitch
+	ctLabel
+	ctIter  // an open iterator: close it on the way out
+	ctAsyncIter
+	ctFinally
+)
+
+type control struct {
+	kind   uint8
+	labels Vec[syntax.StrID]
+	brk    label
+	cont   label
+	reg    int32 // the iterator; for finally the completion's type, then its value
+	start  int32 // where the protected region (re)starts, -1 if suspended
+	regions Vec[posEntry]
+	exits  Vec[exitTo]
+	fin    label
+	nscope int32
+}
+
+// exitTo is a jump that has to run a finally block first.
+type exitTo struct {
+	what  uint8 // 0 return, 1 break, 2 continue
+	depth int32
+}
+
+type icInit struct {
+	key  Value
+	kind uint8
+}
+
+// treeState is shared by the functions of one tree.
+type treeState struct {
+	id         uint32 // see keepTree; 0: the tree is not kept
+	loc       Vec[vloc]
+	argsKnown  bool
+	argsEscape Vec[bool]
+}
+
+type fnc struct {
+	once   syntax.NodeID // a literal for opRegExpOnce
+	onceArg  syntax.NodeID // one for opRegExpArg, if onceKind > 0
+	onceBase int32
+	onceKind int32 // 1 + the index in reSymOK
+	pat    patFrom // where the value of the next pattern comes from, for errors
+	vm     VM
+	t      *const syntax.Tree
+	ts     *treeState
+	script *const shared.Ptr[Script]
+	f      syntax.FuncID
+	fn     syntax.Func
+	flags  uint32 // Code flags
+	outer  ?shared.Ptr[SScope]
+	ins    Vec[uint64]
+	data   CodeData
+	consts Obj // the collector sees it: a fnc lives on the native stack
+	cmap   map[uint64]int32
+	ics    Vec[icInit]
+	next   int32
+	max    int32
+	scopes Vec[cscope]
+	ctl    Vec[control]
+	thisReg int32
+	funcReg int32
+	ntReg   int32
+	thisEnv bool
+	compl  int32
+	evalSkip map[string]bool // block functions of an eval that get no var, as it would clash
+	classKey int32 // 1 + the register of the computed key that names the next class
+	long   bool // jumps may be too far for 16 bits
+	far    bool // found that they are
+	hasFields bool
+	err    bool // too large
+	share   bool // see ic
+	many    bool // too many caches
+	shared_ map[uint64]int32
+	lastPos uint32
+	strict bool
+	isAsync  bool
+	gen    bool
+	module bool
+	mapped bool
+	evalVars bool
+	usings Vec[int32]
+	thisProps int32 // assignments to this.x: how large the instances may get
+	lazyOK bool
+	retPos uint32 // the end of the return statement being compiled, for mark
+}
+
+const lazyMin = 0
+
+// compileOpts says how a program or function is compiled.
+type compileOpts struct {
+	outer     ?shared.Ptr[SScope]
+	hasFields bool
+	eager     bool
+	completion bool
+	evalVars  bool
+}
+
+// compileFunc compiles function f of the tree.
+func (vm VM) compileFunc(t *const syntax.Tree, ts *treeState, script *const shared.Ptr[Script], f syntax.FuncID, o *const compileOpts, info uintptr) bool {
+	long := false
+	share := false
+	for {
+		c := fnc{vm: vm, t: t, ts: ts, script: script, f: f, fn: t.Funcs[int(f)], outer: o.outer, long: long, share: share,
+			consts: vm.newArray(0), thisReg: -1, funcReg: -1, ntReg: -1, compl: -1, hasFields: o.hasFields}
+		c.function(o)
+		for i := len(c.scopes) - 1; i >= 0; i-- {
+			cs := cscope{id: c.scopes[i].id, env: c.scopes[i].env, kind: c.scopes[i].kind, pseudo: c.scopes[i].pseudo, from: c.scopes[i].from}
+			c.noteScope(&cs)
+		}
+		if c.far && !long {
+			long = true
+			continue
+		}
+		if c.many && !share {
+			share = true
+			continue
+		}
+		if c.err || c.max >= noReg || c.many {
+			_ = vm.throwRange("Function is too large")
+			return false
+		}
+		vm.install(info, &c)
+		return true
+	}
+}
+
+// loc is where a variable is, vlNone if it is another function's.
+func (c *const fnc) loc(v int) vloc {
+	l := c.ts.loc[v]
+	if l.fn != c.f {
+		return vloc{}
+	}
+	return l
+}
+
+// --- emitting ---
+
+func (c *fnc) emit(op, a, b, d int) int32 {
+	c.ins = append(c.ins, ins(op, a, b, d))
+	return int32(len(c.ins) - 1)
+}
+
+func (c *fnc) emitBC(op, a int, bc int32) int32 {
+	c.ins = append(c.ins, insBC(op, a, bc))
+	return int32(len(c.ins) - 1)
+}
+
+func (c *fnc) here() int32 { return int32(len(c.ins)) }
+
+// at notes the source position of the instruction to come.
+func (c *fnc) at(n syntax.NodeID) { c.atPos(c.posAt(n)) }
+
+// posAt is the position V8 gives a node.
+func (c *const fnc) posAt(n syntax.NodeID) uint32 {
+	x := &c.t.Nodes[int(n)]
+	switch x.Kind {
+	case syntax.KMember, syntax.KIndex, syntax.KPrivateMember, syntax.KCall:
+		if x.C != 0 {
+			return uint32(x.C)
+		}
+	default:
+	}
+	return x.Pos
+}
+
+// atPattern is where V8 reports errors of an object pattern: at the first
+// target.
+func (c *fnc) atPattern(id syntax.NodeID, n *const syntax.Node) {
+	if n.N > 0 {
+		x := c.node(c.kid(n, 0))
+		if x.Kind == syntax.KPropPattern && x.Flags&syntax.FComputed == 0 {
+			t := x.B
+			if c.node(t).Kind == syntax.KDefault {
+				t = c.node(t).A
+			}
+			c.at(t)
+			return
+		}
+	}
+	c.at(id)
+}
+
+func (c *fnc) atPos(p uint32) {
+	pc := uint32(len(c.ins))
+	if k := len(c.data.pos); k > 0 {
+		if c.data.pos[k-1].pos == p {
+			return
+		}
+		if c.data.pos[k-1].pc == pc {
+			c.data.pos[k-1].pos = p
+			return
+		}
+	}
+	c.data.pos = append(c.data.pos, posEntry{pc, p})
+}
+
+func (c *fnc) tmp() int32 {
+	r := c.next
+	c.next++
+	if c.next > c.max {
+		c.max = c.next
+	}
+	return r
+}
+
+func (c *fnc) tmps(n int) int32 {
+	r := c.next
+	c.next += int32(n)
+	if c.next > c.max {
+		c.max = c.next
+	}
+	return r
+}
+
+func (c *fnc) dst(want int32) int32 {
+	if want >= 0 {
+		return want
+	}
+	return c.tmp()
+}
+
+func (c *fnc) constV(v Value) int32 {
+	if i, ok := c.cmap[uint64(v)]; ok {
+		return i
+	}
+	i := int32(c.consts.arrLen())
+	c.vm.push(c.consts, v)
+	c.cmap[uint64(v)] = i
+	return i
+}
+
+func (c *const fnc) text(s syntax.StrID) string { return c.t.Strs[int(s)] }
+func (c *const fnc) node(n syntax.NodeID) syntax.Node { return c.t.Nodes[int(n)] }
+func (c *const fnc) kid(n *const syntax.Node, i int) syntax.NodeID {
+	return c.t.Lists[int(n.L)+i]
+}
+
+func (c *fnc) atom(s syntax.StrID) Value { return c.atomOf(c.text(s)) }
+
+// atomOf is a name as a value; index-like names stay strings here.
+func (c *fnc) atomOf(s string) Value { return c.vm.intern(c.vm.str(s)).v() }
+
+// ic is a new inline cache for the instruction op. A function with more than an
+// instruction can number has one for all those of an op and a name.
+func (c *fnc) ic(name string, op int) int32 {
+	k := c.vm.keyOfText(name)
+	_ = c.constV(Value(k))
+	return c.newIC(icInit{Value(k), 0}, uint64(k)<<8|uint64(op))
+}
+
+func (c *fnc) newIC(x icInit, as uint64) int32 {
+	n := int32(len(c.ics))
+	if c.share {
+		if i := c.shared_[as]; i != 0 {
+			return i - 1
+		}
+		c.shared_[as] = n + 1
+	}
+	c.ics = append(c.ics, x)
+	if n > 0xffff {
+		c.many = true
+	}
+	return n
+}
+
+func (c *fnc) loadConst(v Value, want int32) int32 {
+	d := c.dst(want)
+	if v.isInt() {
+		_ = c.emitBC(opInt, int(d), v.int())
+	} else {
+		konst := c.constV(v)
+		_ = c.emitBC(opConst, int(d), konst)
+	}
+	return d
+}
+
+func (c *fnc) mov(d, s int32) {
+	if d != s {
+		_ = c.emit(opMove, int(d), int(s), 0)
+	}
+}
+
+// --- jumps ---
+
+func (c *fnc) jump(op int, a int32, l *label) {
+	at := c.emitBC(op, int(a), 0)
+	c.ref(l, at)
+}
+
+// jump2 is a fused comparison and jump.
+func (c *fnc) jump2(op int, a, b int32, l *label) {
+	if c.long {
+		cmp := opLt
+		neg := false
+		switch op {
+		case opJLt:
+			cmp = opLt
+		case opJLe:
+			cmp = opLe
+		case opJGt:
+			cmp = opGt
+		case opJGe:
+			cmp = opGe
+		case opJNLt:
+			cmp = opLt
+			neg = true
+		case opJNLe:
+			cmp = opLe
+			neg = true
+		case opJNGt:
+			cmp = opGt
+			neg = true
+		case opJNGe:
+			cmp = opGe
+			neg = true
+		case opJEq:
+			cmp = opEq
+		case opJNe:
+			cmp = opNe
+		case opJSEq:
+			cmp = opSEq
+		default:
+			cmp = opSNe
+		}
+		m := c.next
+		t := c.tmp()
+		_ = c.emit(cmp, int(t), int(a), int(b))
+		if neg {
+			c.jump(opJF, t, l)
+		} else {
+			c.jump(opJT, t, l)
+		}
+		c.next = m
+		return
+	}
+	at := c.emit(op, int(a), int(b), 0)
+	c.ref(l, at)
+}
+
+func (c *fnc) ref(l *label, at int32) {
+	if l.pos >= 0 {
+		c.patch(at, l.pos)
+		return
+	}
+	l.refs = append(l.refs, at)
+}
+
+func (c *fnc) patch(at, target int32) {
+	w := c.ins[int(at)]
+	off := target - at - 1
+	op := iop(w)
+	if op >= opJLt && op <= opJSNe {
+		if off < -32768 || off > 32767 {
+			c.far = true
+		}
+		c.ins[int(at)] = ins(op, iA(w), iB(w), int(uint16(off)))
+		return
+	}
+	c.ins[int(at)] = insBC(op, iA(w), off)
+}
+
+func (c *fnc) bind(l *label) {
+	l.pos = c.here()
+	for i := 0; i < len(l.refs); i++ {
+		c.patch(l.refs[i], l.pos)
+	}
+	l.refs.Clear()
+	// A position noted before must not be shared across the target.
+}
+
+func newLabel() label { return label{pos: -1} }
+
+// --- the function ---
+
+func (c *fnc) function(o *const compileOpts) {
+	f := c.fn
+	fl := f.Flags
+	c.strict = fl&syntax.FnStrict != 0
+	c.isAsync = fl&(syntax.FnAsync|syntax.FnHasAwait) != 0
+	c.gen = fl&syntax.FnGenerator != 0
+	c.module = fl&syntax.FnModule != 0
+	arrow := fl&syntax.FnArrow != 0
+	program := fl&syntax.FnProgram != 0
+	c.lazyOK = !o.eager
+	if c.strict {
+		c.flags |= cfStrict
+	}
+	if c.strict || fl&syntax.FnSimpleParams == 0 {
+		c.flags |= cfPlainArgs
+	}
+	if c.isAsync {
+		c.flags |= cfAsync
+	}
+	if c.gen {
+		c.flags |= cfGenerator
+	}
+	if arrow {
+		c.flags |= cfArrow
+	}
+	if program {
+		c.flags |= cfProgram
+	}
+	if fl&syntax.FnHasTry != 0 {
+		c.flags |= cfHasTry
+	}
+	np := int(f.NParams)
+	rest := syntax.NodeID(0)
+	if np > 0 {
+		last := c.t.Lists[int(f.Params)+np-1]
+		if c.node(last).Kind == syntax.KRest {
+			rest = last
+			np--
+		}
+	}
+	_ = c.tmps(np)
+	if rest != 0 || f.Arguments != 0 {
+		c.flags |= cfExtras
+	}
+	if o.completion {
+		c.compl = c.tmp()
+		_ = c.emit(opUndef, int(c.compl), 0, 0)
+	}
+	if f.NameScope != 0 {
+		c.enter(f.NameScope, ssBlock, 0)
+		s := c.t.Scopes[int(f.NameScope)]
+		for i := 0; i < int(s.N); i++ {
+			v := c.t.ScopeVars[int(s.L)+i]
+			c.initFuncName(v)
+		}
+	}
+	derived := fl&syntax.FnDerived != 0 && fl&syntax.FnCtor != 0
+	usesThis := fl&(syntax.FnUsesThis|syntax.FnCapturesThis|syntax.FnSuperCall|syntax.FnHasEval) != 0
+	if fl&syntax.FnCtor != 0 {
+		usesThis = true
+		if derived {
+			c.flags |= cfDerived
+		} else {
+			c.flags |= cfCtorBase
+		}
+		c.flags |= cfClassCtor
+	} else if fl&(syntax.FnArrow|syntax.FnMethod|syntax.FnGetter|syntax.FnSetter|syntax.FnAsync|syntax.FnGenerator|syntax.FnFieldInit|syntax.FnStaticBlock|syntax.FnProgram) != 0 {
+		c.flags |= cfNoCtor
+	} else {
+		c.flags |= cfCtorBase
+	}
+	pseudo := uint8(0)
+	if !arrow && !(program && o.outer != nil) && fl&(syntax.FnCapturesThis|syntax.FnHasEval) != 0 {
+		pseudo = 1
+		if fl&(syntax.FnUsesSuper|syntax.FnSuperCall|syntax.FnUsesNewTarget|syntax.FnHasEval) != 0 {
+			pseudo = 3
+		}
+	}
+	if program {
+		c.program(o, pseudo)
+		return
+	}
+	c.mapped = f.Arguments != 0 && !c.strict && fl&syntax.FnSimpleParams != 0 && np > 0 && c.argsMapped(np)
+	sloppyEval := !c.strict && c.t.Scopes[int(f.Scope)].Flags&syntax.SSloppyEval != 0
+	if sloppyEval {
+		c.openEvalVars()
+	}
+	c.enter(f.Scope, ssFunc, pseudo)
+	cs := len(c.scopes) - 1
+	if !arrow && usesThis {
+		c.setupThis(cs, pseudo, derived)
+	}
+	c.scopes[cs].top = c.next
+	if f.Arguments != 0 {
+		m := c.next
+		r := c.varTarget(f.Arguments)
+		if r < 0 {
+			r = c.tmp()
+		}
+		if c.mapped {
+			_ = c.emit(opArgs, int(r), 1, int(c.scopes[cs].env))
+			x := c.paramMap(np)
+			_ = c.emitBC(opExt, 0, x)
+		} else {
+			_ = c.emit(opArgs, int(r), 0, 0)
+		}
+		c.initVar(f.Arguments, r)
+		if c.next > m && c.varTarget(f.Arguments) != m {
+			c.next = m
+		}
+	}
+	if fl&syntax.FnCtor != 0 && !derived && c.hasFields {
+		c.initFields()
+	}
+	c.params(np, rest)
+	if c.gen {
+		if f.BodyScope == 0 {
+			c.hoist(f.Body, f.NBody)
+		}
+		_ = c.emit(opGenStart, 0, 0, 0)
+	}
+	if f.BodyScope != 0 {
+		// The body's own variables start with the value of a parameter of the
+		// same name.
+		s := c.t.Scopes[int(f.BodyScope)]
+		if sloppyEval || !c.strict && s.Flags&syntax.SSloppyEval != 0 {
+			c.openEvalVars()
+		}
+		c.enter(f.BodyScope, ssBody, 0)
+		for i := 0; i < int(s.N); i++ {
+			v := c.t.ScopeVars[int(s.L)+i]
+			if c.t.Vars[int(v)].Kind != syntax.VarVar {
+				continue
+			}
+			p := c.findParam(f.Scope, c.t.Vars[int(v)].Name)
+			if p != 0 {
+				m := c.next
+				r := c.getVar(p, -1)
+				c.initVar(v, r)
+				c.next = m
+			}
+		}
+		c.hoist(f.Body, f.NBody)
+	} else if !c.gen {
+		c.hoist(f.Body, f.NBody)
+	}
+	using := c.usingScope(f.Scope) || f.BodyScope != 0 && c.usingScope(f.BodyScope)
+	if using {
+		c.openUsing()
+	}
+	c.stmts(f.Body, f.NBody)
+	if using {
+		c.closeUsing()
+	}
+	c.finish(derived)
+}
+
+// openEvalVars makes the object that takes the vars of sloppy evals. It goes
+// around the scope whose variables they would join.
+func (c *fnc) openEvalVars() {
+	cs := cscope{id: 0, env: -1, kind: ssEvalVars, base: c.next, from: c.here()}
+	env := c.tmp()
+	_ = c.emit(opNewEnv, int(env), int(c.curEnv()), 1)
+	t := c.tmp()
+	_ = c.emit(opNewVarObj, int(t), 0, 0)
+	_ = c.emit(opSetEnv, int(env), 0, int(t))
+	cs.env = env
+	cs.top = env + 1
+	c.next = env + 1
+	c.scopes = append(c.scopes, move cs)
+}
+
+func (c *fnc) finish(derived bool) {
+	c.atPos(c.fn.End)
+	if c.fn.Flags&(syntax.FnProgram|syntax.FnFieldInit) == 0 {
+		c.mark(max(c.fn.Pos, max(c.fn.End, 1)-1))
+	}
+	if derived {
+		m := c.next
+		r := c.tmp()
+		_ = c.emit(opUndef, int(r), 0, 0)
+		t := c.rawThis()
+		_ = c.emit(opCtorRet, int(r), int(t), 0)
+		c.next = m
+	} else if c.compl >= 0 {
+		_ = c.emit(opRet, int(c.compl), 0, 0)
+	} else {
+		_ = c.emit(opRetUndef, 0, 0, 0)
+	}
+}
+
+func (c *fnc) initFields() {
+	t := c.getThis(-1)
+	c.makeFields(t, true)
+}
+
+// makeFields calls the function that makes the fields of object t; sure: there is
+// one.
+func (c *fnc) makeFields(t int32, sure bool) {
+	m := c.next
+	f := c.theFunc()
+	b := c.tmps(2)
+	_ = c.emit(opFieldsOf, int(b), int(f), 0)
+	var none label
+	if !sure {
+		none = newLabel()
+		c.jump(opJUndef, b, &none)
+	}
+	c.mov(b+1, t)
+	_ = c.emit(opCall, int(b), 0, int(b))
+	ic := c.callIC()
+	_ = c.emitBC(opExt, 0, ic)
+	if !sure {
+		c.bind(&none)
+	}
+	c.next = m
+}
+
+// extIC is the second word of an instruction for private names.
+func (c *fnc) extIC(a int) {
+	ic := int32(-1)
+	if !c.share {
+		ic = c.newIC(icInit{Undefined, 0}, 0)
+	}
+	_ = c.emitBC(opExt, a, ic)
+}
+
+func (c *fnc) initFuncName(v syntax.VarID) {
+	m := c.next
+	r := c.varTarget(v)
+	if r < 0 {
+		r = c.tmp()
+	}
+	_ = c.emit(opFunc, int(r), 0, 0)
+	c.initVar(v, r)
+	c.next = m
+}
+
+// argsMapped: whether the arguments object must follow the parameters. It is
+// left out when nothing in the function can tell (docs/design.md §5).
+func (c *fnc) argsMapped(np int) bool {
+	if c.fn.Flags&syntax.FnHasEval != 0 || c.t.Vars[int(c.fn.Arguments)].Kind != syntax.VarArguments {
+		return true
+	}
+	s := c.t.Scopes[int(c.fn.Scope)]
+	for i := 0; i < int(s.N); i++ {
+		v := &c.t.Vars[int(c.t.ScopeVars[int(s.L)+i])]
+		if v.Flags&syntax.VAssigned != 0 && c.isParam(v.Name, np) {
+			return true
+		}
+	}
+	if !c.ts.argsKnown {
+		c.ts.argsKnown = true
+		c.ts.argsEscape = argsEscapes(c.t)
+	}
+	return c.ts.argsEscape[int(c.fn.Arguments)]
+}
+
+// argsEscapes finds the arguments variables that are used for more than
+// reading elements and length, or f.apply(x, arguments): something may write
+// to those objects.
+func argsEscapes(t *const syntax.Tree) Vec[bool] {
+	out := make(Vec[bool], len(t.Vars))
+	safe := make(Vec[bool], len(t.Nodes))
+	args := func(id syntax.NodeID) bool {
+		n := &t.Nodes[int(id)]
+		return n.Kind == syntax.KIdent && n.A != 0 && t.Vars[int(n.A)].Kind == syntax.VarArguments
+	}
+	for i := 1; i < len(t.Nodes); i++ {
+		n := &t.Nodes[i]
+		switch n.Kind {
+		case syntax.KMember, syntax.KIndex:
+			if args(n.A) {
+				safe[int(n.A)] = true
+			}
+		case syntax.KCall:
+			f := &t.Nodes[int(n.A)]
+			if f.Kind == syntax.KMember && t.Strs[int(f.Str)] == "apply" && n.N == 2 && args(t.Lists[int(n.L)+1]) {
+				safe[int(t.Lists[int(n.L)+1])] = true
+			}
+		default:
+		}
+	}
+	// Places that write, or call with it as this.
+	written := func(out *Vec[bool], id syntax.NodeID) {
+		n := &t.Nodes[int(id)]
+		if (n.Kind == syntax.KMember || n.Kind == syntax.KIndex) && args(n.A) {
+			(*out)[int(t.Nodes[int(n.A)].A)] = true
+		}
+	}
+	for i := 1; i < len(t.Nodes); i++ {
+		n := &t.Nodes[i]
+		switch n.Kind {
+		case syntax.KIdent:
+			if !safe[i] && args(syntax.NodeID(i)) {
+				out[int(n.A)] = true
+			}
+		case syntax.KUnary:
+			if n.Op == syntax.TDelete {
+				written(&out, n.A)
+			}
+		case syntax.KAssign, syntax.KUpdate, syntax.KCall, syntax.KTagged, syntax.KDefault, syntax.KRest, syntax.KForIn, syntax.KForOf:
+			written(&out, n.A)
+		case syntax.KPropPattern:
+			written(&out, n.B)
+		case syntax.KArrayPattern:
+			for j := 0; j < int(n.N); j++ {
+				written(&out, t.Lists[int(n.L)+j])
+			}
+		default:
+		}
+	}
+	return out
+}
+
+func (c *const fnc) isParam(name syntax.StrID, np int) bool {
+	for i := 0; i < np; i++ {
+		p := &c.t.Nodes[int(c.t.Lists[int(c.fn.Params)+i])]
+		if p.Kind == syntax.KIdent && p.Str == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *const fnc) findParam(s syntax.ScopeID, name syntax.StrID) syntax.VarID {
+	sc := &c.t.Scopes[int(s)]
+	for i := 0; i < int(sc.N); i++ {
+		v := c.t.ScopeVars[int(sc.L)+i]
+		if c.t.Vars[int(v)].Name == name {
+			return v
+		}
+	}
+	return 0
+}
+
+func (c *fnc) params(np int, rest syntax.NodeID) {
+	simple := c.fn.Flags&syntax.FnParamExprs == 0
+	for i := 0; i < np; i++ {
+		p := c.t.Lists[int(c.fn.Params)+i]
+		n := c.node(p)
+		m := c.next
+		from := psParam
+		if n.Kind == syntax.KDefault {
+			from = psParamDefault
+			l := newLabel()
+			c.jump(opJNotUndef, int32(i), &l)
+			c.exprNamed(n.B, int32(i))
+			c.bind(&l)
+			p = n.A
+			n = c.node(p)
+		}
+		if n.Kind == syntax.KIdent {
+			if l := c.loc(int(n.A)); l.kind == vlReg && int(l.idx) < np && c.fn.Flags&syntax.FnParamExprs == 0 {
+				continue // it is there, or this is not the last one of the name
+			}
+			c.initVar(n.A, int32(i))
+		} else {
+			c.pat = patFrom{from, 0, 0}
+			c.bindTarget(p, int32(i))
+		}
+		c.next = m
+	}
+	_ = simple
+	if rest != 0 {
+		m := c.next
+		r := c.tmp()
+		_ = c.emit(opRest, int(r), np, 0)
+		c.pat = patFrom{psElem, 0, 0}
+		c.bindTarget(c.node(rest).A, r)
+		c.next = m
+	}
+}
+
+// --- scopes ---
+
+// enter opens a scope: it gives its variables places and makes the environment
+// if some are captured. pseudo: 1 this, 2 new.target and the function.
+func (c *fnc) enter(id syntax.ScopeID, kind uint8, pseudo uint8) {
+	s := c.t.Scopes[int(id)]
+	cs := cscope{id: id, env: -1, kind: kind, pseudo: pseudo, base: c.next, from: c.here()}
+	at := int32(len(c.scopes))
+	slots := 0
+	refs := false
+	if pseudo&1 != 0 {
+		slots = 1
+	}
+	if pseudo&2 != 0 {
+		slots = 3
+	}
+	for i := 0; i < int(s.N); i++ {
+		v := c.t.ScopeVars[int(s.L)+i]
+		x := &c.t.Vars[int(v)]
+		if x.Kind == syntax.VarImport || c.module && x.Flags&syntax.VExported != 0 && s.Kind == syntax.ScopeModule {
+			c.ts.loc[int(v)] = vloc{vlRef, int32(slots), at, c.f}
+			slots++
+			refs = true
+		} else if x.Flags&syntax.VCaptured != 0 || c.mapped && kind == ssFunc && x.Kind == syntax.VarParam {
+			c.ts.loc[int(v)] = vloc{vlEnv, int32(slots), at, c.f}
+			slots++
+		} else {
+			c.ts.loc[int(v)] = vloc{vlNone, 0, at, c.f}
+		}
+	}
+	if slots > 0 {
+		cs.env = c.tmp()
+		_ = c.emit(opNewEnv, int(cs.env), int(c.curEnv()), slots)
+	}
+	_ = refs
+	c.scopes = append(c.scopes, move cs)
+	// Registers for the others.
+	np := 0
+	if kind == ssFunc {
+		np = int(c.fn.NParams)
+	}
+	for i := 0; i < int(s.N); i++ {
+		v := c.t.ScopeVars[int(s.L)+i]
+		x := &c.t.Vars[int(v)]
+		l := c.loc(int(v))
+		if l.kind == vlNone {
+			if x.Kind == syntax.VarParam && c.fn.Flags&syntax.FnParamExprs == 0 {
+				// The last parameter of this name.
+				for j := np - 1; j >= 0; j-- {
+					p := c.t.Nodes[int(c.t.Lists[int(c.fn.Params)+j])]
+					if p.Kind == syntax.KIdent && p.Str == x.Name {
+						c.ts.loc[int(v)] = vloc{vlReg, int32(j), at, c.f}
+						break
+					}
+				}
+				if c.loc(int(v)).kind == vlReg {
+					continue
+				}
+			}
+			r := c.tmp()
+			c.ts.loc[int(v)] = vloc{vlReg, r, at, c.f}
+			switch x.Kind {
+			case syntax.VarVar:
+				if x.Flags&syntax.VIsFunc == 0 {
+					_ = c.emit(opUndef, int(r), 0, 0)
+				}
+			case syntax.VarParam, syntax.VarArguments, syntax.VarFunc, syntax.VarCatch, syntax.VarFuncName:
+				if x.Flags&syntax.VNeedsTDZ != 0 {
+					_ = c.emit(opEmpty, int(r), 0, 0)
+				}
+			default:
+				if x.Flags&syntax.VNeedsTDZ != 0 {
+					_ = c.emit(opEmpty, int(r), 0, 0)
+				}
+			}
+			continue
+		}
+		if l.kind == vlEnv && x.Kind == syntax.VarVar {
+			m := c.next
+			t := c.tmp()
+			_ = c.emit(opUndef, int(t), 0, 0)
+			_ = c.emit(opSetEnv, int(c.scopes[int(at)].env), int(l.idx), int(t))
+			c.next = m
+		}
+		if l.kind == vlRef && x.Kind != syntax.VarImport {
+			m := c.next
+			t := c.tmp()
+			_ = c.emit(opNewRef, int(t), 0, 0)
+			_ = c.emit(opSetEnv, int(c.scopes[int(at)].env), int(l.idx), int(t))
+			if x.Kind != syntax.VarVar {
+				c.next = m
+				continue
+			}
+			u := c.tmp()
+			_ = c.emit(opUndef, int(u), 0, 0)
+			_ = c.emit(opSetRef, int(t), int(u), 0)
+			c.next = m
+		}
+	}
+	c.scopes[int(at)].top = c.next
+}
+
+// paramMap is an array: for each parameter its slot, undefined for all but the
+// last of a name.
+func (c *fnc) paramMap(np int) int32 {
+	a := c.vm.newArray(0)
+	for i := 0; i < np; i++ {
+		p := c.node(c.t.Lists[int(c.fn.Params)+i])
+		v := intV(c.loc(int(p.A)).idx)
+		for j := i + 1; j < np; j++ {
+			if c.t.Nodes[int(c.t.Lists[int(c.fn.Params)+j])].Str == p.Str {
+				v = Undefined
+			}
+		}
+		c.vm.push(a, v)
+	}
+	c.vm.push(c.consts, a.v())
+	return int32(c.consts.arrLen()) - 1
+}
+
+func (c *fnc) leave() {
+	cs := c.scopes.Pop()
+	if cs == nil {
+		return
+	}
+	c.noteScope(&cs)
+	c.next = cs.base
+}
+
+// noteScope tells the debugger about a scope that ends here.
+func (c *fnc) noteScope(cs *const cscope) {
+	d := debugScope{start: uint32(cs.from), end: uint32(c.here()), env: cs.env, first: int32(len(c.data.dvars)), kind: cs.kind, pseudo: cs.pseudo}
+	if cs.id != 0 {
+		s := c.t.Scopes[int(cs.id)]
+		for i := 0; i < int(s.N); i++ {
+			v := int(c.t.ScopeVars[int(s.L)+i])
+			l := c.loc(v)
+			if l.kind == vlNone || l.kind == vlGlobal {
+				continue
+			}
+			x := c.t.Vars[v]
+			f := uint16(varFlags(&x))
+			if l.kind != vlReg {
+				f |= dvEnv
+			}
+			if l.kind == vlRef {
+				f |= uint16(svRef)
+			}
+			p := c.namePos(x.Name, x.Pos)
+			c.data.dvars = append(c.data.dvars, debugVar{p, l.idx, f, x.Kind})
+		}
+	}
+	d.n = int32(len(c.data.dvars)) - d.first
+	if d.n > 0 || d.env >= 0 || d.kind == ssFunc {
+		c.data.dscopes = append(c.data.dscopes, d)
+	}
+}
+
+func (c *fnc) namePos(id syntax.StrID, pos uint32) uint32 {
+	name := c.text(id)
+	src := c.script.src[:]
+	p := int(pos)
+	if p+len(name) <= len(src) && string(src[p:p+len(name)]) == name && (p+len(name) == len(src) || !identByte(src[p+len(name)])) {
+		return pos
+	}
+	v := c.atomOf(name)
+	return uint32(c.constV(v)) | dvConst
+}
+
+func identByte(b byte) bool { return b >= 0x80 || b == '$' || b == '_' || b == '\\' || b >= '0' && b <= '9' || b|32 >= 'a' && b|32 <= 'z' }
+
+// mark: a statement starts here, for the debugger.
+func (c *fnc) mark(pos uint32) {
+	pc := uint32(c.here())
+	if k := len(c.data.stmts); k > 0 && c.data.stmts[k-1].pc == pc {
+		c.data.stmts[k-1].pos = pos
+		return
+	}
+	c.data.stmts = append(c.data.stmts, posEntry{pc, pos})
+}
+
+// curEnv is the register of the innermost environment, noReg for the one the
+// function was made in.
+func (c *const fnc) curEnv() int32 {
+	for i := len(c.scopes) - 1; i >= 0; i-- {
+		if c.scopes[i].env >= 0 {
+			return c.scopes[i].env
+		}
+	}
+	return noReg
+}
+
+func varFlags(x *const syntax.Var) uint8 {
+	f := uint8(0)
+	switch x.Kind {
+	case syntax.VarConst, syntax.VarImport, syntax.VarClassName, syntax.VarUsing:
+		f |= svConst
+	case syntax.VarFuncName:
+		f |= svFuncName
+	case syntax.VarPrivate:
+		f |= svConst | svPrivate // the name has the # already
+	case syntax.VarVar, syntax.VarParam, syntax.VarArguments:
+		f |= svVar
+	default:
+	}
+	if x.Flags&syntax.VNeedsTDZ != 0 || x.Kind == syntax.VarImport {
+		f |= svTDZ
+	}
+	if x.Kind == syntax.VarLet || x.Kind == syntax.VarConst || x.Kind == syntax.VarClass || x.Kind == syntax.VarFunc || x.Kind == syntax.VarUsing {
+		f |= svLexical
+	}
+	return f
+}
+
+// static is the description of the scopes around the present place, for
+// functions compiled later and evals.
+func (c *fnc) static() ?shared.Ptr[SScope] {
+	parent := c.outer
+	for i := 0; i < len(c.scopes); i++ {
+		if s := c.scopes[i].static; s != nil {
+			parent = s
+			continue
+		}
+		noPriv := c.scopes[i].noPriv
+		cs := cscopeInfo{c.scopes[i].id, c.scopes[i].env, c.scopes[i].kind, c.scopes[i].pseudo}
+		if cs.env < 0 && cs.kind != ssFunc && cs.kind != ssBody {
+			continue
+		}
+		s := SScope{parent: parent, kind: cs.kind, hasEnv: cs.env >= 0, flags: c.fn.Flags}
+		if cs.kind == ssFunc {
+			if n := c.text(c.fn.Name); n != "" && n[0] >= 'A' && n[0] <= 'Z' {
+				s.name = n
+			}
+		}
+		if cs.kind == ssFunc && c.fn.Flags&syntax.FnArrow != 0 {
+			s.kind = ssArrow
+		}
+		if cs.kind == ssFunc || cs.kind == ssBody {
+			s.name = c.text(c.fn.Name)
+		}
+		if cs.pseudo&1 != 0 {
+			f := svConst
+			if c.flags&cfDerived != 0 {
+				f |= svTDZ
+			}
+			s.vars = append(s.vars, SVar{pvThis, 0, f})
+		}
+		if cs.pseudo&2 != 0 {
+			s.vars = append(s.vars, SVar{pvTarget, 1, svConst}, SVar{pvFunc, 2, svConst})
+		}
+		if cs.id != 0 {
+			sc := &c.t.Scopes[int(cs.id)]
+			for j := 0; j < int(sc.N); j++ {
+				v := int(c.t.ScopeVars[int(sc.L)+j])
+				l := c.loc(v)
+				if l.kind != vlEnv && l.kind != vlRef {
+					continue
+				}
+				x := &c.t.Vars[v]
+				f := varFlags(x)
+				name := c.text(x.Name)
+				if x.Kind == syntax.VarPrivate && noPriv {
+					continue
+				}
+				if l.kind == vlRef {
+					f |= svRef
+				}
+				s.vars = append(s.vars, SVar{name, l.idx, f})
+			}
+		}
+		s.seal()
+		p := shared.NewPtr(move s)
+		c.scopes[i].static = p
+		parent = p
+	}
+	return parent
+}
+
+// --- this ---
+
+func (c *fnc) setupThis(cs int, pseudo uint8, derived bool) {
+	fl := c.fn.Flags
+	env := c.scopes[cs].env
+	if pseudo&2 != 0 {
+		m := c.next
+		t := c.tmp()
+		_ = c.emit(opNewTarget, int(t), 0, 0)
+		_ = c.emit(opSetEnv, int(env), 1, int(t))
+		_ = c.emit(opFunc, int(t), 0, 0)
+		_ = c.emit(opSetEnv, int(env), 2, int(t))
+		c.next = m
+	}
+	if derived {
+		if pseudo&1 != 0 {
+			c.thisEnv = true
+			c.thisReg = env
+			return
+		}
+		c.thisReg = c.tmp()
+		_ = c.emit(opEmpty, int(c.thisReg), 0, 0)
+		return
+	}
+	c.thisReg = c.tmp()
+	if fl&syntax.FnStrict != 0 || c.flags&cfClassCtor != 0 {
+		_ = c.emit(opThis, int(c.thisReg), 0, 0)
+	} else {
+		_ = c.emit(opSloppyThis, int(c.thisReg), 0, 0)
+	}
+	if pseudo&1 != 0 {
+		_ = c.emit(opSetEnv, int(env), 0, int(c.thisReg))
+	}
+}
+
+// rawThis is this without the check for a derived constructor.
+func (c *fnc) rawThis() int32 {
+	if c.thisEnv {
+		d := c.tmp()
+		_ = c.emit(opGetEnv, int(d), int(c.thisReg), 0)
+		return d
+	}
+	return c.thisReg
+}
+
+func (c *fnc) getThis(want int32) int32 {
+	if c.thisReg >= 0 {
+		if c.flags&cfDerived != 0 {
+			d := c.dst(want)
+			if c.thisEnv {
+				_ = c.emit(opGetEnv, int(d), int(c.thisReg), 0)
+			} else {
+				c.mov(d, c.thisReg)
+			}
+			_ = c.emit(opCheckThis, int(d), 0, 0)
+			return d
+		}
+		if want >= 0 {
+			c.mov(want, c.thisReg)
+			return want
+		}
+		return c.thisReg
+	}
+	d := c.dst(want)
+	if !c.pseudo(pvThis, d) {
+		_ = c.emit(opThis, int(d), 0, 0)
+	}
+	return d
+}
+
+// pseudo loads %this and the like from an outer function.
+func (c *fnc) pseudo(name string, d int32) bool {
+	hops := 0
+	s := c.outer
+	for s != nil {
+		if i := s.find(name); i >= 0 {
+			_ = c.emit(opGetUp, int(d), hops, int(s.vars[i].slot))
+			if s.vars[i].flags&svTDZ != 0 {
+				_ = c.emit(opCheckThis, int(d), 0, 0)
+			}
+			return true
+		}
+		if s.hasEnv {
+			hops++
+		}
+		s = parentOf(s)
+	}
+	return false
+}
+
+func parentOf(s shared.Ptr[SScope]) ?shared.Ptr[SScope] { return s.parent }
+
+// theFunc is the function whose home object, prototype and fields count: the
+// nearest that is not an arrow.
+func (c *fnc) theFunc() int32 {
+	d := c.tmp()
+	if c.fn.Flags&(syntax.FnArrow|syntax.FnProgram) != 0 {
+		if c.pseudo(pvFunc, d) {
+			return d
+		}
+	}
+	_ = c.emit(opFunc, int(d), 0, 0)
+	return d
+}
+
+func (c *fnc) newTarget(want int32) int32 {
+	d := c.dst(want)
+	if c.fn.Flags&(syntax.FnArrow|syntax.FnProgram) != 0 {
+		if c.pseudo(pvTarget, d) {
+			return d
+		}
+	}
+	_ = c.emit(opNewTarget, int(d), 0, 0)
+	return d
+}
+
+// --- variables of this function ---
+
+// varTarget is the register of a variable that lives in one, else -1.
+func (c *const fnc) varTarget(v syntax.VarID) int32 {
+	l := c.loc(int(v))
+	if l.kind == vlReg {
+		return l.idx
+	}
+	return -1
+}
+
+func (c *fnc) getVar(v syntax.VarID, want int32) int32 {
+	l := c.loc(int(v))
+	switch l.kind {
+	case vlReg:
+		if want >= 0 {
+			c.mov(want, l.idx)
+			return want
+		}
+		return l.idx
+	case vlEnv:
+		d := c.dst(want)
+		_ = c.emit(opGetEnv, int(d), int(c.scopes[int(l.env)].env), int(l.idx))
+		return d
+	case vlRef:
+		d := c.dst(want)
+		_ = c.emit(opGetEnv, int(d), int(c.scopes[int(l.env)].env), int(l.idx))
+		_ = c.emit(opGetRef, int(d), int(d), 0)
+		return d
+	default:
+		panic("goc-jsvm: variable without a place: " + c.text(c.t.Vars[int(v)].Name))
+	}
+}
+
+// initVar stores a value in a variable without any check.
+func (c *fnc) initVar(v syntax.VarID, r int32) {
+	l := c.loc(int(v))
+	switch l.kind {
+	case vlReg:
+		c.mov(l.idx, r)
+	case vlEnv:
+		_ = c.emit(opSetEnv, int(c.scopes[int(l.env)].env), int(l.idx), int(r))
+	case vlRef:
+		m := c.next
+		t := c.tmp()
+		_ = c.emit(opGetEnv, int(t), int(c.scopes[int(l.env)].env), int(l.idx))
+		_ = c.emit(opSetRef, int(t), int(r), 0)
+		c.next = m
+	case vlGlobal:
+		x := &c.t.Vars[int(v)]
+		name := c.text(x.Name)
+		if _, skip := c.evalSkip[name]; skip {
+			return
+		}
+		if c.evalVars {
+			c.setEvalVar(name, r)
+			return
+		}
+		switch x.Kind {
+		case syntax.VarLet, syntax.VarConst, syntax.VarClass, syntax.VarUsing:
+			name2 := c.atomOf(name)
+			konst := c.constV(name2)
+			_ = c.emitBC(opInitGlobalLex, int(r), konst)
+		default:
+			name2 := c.ic(name, opSetGlobal)
+			_ = c.emitBC(opSetGlobal, int(r), name2)
+		}
+	default:
+		panic("goc-jsvm: variable without a place: " + c.text(c.t.Vars[int(v)].Name))
+	}
+}
+
+func (c *fnc) tdz(r int32, name string) {
+	name2 := c.atomOf(name)
+	konst := c.constV(name2)
+	_ = c.emitBC(opTDZ, int(r), konst)
+}
+
+// --- references: things that are read, assigned, called or deleted ---
+
+type refKind uint8
+
+const (
+	rkVar refKind = iota
+	rkUp     // outer function's variable
+	rkGlobal
+	rkProp   // obj.name
+	rkElem   // obj[key]
+	rkSuper  // super[key]: obj the function, this
+	rkPriv
+	rkDyn    // maybe on the object in obj, else as sub says
+	rkPattern
+	rkCall   // f() = 1, an error when reached
+)
+
+type ref struct {
+	kind  refKind
+	sub   refKind
+	v     syntax.VarID
+	name  string
+	obj   int32
+	key   int32
+	this  int32
+	hops  int32
+	slot  int32
+	flags uint8
+	n     syntax.NodeID
+}
+
+// refOf evaluates the parts of a target.
+func (c *fnc) refOf(id syntax.NodeID) ref {
+	n := c.node(id)
+	r := ref{n: id, obj: -1, key: -1, this: -1}
+	switch n.Kind {
+	case syntax.KIdent:
+		c.identRef(id, &n, &r)
+	case syntax.KMember:
+		if c.node(n.A).Kind == syntax.KSuper {
+			r.kind = rkSuper
+			this2 := c.getThis(-1)
+			r.this = c.own(this2)
+			r.obj = c.theFunc()
+			key2 := c.strKey(c.text(n.Str))
+			r.key = c.loadConst(key2, -1)
+			return r
+		}
+		r.kind = rkProp
+		r.obj = c.stable(n.A, id)
+		r.name = c.text(n.Str)
+	case syntax.KIndex:
+		if c.node(n.A).Kind == syntax.KSuper {
+			r.kind = rkSuper
+			this3 := c.getThis(-1)
+			r.this = c.own(this3)
+			val := c.expr(n.B, -1)
+			r.key = c.own(val)
+			r.obj = c.theFunc()
+			return r
+		}
+		r.kind = rkElem
+		r.obj = c.stable(n.A, id)
+		r.key = c.stable(n.B, id)
+	case syntax.KPrivateMember:
+		r.kind = rkPriv
+		r.obj = c.stable(n.A, id)
+		r.key = c.private(n.B)
+	case syntax.KArrayPattern, syntax.KObjectPattern:
+		r.kind = rkPattern
+	default:
+		r.kind = rkCall
+		_ = c.expr(id, -1)
+		c.throwMsg(2, "Invalid left-hand side in assignment")
+	}
+	return r
+}
+
+// strKey is a property name as a constant key: indexes become numbers.
+func (c *fnc) strKey(s string) Value {
+	k := c.vm.keyOfText(s)
+	if k.isIdx() && k.idx() > 1<<31-1 {
+		return c.vm.str(s).v()
+	}
+	return Value(k)
+}
+
+// own makes sure a value is in a register nothing else writes.
+func (c *fnc) own(r int32) int32 {
+	if r >= c.next-1 && r >= c.varTop() {
+		return r
+	}
+	t := c.tmp()
+	c.mov(t, r)
+	return t
+}
+
+// varTop is the first register that is not a variable's.
+func (c *const fnc) varTop() int32 { return c.tempBase() }
+
+func (c *const fnc) tempBase() int32 {
+	// Variables are allocated when a scope opens, temporaries after.
+	if n := len(c.scopes); n > 0 {
+		return c.scopes[n-1].top
+	}
+	return 0
+}
+
+// stable evaluates an operand that must keep its value while the rest of the
+// expression runs: a variable that is assigned somewhere is copied.
+func (c *fnc) stable(id, _ syntax.NodeID) int32 {
+	n := c.node(id)
+	if n.Kind == syntax.KIdent && n.A != 0 && c.loc(int(n.A)).kind == vlReg && n.Flags&syntax.FDynamic == 0 {
+		if c.t.Vars[int(n.A)].Flags&syntax.VAssigned != 0 {
+			t := c.tmp()
+			return c.expr(id, t)
+		}
+		return c.expr(id, -1)
+	}
+	r := c.expr(id, -1)
+	if n.Kind == syntax.KThis {
+		return r
+	}
+	// (a = 1), ++a and (0, a) are the variable's register too.
+	return c.ownVar(r)
+}
+
+// operand is stable, unless what follows is too simple to assign anything.
+func (c *fnc) operand(id, then syntax.NodeID) int32 {
+	if c.pure(then) {
+		return c.expr(id, -1)
+	}
+	return c.stable(id, then)
+}
+
+func (c *const fnc) pure(id syntax.NodeID) bool {
+	n := &c.t.Nodes[int(id)]
+	switch n.Kind {
+	case syntax.KIdent, syntax.KNumber, syntax.KString, syntax.KNull, syntax.KTrue, syntax.KFalse, syntax.KThis:
+		return true
+	case syntax.KMember:
+		return c.pure(n.A)
+	case syntax.KIndex, syntax.KBinary, syntax.KLogical:
+		return c.pure(n.A) && c.pure(n.B)
+	case syntax.KUnary:
+		return c.pure(n.A)
+	default:
+		return false
+	}
+}
+
+func (c *fnc) identRef(id syntax.NodeID, n *const syntax.Node, r *ref) {
+	r.name = c.text(n.Str)
+	dynamic := n.Flags&syntax.FDynamic != 0
+	if n.A != 0 && c.loc(int(n.A)).kind != vlGlobal && c.loc(int(n.A)).kind != vlNone {
+		r.kind = rkVar
+		r.v = n.A
+		if dynamic {
+			c.dynamicRef(r, c.loc(int(n.A)).env)
+		}
+		return
+	}
+	r.kind = rkGlobal
+	hops := 0
+	s := c.outer
+	for s != nil {
+		if i := s.find(r.name); i >= 0 {
+			r.kind = rkUp
+			r.hops = int32(hops)
+			r.slot = s.vars[i].slot
+			r.flags = s.vars[i].flags
+			break
+		}
+		if s.hasEnv {
+			hops++
+		}
+		s = parentOf(s)
+	}
+	if dynamic || c.outer != nil {
+		c.dynamicRef(r, -1)
+	}
+}
+
+// dynamicRef looks for the name on the with objects and eval variables between
+// here and where the variable is; upto is the scope it is in, -1 for outside.
+func (c *fnc) dynamicRef(r *ref, upto int32) {
+	found := newLabel()
+	any := false
+	for i := len(c.scopes) - 1; i > int(upto); i-- {
+		k := c.scopes[i].kind
+		if k != ssWith && k != ssEvalVars {
+			continue
+		}
+		if !any {
+			any = true
+			r.obj = c.tmp()
+		}
+		_ = c.emit(opGetEnv, int(r.obj), int(c.scopes[i].env), 0)
+		c.dynTest(r, k, &found)
+	}
+	if upto < 0 {
+		hops := 0
+		s := c.outer
+		for s != nil {
+			if r.kind == rkUp && int32(hops) == r.hops && s.hasEnv && s.find(r.name) >= 0 {
+				break
+			}
+			if s.kind == ssWith || s.kind == ssEvalVars {
+				if !any {
+					any = true
+					r.obj = c.tmp()
+				}
+				_ = c.emit(opGetUp, int(r.obj), hops, 0)
+				c.dynTest(r, s.kind, &found)
+			}
+			if s.hasEnv {
+				hops++
+			}
+			s = parentOf(s)
+		}
+	}
+	if !any {
+		return
+	}
+	_ = c.emit(opUndef, int(r.obj), 0, 0)
+	c.bind(&found)
+	r.sub = r.kind
+	r.kind = rkDyn
+}
+
+func (c *fnc) dynTest(r *ref, kind uint8, found *label) {
+	m := c.next
+	t := c.tmp()
+	op := opWithHas
+	if kind == ssEvalVars {
+		op = opVarHas
+	}
+	key := c.strKey(r.name)
+	konst := c.constV(key)
+	_ = c.emit(op, int(t), int(r.obj), int(konst))
+	c.jump(opJT, t, found)
+	c.next = m
+}
+
+// get reads a reference.
+func (c *fnc) get(r *const ref, want int32) int32 {
+	c.at(r.n)
+	switch r.kind {
+	case rkVar:
+		tdz := c.t.Nodes[int(r.n)].Flags&syntax.FTDZ != 0
+		d := c.getVar(r.v, want)
+		if tdz {
+			c.tdz(d, r.name)
+		}
+		return d
+	case rkUp:
+		d := c.dst(want)
+		_ = c.emit(opGetUp, int(d), int(r.hops), int(r.slot))
+		if r.flags&svRef != 0 {
+			_ = c.emit(opGetRef, int(d), int(d), 0)
+		}
+		if r.flags&svTDZ != 0 {
+			c.tdz(d, r.name)
+		}
+		return d
+	case rkGlobal:
+		d := c.dst(want)
+		if r.name == "undefined" {
+			_ = c.emit(opUndef, int(d), 0, 0)
+			return d
+		}
+		ic := c.ic(r.name, opGetGlobal)
+		_ = c.emitBC(opGetGlobal, int(d), ic)
+		return d
+	case rkProp:
+		d := c.dst(want)
+		c.getProp(d, r.obj, r.name)
+		return d
+	case rkElem:
+		d := c.dst(want)
+		_ = c.emit(opGetElem, int(d), int(r.obj), int(r.key))
+		return d
+	case rkSuper:
+		d := c.dst(want)
+		_ = c.emit(opGetSuper, int(d), int(r.obj), int(r.key))
+		_ = c.emit(opExt, int(r.this), int(r.slot), 0)
+		return d
+	case rkPriv:
+		d := c.dst(want)
+		_ = c.emit(opGetPriv, int(d), int(r.obj), int(r.key))
+		c.extIC(0)
+		return d
+	case rkDyn:
+		d := c.dst(want)
+		l := newLabel()
+		end := newLabel()
+		c.jump(opJUndef, r.obj, &l)
+		c.stillThere(r, d, &end)
+		c.getProp(d, r.obj, r.name)
+		c.jump(opJmp, 0, &end)
+		c.bind(&l)
+		s := *r
+		s.kind = r.sub
+		_ = c.get(&s, d)
+		c.bind(&end)
+		return d
+	default:
+		d := c.dst(want)
+		c.throwMsg(2, "Invalid left-hand side in assignment")
+		return d
+	}
+}
+
+// stillThere asks again whether the object has the binding, which its
+// Symbol.unscopables could have removed; if not, the value is undefined.
+func (c *fnc) stillThere(r *const ref, d int32, end *label) {
+	kv := c.strKey(r.name)
+	k := c.constV(kv)
+	t := c.tmp()
+	_ = c.emit(opVarHas, int(t), int(r.obj), int(k))
+	ok := newLabel()
+	c.jump(opJT, t, &ok)
+	if c.strict {
+		m := c.constV(c.vm.str(r.name+" is not defined").v())
+		_ = c.emitBC(opThrowMsg, 1, m)
+	} else {
+		_ = c.emit(opUndef, int(d), 0, 0)
+		c.jump(opJmp, 0, end)
+	}
+	c.bind(&ok)
+	c.next--
+}
+
+func (c *fnc) getProp(d, obj int32, name string) {
+	k := c.vm.keyOfText(name)
+	if k.isIdx() {
+		m := c.next
+		key := c.strKey(name)
+		t := c.loadConst(key, -1)
+		_ = c.emit(opGetElem, int(d), int(obj), int(t))
+		c.next = m
+		return
+	}
+	op := opGetProp
+	if name == "length" {
+		op = opGetLen
+	}
+	ic := c.ic(name, op)
+	_ = c.emit(op, int(d), int(obj), int(ic))
+}
+
+func (c *fnc) throwMsg(kind int, msg string) {
+	konst := c.constV(c.vm.str(msg).v())
+	_ = c.emitBC(opThrowMsg, kind, konst)
+}
+
+// set assigns to a reference.
+func (c *fnc) set(r *const ref, val int32) {
+	c.at(r.n)
+	switch r.kind {
+	case rkVar:
+		x := &c.t.Vars[int(r.v)]
+		tdz := c.t.Nodes[int(r.n)].Flags&syntax.FTDZ != 0
+		if tdz {
+			m := c.next
+			t := c.getVar(r.v, -1)
+			c.tdz(t, r.name)
+			c.next = m
+		}
+		switch x.Kind {
+		case syntax.VarConst, syntax.VarImport, syntax.VarClassName, syntax.VarUsing:
+			name := c.atomOf(r.name)
+			konst := c.constV(name)
+			_ = c.emitBC(opThrowConst, b2i(x.Kind == syntax.VarUsing), konst)
+		case syntax.VarFuncName:
+			if c.strict {
+				name2 := c.atomOf(r.name)
+				konst2 := c.constV(name2)
+				_ = c.emitBC(opThrowConst, 0, konst2)
+			}
+		default:
+			c.initVar(r.v, val)
+		}
+	case rkUp:
+		m := c.next
+		if r.flags&(svTDZ|svRef) != 0 {
+			t := c.tmp()
+			_ = c.emit(opGetUp, int(t), int(r.hops), int(r.slot))
+			if r.flags&svTDZ != 0 {
+				u := t
+				if r.flags&svRef != 0 {
+					u = c.tmp()
+					_ = c.emit(opGetRef, int(u), int(t), 0)
+				}
+				c.tdz(u, r.name)
+			}
+			if r.flags&(svRef|svConst) == svRef {
+				_ = c.emit(opSetRef, int(t), int(val), 0)
+				c.next = m
+				return
+			}
+		}
+		c.next = m
+		if r.flags&svConst != 0 || r.flags&svFuncName != 0 && c.strict {
+			name3 := c.atomOf(r.name)
+			konst3 := c.constV(name3)
+			_ = c.emitBC(opThrowConst, 0, konst3)
+			return
+		}
+		if r.flags&svFuncName != 0 {
+			return
+		}
+		_ = c.emit(opSetUp, int(r.hops), int(r.slot), int(val))
+	case rkGlobal:
+		op := c.strictly(opSetGlobal, opSetGlobalS)
+		ic := c.ic(r.name, op)
+		_ = c.emitBC(op, int(val), ic)
+	case rkProp:
+		if c.t.Nodes[int(c.t.Nodes[int(r.n)].A)].Kind == syntax.KThis {
+			c.thisProps++
+		}
+		c.setProp(r.obj, r.name, val)
+	case rkElem:
+		_ = c.emit(c.strictly(opSetElem, opSetElemS), int(r.obj), int(r.key), int(val))
+	case rkSuper:
+		_ = c.emit(opSetSuper, int(r.obj), int(r.key), int(val))
+		_ = c.emit(opExt, int(r.this), int(r.slot), c.strictly(0, 1))
+	case rkPriv:
+		_ = c.emit(opSetPriv, int(r.obj), int(r.key), int(val))
+		c.extIC(0)
+	case rkDyn:
+		l := newLabel()
+		end := newLabel()
+		c.jump(opJUndef, r.obj, &l)
+		{
+			// The binding may have gone meanwhile.
+			m := c.next
+			t := c.tmp()
+			key := c.strKey(r.name)
+			konst4 := c.constV(key)
+			_ = c.emit(opVarHas, int(t), int(r.obj), int(konst4))
+			ok := newLabel()
+			if c.strict {
+				c.jump(opJT, t, &ok)
+				konst5 := c.constV(c.vm.str(r.name+" is not defined").v())
+				_ = c.emitBC(opThrowMsg, 1, konst5)
+			}
+			c.bind(&ok)
+			c.next = m
+		}
+		c.setProp(r.obj, r.name, val)
+		c.jump(opJmp, 0, &end)
+		c.bind(&l)
+		s := *r
+		s.kind = r.sub
+		c.set(&s, val)
+		c.bind(&end)
+	default:
+		c.throwMsg(2, "Invalid left-hand side in assignment")
+	}
+}
+
+// strictly chooses an instruction: the second one in strict code of a function
+// that is not strict.
+func (c *const fnc) strictly(op, strict int) int {
+	if c.strict && c.flags&cfStrict == 0 {
+		return strict
+	}
+	return op
+}
+
+func (c *fnc) setProp(obj int32, name string, val int32) {
+	k := c.vm.keyOfText(name)
+	op := c.strictly(opSetElem, opSetElemS)
+	if op != opSetElem || k.isIdx() {
+		m := c.next
+		key := c.strKey(name)
+		t := c.loadConst(key, -1)
+		_ = c.emit(op, int(obj), int(t), int(val))
+		c.next = m
+		return
+	}
+	ic := c.ic(name, opSetProp)
+	_ = c.emit(opSetProp, int(obj), int(val), int(ic))
+}
+
+// private loads a private name's symbol.
+func (c *fnc) private(id syntax.NodeID) int32 {
+	n := c.node(id)
+	if n.A != 0 && c.loc(int(n.A)).kind != vlNone {
+		return c.getVar(n.A, -1)
+	}
+	name := "#" + c.text(n.Str)
+	d := c.tmp()
+	if !c.pseudo(name, d) {
+		c.throwMsg(1, "Private field '"+name+"' must be declared in an enclosing class")
+	}
+	return d
+}

@@ -1,0 +1,175 @@
+package wasm
+
+// Offsets of the structures that compiled code reads. All of them are C
+// memory that does not move; an object is its address.
+//
+// Every object starts with the same header.
+const (
+	oStore = 0  // the store block
+	oKind  = 8  // uint32: ko…
+	oMark  = 12 // uint32: the collection that last reached it
+	oUser  = 16 // the embedder's word
+	oHead  = 24
+)
+
+const (
+	koInstance = 1 + iota
+	koFunc     // belongs to an instance
+	koHost     // a host function
+	koMemory
+	koTable
+	koGlobal
+	koTag
+	koExn
+)
+
+// A function reference: what a funcref value points to.
+const (
+	fEntry = 24 // code to call, wasm convention
+	fCtx   = 32 // the instance register for it: an instance, or the host function itself
+	fSig   = 40 // uint32: canonical type
+	fIndex = 44 // uint32: in the module
+	fSize  = 48
+	// Host functions only.
+	fCallback = 56
+	fHostCtx  = 64
+	fHostID   = 72
+	fParams   = 80 // uint32: words
+	fResults  = 84
+	fExtra    = 88 // ExtraSize bytes of the embedder
+	fHostSize = fExtra + ExtraSize
+)
+
+// An instance; x28 in compiled code.
+const (
+	iFlag      = 24 // address of the interrupt word
+	iLimit     = 32 // lowest stack pointer allowed
+	iMem0      = 40 // base of memory 0; x27 in compiled code
+	iJump      = 48 // jump table of the module
+	iRefs      = 56 // references of its own functions, fSize each
+	iModule    = 64 // *Module
+	iCounters  = 72 // uint32 per function, for tiering
+	iInfo      = 80 // *instInfo
+	iDyn       = 88 // then what instLayout says
+)
+
+// Per memory of an instance.
+const (
+	imBase = 0
+	imData = 8 // the backing block
+	imObj  = 16
+	imSize = 24
+)
+
+// The backing block of a memory.
+const (
+	bBase  = 0
+	bLen   = 8  // bytes
+	bMax   = 16 // bytes it may grow to
+	bRefs  = 24 // uint32, atomic
+	bFlags = 28 // uint32: bfShared, bf64
+	bMap   = 32 // the mapping, and its size
+	bMapLen = 40
+	bLimit = 48 // declared maximum in pages, ^0: none
+	bSize  = 56
+
+	bfShared = 1
+	bf64     = 2
+)
+
+const (
+	mData = 24
+	mSize = 32
+
+	tBase = 24
+	tLen  = 32
+	tCap  = 40
+	tMax  = 48 // ^0: none
+	tType = 56 // uint32, canonical
+	tIs64 = 60 // uint32
+	tSize = 64
+
+	gType = 24 // uint32, canonical
+	gMut  = 28 // uint32
+	gCell = 32 // 16 bytes
+	gSize = 48
+
+	tgSig  = 24 // uint32
+	tgSize = 32
+
+	xTag  = 24
+	xLen  = 32 // uint32: words
+	xPins = 36 // uint32
+	xData = 40
+)
+
+// The store block.
+const (
+	sEntry   = 0  // frame pointer of the innermost entry stub, 0: none
+	sStatus  = 8  // uint32: Status of what is on its way
+	sTrap    = 12 // uint32: Trap
+	sExn     = 16 // exception on its way
+	sHost    = 24 // the embedder's word that came with a status
+	sLand    = 32 // frame pointer of the handler found
+	sPC      = 40 // where compiled code trapped
+	sSelf    = 48 // *storeData
+	sLimit   = 56
+	sFlag    = 64
+	sFree    = 72 // see Heap
+	sHeader  = 80
+	sWord    = 88
+	sSize    = 128
+)
+
+// instLayout is where the parts of an instance are whose number depends on
+// the module.
+type instLayout struct {
+	mems    int
+	tables  int
+	imports int // *function reference per imported function
+	tags    int
+	segs    int // *Table per element segment of values, once it is evaluated
+	dropped int // bytes: elements, then data segments
+	size    int
+}
+
+func layoutOf(m *Module) instLayout {
+	var l instLayout
+	off := iDyn
+	l.mems = off
+	off += imSize * len(m.mems)
+	l.tables = off
+	off += 8 * len(m.tables)
+	l.imports = off
+	off += 8 * m.impFuncs
+	l.tags = off
+	off += 8 * len(m.tags)
+	l.segs = off
+	off += 8 * len(m.elems)
+	for i := range len(m.globals) {
+		g := &m.globals[i]
+		if !g.boxed && g.t == V128 {
+			off = (off + 15) &^ 15
+			g.off = uint32(off)
+			off += 16
+		} else {
+			g.off = uint32(off)
+			off += 8
+		}
+	}
+	l.dropped = off
+	off += len(m.elems) + len(m.datas)
+	l.size = (off + 15) &^ 15
+
+	n := 0
+	for i := range len(m.funcs) {
+		if i >= m.impFuncs && m.funcs[i].declared {
+			m.refs = append(m.refs, int32(n))
+			n++
+		} else {
+			m.refs = append(m.refs, -1)
+		}
+	}
+	m.refCount = n
+	return l
+}

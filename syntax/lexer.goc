@@ -1,0 +1,1225 @@
+package syntax
+
+import (
+	"strconv"
+)
+
+// Token flags: what is wrong with a literal in strict code.
+const (
+	badOctalNumber   uint8 = 1 + iota // 017
+	badLeadingZero                    // 089
+	badOctalEscape                    // "\1"
+	badEscape89                       // "\8"
+)
+
+// token is the current token, with the state to scan on from it. Copying it
+// back undoes a peek.
+type token struct {
+	kind Op
+	nl   bool  // a line end comes before it
+	esc  bool  // an identifier with escapes
+	bad  uint8 // see above
+	// pos and end delimit it; scanning goes on at end.
+	pos, end uint32
+	prevEnd  uint32 // where the token before ended
+	str      StrID  // identifier, string, digits of a BigInt; for TPrivate without '#'
+	str2     StrID  // TPrivate with '#'
+	num      float64
+}
+
+// at is the byte at i, 0 past the end.
+func (p *const parser) at(i uint32) byte {
+	if uint64(i) < uint64(len(p.src)) {
+		return p.src[i]
+	}
+	return 0
+}
+
+// next scans the next token.
+func (p *parser) next() {
+	i := p.t.end
+	p.t.prevEnd = i
+	p.t.nl = false
+	p.t.esc = false
+	p.t.bad = 0
+	n := uint32(len(p.src))
+	for i < n {
+		c := p.src[i]
+		switch byteClass[c] {
+		case cIdent:
+			start := i
+			i++
+			for i < n && identPart[p.src[i]] == 1 {
+				i++
+			}
+			p.t.pos = start
+			if i < n && identPart[p.src[i]] == 2 {
+				p.identSlow(start)
+				return
+			}
+			p.t.end = i
+			var id StrID
+			if i == start+1 {
+				id = p.one[c&127]
+				if id == 0 {
+					id = p.internSrc(start, i)
+					p.one[c&127] = id
+				}
+			} else {
+				id = p.internSrc(start, i)
+			}
+			p.t.str = id
+			if id <= lastKeyword {
+				p.t.kind = keywordTok[id]
+			} else {
+				p.t.kind = TIdent
+			}
+			return
+		case cSpace:
+			i++
+		case cNewline:
+			p.t.nl = true
+			i++
+		case cSingle:
+			p.t.pos = i
+			p.t.end = i + 1
+			p.t.kind = singleTok[c]
+			return
+		case cDigit:
+			p.number(i)
+			return
+		case cQuote:
+			p.stringLit(i, c)
+			return
+		case cPunct:
+			if c == '/' {
+				d := p.at(i + 1)
+				if d == '/' {
+					i = p.lineComment(i + 2)
+					continue
+				}
+				if d == '*' {
+					j := p.blockComment(i + 2)
+					if j == 0 {
+						p.t.pos = i
+						p.failAt("Invalid or unexpected token", i, n)
+						return
+					}
+					i = j
+					continue
+				}
+			} else if c == '-' {
+				if p.html && (p.t.nl || p.t.prevEnd == p.start) && p.at(i+1) == '-' && p.at(i+2) == '>' {
+					i = p.lineComment(i + 3)
+					continue
+				}
+			} else if c == '<' {
+				if p.html && p.at(i+1) == '!' && p.at(i+2) == '-' && p.at(i+3) == '-' {
+					i = p.lineComment(i + 4)
+					continue
+				}
+			}
+			p.punct(i, c)
+			return
+		case cHigh:
+			r, w := p.rune(i)
+			if r == 0x2028 || r == 0x2029 {
+				p.t.nl = true
+				i += w
+				continue
+			}
+			if isSpace(r) {
+				i += w
+				continue
+			}
+			p.t.pos = i
+			p.identSlow(i)
+			return
+		case cBackslash:
+			p.t.pos = i
+			p.identSlow(i)
+			return
+		default:
+			p.t.pos = i
+			p.t.end = i + 1
+			p.failAt("Invalid or unexpected token", i, i+1)
+			return
+		}
+	}
+	p.t.kind = TEOF
+	p.t.pos = n
+	p.t.end = n
+}
+
+// rune decodes WTF-8; an invalid byte is U+FFFD.
+func (p *const parser) rune(i uint32) (rune, uint32) {
+	c := rune(p.at(i))
+	if c < 0x80 {
+		return c, 1
+	}
+	c1 := rune(p.at(i + 1))
+	if c < 0xC2 || c1&0xC0 != 0x80 {
+		return 0xFFFD, 1
+	}
+	if c < 0xE0 {
+		return (c&0x1F)<<6 | c1&0x3F, 2
+	}
+	c2 := rune(p.at(i + 2))
+	if c2&0xC0 != 0x80 {
+		return 0xFFFD, 1
+	}
+	if c < 0xF0 {
+		return (c&0x0F)<<12 | (c1&0x3F)<<6 | c2&0x3F, 3
+	}
+	c3 := rune(p.at(i + 3))
+	if c >= 0xF5 || c3&0xC0 != 0x80 {
+		return 0xFFFD, 1
+	}
+	return (c&0x07)<<18 | (c1&0x3F)<<12 | (c2&0x3F)<<6 | c3&0x3F, 4
+}
+
+// isLS reports a U+2028 or U+2029 at i.
+func (p *const parser) isLS(i uint32) bool {
+	return p.at(i) == 0xE2 && p.at(i+1) == 0x80 && p.at(i+2)&0xFE == 0xA8
+}
+
+// lineComment returns where the line that i is on ends.
+func (p *parser) lineComment(i uint32) uint32 {
+	start := i
+	n := uint32(len(p.src))
+	for i < n {
+		c := p.src[i]
+		if c == '\n' || c == '\r' || c == 0xE2 && p.isLS(i) {
+			break
+		}
+		i++
+	}
+	if start < i && (p.src[start] == '#' || p.src[start] == '@') {
+		p.sourceURL(start+1, i)
+	}
+	return i
+}
+
+// sourceURL notes the text of //# sourceURL= and //# sourceMappingURL=.
+func (p *parser) sourceURL(i, end uint32) {
+	if c := p.at(i); c != ' ' && c != '\t' {
+		return
+	}
+	i++
+	isMap := false
+	if hasPrefixAt(p.src, i, "sourceURL=") {
+		i += 10
+	} else if hasPrefixAt(p.src, i, "sourceMappingURL=") {
+		i += 17
+		isMap = true
+	} else {
+		return
+	}
+	for i < end && (p.src[i] == ' ' || p.src[i] == '\t') {
+		i++
+	}
+	j := i
+	for j < end && p.src[j] != ' ' && p.src[j] != '\t' {
+		if p.src[j] == '"' || p.src[j] == '\'' {
+			return
+		}
+		j++
+	}
+	for k := j; k < end; k++ {
+		if p.src[k] != ' ' && p.src[k] != '\t' {
+			return
+		}
+	}
+	if isMap {
+		p.tree.SourceMapURL = string(p.src[i:j])
+	} else {
+		p.tree.SourceURL = string(p.src[i:j])
+	}
+}
+
+func hasPrefixAt(b []const byte, i uint32, s string) bool {
+	if int(i)+len(s) > len(b) {
+		return false
+	}
+	for k := 0; k < len(s); k++ {
+		if b[int(i)+k] != s[k] {
+			return false
+		}
+	}
+	return true
+}
+
+// blockComment returns the end of the comment whose text starts at i, or 0.
+func (p *parser) blockComment(i uint32) uint32 {
+	n := uint32(len(p.src))
+	for i < n {
+		c := p.src[i]
+		i++
+		if c == '*' {
+			if i < n && p.src[i] == '/' {
+				return i + 1
+			}
+		} else if c == '\n' || c == '\r' || c == 0xE2 && p.isLS(i-1) {
+			p.t.nl = true
+		}
+	}
+	return 0
+}
+
+func (p *parser) punct(i uint32, c byte) {
+	p.t.pos = i
+	d := p.at(i + 1)
+	k := TEOF
+	w := uint32(1)
+	switch c {
+	case '.':
+		if d >= '0' && d <= '9' {
+			p.number(i)
+			return
+		}
+		k = TDot
+		if d == '.' && p.at(i+2) == '.' {
+			k, w = TEllipsis, 3
+		}
+	case '=':
+		k = TAssign
+		if d == '=' {
+			k, w = TEq, 2
+			if p.at(i+2) == '=' {
+				k, w = TEqStrict, 3
+			}
+		} else if d == '>' {
+			k, w = TArrow, 2
+		}
+	case '!':
+		k = TNot
+		if d == '=' {
+			k, w = TNe, 2
+			if p.at(i+2) == '=' {
+				k, w = TNeStrict, 3
+			}
+		}
+	case '+':
+		k = TPlus
+		if d == '+' {
+			k, w = TInc, 2
+		} else if d == '=' {
+			k, w = TPlusAssign, 2
+		}
+	case '-':
+		k = TMinus
+		if d == '-' {
+			k, w = TDec, 2
+		} else if d == '=' {
+			k, w = TMinusAssign, 2
+		}
+	case '*':
+		k = TStar
+		if d == '=' {
+			k, w = TStarAssign, 2
+		} else if d == '*' {
+			k, w = TStarStar, 2
+			if p.at(i+2) == '=' {
+				k, w = TStarStarAssign, 3
+			}
+		}
+	case '/':
+		k = TSlash
+		if d == '=' {
+			k, w = TSlashAssign, 2
+		}
+	case '%':
+		k = TPercent
+		if d == '=' {
+			k, w = TPercentAssign, 2
+		}
+	case '&':
+		k = TAnd
+		if d == '&' {
+			k, w = TAndAnd, 2
+			if p.at(i+2) == '=' {
+				k, w = TAndAndAssign, 3
+			}
+		} else if d == '=' {
+			k, w = TAndAssign, 2
+		}
+	case '|':
+		k = TOr
+		if d == '|' {
+			k, w = TOrOr, 2
+			if p.at(i+2) == '=' {
+				k, w = TOrOrAssign, 3
+			}
+		} else if d == '=' {
+			k, w = TOrAssign, 2
+		}
+	case '^':
+		k = TXor
+		if d == '=' {
+			k, w = TXorAssign, 2
+		}
+	case '?':
+		k = TQuest
+		if d == '?' {
+			k, w = TQuestQuest, 2
+			if p.at(i+2) == '=' {
+				k, w = TQuestQuestAssign, 3
+			}
+		} else if d == '.' {
+			e := p.at(i + 2)
+			if e < '0' || e > '9' {
+				k, w = TQuestDot, 2
+			}
+		}
+	case '<':
+		k = TLt
+		if d == '=' {
+			k, w = TLe, 2
+		} else if d == '<' {
+			k, w = TShl, 2
+			if p.at(i+2) == '=' {
+				k, w = TShlAssign, 3
+			}
+		}
+	case '>':
+		k = TGt
+		if d == '=' {
+			k, w = TGe, 2
+		} else if d == '>' {
+			k, w = TSar, 2
+			e := p.at(i + 2)
+			if e == '=' {
+				k, w = TSarAssign, 3
+			} else if e == '>' {
+				k, w = TShr, 3
+				if p.at(i+3) == '=' {
+					k, w = TShrAssign, 4
+				}
+			}
+		}
+	default: // '#'
+		p.private(i)
+		return
+	}
+	p.t.kind = k
+	p.t.end = i + w
+}
+
+// private scans a private name.
+func (p *parser) private(i uint32) {
+	p.t.end = i + 1
+	r, _ := p.rune(i + 1)
+	if i+1 >= uint32(len(p.src)) || r != '\\' && !isIDStart(r) {
+		p.failAt("Invalid or unexpected token", i, i+1)
+		return
+	}
+	p.identSlow(i + 1)
+	if p.failed {
+		return
+	}
+	p.t.pos = i
+	p.t.kind = TPrivate
+	if !p.t.esc {
+		p.t.str2 = p.internSrc(i, p.t.end)
+		return
+	}
+	s := "#" + p.tree.Strs[p.t.str]
+	p.t.str2 = p.intern(s)
+}
+
+// identSlow scans an identifier with escapes or characters outside ASCII.
+func (p *parser) identSlow(i uint32) {
+	p.buf.Clear()
+	n := uint32(len(p.src))
+	first := true
+	start := i
+	for i < n {
+		c := p.src[i]
+		if identPart[c] == 1 {
+			p.buf = append(p.buf, c)
+			i++
+			first = false
+			continue
+		}
+		var r rune
+		w := uint32(0)
+		if c == '\\' {
+			p.t.esc = true
+			if p.at(i+1) != 'u' {
+				p.t.end = i + 1
+				p.failAt("Invalid or unexpected token", i, i+1)
+				return
+			}
+			var ok bool
+			r, w, ok = p.unicodeEscape(i + 2)
+			if !ok {
+				p.failAt("Invalid Unicode escape sequence", i, i+2)
+				return
+			}
+			w += 2
+		} else if c >= 0x80 {
+			r, w = p.rune(i)
+		} else {
+			break
+		}
+		if first && !isIDStart(r) || !isIDContinue(r) {
+			if c == '\\' {
+				p.failAt("Invalid Unicode escape sequence", i, i+w)
+				return
+			}
+			break
+		}
+		first = false
+		p.putRune(r)
+		i += w
+	}
+	p.t.end = i
+	if first {
+		_, w := p.rune(start)
+		p.failAt("Invalid or unexpected token", start, start+w)
+		return
+	}
+	id := p.internBuf()
+	p.t.str = id
+	if id <= lastKeyword {
+		p.t.kind = keywordTok[id]
+		if p.t.esc {
+			p.t.kind = TEscKeyword
+		}
+	} else {
+		p.t.kind = TIdent
+	}
+}
+
+// unicodeEscape reads what follows \u at i: XXXX or {X…}.
+func (p *const parser) unicodeEscape(i uint32) (r rune, w uint32, ok bool) {
+	if p.at(i) == '{' {
+		v := rune(0)
+		j := i + 1
+		for {
+			c := p.at(j)
+			if c == '}' {
+				break
+			}
+			h := hexVal(c)
+			if h < 0 {
+				return 0, 0, false
+			}
+			v = v<<4 | rune(h)
+			if v > 0x10FFFF {
+				return 0, 0, false
+			}
+			j++
+		}
+		if j == i+1 {
+			return 0, 0, false
+		}
+		return v, j + 1 - i, true
+	}
+	v := rune(0)
+	for k := uint32(0); k < 4; k++ {
+		h := hexVal(p.at(i + k))
+		if h < 0 {
+			return 0, 0, false
+		}
+		v = v<<4 | rune(h)
+	}
+	return v, 4, true
+}
+
+func hexVal(c byte) int {
+	switch {
+	case c >= '0' && c <= '9':
+		return int(c - '0')
+	case c >= 'a' && c <= 'f':
+		return int(c-'a') + 10
+	case c >= 'A' && c <= 'F':
+		return int(c-'A') + 10
+	}
+	return -1
+}
+
+// putRune appends a code point to the buffer as WTF-8: the second half of a
+// surrogate pair joins the first.
+func (p *parser) putRune(r rune) {
+	n := len(p.buf)
+	if r >= 0xDC00 && r <= 0xDFFF && n >= 3 && p.buf[n-3] == 0xED && p.buf[n-2] >= 0xA0 && p.buf[n-2] < 0xB0 {
+		hi := rune(p.buf[n-2]&0x0F)<<6 | rune(p.buf[n-1]&0x3F)
+		p.buf.Truncate(n - 3)
+		r = 0x10000 + hi<<10 + (r - 0xDC00)
+	}
+	switch {
+	case r < 0x80:
+		p.buf = append(p.buf, byte(r))
+	case r < 0x800:
+		p.buf = append(p.buf, 0xC0|byte(r>>6), 0x80|byte(r&0x3F))
+	case r < 0x10000:
+		p.buf = append(p.buf, 0xE0|byte(r>>12), 0x80|byte(r>>6&0x3F), 0x80|byte(r&0x3F))
+	default:
+		p.buf = append(p.buf, 0xF0|byte(r>>18), 0x80|byte(r>>12&0x3F), 0x80|byte(r>>6&0x3F), 0x80|byte(r&0x3F))
+	}
+}
+
+// --- strings and templates ---
+
+func (p *parser) stringLit(start uint32, q byte) {
+	p.t.pos = start
+	p.t.kind = TString
+	n := uint32(len(p.src))
+	i := start + 1
+	for i < n {
+		c := p.src[i]
+		if c == q {
+			p.t.str = p.internSrc(start+1, i)
+			p.t.end = i + 1
+			return
+		}
+		if c == '\\' {
+			p.stringSlow(start, i, q)
+			return
+		}
+		if c == '\n' || c == '\r' {
+			break
+		}
+		i++
+	}
+	p.t.end = i
+	p.failAt("Invalid or unexpected token", start, i)
+}
+
+// stringSlow scans on from the first escape, at i.
+func (p *parser) stringSlow(start, i uint32, q byte) {
+	p.buf.Clear()
+	p.putSrc(start+1, i)
+	n := uint32(len(p.src))
+	for i < n {
+		run := i
+		c := byte(0)
+		for i < n {
+			c = p.src[i]
+			if c == q || c == '\\' || c == '\n' || c == '\r' {
+				break
+			}
+			i++
+		}
+		p.putSrc(run, i)
+		if i >= n || c == '\n' || c == '\r' {
+			break
+		}
+		if c == q {
+			p.t.str = p.internBuf()
+			p.t.end = i + 1
+			return
+		}
+		w, msg := p.escape(i, false)
+		if msg != "" {
+			p.t.end = i + 1
+			p.failAt(msg, i, min(i+2, n))
+			return
+		}
+		i += w
+	}
+	p.t.end = i
+	p.failAt("Invalid or unexpected token", start, i)
+}
+
+func (p *parser) putSrc(a, b uint32) {
+	if a < b {
+		p.buf = append(p.buf, p.src[a:b]...)
+	}
+}
+
+// escape decodes the escape at i (a backslash) into the buffer. It returns its
+// width, and an error message for an invalid one.
+func (p *parser) escape(i uint32, template bool) (uint32, string) {
+	if i+1 >= uint32(len(p.src)) {
+		return 1, "Invalid or unexpected token"
+	}
+	c := p.src[i+1]
+	switch c {
+	case 'n':
+		p.buf = append(p.buf, '\n')
+	case 't':
+		p.buf = append(p.buf, '\t')
+	case 'r':
+		p.buf = append(p.buf, '\r')
+	case 'b':
+		p.buf = append(p.buf, '\b')
+	case 'f':
+		p.buf = append(p.buf, '\f')
+	case 'v':
+		p.buf = append(p.buf, '\v')
+	case '\r':
+		if p.at(i+2) == '\n' {
+			return 3, ""
+		}
+	case '\n':
+	case 'x':
+		h, l := hexVal(p.at(i+2)), hexVal(p.at(i+3))
+		if h < 0 || l < 0 {
+			return 2, "Invalid hexadecimal escape sequence"
+		}
+		p.putRune(rune(h<<4 | l))
+		return 4, ""
+	case 'u':
+		r, w, ok := p.unicodeEscape(i + 2)
+		if !ok {
+			if p.at(i+2) == '{' {
+				if hexVal(p.at(i+3)) >= 0 {
+					return 2, "Undefined Unicode code-point"
+				}
+			}
+			return 2, "Invalid Unicode escape sequence"
+		}
+		p.putRune(r)
+		return w + 2, ""
+	case '0', '1', '2', '3', '4', '5', '6', '7':
+		d := p.at(i + 2)
+		if c == '0' && (d < '0' || d > '9') {
+			p.buf = append(p.buf, 0)
+			return 2, ""
+		}
+		if template {
+			return 2, "Octal escape sequences are not allowed in template strings."
+		}
+		p.t.bad = badOctalEscape
+		v := rune(c - '0')
+		w := uint32(2)
+		if d >= '0' && d <= '7' {
+			v = v<<3 | rune(d-'0')
+			w = 3
+			e := p.at(i + 3)
+			if c <= '3' && e >= '0' && e <= '7' {
+				v = v<<3 | rune(e-'0')
+				w = 4
+			}
+		}
+		p.putRune(v)
+		return w, ""
+	case '8', '9':
+		if template {
+			return 2, "\\8 and \\9 are not allowed in template strings."
+		}
+		if p.t.bad == 0 {
+			p.t.bad = badEscape89
+		}
+		p.buf = append(p.buf, c)
+	default:
+		if c < 0x80 {
+			p.buf = append(p.buf, c)
+			return 2, ""
+		}
+		if p.isLS(i + 1) {
+			return 4, ""
+		}
+		r, w := p.rune(i + 1)
+		p.putRune(r)
+		return w + 1, ""
+	}
+	return 2, ""
+}
+
+// tplPart is a piece of a template literal.
+type tplPart struct {
+	cooked, raw StrID
+	tail        bool // it ends the template
+	badPos      uint32
+	badMsg      string
+}
+
+// template scans the piece of a template that starts at t.end, up to ` or ${.
+func (p *parser) template() tplPart {
+	start := p.t.end
+	i := start
+	n := uint32(len(p.src))
+	part := tplPart{}
+	plain := true // the raw text is the source text, and so is the cooked one
+	cr := false
+	p.buf.Clear()
+	run := i
+	for {
+		if i >= n {
+			p.t.end = n
+			p.failAt("Unexpected end of input", n, n)
+			return part
+		}
+		c := p.src[i]
+		if c == '`' || c == '$' && p.at(i+1) == '{' {
+			break
+		}
+		if c == '\\' {
+			plain = false
+			p.putSrc(run, i)
+			w, msg := p.escape(i, true)
+			if msg != "" && part.badMsg == "" {
+				part.badMsg = msg
+				part.badPos = i
+			}
+			for k := i; k < i+w; k++ {
+				if p.at(k) == '\r' {
+					cr = true
+				}
+			}
+			i += w
+			run = i
+			continue
+		}
+		if c == '\r' {
+			plain = false
+			cr = true
+			p.putSrc(run, i)
+			p.buf = append(p.buf, '\n')
+			i++
+			if p.at(i) == '\n' {
+				i++
+			}
+			run = i
+			continue
+		}
+		i++
+	}
+	if plain {
+		part.cooked = p.internSrc(start, i)
+		part.raw = part.cooked
+	} else {
+		if part.badMsg != "" {
+			part.cooked = -1
+		} else {
+			p.putSrc(run, i)
+			part.cooked = p.internBuf()
+		}
+		if !cr {
+			part.raw = p.internSrc(start, i)
+		} else {
+			p.buf.Clear()
+			for k := start; k < i; k++ {
+				c := p.src[k]
+				if c == '\r' {
+					if p.at(k+1) == '\n' {
+						continue
+					}
+					c = '\n'
+				}
+				p.buf = append(p.buf, c)
+			}
+			part.raw = p.internBuf()
+		}
+	}
+	if p.src[i] == '`' {
+		part.tail = true
+		p.t.end = i + 1
+	} else {
+		p.t.end = i + 2
+	}
+	return part
+}
+
+// --- regular expressions ---
+
+// regexp scans the literal whose first slash is the current token.
+func (p *parser) regexp() (pattern, flags StrID) {
+	start := p.t.pos
+	i := start + 1
+	n := uint32(len(p.src))
+	class := false
+	for {
+		if i >= n || p.src[i] == '\n' || p.src[i] == '\r' || p.isLS(i) {
+			p.failAt("Invalid regular expression: missing /", start, i)
+			return 0, 0
+		}
+		c := p.src[i]
+		if c == '\\' {
+			i++
+			if i >= n || p.src[i] == '\n' || p.src[i] == '\r' || p.isLS(i) {
+				p.failAt("Invalid regular expression: missing /", start, i)
+				return 0, 0
+			}
+		} else if c == '[' {
+			class = true
+		} else if c == ']' {
+			class = false
+		} else if c == '/' && !class {
+			break
+		}
+		i++
+	}
+	pattern = p.internSrc(start+1, i)
+	i++
+	fs := i
+	seen := uint32(0)
+	ok := true
+	for i < n {
+		c := p.src[i]
+		if identPart[c] == 0 {
+			break
+		}
+		if identPart[c] == 2 {
+			if c != '\\' {
+				r, w := p.rune(i)
+				if !isIDContinue(r) {
+					break
+				}
+				i += w - 1
+			}
+			ok = false
+		} else if !isFlag(c) || seen&(1<<(c&31)) != 0 {
+			ok = false
+		} else {
+			seen |= 1 << (c & 31)
+		}
+		i++
+	}
+	const uv = 1<<('u'&31) | 1<<('v'&31)
+	p.t.end = i
+	if !ok || seen&uv == uv {
+		p.failAt("Invalid regular expression flags", start, i)
+		return 0, 0
+	}
+	flags = p.internSrc(fs, i)
+	return pattern, flags
+}
+
+func isFlag(c byte) bool {
+	switch c {
+	case 'd', 'g', 'i', 'm', 's', 'u', 'v', 'y':
+		return true
+	}
+	return false
+}
+
+// --- numbers ---
+
+func (p *parser) number(start uint32) {
+	p.t.pos = start
+	p.t.kind = TNumber
+	i := start
+	c := p.src[i]
+	d := p.at(i + 1)
+	if c == '0' && identPart[d] == 1 {
+		shift := uint(0)
+		switch d {
+		case 'x', 'X':
+			shift = 4
+		case 'o', 'O':
+			shift = 3
+		case 'b', 'B':
+			shift = 1
+		}
+		if shift != 0 {
+			p.radixNumber(start, shift)
+			return
+		}
+		if d >= '0' && d <= '9' || d == '_' {
+			p.legacyNumber(start)
+			return
+		}
+	}
+	v := uint64(0)
+	digits := 0
+	sep := false
+	for {
+		c = p.at(i)
+		if c >= '0' && c <= '9' {
+			v = v*10 + uint64(c-'0')
+			digits++
+			i++
+			continue
+		}
+		if c == '_' {
+			if !p.separator(i, false) {
+				return
+			}
+			sep = true
+			i++
+			continue
+		}
+		break
+	}
+	if c == 'n' && digits > 0 {
+		p.t.kind = TBigInt
+		p.t.end = i + 1
+		if sep {
+			p.cleanDigits(start, i)
+			p.t.str = p.internBuf()
+		} else {
+			p.t.str = p.internSrc(start, i)
+		}
+		p.afterNumber()
+		return
+	}
+	if c != '.' && c|0x20 != 'e' && digits <= 18 {
+		p.t.num = float64(v)
+		p.t.end = i
+		if identPart[c] != 0 {
+			p.afterNumber()
+		}
+		return
+	}
+	frac := 0
+	if c == '.' {
+		i++
+		if p.at(i) == '_' {
+			p.numError("Numeric separators are not allowed here", i)
+			return
+		}
+		for {
+			c = p.at(i)
+			if c >= '0' && c <= '9' {
+				v = v*10 + uint64(c-'0')
+				digits++
+				frac++
+				i++
+				continue
+			}
+			if c == '_' {
+				if !p.separator(i, false) {
+					return
+				}
+				sep = true
+				i++
+				continue
+			}
+			break
+		}
+	}
+	exp := false
+	if c|0x20 == 'e' {
+		exp = true
+		i++
+		c = p.at(i)
+		if c == '+' || c == '-' {
+			i++
+			c = p.at(i)
+		}
+		if c < '0' || c > '9' {
+			p.t.end = i
+			p.failAt("Invalid or unexpected token", start, i)
+			return
+		}
+		for {
+			c = p.at(i)
+			if c == '_' {
+				if !p.separator(i, false) {
+					return
+				}
+				sep = true
+			} else if c < '0' || c > '9' {
+				break
+			}
+			i++
+		}
+	}
+	p.t.end = i
+	if !exp && digits <= 15 && frac <= 15 {
+		// Both are exact, so the quotient is correctly rounded.
+		p.t.num = float64(v) / pow10[frac]
+	} else if sep {
+		p.cleanDigits(start, i)
+		p.t.num = parseFloat(p.buf)
+	} else {
+		p.t.num = parseFloat(p.src[start:i])
+	}
+	p.afterNumber()
+}
+
+var pow10 = [16]float64{1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15}
+
+// parseFloat never fails: b is a decimal literal; one too large is infinite.
+func parseFloat(b []const byte) float64 {
+	v, _ := strconv.ParseFloat(string(b), 64)
+	return v
+}
+
+func (p *parser) numError(msg string, i uint32) {
+	p.t.end = i + 1
+	p.failAt(msg, i, i+1)
+}
+
+// separator checks the _ at i in digits. hex: letters are digits too.
+func (p *parser) separator(i uint32, hex bool) bool {
+	c := p.at(i + 1)
+	if c == '_' {
+		p.numError("Only one underscore is allowed as numeric separator", i+1)
+		return false
+	}
+	if c >= '0' && c <= '9' || hex && hexVal(c) >= 0 {
+		return true
+	}
+	p.numError("Numeric separators are not allowed at the end of numeric literals", i+1)
+	return false
+}
+
+// cleanDigits puts src[a:b] without separators in the buffer.
+func (p *parser) cleanDigits(a, b uint32) {
+	p.buf.Clear()
+	for k := a; k < b; k++ {
+		if c := p.src[k]; c != '_' {
+			p.buf = append(p.buf, c)
+		}
+	}
+}
+
+// afterNumber: a number must not run into an identifier or a digit.
+func (p *parser) afterNumber() {
+	c := p.at(p.t.end)
+	if identPart[c] == 0 {
+		return
+	}
+	if identPart[c] == 2 && c != '\\' {
+		if r, _ := p.rune(p.t.end); !isIDStart(r) {
+			return
+		}
+	}
+	p.failAt("Invalid or unexpected token", p.t.pos, p.t.end+1)
+}
+
+// legacyNumber scans 017 and 089, which strict code does not have.
+func (p *parser) legacyNumber(start uint32) {
+	i := start
+	octal := true
+	for {
+		c := p.at(i)
+		if c == '_' {
+			p.numError("Numeric separator can not be used after leading 0.", i)
+			return
+		}
+		if c < '0' || c > '9' {
+			break
+		}
+		if c >= '8' {
+			octal = false
+		}
+		i++
+	}
+	if octal {
+		p.t.bad = badOctalNumber
+		p.t.end = i
+		p.t.num = radixValue(p.src[start:i], 3)
+		p.afterNumber()
+		return
+	}
+	p.t.bad = badLeadingZero
+	if p.at(i) == '.' {
+		i++
+		for p.at(i) >= '0' && p.at(i) <= '9' {
+			i++
+		}
+	}
+	if p.at(i)|0x20 == 'e' {
+		j := i + 1
+		if p.at(j) == '+' || p.at(j) == '-' {
+			j++
+		}
+		if p.at(j) >= '0' && p.at(j) <= '9' {
+			for p.at(j) >= '0' && p.at(j) <= '9' {
+				j++
+			}
+			i = j
+		}
+	}
+	p.t.end = i
+	p.t.num = parseFloat(p.src[start:i])
+	p.afterNumber()
+}
+
+func (p *parser) radixNumber(start uint32, shift uint) {
+	i := start + 2
+	limit := 1 << shift
+	for {
+		c := p.at(i)
+		if c == '_' {
+			if i == start+2 {
+				p.numError("Numeric separators are not allowed here", i)
+				return
+			}
+			d := hexVal(p.at(i + 1))
+			if p.at(i+1) != '_' && (d < 0 || d >= limit) {
+				p.numError("Numeric separators are not allowed at the end of numeric literals", i+1)
+				return
+			}
+			if !p.separator(i, true) {
+				return
+			}
+		} else if h := hexVal(c); h < 0 || h >= limit {
+			break
+		}
+		i++
+	}
+	if i == start+2 {
+		p.t.end = i
+		p.failAt("Invalid or unexpected token", start, i)
+		return
+	}
+	p.cleanDigits(start+2, i)
+	if p.at(i) == 'n' {
+		p.t.kind = TBigInt
+		p.t.end = i + 1
+		digits := radixToDecimal(p.buf, shift)
+		p.t.str = p.internBytes(digits)
+	} else {
+		p.t.end = i
+		p.t.num = radixValue(p.buf, shift)
+	}
+	p.afterNumber()
+}
+
+// radixValue is the correctly rounded value of digits of base 1<<shift.
+func radixValue(b []const byte, shift uint) float64 {
+	m := uint64(0)
+	sticky := false
+	exp := 0
+	for _, c := range b {
+		h := uint64(hexVal(c))
+		if m>>58 != 0 {
+			// Enough bits for the rounding: the rest only matters if not zero.
+			exp += int(shift)
+			sticky = sticky || h != 0
+			continue
+		}
+		m = m<<shift | h
+	}
+	if sticky {
+		m |= 1
+	}
+	v := float64(m)
+	for exp > 0 && v <= 1.7976931348623157e308 {
+		v *= 2
+		exp--
+	}
+	return v
+}
+
+// radixToDecimal converts digits of base 1<<shift to decimal ones.
+func radixToDecimal(b []const byte, shift uint) Vec[byte] {
+	// Little-endian limbs of base 1e9.
+	limbs := Vec[uint32]{0}
+	for _, c := range b {
+		carry := uint64(hexVal(c))
+		for i := range limbs {
+			v := uint64(limbs[i])<<shift + carry
+			limbs[i] = uint32(v % 1000000000)
+			carry = v / 1000000000
+		}
+		if carry != 0 {
+			limbs = append(limbs, uint32(carry))
+		}
+	}
+	out := Vec[byte]{}
+	for i := len(limbs) - 1; i >= 0; i-- {
+		v := limbs[i]
+		var d [9]byte
+		for k := 8; k >= 0; k-- {
+			d[k] = '0' + byte(v%10)
+			v /= 10
+		}
+		for _, c := range d {
+			if len(out) > 0 || c != '0' {
+				out = append(out, c)
+			}
+		}
+	}
+	if len(out) == 0 {
+		out = append(out, '0')
+	}
+	return out
+}

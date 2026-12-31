@@ -1,0 +1,1411 @@
+package wasm
+
+import (
+	"strconv"
+	"sync/atomic"
+)
+
+// Kinds of control blocks.
+const (
+	cFunc uint8 = iota // the body itself, or a constant expression
+	cBlock
+	cLoop
+	cIf
+	cElse
+	cTry      // legacy, before its first catch
+	cCatch    // legacy, after a catch
+	cCatchAll // legacy, after catch_all
+	cTryTable
+)
+
+// blockType is the type of a block: none, one result, or a signature.
+type blockType struct {
+	one ValType // the result, Bottom if there is none
+	sig int32   // type index, -1 if one says it all
+}
+
+func (b blockType) params(m *const Module) []const ValType from m {
+	if b.sig < 0 {
+		return []const ValType{}
+	}
+	return m.types[int(b.sig)].sig.Params[:]
+}
+
+func (b blockType) nParams(m *const Module) int { return len(b.params(m)) }
+
+func (b blockType) nResults(m *const Module) int {
+	if b.sig >= 0 {
+		return len(m.types[int(b.sig)].sig.Results)
+	}
+	if b.one != Bottom {
+		return 1
+	}
+	return 0
+}
+
+func (b blockType) param(m *const Module, i int) ValType { return m.types[int(b.sig)].sig.Params[i] }
+
+func (b blockType) result(m *const Module, i int) ValType {
+	if b.sig >= 0 {
+		return m.types[int(b.sig)].sig.Results[i]
+	}
+	return b.one
+}
+
+// blockTypeAt reads a block type.
+func (r *reader) blockType(m *const Module) blockType {
+	at := r.pos
+	v := r.i33("block type")
+	if r.failed {
+		return blockType{sig: -1}
+	}
+	if v >= 0 {
+		if v >= int64(len(m.types)) || m.types[int(v)].kind != defFunc {
+			r.fail(at, "block type index "+strconv.FormatInt(v, 10)+" is not a signature definition")
+			return blockType{sig: -1}
+		}
+		return blockType{sig: int32(v)}
+	}
+	if r.pos != at+1 {
+		r.fail(at, "invalid block type "+strconv.FormatInt(v, 10))
+		return blockType{sig: -1}
+	}
+	if v == -64 {
+		return blockType{sig: -1}
+	}
+	r.pos = at
+	return blockType{one: r.valType(len(m.types)), sig: -1}
+}
+
+type vval struct {
+	t  ValType
+	pc uint32 // of the instruction that made it, for messages
+}
+
+type vctl struct {
+	bt     blockType
+	pc     uint32
+	height int32 // of the operand stack below the block's operands
+	inits  int32 // length of initStack at the start
+	kind   uint8
+	dead   bool // the rest of the block cannot be reached
+}
+
+// validator checks function bodies and constant expressions. It can be used
+// again for more functions of the module.
+type validator struct {
+	r         reader
+	pc        int // of the current instruction
+	stack     Vec[vval]
+	ctl       Vec[vctl]
+	locals    Vec[ValType]
+	params    int
+	inits     Vec[bool]  // by local, if any is not defaultable
+	initStack Vec[int32] // locals initialized, in order
+	refFuncs  Vec[uint32]
+	seenTgt   Vec[int32]
+	konst     bool // a constant expression
+	legacyEH  bool
+	newEH     bool
+	ret       blockType
+}
+
+func newValidator(base uintptr) validator {
+	return validator{r: reader{base: base}, ret: blockType{sig: -1}}
+}
+
+func (v *validator) fail(msg string) { v.r.fail(v.pc, msg) }
+
+// nameAt is the name of the opcode at a position.
+func (v *const validator) nameAt(pc int) string {
+	if pc >= v.r.end {
+		return "<end>"
+	}
+	b := v.r.at(pc)
+	if !isPrefix(b) {
+		return opName(int(b))
+	}
+	r := reader{base: v.r.base, pos: pc + 1, end: v.r.end}
+	return opName(prefixBase[int(b-0xfb)] + int(r.u32("prefixed opcode index")))
+}
+
+func (v *validator) typeError(i int, x vval, want string) {
+	// Reading a name needs the end that fail moves nothing of.
+	v.r.fail(int(x.pc), v.nameAt(v.pc)+"["+itoa(i)+"] expected "+want+", found "+v.nameAt(int(x.pc))+" of type "+x.t.String())
+}
+
+func (v *validator) push(t ValType) { v.stack = append(v.stack, vval{t: t, pc: uint32(v.pc)}) }
+
+// need makes sure that the block has n operands on the stack, inventing them
+// in dead code.
+func (v *validator) need(n int) bool {
+	c := &v.ctl[len(v.ctl)-1]
+	have := len(v.stack) - int(c.height)
+	if have >= n {
+		return true
+	}
+	if !c.dead {
+		v.fail("not enough arguments on the stack for " + v.nameAt(v.pc) + " (need " + itoa(n) + ", got " + itoa(have) + ")")
+		return false
+	}
+	at := int(c.height)
+	for range n - have {
+		v.stack.Insert(at, vval{t: Bottom, pc: uint32(v.pc)})
+	}
+	return true
+}
+
+func (v *validator) check(m *const Module, i int, x vval, want ValType) bool {
+	if x.t == want || x.t == Bottom || want == Bottom || valSub(m.types[:], x.t, want) {
+		return true
+	}
+	v.typeError(i, x, "type "+want.String())
+	return false
+}
+
+func (v *validator) pop1(m *const Module, want ValType) bool {
+	n := len(v.stack)
+	if n > int(v.ctl[len(v.ctl)-1].height) && v.stack[n-1].t == want {
+		v.stack.Truncate(n - 1)
+		return true
+	}
+	if !v.need(1) {
+		return false
+	}
+	n = len(v.stack)
+	x := v.stack[n-1]
+	v.stack.Truncate(n - 1)
+	return v.check(m, 0, x, want)
+}
+
+func (v *validator) popAny() vval {
+	if !v.need(1) {
+		return vval{}
+	}
+	return v.stack.Pop() ?? vval{}
+}
+
+func (v *validator) pop3(m *const Module, n int, a, b, c ValType) bool {
+	if !v.need(n) {
+		return false
+	}
+	at := len(v.stack) - n
+	want := [3]ValType{a, b, c}
+	for i := range n {
+		if !v.check(m, i, v.stack[at+i], want[i]) {
+			return false
+		}
+	}
+	v.stack.Truncate(at)
+	return true
+}
+
+func (v *validator) popArgs(m *const Module, ts []const ValType) bool {
+	if !v.need(len(ts)) {
+		return false
+	}
+	at := len(v.stack) - len(ts)
+	for i, t := range ts {
+		if !v.check(m, i, v.stack[at+i], t) {
+			return false
+		}
+	}
+	v.stack.Truncate(at)
+	return true
+}
+
+func (v *validator) pushAll(ts []const ValType) {
+	for _, t := range ts {
+		v.push(t)
+	}
+}
+
+func (v *validator) enter(m *const Module, kind uint8, bt blockType) bool {
+	n := bt.nParams(m)
+	if n > 0 {
+		if !v.need(n) {
+			return false
+		}
+		at := len(v.stack) - n
+		for i := range n {
+			t := bt.param(m, i)
+			if !v.check(m, i, v.stack[at+i], t) {
+				return false
+			}
+			v.stack[at+i].t = t
+		}
+	}
+	v.ctl = append(v.ctl, vctl{bt: bt, pc: uint32(v.pc), height: int32(len(v.stack) - n), inits: int32(len(v.initStack)), kind: kind})
+	return true
+}
+
+func (v *validator) die() {
+	c := &v.ctl[len(v.ctl)-1]
+	v.stack.Truncate(int(c.height))
+	c.dead = true
+}
+
+func (v *validator) resetInits(to int32) {
+	for len(v.initStack) > int(to) {
+		if i := v.initStack.Pop(); i != nil {
+			v.inits[int(i)] = false
+		}
+	}
+}
+
+// What a merge is for, as the messages call it.
+const (
+	mFall = "fallthru"
+	mBr   = "branch"
+	mRet  = "return"
+	mInit = "constant expression"
+)
+
+func (v *const validator) labelArity(m *const Module, c *const vctl) int {
+	if c.kind == cLoop {
+		return c.bt.nParams(m)
+	}
+	return c.bt.nResults(m)
+}
+
+func labelType(m *const Module, c *const vctl, i int) ValType {
+	if c.kind == cLoop {
+		return c.bt.param(m, i)
+	}
+	return c.bt.result(m, i)
+}
+
+// merge checks the operands on top against a label. strict: nothing else may
+// be there. keep: afterwards the operands are on the stack with the types of
+// the label.
+func (v *validator) merge(m *const Module, target int, what string, strict, keep, rewrite bool) bool {
+	c := v.ctl[target]
+	n := v.labelArity(m, &c)
+	if what == mFall || what == mInit {
+		n = c.bt.nResults(m)
+	}
+	top := v.ctl[len(v.ctl)-1]
+	have := len(v.stack) - int(top.height)
+	if have > n && strict || have < n && !top.dead {
+		v.fail("expected " + itoa(n) + " elements on the stack for " + what + ", found " + itoa(have))
+		return false
+	}
+	typ := func(i int) ValType {
+		if what == mFall || what == mInit {
+			return c.bt.result(m, i)
+		}
+		return labelType(m, &c, i)
+	}
+	if !top.dead {
+		at := len(v.stack) - n
+		for i := range n {
+			t := typ(i)
+			x := v.stack[at+i]
+			if x.t != t && !valSub(m.types[:], x.t, t) {
+				v.fail("type error in " + what + "[" + itoa(i) + "] (expected " + t.String() + ", got " + x.t.String() + ")")
+				return false
+			}
+			if rewrite {
+				v.stack[at+i] = vval{t: t, pc: uint32(v.pc)}
+			}
+		}
+		return true
+	}
+	for i := n - 1; i >= 0; i-- {
+		d := n - 1 - i
+		if d < have {
+			if !v.check(m, i, v.stack[len(v.stack)-1-d], typ(i)) {
+				return false
+			}
+		}
+	}
+	if keep && have < n {
+		_ = v.need(n)
+		at := len(v.stack) - n
+		for i := range min(n, n-have) {
+			if v.stack[at+i].t == Bottom {
+				v.stack[at+i].t = typ(i)
+			}
+		}
+	}
+	return true
+}
+
+func (v *validator) label() int {
+	at := v.r.pos
+	d := int(v.r.u32("branch depth"))
+	if d >= len(v.ctl) && !v.r.failed {
+		v.r.fail(at, "invalid branch depth: "+itoa(d))
+	}
+	if v.r.failed {
+		return -1
+	}
+	return len(v.ctl) - 1 - d
+}
+
+// mixedEH allows both kinds of exception handling in one function, for tests
+// made by tools that do not care.
+var mixedEH atomic.Bool
+
+func (v *validator) mixed(legacy bool) bool {
+	if legacy {
+		v.legacyEH = true
+	} else {
+		v.newEH = true
+	}
+	if v.legacyEH && v.newEH && !mixedEH.Load() {
+		v.fail("module uses a mix of legacy and new exception handling instructions")
+		return true
+	}
+	return false
+}
+
+func (v *validator) tag(m *const Module) int {
+	at := v.r.pos
+	i := int(v.r.u32("tag index"))
+	if i >= len(m.tags) && !v.r.failed {
+		v.r.fail(at, "Invalid tag index: "+itoa(i))
+	}
+	if v.r.failed {
+		return -1
+	}
+	return i
+}
+
+func addrType(is64 bool) ValType {
+	if is64 {
+		return I64
+	}
+	return I32
+}
+
+// memIndex reads the index of a memory and returns its address type, Bottom
+// on failure.
+func (v *validator) memIndex(m *const Module) ValType {
+	at := v.r.pos
+	i := int(v.r.u32("memory index"))
+	if v.r.failed {
+		return Bottom
+	}
+	if i >= len(m.mems) {
+		v.r.fail(at, "memory index "+itoa(i)+" exceeds number of declared memories ("+itoa(len(m.mems))+")")
+		return Bottom
+	}
+	return addrType(m.mems[i].lim.is64)
+}
+
+func (v *validator) tableIndex(m *const Module) int {
+	at := v.r.pos
+	i := int(v.r.u32("table index"))
+	if i >= len(m.tables) && !v.r.failed {
+		v.r.fail(at, "table index "+itoa(i)+" exceeds number of tables ("+itoa(len(m.tables))+")")
+	}
+	if v.r.failed {
+		return -1
+	}
+	return i
+}
+
+func (v *validator) dataIndex(m *const Module) bool {
+	at := v.r.pos
+	i := int(v.r.u32("data segment index"))
+	if i >= m.dataCount && !v.r.failed {
+		v.r.fail(at, "invalid data segment index: "+itoa(i))
+	}
+	return !v.r.failed
+}
+
+func (v *validator) elemIndex(m *const Module) int {
+	at := v.r.pos
+	i := int(v.r.u32("element segment index"))
+	if i >= len(m.elems) && !v.r.failed {
+		v.r.fail(at, "invalid element segment index: "+itoa(i))
+	}
+	if v.r.failed {
+		return -1
+	}
+	return i
+}
+
+// memArg reads the immediate of a memory access and returns the address type.
+func (v *validator) memArg(m *const Module, align uint8, atomic bool) ValType {
+	at := v.r.pos
+	a := v.r.u32("alignment")
+	mem := 0
+	if a&0x40 != 0 {
+		a &^= 0x40
+		mem = int(v.r.u32("memory index"))
+	}
+	off := v.r.u64("offset")
+	if v.r.failed {
+		return Bottom
+	}
+	if a > uint32(align) {
+		v.r.fail(at, "invalid alignment; expected maximum alignment is "+itoa(int(align))+", actual alignment is "+itoa(int(a)))
+		return Bottom
+	}
+	if mem >= len(m.mems) {
+		v.r.fail(at, "memory index "+itoa(mem)+" exceeds number of declared memories ("+itoa(len(m.mems))+")")
+		return Bottom
+	}
+	is64 := m.mems[mem].lim.is64
+	if !is64 && off > 0xffffffff {
+		v.r.fail(at, "memory offset outside 32-bit range: "+strconv.FormatUint(off, 10))
+		return Bottom
+	}
+	if atomic && a != uint32(align) {
+		v.fail("invalid alignment for atomic operation; expected alignment is " + itoa(int(align)) + ", actual alignment is " + itoa(int(a)))
+		return Bottom
+	}
+	return addrType(is64)
+}
+
+func (v *validator) sigType(m *const Module) int {
+	at := v.r.pos
+	i := int(v.r.u32("signature index"))
+	if !v.r.failed && (i >= len(m.types) || m.types[i].kind != defFunc) {
+		v.r.fail(at, "invalid signature index: "+itoa(i))
+	}
+	if v.r.failed {
+		return -1
+	}
+	return i
+}
+
+func (v *validator) canTail(m *const Module, s *const FuncType, msg string) bool {
+	rn := v.ret.nResults(m)
+	ok := rn == len(s.Results)
+	for i := 0; ok && i < rn; i++ {
+		ok = valSub(m.types[:], s.Results[i], v.ret.result(m, i))
+	}
+	if !ok {
+		v.fail(v.nameAt(v.pc) + ": " + msg)
+	}
+	return ok
+}
+
+func (v *validator) start(at, end int) {
+	v.r.pos, v.r.end = at, end
+	v.r.failed = false
+	v.stack.Clear()
+	v.ctl.Clear()
+	v.locals.Clear()
+	v.inits.Clear()
+	v.initStack.Clear()
+	v.refFuncs.Clear()
+	v.legacyEH, v.newEH = false, false
+}
+
+// constant checks the constant expression at a position. The end of it is
+// r.pos afterwards.
+func (v *validator) constant(m *const Module, at, end int, want ValType) {
+	v.start(at, end)
+	v.konst = true
+	v.ret = blockType{one: want, sig: -1}
+	v.pc = at
+	v.ctl = append(v.ctl, vctl{bt: v.ret, pc: uint32(at)})
+	for len(v.ctl) > 0 && !v.r.failed {
+		if v.r.pos >= v.r.end {
+			v.r.fail(v.r.pos, "constant expression is missing 'end'")
+			return
+		}
+		v.step(m)
+	}
+}
+
+// function checks a function body.
+func (v *validator) function(m *const Module, f int) {
+	d := m.funcs[f]
+	v.start(int(d.start), int(d.end))
+	v.konst = false
+	v.ret = blockType{sig: int32(d.typ)}
+	v.localDecls(m, int(d.typ))
+	v.ctl = append(v.ctl, vctl{bt: v.ret, pc: uint32(v.r.pos)})
+	v.pc = v.r.pos
+	for len(v.ctl) > 0 && v.r.pos < v.r.end {
+		v.step(m)
+	}
+	if !v.r.failed && len(v.ctl) > 0 {
+		if n := len(v.ctl); n > 1 {
+			v.r.fail(int(v.ctl[n-1].pc), "unterminated control structure")
+		} else {
+			v.r.fail(v.r.end, "function body must end with \"end\" opcode")
+		}
+	}
+}
+
+func (v *validator) localDecls(m *const Module, typ int) {
+	v.locals = append(v.locals, m.types[typ].sig.Params...)
+	v.params = len(v.locals)
+	r := &v.r
+	at := r.pos
+	n := int(r.u32("local decls count"))
+	if !r.failed && (r.end-at)/2 < n {
+		r.fail(at, "local decls count bigger than remaining function size")
+	}
+	strict := false
+	for i := 0; i < n && !r.failed; i++ {
+		if !r.more() {
+			r.fail(r.end, "expected more local decls but reached end of input")
+			return
+		}
+		at := r.pos
+		k := int(r.u32("local count"))
+		if !r.failed && k > maxLocals-len(v.locals) {
+			r.fail(at, "local count too large")
+		}
+		t := r.valType(len(m.types))
+		if r.failed {
+			return
+		}
+		if !t.defaultable() && k > 0 {
+			strict = true
+		}
+		for range k {
+			v.locals = append(v.locals, t)
+		}
+	}
+	if strict {
+		for i, t := range v.locals {
+			v.inits = append(v.inits, i < v.params || t.defaultable())
+		}
+	}
+}
+
+func (v *validator) local() int {
+	at := v.r.pos
+	i := int(v.r.u32("local index"))
+	if i >= len(v.locals) && !v.r.failed {
+		v.r.fail(at, "invalid local index: "+itoa(i))
+	}
+	if v.r.failed {
+		return -1
+	}
+	return i
+}
+
+func (v *validator) initLocal(i int) {
+	if len(v.inits) > 0 && !v.inits[i] {
+		v.inits[i] = true
+		v.initStack = append(v.initStack, int32(i))
+	}
+}
+
+func (v *validator) simple(m *const Module, sig uint16) {
+	a := valOfCode[int(sig>>4&15)]
+	b := valOfCode[int(sig>>8&15)]
+	c := valOfCode[int(sig>>12)]
+	ok := true
+	if b == Bottom {
+		if a != Bottom {
+			ok = v.pop1(m, a)
+		}
+	} else if c == Bottom {
+		// The usual case first.
+		n := len(v.stack)
+		if n-2 >= int(v.ctl[len(v.ctl)-1].height) && v.stack[n-1].t == b && v.stack[n-2].t == a {
+			v.stack.Truncate(n - 2)
+		} else {
+			ok = v.pop3(m, 2, a, b, Bottom)
+		}
+	} else {
+		ok = v.pop3(m, 3, a, b, c)
+	}
+	if ok && sig&15 != 0 {
+		v.push(valOfCode[int(sig&15)])
+	}
+}
+
+func constOp(op int) bool {
+	switch op {
+	case opI32Const, opI64Const, opF32Const, opF64Const, opS128Const, opRefNull, opRefFunc, opGlobalGet, opEnd,
+		opI32Add, opI32Sub, opI32Mul, opI64Add, opI64Sub, opI64Mul,
+		opStructNew, opStructNewDefault, opArrayNew, opArrayNewDefault, opArrayNewFixed, opRefI31, opAnyConvertExtern, opExternConvertAny:
+		return true
+	}
+	return false
+}
+
+// step checks one instruction.
+func (v *validator) step(m *const Module) {
+	r := &v.r
+	v.pc = r.pos
+	op := int(r.at(r.pos))
+	r.pos++
+	if op >= 0xfb && op <= 0xfe {
+		at := r.pos
+		x := int(r.u32("prefixed opcode index"))
+		if r.failed {
+			return
+		}
+		if x > 0xfff {
+			r.fail(at-1, "Invalid prefixed opcode "+itoa(x))
+			return
+		}
+		full := op<<8 | x
+		if x > 0xff {
+			full = op<<12 | x
+		}
+		base := prefixBase[op-0xfb]
+		if base+x >= opCount || opTab[base+x].cls == clsNone || op == 0xfd && x >= 0x200 || op == 0xfc && x >= 0x100 {
+			hex := "0x" + strconv.FormatInt(int64(full), 16)
+			switch op {
+			case 0xfb:
+				v.fail("invalid gc opcode: " + strconv.FormatInt(int64(full), 16))
+			case 0xfc:
+				v.fail("invalid numeric opcode: " + hex)
+			case 0xfd:
+				v.fail("invalid simd opcode")
+			default:
+				v.fail("invalid atomic opcode: " + hex)
+			}
+			return
+		}
+		op = base + x
+	}
+	if v.konst && !constOp(op) {
+		if opTab[op].cls == clsNone {
+			v.fail("Invalid opcode 0x" + strconv.FormatInt(int64(op), 16))
+		} else {
+			v.fail("opcode " + opName(op) + " is not allowed in constant expressions")
+		}
+		return
+	}
+	switch op {
+	case opLocalGet:
+		i := v.local()
+		if i < 0 {
+			return
+		}
+		if len(v.inits) > 0 && !v.inits[i] {
+			v.fail("uninitialized non-defaultable local: " + itoa(i))
+			return
+		}
+		v.push(v.locals[i])
+	case opLocalSet:
+		i := v.local()
+		if i >= 0 && v.pop1(m, v.locals[i]) {
+			v.initLocal(i)
+		}
+	case opLocalTee:
+		i := v.local()
+		if i >= 0 && v.pop1(m, v.locals[i]) {
+			v.push(v.locals[i])
+			v.initLocal(i)
+		}
+	case opI32Const:
+		_ = v.r.i32("immi32")
+		v.push(I32)
+	case opI64Const:
+		_ = v.r.i64("immi64")
+		v.push(I64)
+	case opF32Const:
+		if v.r.pos+4 > v.r.end {
+			v.r.fail(v.r.pos, "immf32")
+			return
+		}
+		v.r.pos += 4
+		v.push(F32)
+	case opF64Const:
+		if v.r.pos+8 > v.r.end {
+			v.r.fail(v.r.pos, "immf64")
+			return
+		}
+		v.r.pos += 8
+		v.push(F64)
+	case opNop:
+	case opUnreachable:
+		v.die()
+	case opBlock, opLoop, opIf:
+		bt := v.r.blockType(m)
+		if v.r.failed {
+			return
+		}
+		if bt.one.IsExn() && v.mixed(false) {
+			return
+		}
+		kind := cBlock
+		if op == opLoop {
+			kind = cLoop
+		} else if op == opIf {
+			kind = cIf
+			if !v.pop1(m, I32) {
+				return
+			}
+		}
+		_ = v.enter(m, kind, bt)
+	case opElse:
+		v.elseOp(m)
+	case opEnd:
+		v.endOp(m)
+	case opBr:
+		if t := v.label(); t >= 0 && v.merge(m, t, mBr, false, false, false) {
+			v.die()
+		}
+	case opBrIf:
+		if t := v.label(); t >= 0 && v.pop1(m, I32) {
+			_ = v.merge(m, t, mBr, false, true, true)
+		}
+	case opBrTable:
+		v.brTable(m)
+	case opReturn:
+		if v.merge(m, 0, mRet, false, false, false) {
+			v.die()
+		}
+	case opCallFunction, opReturnCall:
+		at := v.r.pos
+		i := int(v.r.u32("function index"))
+		if v.r.failed {
+			return
+		}
+		if i >= len(m.funcs) {
+			v.r.fail(at, "function index #"+itoa(i)+" is out of bounds")
+			return
+		}
+		s := m.sigOf(uint32(i))
+		if op == opReturnCall {
+			if i < m.impFuncs {
+				m.tailsOut.Store(true)
+			}
+			if v.canTail(m, s, "tail call type error") && v.popArgs(m, s.Params[:]) {
+				v.die()
+			}
+			return
+		}
+		if v.popArgs(m, s.Params[:]) {
+			v.pushAll(s.Results[:])
+		}
+	case opCallIndirect, opReturnCallIndirect:
+		at := v.r.pos
+		i := v.sigType(m)
+		if i < 0 {
+			return
+		}
+		t := v.tableIndex(m)
+		if t < 0 {
+			return
+		}
+		if e := m.tables[t].elem; !valSub(m.types[:], e, FuncRef) {
+			v.r.fail(at, "call_indirect: immediate table #"+itoa(t)+" is not of a function type")
+			return
+		}
+		s := &m.types[i].sig
+		if op == opReturnCallIndirect && !v.canTail(m, s, "tail call return types mismatch") {
+			return
+		}
+		if !v.pop1(m, addrType(m.tables[t].lim.is64)) || !v.popArgs(m, s.Params[:]) {
+			return
+		}
+		if op == opReturnCallIndirect {
+			m.tailsOut.Store(true)
+			v.die()
+		} else {
+			v.pushAll(s.Results[:])
+		}
+	case opCallRef, opReturnCallRef:
+		i := v.sigType(m)
+		if i < 0 {
+			return
+		}
+		s := &m.types[i].sig
+		if op == opReturnCallRef && !v.canTail(m, s, "tail call return types mismatch") {
+			return
+		}
+		if !v.pop1(m, refType(uint32(i), true)) || !v.popArgs(m, s.Params[:]) {
+			return
+		}
+		if op == opReturnCallRef {
+			m.tailsOut.Store(true)
+			v.die()
+		} else {
+			v.pushAll(s.Results[:])
+		}
+	case opDrop:
+		_ = v.popAny()
+	case opSelect:
+		if !v.need(3) {
+			return
+		}
+		at := len(v.stack) - 3
+		a, b, c := v.stack[at], v.stack[at+1], v.stack[at+2]
+		if !v.check(m, 2, c, I32) {
+			return
+		}
+		t := a.t
+		if t == Bottom {
+			t = b.t
+		} else if !v.check(m, 1, b, t) {
+			return
+		}
+		if t.IsRef() {
+			v.fail("select without type is only valid for value type inputs")
+			return
+		}
+		v.stack.Truncate(at)
+		v.push(t)
+	case opSelectWithType:
+		at := v.r.pos
+		if n := v.r.u32("number of select types"); n != 1 && !v.r.failed {
+			v.r.fail(at, "Invalid number of types. Select accepts exactly one type")
+			return
+		}
+		t := v.r.valType(len(m.types))
+		if !v.r.failed && v.pop3(m, 3, t, t, I32) {
+			v.push(t)
+		}
+	case opGlobalGet, opGlobalSet:
+		v.global(m, op == opGlobalSet)
+	case opTableGet:
+		if t := v.tableIndex(m); t >= 0 && v.pop1(m, addrType(m.tables[t].lim.is64)) {
+			v.push(m.tables[t].elem)
+		}
+	case opTableSet:
+		if t := v.tableIndex(m); t >= 0 {
+			_ = v.pop3(m, 2, addrType(m.tables[t].lim.is64), m.tables[t].elem, Bottom)
+		}
+	case opMemorySize:
+		if t := v.memIndex(m); t != Bottom {
+			v.push(t)
+		}
+	case opMemoryGrow:
+		if t := v.memIndex(m); t != Bottom && v.pop1(m, t) {
+			v.push(t)
+		}
+	case opRefNull:
+		h := v.r.heapType(len(m.types))
+		if t := refType(h, true); !v.r.failed && !(t.IsExn() && v.mixed(false)) {
+			v.push(t)
+		}
+	case opRefIsNull:
+		x := v.popAny()
+		if x.t != Bottom && !x.t.IsRef() {
+			v.typeError(0, x, "reference type")
+			return
+		}
+		v.push(I32)
+	case opRefFunc:
+		at := v.r.pos
+		i := int(v.r.u32("function index"))
+		if v.r.failed {
+			return
+		}
+		if i >= len(m.funcs) {
+			v.r.fail(at, "function index #"+itoa(i)+" is out of bounds")
+			return
+		}
+		if v.konst {
+			v.refFuncs = append(v.refFuncs, uint32(i))
+		} else if !m.funcs[i].declared {
+			v.r.fail(at, "undeclared reference to function #"+itoa(i))
+			return
+		}
+		v.push(refType(m.funcs[i].typ, false))
+	case opRefAsNonNull:
+		x := v.popAny()
+		if x.t != Bottom && !x.t.IsRef() {
+			v.typeError(0, x, "reference type")
+			return
+		}
+		v.push(x.t.nonNull())
+	case opBrOnNull:
+		t := v.label()
+		if t < 0 {
+			return
+		}
+		x := v.popAny()
+		if v.r.failed || !v.merge(m, t, mBr, false, true, true) {
+			return
+		}
+		if x.t != Bottom && !x.t.IsRef() {
+			v.typeError(0, x, "object reference")
+			return
+		}
+		v.push(x.t.nonNull())
+	case opBrOnNonNull:
+		t := v.label()
+		if t < 0 {
+			return
+		}
+		x := v.popAny()
+		if v.r.failed {
+			return
+		}
+		if x.t != Bottom && !x.t.IsRef() {
+			v.typeError(0, x, "subtype of ((ref null any), (ref null extern) or (ref null func))")
+			return
+		}
+		if v.labelArity(m, &v.ctl[t]) == 0 {
+			v.fail("br_on_non_null must target a branch of arity at least 1")
+			return
+		}
+		v.push(x.t.nonNull())
+		if v.merge(m, t, mBr, false, true, true) {
+			_ = v.popAny()
+		}
+	case opTry, opCatch, opCatchAll, opDelegate, opRethrow, opThrow, opThrowRef, opTryTable:
+		v.exceptions(m, op)
+	case opMemoryInit, opDataDrop, opMemoryCopy, opMemoryFill, opTableInit, opElemDrop, opTableCopy, opTableGrow, opTableSize, opTableFill:
+		v.bulk(m, op)
+	case opS128Const:
+		if v.r.pos+16 > v.r.end {
+			v.r.fail(v.r.pos, "immediate value")
+			return
+		}
+		v.r.pos += 16
+		v.push(V128)
+	case opI8x16Shuffle:
+		at := v.r.pos
+		if at+16 > v.r.end {
+			v.r.fail(at, "immediate value")
+			return
+		}
+		for i := range 16 {
+			if v.r.at(at+i) > 31 {
+				v.r.fail(at, "invalid shuffle mask")
+				return
+			}
+		}
+		v.r.pos += 16
+		v.simple(m, 0x555&^0xf000)
+	case opAtomicFence:
+		at := v.r.pos
+		if b := v.r.u8(); b != 0 && !v.r.failed {
+			v.r.fail(at, "invalid memory ordering "+itoa(int(b)))
+		}
+	case opRefEq:
+		_ = v.pop3(m, 2, refType(hEq, true), refType(hEq, true), Bottom)
+		v.push(I32)
+	default:
+		if op >= baseGC {
+			v.gc(m, op)
+			return
+		}
+		v.byClass(m, op)
+	}
+}
+
+func (v *validator) byClass(m *const Module, op int) {
+	t := opTab[op]
+	switch t.cls {
+	case clsNone:
+		v.fail("Invalid opcode 0x" + strconv.FormatInt(int64(op), 16))
+	case clsSimple:
+		v.simple(m, t.sig)
+	case clsLoad:
+		a := v.memArg(m, t.size, false)
+		if a != Bottom && v.pop1(m, a) {
+			v.push(valOfCode[int(t.sig&15)])
+		}
+	case clsStore:
+		a := v.memArg(m, t.size, false)
+		if a != Bottom {
+			_ = v.pop3(m, 2, a, valOfCode[int(t.sig>>8&15)], Bottom)
+		}
+	case clsLoadLane, clsStoreLane:
+		a := v.memArg(m, t.size, false)
+		if a == Bottom || !v.laneIndex(t.size) || !v.pop3(m, 2, a, V128, Bottom) {
+			return
+		}
+		if t.cls == clsLoadLane {
+			v.push(V128)
+		}
+	case clsExtract, clsReplace:
+		if v.laneIndex(t.size) {
+			v.simple(m, t.sig)
+		}
+	default:
+		a := v.memArg(m, t.size, true)
+		if a == Bottom {
+			return
+		}
+		x, y := valOfCode[int(t.sig>>8&15)], valOfCode[int(t.sig>>12)]
+		n := 1
+		if x != Bottom {
+			n = 2
+		}
+		if y != Bottom {
+			n = 3
+		}
+		if v.pop3(m, n, a, x, y) && t.sig&15 != 0 {
+			v.push(valOfCode[int(t.sig&15)])
+		}
+	}
+}
+
+func (v *validator) laneIndex(size uint8) bool {
+	at := v.r.pos
+	i := v.r.u8()
+	if v.r.failed {
+		return false
+	}
+	if int(i) >= 16>>size {
+		v.r.fail(at, "invalid lane index")
+		return false
+	}
+	return true
+}
+
+func (v *validator) global(m *const Module, set bool) {
+	at := v.r.pos
+	i := int(v.r.u32("global index"))
+	if v.r.failed {
+		return
+	}
+	if i >= len(m.globals) {
+		v.r.fail(at, "Invalid global index: "+itoa(i))
+		return
+	}
+	g := &m.globals[i]
+	if set {
+		if !g.mut {
+			v.fail("immutable global #" + itoa(i) + " cannot be assigned")
+			return
+		}
+		_ = v.pop1(m, g.t)
+		return
+	}
+	if v.konst && g.mut {
+		v.r.fail(at, "mutable globals cannot be used in constant expressions")
+		return
+	}
+	v.push(g.t)
+}
+
+func (v *validator) elseOp(m *const Module) {
+	k := len(v.ctl) - 1
+	c := v.ctl[k]
+	if c.kind != cIf {
+		if c.kind == cElse {
+			v.fail("else already present for if")
+		} else {
+			v.fail("else does not match an if")
+		}
+		return
+	}
+	if !v.merge(m, k, mFall, true, true, false) {
+		return
+	}
+	v.resetInits(c.inits)
+	v.ctl[k].kind = cElse
+	v.ctl[k].dead = false
+	v.stack.Truncate(int(c.height))
+	for i := range c.bt.nParams(m) {
+		v.stack = append(v.stack, vval{t: c.bt.param(m, i), pc: c.pc})
+	}
+}
+
+func (v *validator) endOp(m *const Module) {
+	k := len(v.ctl) - 1
+	c := v.ctl[k]
+	if c.kind == cIf {
+		// Without an else the operands pass through.
+		if c.bt.nParams(m) != c.bt.nResults(m) {
+			v.r.fail(int(c.pc), "start-arity and end-arity of one-armed if must match")
+			return
+		}
+		for i := range c.bt.nParams(m) {
+			a, b := c.bt.param(m, i), c.bt.result(m, i)
+			if !valSub(m.types[:], a, b) {
+				v.fail("type error in merge[" + itoa(i) + "] (expected " + b.String() + ", got " + a.String() + ")")
+				return
+			}
+		}
+	}
+	what := mFall
+	if v.konst {
+		what = mInit
+	}
+	if !v.merge(m, k, what, true, true, false) {
+		return
+	}
+	if k == 0 {
+		if !v.konst && v.r.pos != v.r.end {
+			v.r.fail(v.r.pos, "trailing code after function end")
+			return
+		}
+		v.ctl.Clear()
+		return
+	}
+	v.resetInits(c.inits)
+	v.stack.Truncate(int(c.height))
+	for i := range c.bt.nResults(m) {
+		v.stack = append(v.stack, vval{t: c.bt.result(m, i), pc: c.pc})
+	}
+	v.ctl.Truncate(k)
+}
+
+func (v *validator) brTable(m *const Module) {
+	at := v.r.pos
+	n := int(v.r.u32("table count"))
+	if !v.pop1(m, I32) || v.r.failed {
+		return
+	}
+	if n > maxBrTable {
+		v.r.fail(at, "invalid table count (> max br_table size): "+itoa(n))
+		return
+	}
+	if !v.r.avail(n) {
+		return
+	}
+	v.seenTgt.Clear()
+	arity := 0
+	for i := 0; i <= n; i++ {
+		at := v.r.pos
+		d := int(v.r.u32("branch depth"))
+		if v.r.failed {
+			return
+		}
+		if d >= len(v.ctl) {
+			v.r.fail(at, "invalid branch depth: "+itoa(d))
+			return
+		}
+		seen := false
+		for _, s := range v.seenTgt {
+			if s == int32(d) {
+				seen = true
+				break
+			}
+		}
+		if seen {
+			continue
+		}
+		v.seenTgt = append(v.seenTgt, int32(d))
+		t := len(v.ctl) - 1 - d
+		a := v.labelArity(m, &v.ctl[t])
+		if i == 0 {
+			arity = a
+		} else if a != arity {
+			v.r.fail(at, "br_table: label arity inconsistent with previous arity "+itoa(arity))
+			return
+		}
+		if !v.merge(m, t, mBr, false, false, false) {
+			return
+		}
+	}
+	v.die()
+}
+
+func (v *validator) bulk(m *const Module, op int) {
+	switch op {
+	case opMemoryInit:
+		if v.dataIndex(m) {
+			if t := v.memIndex(m); t != Bottom {
+				_ = v.pop3(m, 3, t, I32, I32)
+			}
+		}
+	case opDataDrop:
+		_ = v.dataIndex(m)
+	case opMemoryCopy:
+		d := v.memIndex(m)
+		if d == Bottom {
+			return
+		}
+		s := v.memIndex(m)
+		if s == Bottom {
+			return
+		}
+		n := s
+		if d == I32 {
+			n = I32
+		}
+		_ = v.pop3(m, 3, d, s, n)
+	case opMemoryFill:
+		if t := v.memIndex(m); t != Bottom {
+			_ = v.pop3(m, 3, t, I32, t)
+		}
+	case opTableInit:
+		at := v.r.pos
+		e := v.elemIndex(m)
+		if e < 0 {
+			return
+		}
+		t := v.tableIndex(m)
+		if t < 0 {
+			return
+		}
+		if et := m.elems[e].t; !valSub(m.types[:], et, m.tables[t].elem) {
+			v.r.fail(at, "table "+itoa(t)+" is not a super-type of "+et.String())
+			return
+		}
+		_ = v.pop3(m, 3, addrType(m.tables[t].lim.is64), I32, I32)
+	case opElemDrop:
+		_ = v.elemIndex(m)
+	case opTableCopy:
+		at := v.r.pos
+		d := v.tableIndex(m)
+		if d < 0 {
+			return
+		}
+		s := v.tableIndex(m)
+		if s < 0 {
+			return
+		}
+		if st := m.tables[s].elem; !valSub(m.types[:], st, m.tables[d].elem) {
+			v.r.fail(at, "table "+itoa(d)+" is not a super-type of "+st.String())
+			return
+		}
+		dt, st := addrType(m.tables[d].lim.is64), addrType(m.tables[s].lim.is64)
+		n := st
+		if dt == I32 {
+			n = I32
+		}
+		_ = v.pop3(m, 3, dt, st, n)
+	case opTableGrow:
+		if t := v.tableIndex(m); t >= 0 {
+			a := addrType(m.tables[t].lim.is64)
+			if v.pop3(m, 2, m.tables[t].elem, a, Bottom) {
+				v.push(a)
+			}
+		}
+	case opTableSize:
+		if t := v.tableIndex(m); t >= 0 {
+			v.push(addrType(m.tables[t].lim.is64))
+		}
+	case opTableFill:
+		if t := v.tableIndex(m); t >= 0 {
+			a := addrType(m.tables[t].lim.is64)
+			_ = v.pop3(m, 3, a, m.tables[t].elem, a)
+		}
+	}
+}
+
+func (v *validator) exceptions(m *const Module, op int) {
+	k := len(v.ctl) - 1
+	switch op {
+	case opThrow:
+		t := v.tag(m)
+		if t >= 0 && v.popArgs(m, m.types[int(m.tags[t])].sig.Params[:]) {
+			v.die()
+		}
+	case opThrowRef:
+		if !v.mixed(false) && v.pop1(m, ExnRef) {
+			v.die()
+		}
+	case opTry:
+		if v.mixed(true) {
+			return
+		}
+		bt := v.r.blockType(m)
+		if !v.r.failed {
+			_ = v.enter(m, cTry, bt)
+		}
+	case opCatch, opCatchAll:
+		t := -1
+		if op == opCatch {
+			t = v.tag(m)
+			if t < 0 {
+				return
+			}
+		}
+		word := "catch"
+		if op == opCatchAll {
+			word = "catch-all"
+		}
+		c := v.ctl[k]
+		if c.kind != cTry && c.kind != cCatch && c.kind != cCatchAll {
+			v.fail(word + " does not match a try")
+			return
+		}
+		if c.kind == cCatchAll {
+			if op == opCatch {
+				v.fail("catch after catch-all for try")
+			} else {
+				v.fail("catch-all already present for try")
+			}
+			return
+		}
+		if !v.merge(m, k, mFall, true, true, false) {
+			return
+		}
+		v.resetInits(c.inits)
+		v.stack.Truncate(int(c.height))
+		v.ctl[k].dead = false
+		v.ctl[k].kind = cCatchAll
+		if op == opCatch {
+			v.ctl[k].kind = cCatch
+			v.pushAll(m.types[int(m.tags[t])].sig.Params[:])
+		}
+	case opDelegate:
+		at := v.r.pos
+		d := int(v.r.u32("branch depth"))
+		if v.r.failed {
+			return
+		}
+		if d >= k {
+			v.r.fail(at, "invalid branch depth: "+itoa(d))
+			return
+		}
+		if v.ctl[k].kind != cTry {
+			v.fail("delegate does not match a try")
+			return
+		}
+		v.endOp(m)
+	case opRethrow:
+		t := v.label()
+		if t < 0 {
+			return
+		}
+		if c := v.ctl[t].kind; c != cCatch && c != cCatchAll {
+			v.fail("rethrow not targeting catch or catch-all")
+			return
+		}
+		v.die()
+	case opTryTable:
+		v.tryTable(m)
+	}
+}
+
+func (v *validator) tryTable(m *const Module) {
+	if v.mixed(false) {
+		return
+	}
+	bt := v.r.blockType(m)
+	if v.r.failed || !v.enter(m, cTryTable, bt) {
+		return
+	}
+	n := int(v.r.u32("table count"))
+	for i := 0; i < n && !v.r.failed; i++ {
+		kind := v.r.u8()
+		if v.r.failed {
+			return
+		}
+		if kind > 3 {
+			v.fail("invalid catch kind in try table")
+			return
+		}
+		base := len(v.stack)
+		if kind < 2 {
+			t := v.tag(m)
+			if t < 0 {
+				return
+			}
+			v.pushAll(m.types[int(m.tags[t])].sig.Params[:])
+		}
+		if kind&1 != 0 {
+			v.push(ExnRef.nonNull())
+		}
+		// Labels count from outside the block.
+		d := int(v.r.u32("branch depth"))
+		if v.r.failed {
+			return
+		}
+		if d+1 >= len(v.ctl) {
+			v.fail("invalid branch depth: " + itoa(d+1))
+			return
+		}
+		t := len(v.ctl) - 2 - d
+		pushed := len(v.stack) - base
+		if a := v.labelArity(m, &v.ctl[t]); a != pushed {
+			s := "s"
+			if pushed == 1 {
+				s = ""
+			}
+			v.fail("catch kind generates " + itoa(pushed) + " operand" + s + ", target block expects " + itoa(a))
+			return
+		}
+		if !v.merge(m, t, mBr, false, true, false) {
+			return
+		}
+		v.stack.Truncate(base)
+	}
+}

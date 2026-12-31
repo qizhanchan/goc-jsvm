@@ -1,0 +1,993 @@
+package intl
+
+import (
+	_ "embed"
+	"sync/atomic"
+
+	"github.com/qizhanchan/goc-jsvm/unicodex"
+)
+
+// Segmentation: UAX 29 with the changes ICU makes to it, and words of scripts
+// without spaces from dictionaries.
+
+//go:embed data/seg.bin
+var binSeg []const byte
+
+// Classes for clusters.
+const (
+	gXX = iota
+	gCR
+	gLF
+	gControl
+	gExtend
+	gZWJ
+	gRI
+	gPrepend
+	gMark
+	gL
+	gV
+	gT
+	gLV
+	gLVT
+	gPict
+	gCons
+	gLinker
+	gExtNone
+)
+
+// Classes for words.
+const (
+	wXX = iota
+	wCR
+	wLF
+	wNL
+	wExtend
+	wZWJ
+	wRI
+	wFormat
+	wKata
+	wHebrew
+	wLetter
+	wSingle
+	wDouble
+	wMidNumLet
+	wMidLetter
+	wMidNum
+	wNumeric
+	wExtNumLet
+	wSpace
+	wHangul
+	wHan
+	wHira
+	wIdeo
+
+	wMask = 31
+	wPict = 32
+	wCJ   = 64  // may be in a word of the Chinese and Japanese dictionary
+	wSA   = 128 // of a script with a dictionary of South East Asia
+)
+
+// Classes for sentences.
+const (
+	sXX = iota
+	sCR
+	sLF
+	sExtend
+	sSep
+	sFormat
+	sSpace
+	sLower
+	sUpper
+	sLetter
+	sNumeric
+	sATerm
+	sContinue
+	sTerm
+	sClose
+)
+
+type segTable struct {
+	index  Vec[uint16]
+	blocks Vec[uint8]
+	cls    Vec[uint8] // three for each kind
+}
+
+const (
+	dictCJ = iota + 1
+	dictThai
+	dictLao
+	dictKhmer
+	dictBurmese
+	segParts
+)
+
+var gSeg atomic.Uintptr
+var gDict [segParts]atomic.Uintptr
+
+func segPart(i int) Vec[byte] {
+	at := 0
+	off := 0
+	raw, n := 0, 0
+	for k := 0; k < segParts; k++ {
+		r := varint(binSeg, &at)
+		c := varint(binSeg, &at)
+		if k < i {
+			off += c
+		} else if k == i {
+			raw, n = r, c
+		}
+	}
+	return inflate(binSeg[at+off:at+off+n], raw)
+}
+
+func segClasses() *const segTable {
+	if p := gSeg.Load(); p != 0 {
+		return unsafe(unsafe.FromAddr[segTable](p).Raw())
+	}
+	var t segTable
+	b := segPart(0)
+	at := 0
+	n := varint(b, &at)
+	t.cls = append(t.cls, b[at:at+3*n]...)
+	at += 3 * n
+	n = varint(b, &at)
+	left := 0
+	id := uint8(0)
+	for c := 0; c < 0x1100; c++ {
+		var bl [256]uint8
+		for i := 0; i < 256; i++ {
+			if left == 0 {
+				left = varint(b, &at)
+				id = b[at]
+				at++
+			}
+			bl[i] = id
+			left--
+		}
+		// Most blocks are like the one before.
+		k := len(t.blocks) / 256
+		same := false
+		for q := max(0, k-3); q < k && !same; q++ {
+			same = true
+			for i := 0; i < 256; i++ {
+				if t.blocks[q*256+i] != bl[i] {
+					same = false
+					break
+				}
+			}
+			if same {
+				k = q
+			}
+		}
+		if !same {
+			t.blocks = append(t.blocks, bl[:]...)
+		}
+		t.index = append(t.index, uint16(k))
+	}
+	p := shareAt[segTable](&gSeg, unsafe.Leak(Box(move t)).Addr())
+	return unsafe(unsafe.FromAddr[segTable](p).Raw())
+}
+
+func (t *const segTable) of(c uint32, kind int) uint8 {
+	return t.cls[int(t.blocks[int(t.index[int(c>>8)])<<8|int(c&0xff)])*3+kind]
+}
+
+// wordList is a dictionary: sorted words, all in one text.
+type wordList struct {
+	text Vec[uint16]
+	at   Vec[uint32]
+	val  Vec[uint8]
+	// Where the words with a first character start, for the big one.
+	first Vec[uint32]
+}
+
+func dictOf(i int) *const wordList {
+	if p := gDict[i].Load(); p != 0 {
+		return unsafe(unsafe.FromAddr[wordList](p).Raw())
+	}
+	var d wordList
+	b := segPart(i)
+	at := 0
+	n := varint(b, &at)
+	units := varint(b, &at)
+	val := b[at] != 0
+	at++
+	hi := at + 2*n
+	lo := hi + units
+	d.at = make(Vec[uint32], 0, n+1)
+	d.text = make(Vec[uint16], 0, units*2)
+	last := 0
+	x := 0
+	for k := 0; k < n; k++ {
+		d.at = append(d.at, uint32(len(d.text)))
+		here := len(d.text)
+		for j := 0; j < int(b[at+k]); j++ {
+			d.text = append(d.text, d.text[last+j])
+		}
+		for j := 0; j < int(b[at+n+k]); j++ {
+			d.text = append(d.text, uint16(b[hi+x])<<8|uint16(b[lo+x]))
+			x++
+		}
+		last = here
+	}
+	d.at = append(d.at, uint32(len(d.text)))
+	if val {
+		d.val = append(d.val, b[lo+units:]...)
+		k := 0
+		for c := 0; c <= 0x10000; c++ {
+			for k < n && int(d.text[int(d.at[k])]) < c {
+				k++
+			}
+			d.first = append(d.first, uint32(k))
+		}
+	}
+	p := shareAt[wordList](&gDict[i], unsafe.Leak(Box(move d)).Addr())
+	return unsafe(unsafe.FromAddr[wordList](p).Raw())
+}
+
+// matches finds the words a text starts with, the shorter ones first: how long
+// they are and which. prefix is how much of the text is the start of a word.
+func (d *const wordList) matches(s []const uint16, limit int, lens, which *Vec[int]) (prefix int) {
+	lens.Clear()
+	which.Clear()
+	lo, hi := 0, len(d.at)-1
+	for k := 0; k < len(s); k++ {
+		c := s[k]
+		if k == 0 && len(d.first) > 0 {
+			lo = int(d.first[int(c)])
+			hi = int(d.first[int(c)+1])
+		}
+		// The words with c in place k.
+		a, b := lo, hi
+		for a < b {
+			m := (a + b) / 2
+			if d.unit(m, k) < int(c) {
+				a = m + 1
+			} else {
+				b = m
+			}
+		}
+		lo = a
+		b = hi
+		for a < b {
+			m := (a + b) / 2
+			if d.unit(m, k) <= int(c) {
+				a = m + 1
+			} else {
+				b = m
+			}
+		}
+		hi = a
+		if lo >= hi {
+			return k
+		}
+		if int(d.at[lo+1]-d.at[lo]) == k+1 {
+			if len(*lens) < limit {
+				*lens = append(move *lens, k+1)
+				*which = append(move *which, lo)
+			}
+		}
+	}
+	return len(s)
+}
+
+func (d *const wordList) unit(w, k int) int {
+	i := int(d.at[w]) + k
+	if i >= int(d.at[w+1]) {
+		return -1
+	}
+	return int(d.text[i])
+}
+
+// The kinds of segments.
+const (
+	SegGrapheme = iota
+	SegWord
+	SegSentence
+)
+
+// Breaker finds the segments of one text.
+type Breaker struct {
+	Kind   int
+	Greek  bool
+	Word   bool // the last segment has letters or digits
+	t      *const segTable
+	from   int // where the breaks from a dictionary are
+	breaks Vec[int]
+	marks  Vec[int] // places where a segment starts, some way apart
+}
+
+func NewBreaker(kind int, greek bool) Breaker {
+	return Breaker{Kind: kind, Greek: greek, t: segClasses(), from: -1}
+}
+
+func codeAt[C unicodex.Code](s []const C, i int) (uint32, int) {
+	c := uint32(s[i])
+	if c&0xfc00 == 0xd800 && i+1 < len(s) && uint32(s[i+1])&0xfc00 == 0xdc00 {
+		return 0x10000 + (c-0xd800)<<10 + (uint32(s[i+1]) - 0xdc00), 2
+	}
+	return c, 1
+}
+
+// Next is the end of the segment that starts at a place.
+func (b *Breaker) Next[C unicodex.Code](s []const C, at int) int {
+	e := 0
+	switch b.Kind {
+	case SegWord:
+		e = b.word(s, at)
+	case SegSentence:
+		e = b.sentence(s, at)
+	default:
+		e = b.cluster(s, at)
+	}
+	n := len(b.marks)
+	if e < len(s) && (n == 0 && e > 512 || n > 0 && e > b.marks[n-1]+512) {
+		b.marks = append(b.marks, e)
+	}
+	return e
+}
+
+// Around is the segment that a place is in.
+func (b *Breaker) Around[C unicodex.Code](s []const C, at int) (from, to int) {
+	i := 0
+	lo, hi := 0, len(b.marks)
+	for lo < hi {
+		m := (lo + hi) / 2
+		if b.marks[m] <= at {
+			i = b.marks[m]
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	for {
+		e := b.Next(s, i)
+		if e > at {
+			return i, e
+		}
+		i = e
+	}
+}
+
+func (b *Breaker) cluster[C unicodex.Code](s []const C, at int) int {
+	t := b.t
+	c, n := codeAt(s, at)
+	i := at + n
+	if i < len(s) && c < 0x300 && s[i] < 0x80 && c != '\r' {
+		return i
+	}
+	k := int(t.of(c, 0))
+	pict := k == gPict // so far an emoji and marks
+	cons := k == gCons // a consonant and marks
+	link := false      // with a linker
+	flags := 0
+	if k == gRI {
+		flags = 1
+	}
+	for i < len(s) {
+		c, n = codeAt(s, i)
+		x := int(t.of(c, 0))
+		join := false
+		switch {
+		case k == gCR:
+			join = x == gLF
+		case k == gLF || k == gControl || x == gCR || x == gLF || x == gControl:
+		case x == gExtend || x == gZWJ || x == gMark || x == gLinker || x == gExtNone:
+			join = true
+		case k == gPrepend:
+			join = true
+		case k == gL:
+			join = x == gL || x == gV || x == gLV || x == gLVT
+		case k == gLV || k == gV:
+			join = x == gV || x == gT
+		case k == gLVT || k == gT:
+			join = x == gT
+		case k == gZWJ && pict && x == gPict:
+			join = true
+		case cons && link && x == gCons:
+			join = true
+		case k == gRI && x == gRI && flags == 1:
+			join = true
+		}
+		if !join {
+			return i
+		}
+		switch x {
+		case gExtend, gExtNone, gLinker:
+			if k == gZWJ {
+				pict = false
+			}
+			if x == gLinker {
+				link = true
+			} else if x == gExtNone {
+				cons = false
+			}
+		case gZWJ:
+			if k == gZWJ {
+				pict = false
+			}
+		case gPict:
+			pict = true
+			cons = false
+		case gCons:
+			cons = true
+			link = false
+			pict = false
+		default:
+			pict = false
+			cons = false
+		}
+		if x == gRI {
+			flags++
+		}
+		k = x
+		i += n
+	}
+	return i
+}
+
+func ignoredInWord(k int) bool { return k == wExtend || k == wFormat || k == wZWJ }
+
+// after is the class of the next character that counts.
+func (b *const Breaker) after[C unicodex.Code](s []const C, from int) int {
+	for i := from; i < len(s); {
+		c, n := codeAt(s, i)
+		k := int(b.t.of(c, 1) & wMask)
+		if !ignoredInWord(k) {
+			return k
+		}
+		i += n
+	}
+	return wXX
+}
+
+func (b *Breaker) word[C unicodex.Code](s []const C, at int) int {
+	if b.from >= 0 && at >= b.from {
+		for _, e := range b.breaks {
+			if e > at {
+				return e
+			}
+		}
+		b.from = -1
+	}
+	t := b.t
+	c, n := codeAt(s, at)
+	i := at + n
+	f := t.of(c, 1)
+	k := int(f & wMask)
+	b.Word = false
+	if k == wCR && i < len(s) && s[i] == '\n' {
+		return i + 1
+	}
+	if k == wCR || k == wLF || k == wNL {
+		return i
+	}
+	dict := f&wSA != 0 || k == wHan || k == wHira || k == wKata
+	raw := k
+	last := k // the last character that is not ignored
+	none := false
+	if ignoredInWord(k) {
+		last = wXX
+		none = true
+	}
+	force := false
+	count := 1
+	quote := false
+	for i < len(s) {
+		c, n = codeAt(s, i)
+		f = t.of(c, 1)
+		k = int(f & wMask)
+		if k == wCR || k == wLF || k == wNL {
+			break
+		}
+		if ignoredInWord(k) {
+			raw = k
+			i += n
+			continue
+		}
+		letter := k == wLetter || k == wHebrew
+		join := false
+		mid := false
+		q := false
+		switch {
+		case force:
+			join = true
+		case raw == wZWJ && f&wPict != 0:
+			join = true
+		case raw == wSpace && k == wSpace:
+			join = true
+		case none:
+		case last == wLetter || last == wHebrew:
+			switch k {
+			case wLetter, wHebrew, wNumeric, wExtNumLet:
+				join = true
+			case wMidLetter, wMidNumLet, wSingle:
+				x := b.after(s, i+n)
+				if x == wLetter || x == wHebrew {
+					join = true
+					mid = true
+				} else if last == wHebrew && k == wSingle {
+					join = true
+					q = true
+				}
+			case wDouble:
+				join = last == wHebrew && b.after(s, i+n) == wHebrew
+				mid = join
+			}
+		case last == wNumeric:
+			join = letter || k == wNumeric || k == wExtNumLet
+			if (k == wMidNum || k == wMidNumLet || k == wSingle) && b.after(s, i+n) == wNumeric {
+				join = true
+				mid = true
+			}
+		case last == wExtNumLet:
+			join = letter || k == wNumeric || k == wExtNumLet || k == wKata
+		case last == wRI:
+			join = k == wRI && count == 1
+		case last == wKata && (k == wKata || k == wExtNumLet):
+			join = true
+		case raw == wHangul && k == wHangul:
+			join = true
+		case (raw == wHan || raw == wHira || raw == wKata) && (k == wHan || k == wHira || k == wKata):
+			join = true
+		}
+		if !join {
+			break
+		}
+		dict = dict || f&wSA != 0 || k == wHan || k == wHira || k == wKata
+		force = mid
+		quote = q
+		none = false
+		last = k
+		raw = k
+		count++
+		i += n
+	}
+	switch last {
+	case wNumeric, wLetter, wHebrew, wKata, wHan, wHira, wIdeo:
+		b.Word = true
+	case wHangul:
+		b.Word = raw == wHangul // ICU has no marks in this rule
+	case wExtNumLet:
+		b.Word = count > 1 && raw == wExtNumLet
+	}
+	if quote && raw == wSingle {
+		b.Word = true
+	}
+	if dict {
+		b.breaks.Clear()
+		b.divide(s, at, i)
+		if len(b.breaks) > 0 {
+			b.breaks = append(b.breaks, i)
+			b.from = at
+			return b.breaks[0]
+		}
+	}
+	return i
+}
+
+func (b *Breaker) sentence[C unicodex.Code](s []const C, at int) int {
+	t := b.t
+	i := at
+	prev := sXX
+	class := func(j int) (int, int) {
+		c, n := codeAt(s, j)
+		k := int(t.of(c, 2))
+		if b.Greek && (c == ';' || c == 0x37e) {
+			k = sTerm
+		}
+		return k, n
+	}
+	// line is the end of a line end at j.
+	line := func(j int) int {
+		if s[j] == '\r' && j+1 < len(s) && s[j+1] == '\n' {
+			return j + 2
+		}
+		return j + 1
+	}
+	skip := func(from int) int {
+		j := from
+		for j < len(s) {
+			k, n := class(j)
+			if k != sExtend && k != sFormat {
+				break
+			}
+			j += n
+		}
+		return j
+	}
+	for i < len(s) {
+		k, n := class(i)
+		if k == sSep || k == sCR || k == sLF {
+			return line(i)
+		}
+		i += n
+		if k == sExtend || k == sFormat {
+			continue
+		}
+		if k != sATerm && k != sTerm {
+			prev = k
+			continue
+		}
+		j := skip(i)
+		if j == len(s) {
+			return j
+		}
+		x, m := class(j)
+		if k == sATerm && (x == sNumeric || x == sUpper && (prev == sUpper || prev == sLower)) {
+			prev = k
+			continue
+		}
+		prev = k
+		for x == sClose {
+			j = skip(j + m)
+			if j == len(s) {
+				return j
+			}
+			x, m = class(j)
+		}
+		for x == sSpace {
+			j = skip(j + m)
+			if j == len(s) {
+				return j
+			}
+			x, m = class(j)
+		}
+		if x == sSep || x == sCR || x == sLF {
+			return line(j)
+		}
+		if x == sContinue || x == sTerm || x == sATerm {
+			i = j
+			continue
+		}
+		if k == sATerm {
+			z := j
+			y, w := x, m
+			for y != sLetter && y != sUpper && y != sLower && y != sSep && y != sCR && y != sLF && y != sATerm && y != sTerm {
+				z += w
+				if z >= len(s) {
+					break
+				}
+				y, w = class(z)
+			}
+			if z < len(s) && y == sLower {
+				i = j
+				continue
+			}
+		}
+		return j
+	}
+	return i
+}
+
+// divide puts the breaks inside a segment into breaks.
+func (b *Breaker) divide[C unicodex.Code](s []const C, from, to int) {
+	t := b.t
+	run := Vec[uint16]{}
+	for i := from; i < to; {
+		c, n := codeAt(s, i)
+		f := t.of(c, 1)
+		k := int(f & wMask)
+		d := 0
+		if k == wHan || k == wHira || k == wKata {
+			d = dictCJ
+		} else if f&wSA != 0 {
+			d = dictFor(c)
+		}
+		if d == 0 || d == dictCJ && f&wCJ == 0 {
+			i += n
+			continue
+		}
+		run.Clear()
+		start := i
+		for i < to {
+			c, n = codeAt(s, i)
+			f = t.of(c, 1)
+			if d == dictCJ && f&wCJ == 0 || d != dictCJ && (f&wSA == 0 || dictFor(c) != d) {
+				break
+			}
+			for j := 0; j < n; j++ {
+				run = append(run, uint16(s[i+j]))
+			}
+			i += n
+		}
+		if d == dictCJ {
+			b.chinese(run[:], start)
+		} else {
+			b.southEast(run[:], start, d)
+		}
+	}
+}
+
+func dictFor(c uint32) int {
+	switch {
+	case c >= 0xe00 && c < 0xe80:
+		return dictThai
+	case c >= 0xe80 && c < 0xf00:
+		return dictLao
+	case c >= 0x1780 && c < 0x1800:
+		return dictKhmer
+	case c >= 0x1000 && c < 0x10a0 || c >= 0xa9e0 && c < 0xaa00 || c >= 0xaa60 && c < 0xaa80:
+		return dictBurmese
+	}
+	return 0
+}
+
+func isKatakana(c uint16) bool {
+	return c >= 0x30a1 && c <= 0x30fe && c != 0x30fb || c >= 0xff66 && c <= 0xff9f
+}
+
+func (b *Breaker) found(at, start int) {
+	n := len(b.breaks)
+	if at > start && (n == 0 || b.breaks[n-1] < at) {
+		b.breaks = append(b.breaks, at)
+	}
+}
+
+// chinese finds the cheapest way to make words of a run of Chinese and
+// Japanese, after ICU's CjkBreakEngine. A break is also where the run starts
+// and ends if there is more of the segment, but ICU has none there.
+func (b *Breaker) chinese(s0 []const uint16, start int) {
+	d := dictOf(dictCJ)
+	text := Vec[uint16]{}
+	from := Vec[int]{} // the place of each unit in the segment
+	if unicodex.IsNormalized(s0, unicodex.NFKC) {
+		text = append(text, s0...)
+		for i := 0; i <= len(s0); i++ {
+			from = append(from, i)
+		}
+	} else {
+		for i := 0; i < len(s0); {
+			_, n := codeAt(s0, i)
+			j := i + n
+			for j < len(s0) {
+				c, m := codeAt(s0, j)
+				if c != 0xff9e && c != 0xff9f && !isMark(c) {
+					break
+				}
+				j += m
+			}
+			unicodex.AppendNormalized(&text, s0[i:j], unicodex.NFKC)
+			for len(from) < len(text) {
+				from = append(from, i)
+			}
+			i = j
+		}
+		from = append(from, len(s0))
+	}
+	n := len(text)
+	const far = 0x7fffffff
+	cost := make(Vec[int], n+1)
+	prev := make(Vec[int], n+1)
+	for i := 1; i <= n; i++ {
+		cost[i] = far
+	}
+	lens := Vec[int]{}
+	which := Vec[int]{}
+	wasKata := false
+	for i := 0; i < n; {
+		_, size := codeAt(text[:], i)
+		if cost[i] == far {
+			i += size
+			continue
+		}
+		_ = d.matches(text[i:], 20, &lens, &which)
+		one := false
+		for k := 0; k < len(lens); k++ {
+			e := i + lens[k]
+			if lens[k] == size {
+				one = true
+			}
+			if c := cost[i] + int(d.val[which[k]]); c < cost[e] {
+				cost[e] = c
+				prev[e] = i
+			}
+		}
+		if !one && cost[i]+255 < cost[i+size] {
+			cost[i+size] = cost[i] + 255
+			prev[i+size] = i
+		}
+		kata := isKatakana(text[i])
+		if kata && !wasKata {
+			e := i + 1
+			for e < n && e-i < 20 && isKatakana(text[e]) {
+				e++
+			}
+			if e-i < 20 {
+				c := cost[i] + 8192
+				if e-i <= 8 {
+					c = cost[i] + [9]int{8192, 984, 408, 240, 204, 252, 300, 372, 480}[e-i]
+				}
+				if c < cost[e] {
+					cost[e] = c
+					prev[e] = i
+				}
+			}
+		}
+		wasKata = kata
+		i += size
+	}
+	back := Vec[int]{}
+	if cost[n] == far {
+		back = append(back, n)
+	} else {
+		for i := n; i > 0; i = prev[i] {
+			back = append(back, i)
+		}
+	}
+	for i := len(back) - 1; i > 0; i-- {
+		b.found(start+from[back[i]], start)
+	}
+}
+
+// guess is a place with the words that start there.
+type guess struct {
+	lens    Vec[int]
+	which   Vec[int]
+	prefix  int
+	at      int
+	mark    int
+	current int
+}
+
+// find is ICU's PossibleWord.candidates: it moves behind the longest word.
+func (g *guess) find(d *const wordList, s []const uint16, pos *int) int {
+	if g.at != *pos {
+		g.at = *pos
+		g.prefix = d.matches(s[*pos:], 20, &g.lens, &g.which)
+	}
+	n := len(g.lens)
+	if n > 0 {
+		*pos = g.at + g.lens[n-1]
+	}
+	g.current = n - 1
+	g.mark = g.current
+	return n
+}
+
+func (g *guess) back(pos *int) bool {
+	if g.current > 0 {
+		g.current--
+		*pos = g.at + g.lens[g.current]
+		return true
+	}
+	return false
+}
+
+func canEnd(c uint16, d int) bool {
+	switch d {
+	case dictThai:
+		return c != 0xe31 && !(c >= 0xe40 && c <= 0xe44)
+	case dictLao:
+		return !(c >= 0xec0 && c <= 0xec4)
+	case dictKhmer:
+		return c != 0x17d2
+	}
+	return true
+}
+
+func canStart(c uint16, d int) bool {
+	switch d {
+	case dictThai:
+		return c >= 0xe01 && c <= 0xe2e || c >= 0xe40 && c <= 0xe44
+	case dictLao:
+		return c >= 0xe81 && c <= 0xeae || c == 0xedc || c == 0xedd || c >= 0xec0 && c <= 0xec4
+	case dictKhmer:
+		return c >= 0x1780 && c <= 0x17b3
+	}
+	return c >= 0x1000 && c <= 0x102a
+}
+
+// southEast is ICU's break engine for Thai, Lao, Khmer and Burmese.
+func (b *Breaker) southEast(s []const uint16, start, kind int) {
+	d := dictOf(kind)
+	root, shared := 3, 3
+	if kind == dictKhmer {
+		root, shared = 10, 5
+	}
+	n := len(s)
+	if n < 4 || kind == dictThai && n == 4 {
+		return
+	}
+	var g [3]guess
+	for i := 0; i < 3; i++ {
+		g[i].at = -1
+	}
+	words := 0
+	pos := 0
+	const paiyannoi, maiyamok = 0xe2f, 0xe46
+	for pos < n {
+		here := pos
+		size := 0
+		c := g[words%3].find(d, s, &pos)
+		if c > 1 {
+			if pos < n {
+				b.choose(d, s, &g, words, &pos)
+			}
+		}
+		if c > 0 {
+			w := &g[words%3]
+			size = w.lens[w.mark]
+			pos = here + size
+			words++
+		}
+		if pos < n && size < root {
+			if g[words%3].find(d, s, &pos) <= 0 && (size == 0 || g[words%3].prefix < shared) {
+				left := n - (here + size)
+				more := 0
+				for {
+					p := s[pos]
+					pos++
+					more++
+					left--
+					if left <= 0 {
+						break
+					}
+					if canEnd(p, kind) && canStart(s[pos], kind) {
+						k := g[(words+1)%3].find(d, s, &pos)
+						pos = here + size + more
+						if k > 0 {
+							break
+						}
+					}
+				}
+				if size <= 0 {
+					words++
+				}
+				size += more
+			} else {
+				pos = here + size
+			}
+		}
+		for pos < n && int(b.t.of(uint32(s[pos]), 1)&wMask) == wExtend {
+			pos++
+			size++
+		}
+		if kind == dictThai && pos < n && size > 0 {
+			if g[words%3].find(d, s, &pos) <= 0 && (s[pos] == paiyannoi || s[pos] == maiyamok) {
+				if s[pos] == paiyannoi {
+					if p := s[pos-1]; p != paiyannoi && p != maiyamok {
+						pos++
+						size++
+					}
+				}
+				if pos < n && s[pos] == maiyamok && s[pos-1] != maiyamok {
+					pos++
+					size++
+				}
+			} else {
+				pos = here + size
+			}
+		}
+		if size > 0 && here+size < n {
+			b.found(start+here+size, start)
+		}
+		pos = here + size
+	}
+}
+
+// choose looks which of several words lets most words follow.
+func (b *const Breaker) choose(d *const wordList, s []const uint16, g *[3]guess, words int, pos *int) {
+	n := len(s)
+	x, y, z := words%3, (words+1)%3, (words+2)%3
+	for {
+		if (*g)[y].find(d, s, pos) > 0 {
+			(*g)[x].mark = (*g)[x].current
+			if *pos >= n {
+				return
+			}
+			for {
+				if (*g)[z].find(d, s, pos) > 0 {
+					(*g)[x].mark = (*g)[x].current
+					return
+				}
+				if !(*g)[y].back(pos) {
+					break
+				}
+			}
+		}
+		if !(*g)[x].back(pos) {
+			return
+		}
+	}
+}

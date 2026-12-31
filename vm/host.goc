@@ -1,0 +1,186 @@
+package vm
+
+import (
+	"shared"
+	"sync/atomic"
+
+	"github.com/qizhanchan/goc-jsvm/regex"
+)
+
+// What the embedder provides. Every method runs on the VM's thread.
+type Host interface {
+	// Import loads the module an import() asks for and ends with FinishImport,
+	// at once or later. attrs is an array of names and values.
+	*Import(vm VM, referrer uint64, url string, spec string, attrs Value, phase int, promise Value)
+	// Meta fills import.meta.
+	*Meta(vm VM, module Value, meta Value)
+	// EvaluateSynthetic runs the evaluation of a module the host made; false if
+	// it threw.
+	*EvaluateSynthetic(vm VM, module Value) bool
+	// Rejection tells of a promise rejected without a handler, and of one that
+	// got its handler later.
+	*Rejection(vm VM, promise Value, reason Value, handled bool)
+	// Uncaught gets an exception of a job.
+	*Uncaught(vm VM, v Value)
+	// AllowEval decides about eval and new Function.
+	*AllowEval(vm VM, source Value) bool
+	// Interrupt is called between instructions after RequestInterrupt.
+	*Interrupt(vm VM)
+}
+
+// extraState is the part of Ext for things few functions touch.
+type extraState struct {
+	dbg           debugState
+	limitReached  bool
+	jsonBuf       Vec[byte] // what the last JSON.stringify wrote to
+	iterOK        bool
+	privAny       bool // private fields may be added to objects that are not extensible
+	likeChrome bool // see LikeChrome
+	inPrepare     bool
+	iterEpoch     uint32
+	// Where the methods are while the epoch lasts; assigning to one does not
+	// change it.
+	iterAt, nextAt, execAt, reCtorAt int
+	testOK bool
+	reSymOK [4]bool // @@match, @@replace, @@search, @@split
+	iterRealm     uintptr
+	collEpoch     uint32 // the same for maps and sets, see collIterOK
+	collRealm     uintptr
+	collOK        [2]bool
+	lastScript    int
+	errPos        uint32
+	errScript     int
+	moduleScripts map[int]int32 // script id → kept module
+	asyncOrder    int32
+	finals        Vec[Value] // registry, held value
+	// Arrays: where Array.prototype.constructor and Array[Symbol.species] are.
+	spProto, spCtor     uint32
+	spProtoAt, spCtorAt int
+	spRealm             uintptr
+	prEpoch             uint32 // see plainPromise
+	thenEpoch           uint32 // see noThen
+	thenRealm           uintptr
+	thenNone            bool
+	thenShape           uint32 // the shape noThen held last, for awaitStub; 0 after a collection
+	prOK                bool
+	prRealm             uintptr
+	genShapes           [32]genShape // by the address of the function
+	joins               Vec[Value] // arrays being joined
+	mail                mailbox    // Atomics.waitAsync
+	templates     map[int]int32
+	// Regular expressions.
+	regexps     map[string]uintptr // compiled patterns by flags/source
+	regexpsOld  map[string]uintptr // see keepRe
+	reStack     regex.Stack
+	reEpoch     uint32
+	reOK        bool
+	reRealm     uintptr
+	lastInput   Value // of the last match, for RegExp.$1 and the like
+	legacyInput Value
+	lastGroups  int
+	lastCaps    [20]int32
+	lastFill    int // those from here on are -1
+	caps        Vec[int32] // room for what exec finds
+	lastParen   [2]int32
+	// The time zone's offset in the quarter of an hour tzAt.
+	tzOK  bool
+	tzAt  int64
+	tzOff float64
+	intl        intlState
+}
+
+const interruptOffset = 8 // of State.interrupt
+
+func atomicOr32(a uintptr, bits uint32) {
+	_ = unsafe(unsafe.FromAddr[atomic.Uint32](a).Raw()).Or(bits)
+}
+
+func atomicAnd32(a uintptr, bits uint32) {
+	_ = unsafe(unsafe.FromAddr[atomic.Uint32](a).Raw()).And(bits)
+}
+
+func (vm VM) allowEval(src Value) bool {
+	x := vm.x()
+	if x.host != nil && !x.host.AllowEval(vm, src) {
+		if vm.s().exc == Empty {
+			_ = vm.throw(vm.newError(rEvalErrorProto, "Code generation from strings disallowed for this context").v())
+		}
+		return false
+	}
+	return true
+}
+
+func (vm VM) rejectionEvent(p Obj, v Value, handled bool) {
+	x := vm.x()
+	if x.host != nil {
+		x.host.Rejection(vm, p.v(), v, handled)
+	}
+}
+
+func (vm VM) uncaught(v Value) {
+	x := vm.x()
+	if x.host != nil {
+		x.host.Uncaught(vm, v)
+	}
+}
+
+func (vm VM) hostInterrupt() {
+	x := vm.x()
+	vm.sample()
+	if x.host != nil {
+		x.host.Interrupt(vm)
+	}
+}
+
+func (vm VM) hostEvaluate(m uintptr) bool {
+	x := vm.x()
+	if x.host != nil {
+		return x.host.EvaluateSynthetic(vm, Value(m))
+	}
+	return true
+}
+
+func (vm VM) hostMeta(m uintptr, meta Obj) bool {
+	x := vm.x()
+	if x.host != nil {
+		x.host.Meta(vm, Value(m), meta.v())
+	}
+	return vm.s().exc == Empty
+}
+
+func (vm VM) hostImport(info uintptr, spec Value, attrs Obj, phase int, p Obj) bool {
+	x := vm.x()
+	if x.host != nil {
+		sc := vm.scriptOf(info)
+		x.host.Import(vm, sc.host, sc.importBase(), vm.goStr(Str(spec)), attrs.v(), phase, p.v())
+		return true
+	}
+	_ = vm.throwType("Failed to resolve module specifier '" + vm.describe(spec) + "'")
+	return false
+}
+
+func (vm VM) markExtra() {
+	vm.markDebug()
+	vm.markV(vm.x().extra.lastInput)
+	vm.markV(vm.x().extra.legacyInput)
+	for _, v := range vm.x().extra.finals {
+		vm.markV(v)
+	}
+}
+func (vm VM) afterCollect(full bool) {
+	vm.sweepHosts(full)
+	if len(vm.dbg().samples) > 0 {
+		vm.dropSamples()
+	}
+}
+
+// genShape: the shape of the generators function fn makes, for genStart and its
+// stub. It holds as long as fn has the shape fnShape and proto at off in its
+// slots, which is its prototype. Forgotten at a collection.
+type genShape struct {
+	fn      uintptr
+	fnShape uint32
+	off     uint32
+	proto   Value
+	shape   Shape
+}

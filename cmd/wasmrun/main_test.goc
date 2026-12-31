@@ -1,0 +1,31 @@
+package main
+
+import (
+	"os"
+	"os/exec"
+	"testing"
+)
+
+// TestPrograms runs the programs of wasm/testdata/wasi, whose output was
+// recorded with wasmtime.
+func TestPrograms(t *testing.T) {
+	bin := t.TempDir() + "/wasmrun"
+	build := exec.Command("goc", "build", "-o", bin, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Skip("cannot build: " + string(out))
+	}
+	for _, name := range [2]string{"libc", "cxx"} {
+		want, err := os.ReadFile("../../wasm/testdata/wasi/" + name + ".txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, mode := range [2]string{"interp", "baseline"} {
+			c := exec.Command(bin, "../../wasm/testdata/wasi/"+name+".wasm", "hello")
+			c.Env = append(os.Environ(), "GOCJS_WASM="+mode)
+			out, _ := c.Output()
+			if string(out) != string(want) {
+				t.Errorf("%s, %s: got\n%s", name, mode, string(out))
+			}
+		}
+	}
+}

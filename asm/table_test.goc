@@ -1,0 +1,57 @@
+package asm
+
+import (
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+)
+
+const tableFile = "testdata/arm64.txt"
+
+// TestTable compares every encoder with what LLVM made of the same text. The
+// table has a line per case: the word, the text, and how LLVM disassembles the
+// word if that is not the same text. asm/gen_table.sh makes it.
+func TestTable(t *testing.T) {
+	cases := allCases()
+	if out := os.Getenv("GOCJS_ASM_TEXT"); out != "" {
+		var b strings.Builder
+		for _, c := range cases {
+			b.WriteString(c.text)
+			b.WriteString("\n")
+		}
+		if err := os.WriteFile(out, b.String(), 0644); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	data, err := os.ReadFileString(tableFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(data), "\n")
+	if len(lines) != len(cases) {
+		t.Fatalf("%d cases but %d lines in %s: run asm/gen_table.sh", len(cases), len(lines), tableFile)
+	}
+	bad := 0
+	for i, l := range lines {
+		c := &cases[i]
+		f := strings.Split(l, "\t")
+		if f[1] != c.text {
+			t.Fatalf("line %d is %q, the case is %q: run asm/gen_table.sh", i+1, f[1], c.text)
+		}
+		if w := fmt.Sprintf("%08x", c.word); w != f[0] {
+			t.Errorf("%s: encoded as %s, want %s", c.text, w, f[0])
+			bad++
+		}
+		want := f[len(f)-1]
+		if got := disasmOne(c.word); got != want {
+			t.Errorf("%08x: disassembled as %q, want %q", c.word, got, want)
+			bad++
+		}
+		if bad > 60 {
+			t.Fatal("too many errors")
+		}
+	}
+	t.Logf("%d cases", len(cases))
+}

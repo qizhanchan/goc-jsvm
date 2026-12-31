@@ -1,0 +1,649 @@
+package wasm
+
+import (
+	"sync/atomic"
+	"math"
+	"mem"
+)
+
+// Structs and arrays. They are cells of the embedder's heap if it has one for
+// them (StoreConfig.Heap): its collector then sees them as everything else, and
+// a reference below any is what the embedder's values are:
+//
+//	0                 null
+//	0x0000 pppp…      a cell, 16-aligned: a struct, an array or another object
+//	                  of the embedder that came in through any.convert_extern
+//	0xfffe 0000 iiii  an i31, sign-extended to 32 bits
+//
+// so that conversions between extern and any have nothing to do. Everything else
+// is an external value that is of no type but any.
+//
+// A cell starts with the embedder's header: the byte at goKind is GCKind for ours
+// and for nothing else, and the one at goMark is goOld or more if storing a
+// reference in the cell needs the barrier.
+const (
+	goKind  = 4
+	goMark  = 6
+	goOld   = 2
+	goRTT   = 8  // *rtt
+	goWord  = 16 // the embedder's
+	goData  = 24 // of a struct
+	goLen   = 24 // uint32
+	goElems = 32
+
+	// GCKind marks a cell that is a struct or an array.
+	GCKind = 94
+
+	i31Tag = uint64(0xfffe) << 48
+
+	maxArrayBytes = 1<<30 - 64
+)
+
+// The run-time type of a canonical struct or array type. They are never freed.
+const (
+	rtCanon  = 0  // uint32
+	rtArray  = 4  // uint32
+	rtDepth  = 8  // uint32: of its supertypes
+	rtSize   = 12 // uint32: bytes of a struct; log2 of an element's size
+	rtRefs   = 16 // uint32: references of a struct; an array: 1 if elements are values, 2 if objects of the store
+	rtOffs   = 24 // uint32 each: their offsets, with rtOwn for objects of the store
+	rtSupers = 32 // *rtt by depth, itself included; at least rtInline of them
+
+	rtInline = 8
+	rtOwn    = uint32(1) << 31
+)
+
+// Heap is how a store gets memory for structs and arrays.
+type Heap struct {
+	// Alloc returns a cell of at least size bytes with the header set and
+	// anything in the rest, 0 if there is none. It may collect, unless keep is
+	// not 0: then there are references where no collector looks.
+	Alloc unsafe.Ptr[func(ctx uintptr, size uint64, keep uint32) uintptr]
+
+	// Barrier is to be called after a reference is stored in an old cell.
+	Barrier unsafe.Ptr[func(ctx, cell uintptr)]
+
+	// Free is the address of lists of free cells by class, linked by their
+	// second word; the first word of a cell taken from one becomes Header,
+	// that at 16 Word. The class of a size is the byte at Class + (size+15)/16
+	// for sizes up to MaxSmall.
+	Free, Class  uintptr
+	MaxSmall     int
+	Header, Word uint64
+}
+
+// packed types have no values.
+func (t ValType) unpacked() ValType {
+	if t == I8 || t == I16 {
+		return I32
+	}
+	return t
+}
+
+// sizeLog is the logarithm of the bytes a field takes.
+func (t ValType) sizeLog() uint {
+	switch t {
+	case I8:
+		return 0
+	case I16:
+		return 1
+	case I32, F32:
+		return 2
+	case V128:
+		return 4
+	}
+	return 3
+}
+
+// layoutFields sets where the fields of a struct are. Those of its supertype
+// come first and are at the same places there.
+func (d *typeDef) layoutFields() {
+	if d.kind != defStruct {
+		return
+	}
+	at := int32(goData)
+	for i := range len(d.fields) {
+		n := int32(1) << d.fields[i].t.sizeLog()
+		a := min(n, 8) - 1
+		at = (at + a) &^ a
+		d.offs = append(d.offs, at)
+		at += n
+	}
+	d.size = at
+}
+
+// IsHeap reports whether values of a canonical type are the embedder's: externref
+// and everything below anyref.
+func (t ValType) IsHeap() bool { return t.IsRef() && !t.IsFunc() && !t.IsExn() }
+
+func (t ValType) IsAny() bool { return t.IsHeap() && !t.IsExtern() }
+
+// exnFields is set when there is a type of structs or arrays with exceptions in
+// them, which only the collector of the embedder finds.
+var exnFields atomic.Bool
+
+func makeRTT(d *const typeDef, types []const typeDef, super uintptr) uintptr {
+	depth := 0
+	if super != 0 {
+		depth = int(ld32(super+rtDepth)) + 1
+	}
+	r := alloc(rtSupers + 8*max(depth+1, rtInline))
+	st32(r+rtCanon, d.canon)
+	st32(r+rtDepth, uint32(depth))
+	for i := range depth {
+		stp(r+rtSupers+uintptr(i)*8, ldp(super+rtSupers+uintptr(i)*8))
+	}
+	stp(r+rtSupers+uintptr(depth)*8, r)
+	kind := func(t ValType) uint32 {
+		t = canonizeType(types, t)
+		if !t.IsRef() {
+			return 0
+		}
+		if t.IsHeap() {
+			return 1
+		}
+		if t.IsExn() {
+			exnFields.Store(true)
+		}
+		return 2
+	}
+	if d.kind == defArray {
+		st32(r+rtArray, 1)
+		st32(r+rtSize, uint32(d.fields[0].t.sizeLog()))
+		st32(r+rtRefs, kind(d.fields[0].t))
+		return r
+	}
+	st32(r+rtSize, uint32(d.size))
+	offs := alloc(4 * len(d.fields))
+	n := uint32(0)
+	for i, f := range d.fields {
+		k := kind(f.t)
+		if k == 0 {
+			continue
+		}
+		o := uint32(d.offs[i])
+		if k == 2 {
+			o |= rtOwn
+		}
+		st32(offs+uintptr(n)*4, o)
+		n++
+	}
+	st32(r+rtRefs, n)
+	stp(r+rtOffs, offs)
+	return r
+}
+
+// isGC reports whether a word of a type below any is a struct or an array.
+func isGC(v uint64) bool { return v != 0 && v>>48 == 0 && v&2 == 0 && ld8(uintptr(v)+goKind) == GCKind }
+
+func isI31(v uint64) bool {
+	i := int32(uint32(v))
+	return v>>48 == 0xfffe && i<<1>>1 == i
+}
+
+func makeI31(x uint32) uint64 { return i31Tag | uint64(uint32(int32(x<<1)>>1)) }
+
+func rttSub(r, want uintptr) bool {
+	d := ld32(want + rtDepth)
+	return ld32(r+rtDepth) >= d && ldp(r+rtSupers+uintptr(d)*8) == want
+}
+
+// refIs reports whether a reference is of a canonical type of its hierarchy.
+func refIs(v uint64, t ValType) bool {
+	if v == 0 {
+		return t.Nullable()
+	}
+	h := t.heap()
+	switch h {
+	case hAny, hExtern, hFunc, hExn:
+		return true
+	case hEq:
+		return isI31(v) || isGC(v)
+	case hI31:
+		return isI31(v)
+	case hStruct:
+		return isGC(v) && ld32(ldp(uintptr(v)+goRTT)+rtArray) == 0
+	case hArray:
+		return isGC(v) && ld32(ldp(uintptr(v)+goRTT)+rtArray) != 0
+	case hNone, hNoFunc, hNoExtern, hNoExn:
+		return false
+	}
+	if t.IsFunc() {
+		return canonIsSub(ld32(uintptr(v)+fSig), h)
+	}
+	return isGC(v) && rttSub(ldp(uintptr(v)+goRTT), canonRTT(h))
+}
+
+// GCMatches is refIs for the embedder: v is any value of its own, not null.
+func GCMatches(v uint64, t ValType) bool { return refIs(v, t) }
+
+// Internal is any.convert_extern of a value.
+func Internal(v uint64) uint64 { return internal(v) }
+
+// Top reports whether t is anyref, whatever its nullability.
+func (t ValType) Top() bool { return t.IsRef() && t.heap() == hAny }
+
+// GCEdges tells where the references of the struct or array at a cell are: n
+// words from cell+at on if offs is 0, else at the n offsets in the uint32s at
+// offs. Those with EdgeObject, for an array if objects, are functions and
+// exceptions, which are Objects; the rest are values.
+func GCEdges(cell uintptr) (n int, at, offs uintptr, objects bool) {
+	r := ldp(cell + goRTT)
+	k := ld32(r + rtRefs)
+	if k == 0 {
+		return 0, 0, 0, false
+	}
+	if ld32(r+rtArray) != 0 {
+		return int(ld32(cell + goLen)), goElems, 0, k != 1
+	}
+	return int(k), 0, ldp(r + rtOffs), false
+}
+
+const EdgeObject = uintptr(rtOwn)
+
+// ArrayI16 is the length and the place of the elements of an array of i16.
+func ArrayI16(cell uintptr) (int, uintptr) { return int(ld32(cell + goLen)), cell + goElems }
+
+// newCell makes an object of size bytes, 0 if there is no memory. Its fields are
+// still to be set, before the next one is made.
+func (s Store) newCell(rt uintptr, size int) uintptr {
+	h := &s.data().heap
+	p := uintptr(0)
+	if h.Alloc.IsNil() {
+		// No collector: such objects live as long as the store.
+		p = alloc((size + 15) &^ 15)
+		st8(p+goKind, GCKind)
+		d := s.data()
+		d.cells = append(d.cells, p)
+	} else {
+		p = unsafe(h.Alloc(s.data().hooks.Ctx, uint64(size), s.data().keep))
+		if p == 0 {
+			return 0
+		}
+	}
+	stp(p+goRTT, rt)
+	return p
+}
+
+func (s Store) barrier(cell uintptr) {
+	if h := &s.data().heap; !h.Barrier.IsNil() && ld8(cell+goMark) >= goOld {
+		unsafe(h.Barrier(s.data().hooks.Ctx, cell))
+	}
+}
+
+func loadField(p uintptr, t ValType, signed bool) (uint64, uint64) {
+	switch t {
+	case I8:
+		if signed {
+			return uint64(uint32(int32(int8(ld8(p))))), 0
+		}
+		return uint64(ld8(p)), 0
+	case I16:
+		if signed {
+			return uint64(uint32(int32(int16(ld16(p))))), 0
+		}
+		return uint64(ld16(p)), 0
+	case I32, F32:
+		return uint64(ld32(p)), 0
+	case V128:
+		return ld64(p), ld64(p + 8)
+	}
+	return ld64(p), 0
+}
+
+// storeField takes the value from its words.
+func storeField(p uintptr, t ValType, from uintptr) {
+	n := t.sizeLog()
+	if n == 4 {
+		copyMem(p, from, 16)
+		return
+	}
+	storeN(p, uint8(n), ld64(from))
+}
+
+// gcEffect is how many words an instruction takes, and the type of what it
+// leaves: Bottom if that is nothing. Immediates are as gcOp takes them.
+func (m *const Module) gcEffect(op int, a, b uint32) (int, ValType) {
+	d := func() *const typeDef { return &m.types[int(a)] }
+	switch op {
+	case opStructNew:
+		n := 0
+		for _, f := range d().fields {
+			n += f.t.words()
+		}
+		return n, refType(a, false)
+	case opStructNewDefault:
+		return 0, refType(a, false)
+	case opStructGet, opStructGetS, opStructGetU:
+		return 1, d().fields[int(b)].t.unpacked()
+	case opStructSet:
+		return 1 + d().fields[int(b)].t.words(), Bottom
+	case opArrayNew:
+		return 1 + d().fields[0].t.words(), refType(a, false)
+	case opArrayNewDefault:
+		return 1, refType(a, false)
+	case opArrayNewFixed:
+		return int(b) * d().fields[0].t.words(), refType(a, false)
+	case opArrayNewData, opArrayNewElem:
+		return 2, refType(a, false)
+	case opArrayGet, opArrayGetS, opArrayGetU:
+		return 2, d().fields[0].t.unpacked()
+	case opArraySet:
+		return 2 + d().fields[0].t.words(), Bottom
+	case opArrayLen, opRefTest, opRefTestNull, opI31GetS, opI31GetU:
+		return 1, I32
+	case opArrayFill:
+		return 3 + d().fields[0].t.words(), Bottom
+	case opArrayCopy:
+		return 5, Bottom
+	case opArrayInitData, opArrayInitElem:
+		return 4, Bottom
+	}
+	// A cast, a conversion or ref.i31: only the hierarchy matters.
+	return 1, refType(hAny, true)
+}
+
+// gcOp does any instruction of the proposal but the branches. Operands are the n
+// words before sp; the result goes where the first of them is. The immediates a
+// and b are those of the instruction, a the canonical type of a cast.
+func gcOp(s Store, inst uintptr, op int, sp uintptr, n int, a, b uint32) Trap {
+	m := Instance(inst).module()
+	x := sp - uintptr(n)*8
+	switch op {
+	case opStructNew, opStructNewDefault:
+		d := &m.types[int(a)]
+		p := s.newCell(d.rtt, int(d.size))
+		if p == 0 {
+			return TrapArrayLarge
+		}
+		if op == opStructNewDefault {
+			fillMem(p+goData, 0, uint64(d.size-goData))
+		} else {
+			for i, f := range d.fields {
+				storeField(p+uintptr(d.offs[i]), f.t, x)
+				x += uintptr(8 * f.t.words())
+			}
+		}
+		stp(sp-uintptr(n)*8, p)
+	case opStructGet, opStructGetS, opStructGetU:
+		p := ldp(x)
+		if p == 0 {
+			return TrapNullRef
+		}
+		d := &m.types[int(a)]
+		t := d.fields[int(b)].t
+		lo, hi := loadField(p+uintptr(d.offs[int(b)]), t, op == opStructGetS)
+		st64(x, lo)
+		if t == V128 {
+			st64(x+8, hi)
+		}
+	case opStructSet:
+		p := ldp(x)
+		if p == 0 {
+			return TrapNullRef
+		}
+		d := &m.types[int(a)]
+		t := d.fields[int(b)].t
+		storeField(p+uintptr(d.offs[int(b)]), t, x+8)
+		if t.IsRef() {
+			s.barrier(p)
+		}
+	case opRefTest, opRefTestNull:
+		st64(x, b2i(refIs(ld64(x), ValType(a))))
+	case opRefCast, opRefCastNull:
+		if !refIs(ld64(x), ValType(a)) {
+			return TrapCast
+		}
+	case opAnyConvertExtern:
+		st64(x, internal(ld64(x)))
+	case opExternConvertAny:
+	case opRefI31:
+		st64(x, makeI31(uint32(ld64(x))))
+	case opI31GetS, opI31GetU:
+		v := ld64(x)
+		if v == 0 {
+			return TrapNullRef
+		}
+		if op == opI31GetU {
+			v &= 0x7fffffff
+		}
+		st64(x, uint64(uint32(v)))
+	default:
+		return arrayOp(s, inst, op, x, a, b)
+	}
+	return TrapNone
+}
+
+// internal is any.convert_extern: a number that an i31 can be is one.
+func internal(v uint64) uint64 {
+	if h := v >> 48; h < 2 || h >= 0xfffe {
+		return v
+	}
+	f := math.Float64frombits(v - 2<<48)
+	if i := int32(f); f64(i) == f && (i != 0 || v == 2<<48) && i<<1>>1 == i {
+		return i31Tag | uint64(uint32(i))
+	}
+	return v
+}
+
+func f64(i int32) float64 { return float64(i) }
+
+// newArray makes an array, its elements still to be set.
+func (s Store) newArray(d *const typeDef, n uint64) (uintptr, Trap) {
+	size := n << d.fields[0].t.sizeLog()
+	if n > maxArrayBytes || size > maxArrayBytes {
+		return 0, TrapArrayLarge
+	}
+	p := s.newCell(d.rtt, goElems+int(size))
+	if p == 0 {
+		return 0, TrapArrayLarge
+	}
+	st32(p+goLen, uint32(n))
+	st32(p+goLen+4, 0)
+	return p, TrapNone
+}
+
+func fillField(p uintptr, t ValType, from uintptr, n uint64) {
+	k := t.sizeLog()
+	v := ld64(from)
+	if v == 0 && t != V128 || k == 0 {
+		fillMem(p, uint8(v), n<<k)
+		return
+	}
+	for range n {
+		storeField(p, t, from)
+		p += 1 << k
+	}
+}
+
+func arrayOp(s Store, inst uintptr, op int, x uintptr, a, b uint32) Trap {
+	m := Instance(inst).module()
+	if op == opArrayLen {
+		p := ldp(x)
+		if p == 0 {
+			return TrapNullRef
+		}
+		st64(x, uint64(ld32(p+goLen)))
+		return TrapNone
+	}
+	d := &m.types[int(a)]
+	t := d.fields[0].t
+	log := t.sizeLog()
+	word := func(i int) uint64 { return uint64(uint32(ld64(x + uintptr(i)*8))) }
+	switch op {
+	case opArrayNew, opArrayNewDefault, opArrayNewFixed:
+		n := uint64(b)
+		if op == opArrayNew {
+			n = word(t.words())
+		} else if op == opArrayNewDefault {
+			n = word(0)
+		}
+		p, trap := s.newArray(d, n)
+		if trap != TrapNone {
+			return trap
+		}
+		switch op {
+		case opArrayNew:
+			fillField(p+goElems, t, x, n)
+		case opArrayNewDefault:
+			fillMem(p+goElems, 0, n<<log)
+		default:
+			for i := range uintptr(n) {
+				storeField(p+goElems+i<<log, t, x+i*uintptr(8*t.words()))
+			}
+		}
+		stp(x, p)
+	case opArrayNewData:
+		at, n := word(0), word(1)
+		size := n << log
+		if size > maxArrayBytes {
+			return TrapArrayLarge
+		}
+		if trap := m.dataRange(inst, b, at, size); trap != TrapNone {
+			return trap
+		}
+		p, trap := s.newArray(d, n)
+		if trap != TrapNone {
+			return trap
+		}
+		copyMem(p+goElems, addrOf(m.bytes[:])+uintptr(m.datas[int(b)].pos)+uintptr(at), size)
+		stp(x, p)
+	case opArrayNewElem:
+		at, n := word(0), word(1)
+		if n<<log > maxArrayBytes {
+			return TrapArrayLarge
+		}
+		if have := Instance(inst).elemCount(m, int(b)); at > have || n > have-at {
+			return TrapElemSegment
+		}
+		p, trap := s.newArray(d, n)
+		if trap != TrapNone {
+			return trap
+		}
+		fillMem(p+goElems, 0, n*8) // it may be looked at while expressions run
+		stp(x, p)
+		Instance(inst).elemInit(m, int(b), p+goElems, at, n)
+	case opArrayGet, opArrayGetS, opArrayGetU:
+		p := ldp(x)
+		if p == 0 {
+			return TrapNullRef
+		}
+		i := word(1)
+		if i >= uint64(ld32(p+goLen)) {
+			return TrapArray
+		}
+		lo, hi := loadField(p+goElems+uintptr(i)<<log, t, op == opArrayGetS)
+		st64(x, lo)
+		if t == V128 {
+			st64(x+8, hi)
+		}
+	case opArraySet:
+		p := ldp(x)
+		if p == 0 {
+			return TrapNullRef
+		}
+		i := word(1)
+		if i >= uint64(ld32(p+goLen)) {
+			return TrapArray
+		}
+		storeField(p+goElems+uintptr(i)<<log, t, x+16)
+		if t.IsRef() {
+			s.barrier(p)
+		}
+	case opArrayFill:
+		p := ldp(x)
+		if p == 0 {
+			return TrapNullRef
+		}
+		i, n := word(1), word(2+t.words())
+		if have := uint64(ld32(p + goLen)); i > have || n > have-i {
+			return TrapArray
+		}
+		fillField(p+goElems+uintptr(i)<<log, t, x+16, n)
+		if t.IsRef() {
+			s.barrier(p)
+		}
+	case opArrayCopy:
+		p, q := ldp(x), ldp(x+16)
+		if p == 0 {
+			return TrapNullRef
+		}
+		i, j, n := word(1), word(3), word(4)
+		if have := uint64(ld32(p + goLen)); i > have || n > have-i {
+			return TrapArray
+		}
+		if q == 0 {
+			return TrapNullRef
+		}
+		if have := uint64(ld32(q + goLen)); j > have || n > have-j {
+			return TrapArray
+		}
+		moveMem(p+goElems+uintptr(i)<<log, q+goElems+uintptr(j)<<log, n<<log)
+		if t.IsRef() {
+			s.barrier(p)
+		}
+	case opArrayInitData, opArrayInitElem:
+		p := ldp(x)
+		if p == 0 {
+			return TrapNullRef
+		}
+		i, at, n := word(1), word(2), word(3)
+		if have := uint64(ld32(p + goLen)); i > have || n > have-i {
+			return TrapArray
+		}
+		to := p + goElems + uintptr(i)<<log
+		if op == opArrayInitData {
+			if trap := m.dataRange(inst, b, at, n<<log); trap != TrapNone {
+				return trap
+			}
+			copyMem(to, addrOf(m.bytes[:])+uintptr(m.datas[int(b)].pos)+uintptr(at), n<<log)
+			return TrapNone
+		}
+		if have := Instance(inst).elemCount(m, int(b)); at > have || n > have-at {
+			return TrapElemSegment
+		}
+		Instance(inst).elemInit(m, int(b), to, at, n)
+		s.barrier(p)
+	default:
+		panic("wasm: unknown instruction " + opName(op))
+	}
+	return TrapNone
+}
+
+// dataRange checks a part of a data segment, which may have been dropped.
+func (m *const Module) dataRange(inst uintptr, seg uint32, at, n uint64) Trap {
+	have := uint64(m.datas[int(seg)].size)
+	if ld8(inst+uintptr(m.layout.dropped+len(m.elems)+int(seg))) != 0 {
+		have = 0
+	}
+	if at > have || n > have-at {
+		return TrapDataSegment
+	}
+	return TrapNone
+}
+
+// rtGC is gcOp for compiled code.
+func rtGC(inst uintptr, op uint32, sp uintptr, n, a, b uint32) uint32 {
+	return uint32(gcOp(storeOf(inst), inst, int(op), sp, int(n), a, b))
+}
+
+// rtNewCell and rtBarrier are the slow parts of what compiled code does itself;
+// they run with all registers saved.
+func rtNewCell(inst, size uintptr) uintptr {
+	p := storeOf(inst).newCell(0, int(size))
+	if p == 0 {
+		panic("wasm: out of memory")
+	}
+	return p
+}
+
+func rtBarrier(inst, cell uintptr) { storeOf(inst).barrier(cell) }
+
+// rtRefIs is refIs for types that compiled code does not look at itself.
+func rtRefIs(inst uintptr, v uint64, t uint32) uint32 { return uint32(b2i(refIs(v, ValType(t)))) }
+
+func (s Store) freeCells() {
+	for _, p := range mem.Take(&s.data().cells) {
+		release(p)
+	}
+}

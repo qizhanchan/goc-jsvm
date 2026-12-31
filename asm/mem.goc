@@ -1,0 +1,300 @@
+package asm
+
+// Mem is the memory operand of a load or store. Make one with Ptr, PreIdx,
+// PostIdx, Idx or IdxExt.
+type Mem struct {
+	off   int64
+	base  Reg
+	index Reg
+	ext   Extend
+	shift uint8
+	mode  memMode
+}
+
+type memMode uint8
+
+const (
+	memOff memMode = iota
+	memPre
+	memPost
+	memIdx
+)
+
+// Ptr is [base, #off]. Any offset works: one without an encoding for the
+// access goes through IP0. IsMemOffset tells which are direct.
+func Ptr(base Reg, off int64) Mem { return Mem{base: base, off: off} }
+
+// PreIdx is [base, #off]!: base is changed first. off is -256 to 255, for a
+// pair -64 to 63 times the size.
+func PreIdx(base Reg, off int64) Mem { return Mem{base: base, off: off, mode: memPre} }
+
+// PostIdx is [base], #off: base is changed afterwards. Limits as for PreIdx.
+func PostIdx(base Reg, off int64) Mem { return Mem{base: base, off: off, mode: memPost} }
+
+// Idx is [base, index, lsl #shift] with a 64-bit index. shift is 0 or the log2
+// of the access size.
+func Idx(base, index Reg, shift uint) Mem { return IdxExt(base, index, UXTX, shift) }
+
+// IdxExt is [base, index, ext #shift]: UXTW or SXTW with a W index, UXTX (the
+// same as LSL) or SXTX with an X index.
+func IdxExt(base, index Reg, e Extend, shift uint) Mem {
+	if e&2 == 0 || index.Is64() != (e&1 != 0) {
+		bad("the extend does not match the index register")
+	}
+	ck1(index)
+	return Mem{base: base, index: index, ext: e, shift: uint8(shift), mode: memIdx}
+}
+
+// IsMemOffset reports whether Ptr(_, off) is direct for an access of size
+// bytes (1, 2, 4, 8, 16).
+func IsMemOffset(off int64, size int) bool {
+	return off >= -256 && off < 256 || off >= 0 && off&int64(size-1) == 0 && off < int64(size)<<12
+}
+
+func ckBase(b Reg) {
+	ckSP(b)
+	if !b.Is64() {
+		badReg()
+	}
+}
+
+// ls emits a load or store. op holds the size, V and opc fields; scale is the
+// log2 of the access size; fp and store tell when IP0 cannot be a scratch.
+func (a *Asm) ls(op uint32, t uint32, scale uint, m Mem, fp, store bool) {
+	ckBase(m.base)
+	w := op | m.base.Num()<<5 | t
+	switch m.mode {
+	case memIdx:
+		if m.shift != 0 && uint(m.shift) != scale {
+			bad("index shift does not match the access size")
+		}
+		// For a byte access, S tells lsl #0 from no shift; it is left clear.
+		s := uint32(0)
+		if m.shift != 0 {
+			s = 1 << 12
+		}
+		a.Emit(w | 0x38200800 | m.index.Num()<<16 | uint32(m.ext)<<13 | s)
+	case memOff:
+		if m.off >= 0 && m.off&(1<<scale-1) == 0 && m.off>>scale < 1<<12 {
+			a.Emit(w | 0x39000000 | uint32(m.off>>scale)<<10)
+			return
+		}
+		if m.off >= -256 && m.off < 256 {
+			a.Emit(w | 0x38000000 | uint32(m.off)&0x1ff<<12)
+			return
+		}
+		if m.base == IP0 || store && !fp && t == IP0.Num() {
+			bad("x16 is needed as a scratch register here")
+		}
+		a.MovImm(IP0, uint64(m.off))
+		a.Emit(w | 0x38200800 | IP0.Num()<<16 | uint32(UXTX)<<13)
+	default:
+		if m.off < -256 || m.off > 255 {
+			bad("index offset out of range")
+		}
+		if !fp && t == m.base.Num() && t != 31 {
+			bad("the base is also the register transferred")
+		}
+		mode := uint32(0x400)
+		if m.mode == memPre {
+			mode = 0xc00
+		}
+		a.Emit(w | 0x38000000 | mode | uint32(m.off)&0x1ff<<12)
+	}
+}
+
+// Ldr and Str move 32 or 64 bits, by the width of t.
+func (a *Asm) Ldr(t Reg, m Mem) {
+	ck1(t)
+	a.ls(0x80400000|t.sf()>>1, t.Num(), 2+uint(t.sf()>>31), m, false, false)
+}
+
+func (a *Asm) Str(t Reg, m Mem) {
+	ck1(t)
+	a.ls(0x80000000|t.sf()>>1, t.Num(), 2+uint(t.sf()>>31), m, false, true)
+}
+
+// Loads of bytes and halves: Ldrb and Ldrh clear the rest of the register,
+// Ldrsb and Ldrsh extend the sign to the width of t, Ldrsw to 64 bits.
+func (a *Asm) Ldrb(t Reg, m Mem) { ck1(t); a.ls(0x00400000, t.Num(), 0, m, false, false) }
+func (a *Asm) Ldrh(t Reg, m Mem) { ck1(t); a.ls(0x40400000, t.Num(), 1, m, false, false) }
+func (a *Asm) Strb(t Reg, m Mem) { ck1(t); a.ls(0x00000000, t.Num(), 0, m, false, true) }
+func (a *Asm) Strh(t Reg, m Mem) { ck1(t); a.ls(0x40000000, t.Num(), 1, m, false, true) }
+
+func (a *Asm) Ldrsb(t Reg, m Mem) {
+	ck1(t)
+	a.ls(0x00c00000^t.sf()>>9, t.Num(), 0, m, false, false)
+}
+
+func (a *Asm) Ldrsh(t Reg, m Mem) {
+	ck1(t)
+	a.ls(0x40c00000^t.sf()>>9, t.Num(), 1, m, false, false)
+}
+
+func (a *Asm) Ldrsw(t Reg, m Mem) { ckX(t); a.ls(0x80800000, t.Num(), 2, m, false, false) }
+
+func fpSize(t FReg) uint32 {
+	s := t.Size()
+	return s&3<<30 | s>>2<<23 | 1<<26
+}
+
+// LdrF and StrF move 8 to 128 bits, by the width of t. A load clears the rest
+// of the vector register.
+func (a *Asm) LdrF(t FReg, m Mem) {
+	a.ls(0x00400000|fpSize(t), t.Num(), uint(t.Size()), m, true, false)
+}
+
+func (a *Asm) StrF(t FReg, m Mem) {
+	a.ls(fpSize(t), t.Num(), uint(t.Size()), m, true, true)
+}
+
+func (a *Asm) lsp(op uint32, t, t2 uint32, scale uint, m Mem) {
+	ckBase(m.base)
+	v := m.off >> scale
+	if m.off&(1<<scale-1) != 0 || v < -64 || v > 63 {
+		bad("pair offset out of range")
+	}
+	mode := uint32(2)
+	switch m.mode {
+	case memPre:
+		mode = 3
+	case memPost:
+		mode = 1
+	case memIdx:
+		bad("a pair cannot be indexed")
+	}
+	if mode != 2 && op>>26&1 == 0 && m.base != SP && (t == m.base.Num() || t2 == m.base.Num()) {
+		bad("the base is also a register transferred")
+	}
+	if op>>22&1 != 0 && t == t2 {
+		bad("a pair load needs two registers")
+	}
+	a.Emit(op | mode<<23 | uint32(v)&127<<15 | t2<<10 | m.base.Num()<<5 | t)
+}
+
+// Ldp and Stp move two registers. m is Ptr, PreIdx or PostIdx with an offset
+// of -64 to 63 times the size of a register.
+func (a *Asm) Ldp(t, t2 Reg, m Mem) {
+	ck2(t, t2)
+	a.lsp(0x28400000|t.sf(), t.Num(), t2.Num(), 2+uint(t.sf()>>31), m)
+}
+
+func (a *Asm) Stp(t, t2 Reg, m Mem) {
+	ck2(t, t2)
+	a.lsp(0x28000000|t.sf(), t.Num(), t2.Num(), 2+uint(t.sf()>>31), m)
+}
+
+func (a *Asm) Ldpsw(t, t2 Reg, m Mem) {
+	ckX(t)
+	ckX(t2)
+	a.lsp(0x68400000, t.Num(), t2.Num(), 2, m)
+}
+
+func (a *Asm) lspF(op uint32, t, t2 FReg, m Mem) {
+	if t.Size() != t2.Size() || t.Size() < 2 {
+		badReg()
+	}
+	a.lsp(op|(t.Size()-2)<<30, t.Num(), t2.Num(), uint(t.Size()), m)
+}
+
+func (a *Asm) LdpF(t, t2 FReg, m Mem) { a.lspF(0x2c400000, t, t2, m) }
+func (a *Asm) StpF(t, t2 FReg, m Mem) { a.lspF(0x2c000000, t, t2, m) }
+
+// Prfm prefetches for a load into the first-level cache (pldl1keep), PrfmSt
+// for a store (pstl1keep).
+func (a *Asm) Prfm(m Mem)   { a.prfm(0, m) }
+func (a *Asm) PrfmSt(m Mem) { a.prfm(16, m) }
+
+func (a *Asm) prfm(op uint32, m Mem) {
+	if m.mode == memPre || m.mode == memPost {
+		bad("prfm does not change its base")
+	}
+	a.ls(0xc0800000, op, 3, m, true, false)
+}
+
+// Atomics take the width of the access and only the address [n]. The value
+// registers may be written as W or X. A narrow load clears the rest of its
+// register.
+
+func (a *Asm) atom(op uint32, w Width, s, t, n Reg) {
+	ck1(s)
+	ck1(t)
+	ckBase(n)
+	a.Emit(op | uint32(w)<<30 | s.Num()<<16 | n.Num()<<5 | t.Num())
+}
+
+// Exclusives: st is 0 if the store happened. A is acquire, L is release.
+func (a *Asm) Ldxr(w Width, t, n Reg)      { a.atom(0x08407c00, w, XZR, t, n) }
+func (a *Asm) Ldaxr(w Width, t, n Reg)     { a.atom(0x0840fc00, w, XZR, t, n) }
+func (a *Asm) Stxr(w Width, st, t, n Reg)  { ckSt(st, t, n); a.atom(0x08007c00, w, st, t, n) }
+func (a *Asm) Stlxr(w Width, st, t, n Reg) { ckSt(st, t, n); a.atom(0x0800fc00, w, st, t, n) }
+
+func ckSt(st, t, n Reg) {
+	if st.Num() == t.Num() || st.Num() == n.Num() && n != SP {
+		bad("the status register is also an operand")
+	}
+}
+
+// Clrex gives up an exclusive access.
+func (a *Asm) Clrex() { a.Emit(0xd5033f5f) }
+
+func (a *Asm) atomPair(op uint32, st, t, t2, n Reg) {
+	ck1(st)
+	ck2(t, t2)
+	ckBase(n)
+	a.Emit(op | t.sf()>>1 | st.Num()<<16 | t2.Num()<<10 | n.Num()<<5 | t.Num())
+}
+
+// Exclusive pairs of W or X registers.
+func (a *Asm) Ldxp(t, t2, n Reg)      { a.atomPair(0x88600000, XZR, t, t2, n) }
+func (a *Asm) Ldaxp(t, t2, n Reg)     { a.atomPair(0x88608000, XZR, t, t2, n) }
+func (a *Asm) Stxp(st, t, t2, n Reg)  { ckSt(st, t, n); a.atomPair(0x88200000, st, t, t2, n) }
+func (a *Asm) Stlxp(st, t, t2, n Reg) { ckSt(st, t, n); a.atomPair(0x88208000, st, t, t2, n) }
+
+// Ldar and Stlr are the sequentially consistent load and store; Ldapr is the
+// weaker acquire load (FEAT_LRCPC).
+func (a *Asm) Ldar(w Width, t, n Reg)  { a.atom(0x08c0fc00, w, XZR, t, n) }
+func (a *Asm) Stlr(w Width, t, n Reg)  { a.atom(0x0880fc00, w, XZR, t, n) }
+func (a *Asm) Ldapr(w Width, t, n Reg) { a.atom(0x38a0c000, w, XZR, t, n) }
+
+// Order is the memory ordering of a read-modify-write.
+type Order uint8
+
+const (
+	Relaxed Order = iota
+	Release
+	Acquire
+	AcqRel // sequentially consistent
+)
+
+func (a *Asm) lse(op uint32, o Order, w Width, s, t, n Reg) {
+	a.atom(0x38200000|op<<12|uint32(o)<<22, w, s, t, n)
+}
+
+// FEAT_LSE, present on every Apple chip and every arm64 server since v8.1:
+// t gets the old value, memory gets old op s. Ldclr clears the bits of s. t
+// may be ZR if the old value is not wanted.
+func (a *Asm) Ldadd(o Order, w Width, s, t, n Reg)  { a.lse(0, o, w, s, t, n) }
+func (a *Asm) Ldclr(o Order, w Width, s, t, n Reg)  { a.lse(1, o, w, s, t, n) }
+func (a *Asm) Ldeor(o Order, w Width, s, t, n Reg)  { a.lse(2, o, w, s, t, n) }
+func (a *Asm) Ldset(o Order, w Width, s, t, n Reg)  { a.lse(3, o, w, s, t, n) }
+func (a *Asm) Ldsmax(o Order, w Width, s, t, n Reg) { a.lse(4, o, w, s, t, n) }
+func (a *Asm) Ldsmin(o Order, w Width, s, t, n Reg) { a.lse(5, o, w, s, t, n) }
+func (a *Asm) Ldumax(o Order, w Width, s, t, n Reg) { a.lse(6, o, w, s, t, n) }
+func (a *Asm) Ldumin(o Order, w Width, s, t, n Reg) { a.lse(7, o, w, s, t, n) }
+func (a *Asm) Swp(o Order, w Width, s, t, n Reg)    { a.lse(8, o, w, s, t, n) }
+
+func casOrder(o Order) uint32 { return uint32(o>>1)<<22 | uint32(o&1)<<15 }
+
+// Cas stores t if memory equals s; s gets the old value either way.
+func (a *Asm) Cas(o Order, w Width, s, t, n Reg) { a.atom(0x08a07c00|casOrder(o), w, s, t, n) }
+
+// Casp is Cas for the pairs s:s+1 and t:t+1, both starting at an even register.
+func (a *Asm) Casp(o Order, s, t, n Reg) {
+	ck2(s, t)
+	ckBase(n)
+	if (s|t)&1 != 0 {
+		bad("casp needs even registers")
+	}
+	a.Emit(0x08207c00 | t.sf()>>1 | casOrder(o) | s.Num()<<16 | n.Num()<<5 | t.Num())
+}

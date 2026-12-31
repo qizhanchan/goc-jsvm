@@ -1,0 +1,3 @@
+package vm
+
+const coMapFlags = 0x1002 // MAP_PRIVATE|MAP_ANON

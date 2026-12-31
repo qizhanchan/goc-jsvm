@@ -1,0 +1,601 @@
+package vm
+
+import (
+	"math"
+
+	"github.com/qizhanchan/goc-jsvm/intl"
+)
+
+// Intl.NumberFormat, Intl.PluralRules and toLocaleString of numbers.
+
+type numberState struct {
+	fmt    intl.NumFmt
+	o      intl.NumOptions
+	locale string
+	prio   string // roundingPriority as resolved
+	out    intl.Out
+}
+
+type pluralState struct {
+	rules   intl.PluralRules
+	o       intl.NumOptions
+	locale  string
+	ordinal bool
+	prio    string
+}
+
+func (vm VM) setupIntlNumber(o Obj) {
+	c, p := vm.intlClass(o, "NumberFormat", 0, numFmtCtor, rIntlNumberProto)
+	vm.setIn(rIntlNumber, c.v())
+	_ = vm.fn(c, "supportedLocalesOf", 1, supportedLocales)
+	_ = vm.getter(p, "format", nfGetFormat)
+	_ = vm.fn(p, "formatToParts", 1, nfFormatToParts)
+	_ = vm.fn(p, "formatRange", 2, nfFormatRange)
+	_ = vm.fn(p, "formatRangeToParts", 2, nfFormatRangeToParts)
+	_ = vm.fn(p, "resolvedOptions", 0, nfResolved)
+	c, p = vm.intlClass(o, "PluralRules", 0, pluralCtor, rIntlPluralProto)
+	_ = vm.fn(c, "supportedLocalesOf", 1, supportedLocales)
+	_ = vm.fn(p, "resolvedOptions", 0, prResolved)
+	_ = vm.fn(p, "select", 1, prSelect)
+	_ = vm.fn(p, "selectRange", 2, prSelectRange)
+}
+
+func numbersValid(l intl.Loc, key, val string) bool { return intl.NSOf(l, val) != "" }
+
+const roundModes = "ceil|floor|expand|trunc|halfCeil|halfFloor|halfExpand|halfTrunc|halfEven"
+
+func wordAt(list string, i int) string {
+	from := 0
+	for j := 0; j <= len(list); j++ {
+		if j == len(list) || list[j] == '|' {
+			if i == 0 {
+				return list[from:j]
+			}
+			i--
+			from = j + 1
+		}
+	}
+	return ""
+}
+
+func wordIndex(list, s string) int {
+	n := 0
+	from := 0
+	for j := 0; j <= len(list); j++ {
+		if j == len(list) || list[j] == '|' {
+			if list[from:j] == s {
+				return n
+			}
+			n++
+			from = j + 1
+		}
+	}
+	return -1
+}
+
+// digitOptions is SetNumberFormatDigitOptions; it returns the priority.
+func (r *optReader) digitOptions(o *intl.NumOptions, minDef, maxDef int, compact bool) string {
+	o.MinInt = r.number("minimumIntegerDigits", 1, 21, 1)
+	mnfd := r.get("minimumFractionDigits")
+	mxfd := r.get("maximumFractionDigits")
+	mnsd := r.get("minimumSignificantDigits")
+	mxsd := r.get("maximumSignificantDigits")
+	o.Increment = r.number("roundingIncrement", 1, 5000, 1)
+	switch o.Increment {
+	case 1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000:
+	default:
+		_ = r.vm.throwRange("roundingIncrement value is out of range.")
+		r.bad = true
+	}
+	o.Mode = wordIndex(roundModes, r.str("roundingMode", roundModes, "halfExpand"))
+	prio := r.str("roundingPriority", "auto|morePrecision|lessPrecision", "auto")
+	o.StripZeros = r.str("trailingZeroDisplay", "auto|stripIfInteger", "auto") != "auto"
+	if o.Increment != 1 {
+		maxDef = minDef
+	}
+	hasS := mnsd != Undefined || mxsd != Undefined
+	hasF := mnfd != Undefined || mxfd != Undefined
+	needS, needF := true, true
+	if prio == "auto" {
+		needS = hasS
+		needF = !(needS || !hasF && compact)
+	}
+	if needS {
+		if hasS {
+			o.MinSig = r.defNumber(mnsd, "minimumSignificantDigits", 1, 21, 1)
+			o.MaxSig = r.defNumber(mxsd, "maximumSignificantDigits", o.MinSig, 21, 21)
+		} else {
+			o.MinSig, o.MaxSig = 1, 21
+		}
+	}
+	if needF {
+		if hasF {
+			a := r.defNumber(mnfd, "minimumFractionDigits", 0, 100, -1)
+			b := r.defNumber(mxfd, "maximumFractionDigits", 0, 100, -1)
+			if a < 0 {
+				a = min(minDef, b)
+			} else if b < 0 {
+				b = max(maxDef, a)
+			} else if a > b && !r.bad {
+				_ = r.vm.throwRange("maximumFractionDigits value is out of range.")
+				r.bad = true
+			}
+			o.MinFrac, o.MaxFrac = a, b
+		} else {
+			o.MinFrac, o.MaxFrac = minDef, maxDef
+		}
+	}
+	switch {
+	case !needS && !needF:
+		o.MinFrac, o.MaxFrac = 0, 0
+		o.MinSig, o.MaxSig = 1, 2
+		o.Rounding = intl.ByMore
+		prio = "morePrecision"
+	case prio == "morePrecision":
+		o.Rounding = intl.ByMore
+	case prio == "lessPrecision":
+		o.Rounding = intl.ByLess
+	case hasS:
+		o.Rounding = intl.BySignificant
+	default:
+		o.Rounding = intl.ByFraction
+	}
+	if o.Increment != 1 && !r.bad {
+		if o.Rounding != intl.ByFraction {
+			_ = r.vm.throwType("roundingIncrement value is invalid.")
+			r.bad = true
+		} else if o.MinFrac != o.MaxFrac {
+			_ = r.vm.throwRange("roundingIncrement value is out of range.")
+			r.bad = true
+		}
+	}
+	return prio
+}
+
+const (
+	numStyles   = "decimal|percent|currency|unit"
+	curDisplays = "symbol|narrowSymbol|code|name"
+	unitWidths  = "short|narrow|long"
+	notations   = "standard|scientific|engineering|compact"
+	signs       = "auto|never|always|exceptZero|negative"
+	groupings   = "auto|false|always|min2"
+)
+
+func isCurrencyCode(s string) bool {
+	if len(s) != 3 {
+		return false
+	}
+	for i := 0; i < 3; i++ {
+		if c := s[i] | 32; c < 'a' || c > 'z' {
+			return false
+		}
+	}
+	return true
+}
+
+func upperASCII(s string) string {
+	b := make(Vec[byte], 0, len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' {
+			c -= 32
+		}
+		b = append(b, c)
+	}
+	return string(b)
+}
+
+// makeNumber makes the state of a NumberFormat, 0 if it threw.
+func (vm VM) makeNumber(locales, options Value) uintptr {
+	l, ok := vm.localeList(locales)
+	if !ok {
+		return 0
+	}
+	r := vm.options(options, true)
+	_ = r.str("localeMatcher", "lookup|best fit", "best fit")
+	nu := r.typed("numberingSystem")
+	if r.bad {
+		return 0
+	}
+	res := intl.Resolve(l[:], vm.DefaultLocale(), []const string{"nu"}, []const ?string{nu}, numbersValid)
+	st := numberState{locale: res.Locale}
+	o := intl.NumOptions{Loc: res.Loc, NS: res.Vals[0]}
+	if o.NS == "" {
+		o.NS = intl.DefaultNS(res.Loc)
+	}
+	o.Style = uint8(wordIndex(numStyles, r.str("style", numStyles, "decimal")))
+	if c := r.text("currency"); c != nil {
+		if !isCurrencyCode(c) {
+			_ = vm.throwRange("Invalid currency code : " + c)
+			return 0
+		}
+		o.Currency = upperASCII(c)
+	} else if o.Style == intl.StyleCurrency && !r.bad {
+		_ = vm.throwType("Currency code is required with currency style.")
+		return 0
+	}
+	o.CurDisplay = uint8(wordIndex(curDisplays, r.str("currencyDisplay", curDisplays, "symbol")))
+	o.Accounting = r.str("currencySign", "standard|accounting", "standard") != "standard"
+	if u := r.text("unit"); u != nil {
+		if !intl.IsUnit(u) {
+			_ = vm.throwRange("Invalid unit argument for Intl.NumberFormat() '" + u + "'")
+			return 0
+		}
+		o.Unit = u
+	} else if o.Style == intl.StyleUnit && !r.bad {
+		_ = vm.throwType("Required option \"unit\" must not be undefined")
+		return 0
+	}
+	o.UnitWidth = uint8(wordIndex(unitWidths, r.str("unitDisplay", unitWidths, "short")))
+	o.Notation = uint8(wordIndex(notations, r.str("notation", notations, "standard")))
+	mn, mx := 0, 3
+	if o.Style == intl.StylePercent {
+		mx = 0
+	} else if o.Style == intl.StyleCurrency && o.Notation == intl.NotStandard {
+		mn = intl.CurrencyDigits(o.Currency)
+		mx = mn
+	}
+	st.prio = r.digitOptions(&o, mn, mx, o.Notation == intl.NotCompact)
+	if r.str("compactDisplay", "short|long", "short") == "long" && o.Notation == intl.NotCompact {
+		o.Notation = intl.NotCompactLong
+	}
+	o.Grouping = intl.GroupAuto
+	if o.Notation >= intl.NotCompact {
+		o.Grouping = intl.GroupMin2
+	}
+	if g := r.get("useGrouping"); g == True {
+		o.Grouping = intl.GroupAlways
+	} else if g != Undefined && !vm.truthy(g) {
+		o.Grouping = intl.GroupNever
+	} else if g != Undefined {
+		s := vm.toStr(g)
+		if s == Exc {
+			return 0
+		}
+		w := vm.goStr(Str(s))
+		if !inList(w, "min2|auto|always|true|false") {
+			_ = vm.throwRange("Value " + w + " out of range for Intl.NumberFormat options property useGrouping")
+			return 0
+		}
+		if w != "true" && w != "false" {
+			o.Grouping = uint8(wordIndex(groupings, w))
+		}
+	}
+	o.Sign = uint8(wordIndex(signs, r.str("signDisplay", signs, "auto")))
+	if r.bad {
+		return 0
+	}
+	st.fmt = intl.NewNumFmt(&o)
+	st.o = o
+	return unsafe.Leak(Box(move st)).Addr()
+}
+
+func numFmtCtor(vm VM, a Args) Value {
+	p := vm.in(rIntlNumberProto)
+	if a.isNew() {
+		p = vm.intlProto(a, rIntlNumberProto)
+		if p == Exc {
+			return Exc
+		}
+	}
+	st := vm.makeNumber(a.at(0), a.at(1))
+	if st == 0 {
+		return Exc
+	}
+	return vm.legacyResult(a, vm.newIntl(p, icNumber, st), vm.in(rIntlNumber))
+}
+
+// intlDec is ToIntlMathematicalValue.
+func (vm VM) intlDec(v Value) (intl.Dec, bool) {
+	v = vm.toPrim(v, hintNumber)
+	if v == Exc {
+		return intl.Dec{}, false
+	}
+	if v.isBig() {
+		return intl.FromText(vm.goStr(vm.bigToStr(v, 10))), true
+	}
+	if v.isStr() {
+		t := vm.textOf(Str(v))
+		f := textToNum(&t)
+		s := t.trim(true, true)
+		if f != f || math.IsInf(f, 0) || f == 0 || s.n < 16 {
+			return intl.FromFloat(f), true
+		}
+		if s.at(0) == '0' && s.n > 2 && s.at(1)|32 >= 'b' {
+			b := vm.textToBig(&s)
+			if b == Exc {
+				return intl.Dec{}, false
+			}
+			return intl.FromText(vm.goStr(vm.bigToStr(b, 10))), true
+		}
+		return intl.FromText(string(s.b8Copy())), true
+	}
+	f, ok := vm.toNum(v)
+	if !ok {
+		return intl.Dec{}, false
+	}
+	return intl.FromFloat(f), true
+}
+
+// b8Copy is the text as bytes; it has ASCII only.
+func (t *const text) b8Copy() Vec[byte] {
+	b := make(Vec[byte], 0, t.n)
+	for i := 0; i < t.n; i++ {
+		b = append(b, byte(t.at(i)))
+	}
+	return b
+}
+
+// formatNumber formats a value with a state; Exc if it threw.
+func (vm VM) formatNumber(p uintptr, v Value) Value {
+	st := unsafe(unsafe.FromAddr[numberState](p).Raw())
+	if !v.isNum() {
+		d, ok := vm.intlDec(v)
+		if !ok {
+			return Exc
+		}
+		st.out.Reset()
+		st.fmt.Append(&st.out, &d)
+	} else {
+		st.out.Reset()
+		st.fmt.AppendFloat(&st.out, v.num())
+	}
+	return vm.strUTF8(st.out.B[:]).v()
+}
+
+func nfFormat(vm VM, a Args) Value { return vm.formatNumber(rawP(Obj(closed(a, 0)).f(ixPtr)), a.at(0)) }
+
+func nfGetFormat(vm VM, a Args) Value {
+	o := vm.unwrapLegacy(a, icNumber, vm.in(rIntlNumber), "NumberFormat.prototype.format")
+	if o == 0 {
+		return Exc
+	}
+	if o.f(ixFn) == Undefined {
+		o.setF(vm, ixFn, vm.closure(nfFormat, 1, o.v()).v())
+	}
+	return o.f(ixFn)
+}
+
+func nfFormatToParts(vm VM, a Args) Value {
+	o := vm.intlThis(a, icNumber, "NumberFormat.prototype.formatToParts")
+	if o == 0 {
+		return Exc
+	}
+	d, ok := vm.intlDec(a.at(0))
+	if !ok {
+		return Exc
+	}
+	out := intl.Out{Want: true}
+	intlAt[numberState](o).fmt.Append(&out, &d)
+	return vm.partsArray(&out, false)
+}
+
+func (vm VM) numberRange(a Args, name string, parts bool) Value {
+	o := vm.intlThis(a, icNumber, "NumberFormat.prototype."+name)
+	if o == 0 {
+		return Exc
+	}
+	if a.at(0) == Undefined || a.at(1) == Undefined {
+		return vm.throwType("start or end is undefined")
+	}
+	x, ok := vm.intlDec(a.at(0))
+	if !ok {
+		return Exc
+	}
+	y, ok2 := vm.intlDec(a.at(1))
+	if !ok2 {
+		return Exc
+	}
+	if x.Kind == intl.DecNaN || y.Kind == intl.DecNaN {
+		return vm.throwRange("Invalid argument: NaN is not allowed in a range")
+	}
+	out := intl.Out{Want: parts}
+	intlAt[numberState](o).fmt.AppendRange(&out, &x, &y)
+	if parts {
+		return vm.partsArray(&out, true)
+	}
+	return vm.strUTF8(out.B[:]).v()
+}
+
+func nfFormatRange(vm VM, a Args) Value        { return vm.numberRange(a, "formatRange", false) }
+func nfFormatRangeToParts(vm VM, a Args) Value { return vm.numberRange(a, "formatRangeToParts", true) }
+
+func (vm VM) setInt(o Obj, name string, n int) { vm.setProp(o, name, intV(int32(n))) }
+
+func (vm VM) digitProps(r Obj, o *const intl.NumOptions) {
+	vm.setInt(r, "minimumIntegerDigits", o.MinInt)
+	if o.Rounding != intl.BySignificant {
+		vm.setInt(r, "minimumFractionDigits", o.MinFrac)
+		vm.setInt(r, "maximumFractionDigits", o.MaxFrac)
+	}
+	if o.Rounding != intl.ByFraction {
+		vm.setInt(r, "minimumSignificantDigits", o.MinSig)
+		vm.setInt(r, "maximumSignificantDigits", o.MaxSig)
+	}
+}
+
+func (vm VM) roundingProps(r Obj, o *const intl.NumOptions, prio string) {
+	vm.setInt(r, "roundingIncrement", o.Increment)
+	vm.setText(r, "roundingMode", wordAt(roundModes, o.Mode))
+	vm.setText(r, "roundingPriority", prio)
+	z := "auto"
+	if o.StripZeros {
+		z = "stripIfInteger"
+	}
+	vm.setText(r, "trailingZeroDisplay", z)
+}
+
+func nfResolved(vm VM, a Args) Value {
+	x := vm.unwrapLegacy(a, icNumber, vm.in(rIntlNumber), "NumberFormat.prototype.resolvedOptions")
+	if x == 0 {
+		return Exc
+	}
+	st := intlAt[numberState](x)
+	o := &st.o
+	r := vm.newPlain()
+	vm.setText(r, "locale", st.locale)
+	vm.setText(r, "numberingSystem", o.NS)
+	vm.setText(r, "style", wordAt(numStyles, int(o.Style)))
+	if o.Style == intl.StyleCurrency {
+		vm.setText(r, "currency", o.Currency)
+		vm.setText(r, "currencyDisplay", wordAt(curDisplays, int(o.CurDisplay)))
+		s := "standard"
+		if o.Accounting {
+			s = "accounting"
+		}
+		vm.setText(r, "currencySign", s)
+	}
+	if o.Style == intl.StyleUnit {
+		vm.setText(r, "unit", o.Unit)
+		vm.setText(r, "unitDisplay", wordAt(unitWidths, int(o.UnitWidth)))
+	}
+	vm.digitProps(r, o)
+	if o.Grouping == intl.GroupNever {
+		vm.setProp(r, "useGrouping", False)
+	} else {
+		vm.setText(r, "useGrouping", wordAt(groupings, int(o.Grouping)))
+	}
+	vm.setText(r, "notation", wordAt(notations, min(int(o.Notation), 3)))
+	if o.Notation == intl.NotCompact {
+		vm.setText(r, "compactDisplay", "short")
+	} else if o.Notation == intl.NotCompactLong {
+		vm.setText(r, "compactDisplay", "long")
+	}
+	vm.setText(r, "signDisplay", wordAt(signs, int(o.Sign)))
+	vm.roundingProps(r, o, st.prio)
+	return r.v()
+}
+
+// localeNumber is Number.prototype.toLocaleString.
+func (vm VM) localeNumber(v, locales, options Value) Value {
+	name := ""
+	if options != Undefined || locales != Undefined && !locales.isStr() {
+		p := vm.makeNumber(locales, options)
+		if p == 0 {
+			return Exc
+		}
+		s := vm.formatNumber(p, v)
+		freeAt[numberState](p)
+		return s
+	}
+	p := vm.intlFindFor(icNumber, locales)
+	if p == 0 {
+		if locales.isStr() {
+			name = vm.goStr(Str(locales))
+		}
+		p = vm.makeNumber(locales, Undefined)
+		if p == 0 {
+			return Exc
+		}
+		vm.intlKeep(icNumber, name, p)
+	}
+	return vm.formatNumber(p, v)
+}
+
+// --- Intl.PluralRules ---
+
+func pluralCtor(vm VM, a Args) Value {
+	if !a.isNew() {
+		return vm.throwType("Constructor Intl.PluralRules requires 'new'")
+	}
+	p := vm.intlProto(a, rIntlPluralProto)
+	if p == Exc {
+		return Exc
+	}
+	l, ok := vm.localeList(a.at(0))
+	if !ok {
+		return Exc
+	}
+	r := vm.options(a.at(1), true)
+	_ = r.str("localeMatcher", "lookup|best fit", "best fit")
+	st := pluralState{}
+	st.ordinal = r.str("type", "cardinal|ordinal", "cardinal") == "ordinal"
+	o := intl.NumOptions{}
+	o.Notation = uint8(wordIndex(notations, r.str("notation", notations, "standard")))
+	if r.str("compactDisplay", "short|long", "short") == "long" && o.Notation == intl.NotCompact {
+		o.Notation = intl.NotCompactLong
+	}
+	st.prio = r.digitOptions(&o, 0, 3, o.Notation >= intl.NotCompact)
+	if r.bad {
+		return Exc
+	}
+	res := intl.Resolve(l[:], vm.DefaultLocale(), []const string{}, []const ?string{}, numbersValid)
+	st.locale = res.Locale
+	o.Loc = res.Loc
+	st.o = o
+	st.rules = intl.NewPluralRules(res.Loc, st.ordinal)
+	return vm.newIntl(p, icPlural, unsafe.Leak(Box(move st)).Addr()).v()
+}
+
+func (st *const pluralState) pick(f float64) int {
+	d := intl.FromFloat(f)
+	return st.rules.SelectNumber(&d, &st.o)
+}
+
+func prSelect(vm VM, a Args) Value {
+	o := vm.intlThis(a, icPlural, "PluralRules.prototype.select")
+	if o == 0 {
+		return Exc
+	}
+	f, ok := vm.toNum(a.at(0))
+	if !ok {
+		return Exc
+	}
+	return vm.atomValue(intl.PluralName(intlAt[pluralState](o).pick(f)))
+}
+
+func prSelectRange(vm VM, a Args) Value {
+	o := vm.intlThis(a, icPlural, "PluralRules.prototype.selectRange")
+	if o == 0 {
+		return Exc
+	}
+	if a.at(0) == Undefined || a.at(1) == Undefined {
+		return vm.throwType("start or end is undefined")
+	}
+	x, ok := vm.toNum(a.at(0))
+	if !ok {
+		return Exc
+	}
+	y, ok2 := vm.toNum(a.at(1))
+	if !ok2 {
+		return Exc
+	}
+	if x != x || y != y {
+		return vm.throwRange("Invalid argument: NaN is not allowed in a range")
+	}
+	st := intlAt[pluralState](o)
+	k := st.pick(x)
+	if x != y {
+		k = st.rules.Range(k, st.pick(y))
+	}
+	return vm.atomValue(intl.PluralName(k))
+}
+
+func prResolved(vm VM, a Args) Value {
+	x := vm.intlThis(a, icPlural, "PluralRules.prototype.resolvedOptions")
+	if x == 0 {
+		return Exc
+	}
+	st := intlAt[pluralState](x)
+	r := vm.newPlain()
+	vm.setText(r, "locale", st.locale)
+	t := "cardinal"
+	if st.ordinal {
+		t = "ordinal"
+	}
+	vm.setText(r, "type", t)
+	vm.setText(r, "notation", wordAt(notations, min(int(st.o.Notation), 3)))
+	if st.o.Notation == intl.NotCompact {
+		vm.setText(r, "compactDisplay", "short")
+	} else if st.o.Notation == intl.NotCompactLong {
+		vm.setText(r, "compactDisplay", "long")
+	}
+	vm.digitProps(r, &st.o)
+	c := vm.newArray(0)
+	for _, k := range st.rules.Categories() {
+		vm.push(c, vm.atomValue(intl.PluralName(k)))
+	}
+	vm.setProp(r, "pluralCategories", c.v())
+	vm.roundingProps(r, &st.o, st.prio)
+	return r.v()
+}

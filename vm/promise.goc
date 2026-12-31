@@ -1,0 +1,675 @@
+package vm
+
+import "mem"
+
+// Promises and jobs (ECMA-262 §27.2, §9.5).
+
+// Fields of a KPromise.
+const (
+	prState = iota // int: 0 pending, 1 fulfilled, 2 rejected
+	prResult       // while it is pending: prOnOk
+	prReactions    // KCell list of reactions, newest first; undefined; or the one that alone waits for it: the coroutine that awaits it, or the promise then made for it
+	prHandled
+	prOnErr
+	prCount
+)
+
+// The promise that then makes is itself the reaction, as long as it is a
+// built-in one and the only reaction: it has the handlers in prOnOk and prOnErr
+// (undefined: none) until the job takes them out. Nothing else can resolve it
+// before that. A promise that becomes like another (resolvePromise) waits for it
+// the same way, without handlers.
+const prOnOk = prResult
+
+// A reaction is a KCell: next, kind, a, b, c. For rcThen a is the derived
+// promise or capability, b and c the handlers. For rcAwait a is the coroutine.
+const (
+	rcThen int32 = iota
+	rcAwait
+	rcGenReturn
+	rcNative // a: an internal continuation, see vm.nativeReaction
+	rcResolve // a: a promise that becomes like this one
+	rcCapability // a is a KCell capability: promise, resolve, reject
+	rcCombine // a: what Promise.all shares (cb…), b: the index; see combineInner
+)
+
+// A job is five values.
+type job struct{ kind, a, b, c, d Value }
+
+// The jobs wait in a ring: q is all of its room, a power of two.
+type jobQueue struct {
+	q       Vec[job]
+	// For awaitStub, in this order: where the jobs are, for how many there is
+	// room, the first one, how many there are.
+	buf     uintptr
+	room    int
+	head, n int
+	running bool
+	cur     job // the one that runs
+}
+
+const (
+	jbReaction int32 = iota // a reaction (or a promise that is one, see prOnOk), b value, c True if fulfilled
+	jbThenable               // a promise, b thenable, c then
+	jbCall                   // a function
+	jbFinalize
+	jbHost
+	jbAwait   // coroutine a goes on with b; c True if that is no error
+	jbCombine // Promise.all element: a share, b value, c index (fulfilled)
+)
+
+func (vm VM) enqueue(kind int32, a, b, c Value) {
+	x := vm.x()
+	q := &x.jobs
+	if q.n == q.room {
+		vm.growJobs()
+	}
+	q.q[(q.head+q.n)&(q.room-1)] = job{intV(kind), a, b, c, vm.realmV()}
+	q.n++
+}
+
+// Which jobs wait is known, and when there are many of them the promises they
+// are about are not in the caches any more. So those some places behind are
+// fetched before their turn, in three steps, as each needs what the one before
+// brought: the promise, what it holds, and what a handler needs to run.
+const (
+	aheadMin   = 1024 // with fewer they are still there
+	aheadFar   = 12
+	aheadNear  = 8
+	aheadThird = 4
+)
+
+// ahead prefetches for three jobs that wait: the cells a and b of the one at
+// far, the handler and the reaction in the promise a of the one at near, the
+// code and the scope of the handler of the one at third. The last two may be 0.
+unsafe @asm
+unsafe func ahead(far, near, third uintptr)
+
+// ahead is for a queue with more than aheadMin jobs. What an await goes on with
+// is not worth it: the registers are read in one go and in order.
+func (q *const jobQueue) ahead() {
+	at := func(k int) uintptr {
+		j := &q.q[(q.head+k)&(q.room-1)]
+		if j.kind.int() != jbReaction {
+			return 0
+		}
+		return unsafe.Of(j).Addr()
+	}
+	if far := at(aheadFar); far != 0 {
+		unsafe(ahead(far, at(aheadNear), at(aheadThird)))
+	}
+}
+
+func (vm VM) growJobs() {
+	q := &vm.x().jobs
+	old := mem.Take(&q.q)
+	q.q = make(Vec[job], max(64, 2*len(old)))
+	for i := 0; i < q.n; i++ {
+		q.q[i] = old[(q.head+i)&(len(old)-1)]
+	}
+	q.head = 0
+	q.room = len(q.q)
+	q.buf = unsafe.Of(&q.q[0]).Addr()
+}
+
+func (vm VM) dropJobs() {
+	q := &vm.x().jobs
+	q.head, q.n = 0, 0
+	if q.room > 1<<15 {
+		q.q.Clear()
+		q.room, q.buf = 0, 0
+	}
+}
+
+func (vm VM) realmV() Value { return Value(vm.s().realm) }
+
+func (vm VM) markJobs() {
+	x := vm.x()
+	if x.jobs.running {
+		vm.markV(x.jobs.cur.a)
+		vm.markV(x.jobs.cur.b)
+		vm.markV(x.jobs.cur.c)
+	}
+	for i := 0; i < x.jobs.n; i++ {
+		j := &x.jobs.q[(x.jobs.head+i)&(x.jobs.room-1)]
+		vm.markV(j.a)
+		vm.markV(j.b)
+		vm.markV(j.c)
+		vm.markV(j.d)
+	}
+}
+
+func (vm VM) newPromise(proto Value) Obj {
+	sh := Shape(vm.in(rPromiseShape))
+	if proto != vm.in(rPromiseProto) {
+		sh = vm.rootShape(proto, 0, clsOther)
+	}
+	o := vm.newObjShape(KPromise, sh, prCount, 0)
+	stv(uintptr(o)+objFields, intV(0))
+	stv(uintptr(o)+objFields+prHandled*8, False)
+	return o
+}
+
+// newFulfilledPromise makes a built-in KPromise already fulfilled with v (which
+// must be a non-thenable value). No barriers are needed on the fresh young cell.
+func (vm VM) newFulfilledPromise(v Value) Obj {
+	o := vm.newObjShape(KPromise, Shape(vm.in(rPromiseShape)), prCount, 0)
+	c := uintptr(o) + objFields
+	stv(c+prState*8, intV(1))
+	stv(c+prResult*8, v)
+	stv(c+prHandled*8, False)
+	return o
+}
+
+// settle fulfils or rejects a pending promise.
+func (vm VM) settle(p Obj, v Value, ok bool) {
+	if p.f(prState) != intV(0) {
+		return
+	}
+	st := int32(1)
+	if !ok {
+		st = 2
+	}
+	r := p.f(prReactions)
+	c := uintptr(p) + objFields
+	stv(c+prState*8, intV(st))
+	p.setF(vm, prResult, v)
+	stv(c+prReactions*8, Undefined)
+	if !ok && ldv(c+prHandled*8) != True {
+		vm.rejectionEvent(p, v, false)
+	}
+	if r == Undefined {
+		return
+	}
+	if r.isObj() {
+		kind := jbAwait
+		if r.isKind(KPromise) {
+			kind = jbReaction
+		}
+		vm.enqueue(kind, r, v, boolV(ok))
+		return
+	}
+	if recAt(uintptr(r), 0) == Undefined {
+		vm.enqueue(jbReaction, r, v, boolV(ok))
+		return
+	}
+	// Oldest first.
+	var list Vec[uintptr]
+	for r != Undefined {
+		list = append(list, uintptr(r))
+		r = recAt(uintptr(r), 0)
+	}
+	for i := len(list) - 1; i >= 0; i-- {
+		vm.enqueue(jbReaction, Value(list[i]), v, boolV(ok))
+	}
+	_ = p
+}
+
+// noThen: a plain object without a property then, nor Object.prototype with one.
+func (vm VM) noThen(o Obj) bool {
+	if o.kind() != KObject {
+		return false
+	}
+	s := o.shape(vm)
+	if s != Shape(vm.in(rIterResultShape)) && (s.flags()&(SDict|SLazy|SExotic) != 0 || s.proto() != vm.in(rObjectProto) || s.find(vm.nm(nThen)) >= 0) {
+		return false
+	}
+	x := &vm.x().extra
+	t := vm.s()
+	if x.thenEpoch != t.epoch || x.thenRealm != t.realm {
+		q := Obj(vm.in(rObjectProto))
+		vm.markAsProto(q) // from here on a new property of it is a new epoch
+		x.thenNone = vm.slotOf(q, vm.nm(nThen)) < 0
+		x.thenEpoch = t.epoch
+		x.thenRealm = t.realm
+	}
+	if x.thenNone {
+		x.thenShape = s.id()
+	}
+	return x.thenNone
+}
+
+// resolvePromise is what a promise's resolve function does.
+func (vm VM) resolvePromise(p Obj, v Value) {
+	if !v.isObj() {
+		vm.settle(p, v, true)
+		return
+	}
+	if v == p.v() {
+		_ = vm.throwType("Chaining cycle detected for promise #<Promise>")
+		vm.settle(p, vm.takeExc(), false)
+		return
+	}
+	if v.isKind(KPromise) && vm.plainPromise(Obj(v)) {
+		vm.enqueue(jbThenable, p.v(), v, vm.in(rPromiseThen))
+		return
+	}
+	if vm.noThen(Obj(v)) {
+		vm.settle(p, v, true)
+		return
+	}
+	t := vm.getN(Obj(v), nThen)
+	if t == Exc {
+		if vm.s().interrupt&intTerminate != 0 {
+			return
+		}
+		vm.settle(p, vm.takeExc(), false)
+		return
+	}
+	if !isCallable(t) {
+		vm.settle(p, v, true)
+		return
+	}
+	vm.enqueue(jbThenable, p.v(), v, t)
+}
+
+// promiseResolve is PromiseResolve(%Promise%, v).
+func (vm VM) promiseResolve(v Value) Value {
+	if v.isKind(KPromise) {
+		if vm.plainPromise(Obj(v)) {
+			return v
+		}
+		c := vm.getN(Obj(v), nConstructor)
+		if c == Exc {
+			return Exc
+		}
+		if c == vm.in(rPromise) {
+			return v
+		}
+	}
+	if !v.isObj() || vm.noThen(Obj(v)) {
+		return vm.newFulfilledPromise(v).v()
+	}
+	p := vm.newPromise(vm.in(rPromiseProto))
+	vm.resolvePromise(p, v)
+	if vm.s().interrupt&intTerminate != 0 {
+		vm.s().exc = vm.in(rTerminated)
+		return Exc
+	}
+	return p.v()
+}
+
+// addReaction is PerformPromiseThen.
+func (vm VM) addReaction(p Obj, kind int32, a, b, c Value) {
+	r := vm.newRec(Undefined, intV(kind), a, b, c)
+	if vm.dbg().following {
+		vm.asyncScheduled(r, kind, b)
+	}
+	switch p.f(prState).int() {
+	case 0:
+		q := p.f(prReactions)
+		if q.isObj() {
+			q = vm.loneRec(q)
+		}
+		stv(r+8, q)
+		vm.barrier(r)
+		p.setF(vm, prReactions, Value(r))
+	case 1:
+		vm.enqueue(jbReaction, Value(r), p.f(prResult), True)
+	default:
+		if p.f(prHandled) != True {
+			vm.rejectionEvent(p, p.f(prResult), true)
+		}
+		vm.enqueue(jbReaction, Value(r), p.f(prResult), False)
+	}
+	stv(uintptr(p)+objFields+prHandled*8, True)
+}
+
+// loneKind is the kind of reaction that q, alone in prReactions, stands for.
+func loneKind(q Value) int32 {
+	if q.isKind(KPromise) {
+		return rcThen
+	}
+	return rcAwait
+}
+
+// loneRec makes the record of the reaction that q, alone in prReactions, stands for.
+func (vm VM) loneRec(q Value) Value {
+	if !q.isKind(KPromise) {
+		return Value(vm.newRec(Undefined, intV(rcAwait), q, Undefined, Undefined))
+	}
+	d := Obj(q)
+	r := vm.newRec(Undefined, intV(rcThen), q, d.f(prOnOk), d.f(prOnErr))
+	stv(uintptr(d)+objFields+prOnOk*8, Undefined)
+	stv(uintptr(d)+objFields+prOnErr*8, Undefined)
+	return Value(r)
+}
+
+// addThen is PerformPromiseThen for handlers f and g (undefined: none) with the
+// new built-in promise d for the result, or for d that is to become like p (no
+// handlers then): d is the reaction itself where it can be.
+func (vm VM) addThen(p, d Obj, f, g Value) {
+	if vm.dbg().following {
+		vm.addReaction(p, rcThen, d.v(), f, g) // the debugger notes reactions by their records
+		return
+	}
+	switch p.f(prState).int() {
+	case 0:
+		q := p.f(prReactions)
+		if q != Undefined {
+			vm.addReaction(p, rcThen, d.v(), f, g)
+			return
+		}
+		if f != Undefined {
+			d.setF(vm, prOnOk, f)
+		} else {
+			stv(uintptr(d)+objFields+prOnOk*8, Undefined)
+		}
+		if g != Undefined {
+			d.setF(vm, prOnErr, g)
+		} else {
+			stv(uintptr(d)+objFields+prOnErr*8, Undefined)
+		}
+		p.setF(vm, prReactions, d.v())
+	case 1:
+		if f != Undefined {
+			d.setF(vm, prOnOk, f)
+		} else {
+			stv(uintptr(d)+objFields+prOnOk*8, Undefined)
+		}
+		if g != Undefined {
+			d.setF(vm, prOnErr, g)
+		} else {
+			stv(uintptr(d)+objFields+prOnErr*8, Undefined)
+		}
+		vm.enqueue(jbReaction, d.v(), p.f(prResult), True)
+	default:
+		if p.f(prHandled) != True {
+			vm.rejectionEvent(p, p.f(prResult), true)
+		}
+		if f != Undefined {
+			d.setF(vm, prOnOk, f)
+		} else {
+			stv(uintptr(d)+objFields+prOnOk*8, Undefined)
+		}
+		if g != Undefined {
+			d.setF(vm, prOnErr, g)
+		} else {
+			stv(uintptr(d)+objFields+prOnErr*8, Undefined)
+		}
+		vm.enqueue(jbReaction, d.v(), p.f(prResult), False)
+	}
+	stv(uintptr(p)+objFields+prHandled*8, True)
+}
+
+// runReaction is the job of a settled promise's reaction.
+func (vm VM) runReaction(r uintptr, v Value, ok bool) {
+	d := vm.dbg()
+	if !d.on && !d.following {
+		vm.react(r, v, ok)
+		return
+	}
+	following := d.following
+	if following {
+		vm.asyncStarted(r)
+	}
+	d.job = Undefined
+	if Value(r).isObj() {
+		d.job = Value(r)
+	} else if recAt(r, 1).int() == rcThen {
+		d.job = recAt(r, 2)
+	}
+	vm.react(r, v, ok)
+	d.job = Undefined
+	if following {
+		vm.asyncDone()
+	}
+}
+
+func (vm VM) react(r uintptr, v Value, ok bool) {
+	if Value(r).isObj() {
+		// A promise that is the reaction: take the handlers out.
+		d := Obj(r)
+		c := r + objFields
+		if ldv(c+prState*8) != intV(0) {
+			return // the embedder settled it meanwhile: what is there is its result
+		}
+		h := ldv(c + prOnOk*8)
+		if !ok {
+			h = ldv(c + prOnErr*8)
+		}
+		stv(c+prOnOk*8, Undefined)
+		stv(c+prOnErr*8, Undefined)
+		if h != Undefined {
+			r := Empty
+			if f := Obj(h); !v.isObj() && f.kind() == KFunc && ldp(f.info()+inNative) == rawFn(resolveFn) {
+				// p.then(resolve): no call for that.
+				r = Undefined
+				if f.f(fnHome) != True {
+					f.setF(vm, fnHome, True)
+					vm.settle(Obj(f.f(fnFields)), v, true)
+				}
+			} else if vm.x().jit != 0 && vm.s().jitOn >= 0 {
+				r = vm.callFast1(h, v)
+			}
+			if r == Empty {
+				r = vm.call(h, Undefined, v)
+			}
+			v = r
+			ok = v != Exc
+			if !ok {
+				if vm.s().interrupt&intTerminate != 0 {
+					return
+				}
+				v = vm.takeExc()
+			}
+		}
+		if ok {
+			if !v.isObj() {
+				vm.settle(d, v, true)
+			} else {
+				vm.resolvePromise(d, v)
+			}
+		} else {
+			vm.settle(d, v, false)
+		}
+		return
+	}
+	a := recAt(r, 2)
+	switch recAt(r, 1).int() {
+	case rcAwait:
+		vm.awaitDone(Obj(a), v, ok, false)
+		return
+	case rcGenReturn:
+		vm.asyncGenReturned(Obj(a), v, ok)
+		return
+	case rcResolve:
+		if ok {
+			vm.resolvePromise(Obj(a), v)
+		} else {
+			vm.settle(Obj(a), v, false)
+		}
+		return
+	case rcNative:
+		vm.nativeReaction(uintptr(a), v, ok)
+		return
+	case rcCombine:
+		vm.combined(uintptr(a), recAt(r, 3).int(), v, ok)
+		return
+	default:
+	}
+	h := recAt(r, 3)
+	if !ok {
+		h = recAt(r, 4)
+	}
+	x := v
+	if h != Undefined {
+		x = vm.call(h, Undefined, v)
+		ok = x != Exc
+		if !ok {
+			if vm.s().interrupt&intTerminate != 0 {
+				return
+			}
+			x = vm.takeExc()
+		}
+	}
+	if a == Undefined {
+		return
+	}
+	if a.isObj() {
+		if ok {
+			vm.resolvePromise(Obj(a), x)
+		} else {
+			vm.settle(Obj(a), x, false)
+		}
+		return
+	}
+	f := recAt(uintptr(a), 1)
+	if !ok {
+		f = recAt(uintptr(a), 2)
+	}
+	if vm.call(f, Undefined, x) == Exc {
+		vm.jobError()
+	}
+}
+
+// jobError reports an exception nobody can catch.
+func (vm VM) jobError() {
+	if vm.s().interrupt&intTerminate != 0 {
+		return
+	}
+	vm.uncaught(vm.takeExc())
+}
+
+// RunJobs runs the microtasks until none is left.
+func (vm VM) RunJobs() {
+	x := vm.x()
+	s := vm.s()
+	if x.jobs.running {
+		return
+	}
+	x.jobs.running = true
+	realm := s.realm
+	q := &x.jobs
+	for q.n > 0 && s.interrupt&intTerminate == 0 {
+		j := q.q[q.head]
+		q.head = (q.head + 1) & (q.room - 1)
+		q.n--
+		q.cur = j
+		if q.n > aheadMin {
+			q.ahead()
+		}
+		vm.tidyStack() // what a job that is done left on the stack may not keep cells alive
+		if q.head&63 == 0 && vm.x().extra.mail.open > 0 {
+			_ = vm.PollWaits(0)
+		}
+		s.realm = uintptr(j.d)
+		switch j.kind.int() {
+		case jbAwait:
+			vm.awaitDone(Obj(j.a), j.b, j.c == True, true)
+		case jbReaction:
+			vm.runReaction(uintptr(j.a), j.b, j.c == True)
+		case jbCombine:
+			vm.combined(uintptr(j.a), j.c.int(), j.b, true)
+		case jbThenable:
+			if d := vm.dbg(); j.b.isKind(KPromise) && j.c == vm.in(rPromiseThen) && vm.plainPromise(Obj(j.b)) && !d.on && !d.following {
+				// Nobody sees the functions then would be called with.
+				vm.addThen(Obj(j.b), Obj(j.a), Undefined, Undefined)
+				continue
+			}
+			f, g := vm.resolvers(Obj(j.a))
+			if vm.call(j.c, j.b, f, g) == Exc && s.interrupt&intTerminate == 0 {
+				_ = vm.call(g, Undefined, vm.takeExc())
+			}
+		case jbCall:
+			if vm.call(j.a, Undefined) == Exc {
+				vm.jobError()
+			}
+		case jbFinalize:
+			if vm.call(j.a, Undefined, j.b) == Exc {
+				vm.jobError()
+			}
+		default:
+		}
+	}
+	s.realm = realm
+	q.running = false
+	if q.n == 0 {
+		vm.dropJobs()
+	}
+	vm.x().weakAlive.Clear()
+}
+
+// resolvers makes the pair of functions that resolve a promise once. Both have
+// the promise in fnFields. The first has in fnHome whether one of them was
+// called, the second has the first there.
+func (vm VM) resolvers(p Obj) (Value, Value) {
+	a := vm.makeFunc(uintptr(vm.in(rResolveInfo)), Undefined)
+	c := uintptr(a) + objFields
+	stv(c+fnFields*8, p.v())
+	stv(c+fnHome*8, False)
+	b := vm.makeFunc(uintptr(vm.in(rRejectInfo)), Undefined)
+	c = uintptr(b) + objFields
+	stv(c+fnFields*8, p.v())
+	stv(c+fnHome*8, a.v())
+	return a.v(), b.v()
+}
+
+func resolveFn(vm VM, a Args) Value {
+	f := a.fn()
+	if f.f(fnHome) == True {
+		return Undefined
+	}
+	f.setF(vm, fnHome, True)
+	vm.resolvePromise(Obj(f.f(fnFields)), a.at(0))
+	return Undefined
+}
+
+func rejectFn(vm VM, a Args) Value {
+	f := Obj(a.fn().f(fnHome))
+	if f.f(fnHome) == True {
+		return Undefined
+	}
+	f.setF(vm, fnHome, True)
+	p := Obj(f.f(fnFields))
+	if vm.s().jitOn < 0 {
+		vm.debugReject(p, a.at(0))
+	}
+	vm.settle(p, a.at(0), false)
+	return Undefined
+}
+
+// newCapability is NewPromiseCapability: a KCell of promise, resolve, reject;
+// 0 if it threw.
+func (vm VM) newCapability(c Value) uintptr {
+	if c == vm.in(rPromise) {
+		p := vm.newPromise(vm.in(rPromiseProto))
+		f, g := vm.resolvers(p)
+		return vm.newRec(p.v(), f, g)
+	}
+	if !isCtor(c) {
+		_ = vm.throwTypeK("%v is not a constructor", 0, c)
+		return 0
+	}
+	cap := vm.newRec(Undefined, Undefined, Undefined)
+	ex := vm.nativeV(vm.s().empty.v(), 2, capExecutor, 0)
+	ex.setF(vm, fnFields, Value(cap))
+	p := vm.construct(c, c, ex.v())
+	if p == Exc {
+		return 0
+	}
+	if !isCallable(recAt(cap, 1)) || !isCallable(recAt(cap, 2)) {
+		_ = vm.throwType("Promise resolve or reject function is not callable")
+		return 0
+	}
+	vm.recSet(cap, 0, p)
+	return cap
+}
+
+func capExecutor(vm VM, a Args) Value {
+	cap := uintptr(a.fn().f(fnFields))
+	if recAt(cap, 1) != Undefined || recAt(cap, 2) != Undefined {
+		return vm.throwType("Promise executor has already been invoked with non-undefined arguments")
+	}
+	vm.recSet(cap, 1, a.at(0))
+	vm.recSet(cap, 2, a.at(1))
+	return Undefined
+}
+
+// noteHandled: the engine takes care of a rejected promise itself.
+func (vm VM) noteHandled(p Obj) {
+	if p.f(prHandled) != True {
+		vm.rejectionEvent(p, p.f(prResult), true)
+		p.setF(vm, prHandled, True)
+	}
+}

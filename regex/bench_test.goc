@@ -1,0 +1,170 @@
+package regex
+
+import (
+	"os"
+	"strconv"
+	"testing"
+	"time"
+)
+
+type lcg struct{ seed uint32 }
+
+func (r *lcg) next(n uint32) uint32 {
+	r.seed = r.seed*1103515245 + 12345
+	return (r.seed >> 16) % n
+}
+
+// benchText is the text of testdata/bench.js.
+func benchText() Vec[uint8] {
+	words := []const string{"the", "of", "and", "to", "in", "is", "that", "Sherlock", "Holmes", "said", "Watson", "with", "his", "was",
+		"running", "looking", "for", "your", "from", "have", "it", "be", "on", "not", "http://example.com/path/to?x=1&y=2#frag",
+		"john.doe@example.org", "192.168.10.254", "2026-12-24", "\"a", "\\\"quoted\\\"", "string\"", "function", "return", "const",
+		"value", "===", "undefined;", "(x)", "=>", "{", "foo[bar]", "+=", "0x1f;", "}", "//", "comment"}
+	r := lcg{42}
+	out := Vec[uint8]{}
+	for i := 0; i < 40000; i++ {
+		out = append(out, words[r.next(uint32(len(words)))]...)
+		if r.next(12) == 0 {
+			out = append(out, '\n')
+		} else if r.next(20) == 0 {
+			out = append(out, "    "...)
+		} else {
+			out = append(out, ' ')
+		}
+	}
+	return out
+}
+
+func benchWide(text []const uint8) Vec[uint16] {
+	out := Vec[uint16]{}
+	for i := 0; i < 100000; {
+		if text[i] == 't' && i+2 < 100000 && text[i+1] == 'h' && text[i+2] == 'e' {
+			out = append(out, 0x6587, 0x5b57, 0xe9)
+			i += 3
+			continue
+		}
+		if text[i] == 'o' {
+			out = append(out, 0x4e2d)
+		} else {
+			out = append(out, uint16(text[i]))
+		}
+		i++
+	}
+	return out
+}
+
+func bench(t *testing.T, name, pattern, flags string, narrow []const uint8, wide []const uint16) {
+	p, e := Compile(u16(pattern), flagsOf(flags))
+	if e != nil {
+		t.Fatal(e.Msg)
+	}
+	st := Stack{}
+	var caps [64]int32
+	line := name
+	for _, mode := range []const JITMode{JITOff, JITAlways} {
+		SetJIT(mode)
+		ms, n := benchPass(&p, narrow, wide, caps[:], &st)
+		line += "\t" + strconv.FormatFloat(ms, 'f', 3, 64)
+		if mode == JITAlways {
+			line += "\t" + strconv.Itoa(n)
+		}
+	}
+	SetJIT(JITAuto)
+	t.Log(line)
+}
+
+// benchPass returns the best time in milliseconds and the number of matches.
+func benchPass(p *const Prog, narrow []const uint8, wide []const uint16, caps []int32, st *Stack) (float64, int) {
+	n := 0
+	best := 1e9
+	for i := 0; i < benchPasses; i++ {
+		start := time.Now()
+		n = 0
+		at := 0
+		for {
+			r := NoMatch
+			if len(wide) > 0 {
+				r = p.Exec16(wide, at, false, caps[:2*(p.NumGroups()+1)], st)
+			} else {
+				r = p.Exec8(narrow, at, false, caps[:2*(p.NumGroups()+1)], st)
+			}
+			if r != Match {
+				break
+			}
+			n++
+			at = int(caps[1])
+			if caps[0] == caps[1] {
+				at++
+			}
+		}
+		best = min(best, float64(time.Since(start).Nanoseconds())/1e6)
+	}
+	return best, n
+}
+
+// TestBench prints the time per pass in milliseconds, in the interpreter and as
+// machine code, with REGEX_BENCH=1;
+// compare with testdata/bench.js.
+func TestBench(t *testing.T) {
+	if os.Getenv("REGEX_BENCH") == "" {
+		t.Skip("REGEX_BENCH is not set")
+	}
+	text := benchText()
+	h := uint32(0)
+	for _, c := range text {
+		h = h*31 + uint32(c)
+	}
+	if h != 3938708653 {
+		t.Fatalf("the text differs from bench.js: %d", h)
+	}
+	only := os.Getenv("REGEX_ONLY")
+	for _, x := range benchList() {
+		if only == "" || only == x[0] {
+			bench(t, x[0], x[1], x[2], text, []const uint16{})
+		}
+	}
+	wide := benchWide(text)
+	for _, x := range benchWideList() {
+		if only == "" || only == x[0] {
+			bench(t, x[0], x[1], x[2], text, wide)
+		}
+	}
+	if only == "" || only == "catastrophic" {
+		bench(t, "catastrophic", `(?:x+x+)+y`, "g", []const uint8("xxxxxxxxxxxxxxxxxxxx"), []const uint16{})
+	}
+}
+
+// REGEX_PASSES is for profiles.
+var benchPasses = passesFromEnv()
+
+func passesFromEnv() int {
+	n, _ := strconv.Atoi(os.Getenv("REGEX_PASSES"))
+	if n == 0 {
+		n = 8
+	}
+	return n
+}
+
+const tokens = `\s+|\/\/[^\n]*|[A-Za-z_$][\w$]*|0x[0-9a-f]+|\d+(?:\.\d+)?|"(?:[^"\\]|\\.)*"|===|=>|\+=|[-+*\/=;:,.<>(){}\[\]&?#@]|[^\s]`
+
+func benchList() Vec[[3]string] {
+	return Vec[[3]string]{
+		{"literal", `Holmes`, "g"}, {"rare literal", `Moriarty`, "g"}, {"single char", `;`, "g"}, {"words", `\b\w+\b`, "g"},
+		{"word+suffix", `[a-z]+ing`, "g"}, {"email", `[\w.+-]+@[\w-]+\.[\w.-]+`, "g"},
+		{"uri", `[\w]+:\/\/[^\/\s?#]+[^\s?#]+(?:\?[^\s#]*)?(?:#[^\s]*)?`, "g"},
+		{"ip", `(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)`, "g"},
+		{"names", `Sherlock|Holmes|Watson|John`, "g"}, {"keywords", `\b(?:function|return|const|let|var|if|else|for|while)\b`, "g"},
+		{"ignore case", `sherlock`, "gi"}, {"string", `"(?:[^"\\]|\\.)*"`, "g"}, {"date", `(\d{4})-(\d\d)-(\d\d)`, "g"},
+		{"trim", `^\s+|\s+$`, "g"}, {"trailing space", `[ \t]+$`, "gm"}, {"lazy", `\(.*?\)`, "g"}, {"greedy line", `.*comment`, "g"},
+		{"lookahead", `\w+(?= Holmes)`, "g"}, {"lookbehind", `(?<=Sherlock )\w+`, "g"}, {"tokens", tokens, "g"},
+		{"captures", `(\w+)\s(\w+)`, "g"}, {"backreference", `\b(\w+) \1\b`, "g"}, {"unicode props", `\p{Lu}\p{L}+`, "gu"},
+		{"nested", `(?:(?:\w+[ .;]){2})+`, "g"},
+	}
+}
+
+func benchWideList() Vec[[3]string] {
+	return Vec[[3]string]{
+		{"wide words", `[a-z]+ing`, "g"}, {"wide han", `[一-龥]+`, "g"}, {"wide literal", `文字é`, "g"}, {"wide tokens", tokens, "g"},
+		{"wide props", `\p{L}+`, "gu"},
+	}
+}

@@ -1,0 +1,17 @@
+#const s="foo bar baz 12 + 34";const Y=/[a-z]+/y,Z=/\d+/y,G=/([a-z]+)|(\d+)/y,P=/[a-z]+/;
+#function* gen(){let i=0;while(true)yield i++} const M=new Map([[1,2],[3,4],[5,6]]);
+#class D{constructor(){this.m=new Map([["a",1],["b",2]])} *ls(){for(const [k,v] of this.m) yield {k,v}} *all(){for(const x of this.ls()) yield x}}
+#const d=new D;const BIG={a:1,b:"xy",c:[1,2,3],d:{e:null,f:true,g:1.5},h:"hello world"};
+stickyhit: let c=0;for(let i=0;i<n;i++){Y.lastIndex=4;const m=Y.exec(s);c+=m[0].length}
+stickymiss: let c=0;for(let i=0;i<n;i++){Z.lastIndex=4;if(Z.exec(s))c++}
+stickygrp: let c=0;for(let i=0;i<n;i++){G.lastIndex=12;const m=G.exec(s);c+=m[2].length}
+plainhit: let c=0;for(let i=0;i<n;i++){const m=P.exec(s);c+=m[0].length}
+setlast: for(let i=0;i<n;i++){Y.lastIndex=i&15}
+mapiter: let c=0;for(let i=0;i<n;i++)for(const [k,v] of M)c+=v
+genyield: const g=gen();let c=0;for(let i=0;i<n;i++)c+=g.next().value
+genloop: let c=0;for(let i=0;i<n;i++)for(const x of d.ls())c+=x.v
+gennest: let c=0;for(let i=0;i<n;i++)for(const x of d.all())c+=x.v
+json: let c=0;for(let i=0;i<n;i++)c+=JSON.stringify(BIG).length
+jsonstr: let c=0;for(let i=0;i<n;i++)c+=JSON.stringify("hello world, hello").length
+jsonarr: let c=0;for(let i=0;i<n;i++)c+=JSON.stringify([i,2,3]).length
+instof: let c=0;for(let i=0;i<n;i++)if(d instanceof D)c++

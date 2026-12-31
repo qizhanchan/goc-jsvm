@@ -1,0 +1,3663 @@
+package vm
+
+import (
+	"cmp"
+	"slices"
+
+	"github.com/qizhanchan/goc-jsvm/asm"
+	"github.com/qizhanchan/goc-jsvm/regex"
+)
+
+// Bytecode to graph.
+
+type snap struct {
+	blk  int32
+	regs Vec[int32] // the values of all registers, -1: unknown
+}
+
+type oret struct {
+	blk int32
+	v   int32
+}
+
+type phiReg struct{ reg, phi int32 }
+
+// bld builds one function, the compiled or an inlined one.
+type bld struct {
+	vm   VM
+	o    og
+	inl  int32
+	base int32
+	code uintptr
+	bc   bcFlow
+	env  Vec[int32]
+	cur  int32 // the block being filled, -1: nothing gets here
+	i    int32 // the instruction
+	size int32
+	in   Vec[Vec[snap]] // by block of the bytecode: the edges to it so far
+	head Vec[int32]     // the graph's block of a loop header, or -1
+	passed Vec[bool] // it was not reached when its turn came
+	phis Vec[Vec[phiReg]]
+	heads Vec[Vec[int32]] // the registers at a loop's head: without a phi they are the same when it comes round
+	rets Vec[oret]
+	live Vec[uint64] // before each instruction of the block, from its first on
+	mid  Vec[uint64] // while each runs
+	at0  int32
+	fs   int32 // a state that still holds, or -1
+	dirty bool // this instruction has done something already
+	mids int32
+	dep  int32 // the last guard of this instruction, or -1
+	known uintptr // see onode.k
+	reAt  int     // the register flush marks nfRe, or -1
+	lib   bool    // a function of optLib: its caches say nothing about this use
+	nextLib bool
+	args  Vec[int32] // of an inlined call, all
+	empty int32      // the last [], if nothing has been added yet, or -1
+	// The array the arguments of a call with a spread are gathered in, while all
+	// its elements are known: f(a, ...rest) of an inlined function is f(a, x, y).
+	tmpArr   int32
+	tmpElems Vec[int32]
+	tmpTail  int32 // the array spread behind them as the last argument, or -1
+	// The rest parameter's array of an inlined function, and what is in it.
+	restArr   int32
+	restInl   int32
+	restReg   int32
+	restElems Vec[int32]
+}
+
+func (b *const bld) cd() *Code { return unsafe(unsafe.FromAddr[Code](b.code).Raw()) }
+
+func (b *const bld) get(r int) int32 {
+	v := b.env[r]
+	if v < 0 {
+		b.o.fail("register without a value")
+		return 0
+	}
+	return v
+}
+
+func (b *bld) set(r int, v int32) {
+	if old := b.env[r]; old >= 0 && v >= 0 && b.o.at(v).rep == repDbl && b.o.at(old).op == oPhi {
+		// States from before this would keep the old value alive next to the new
+		// one, and a loop has to copy it then.
+		b.fs = -1
+	}
+	b.env[r] = v
+}
+
+// emit appends a node to the current block.
+func (b *bld) emit(op, rep uint8, x, y, z int32, imm uint64) int32 {
+	id := b.o.node(op, rep, x, y, z, imm)
+	b.put(id)
+	return id
+}
+
+func (b *bld) put(id int32) {
+	if b.cur < 0 {
+		return
+	}
+	b.o.at(id).blk = b.cur
+	k := b.o.blk(b.cur)
+	k.n = append(k.n, id)
+}
+
+func (b *bld) val(v Value) int32 {
+	if v.isInt() {
+		return b.emit(oInt, repInt, -1, -1, -1, uint64(uint32(v)))
+	}
+	if v.isNum() {
+		return b.emit(oDbl, repDbl, -1, -1, -1, uint64(v)-dblOffset)
+	}
+	return b.emit(oVal, repTag, -1, -1, -1, uint64(v))
+}
+
+func (b *bld) ld(a int32, off int, mem uint8) int32 {
+	id := b.emit(oLd, repTag, a, -1, -1, uint64(off))
+	b.o.at(id).mem = mem
+	b.o.at(id).dep = b.dep
+	return id
+}
+
+func (b *bld) st(a int32, off int, v int32, mem uint8) {
+	id := b.emit(oSt, repNone, a, v, -1, uint64(off))
+	b.o.at(id).mem = mem
+	b.effect()
+}
+
+func (b *bld) effect() {
+	b.fs = -1
+	b.dirty = true
+}
+
+func (b *const bld) makeState(during bool, at int, pc int32) int32 {
+	g := b.o.g()
+	s := ofs{inl: b.inl, pc: pc, at: int32(len(g.regs)), made: int32(len(g.n))}
+	w := int(b.bc.words)
+	for r := int32(0); int(r) < len(b.env); r++ {
+		m := b.live[at*w+int(r>>6)]
+		if during {
+			m = b.mid[at*w+int(r>>6)]
+		}
+		if m>>uint(r&63)&1 != 0 {
+			if v := b.env[int(r)]; v >= 0 {
+				g.regs = append(g.regs, r, v)
+				s.n++
+			}
+		}
+	}
+	if l := g.inl[int(b.inl)]; l.below > 0 && pc <= max(b.cd().dataRef().restAt, b.cd().dataRef().argsAt) {
+		// opRest is still to come, or done over.
+		for i := int32(0); i < l.below; i++ {
+			g.regs = append(g.regs, i-l.below, b.args[int(i)])
+			s.n++
+		}
+	}
+	g.fs = append(g.fs, s)
+	return int32(len(g.fs) - 1)
+}
+
+// state is the interpreter's state before this instruction, or before an
+// earlier one if nothing has happened since.
+func (b *bld) state() int32 {
+	if b.dirty {
+		b.o.fail("guard after an effect in " + itoa(iop(b.bc.w(b.i))))
+		return 0
+	}
+	if b.fs < 0 || optExact {
+		b.fs = b.makeState(false, int(b.i-b.at0), b.i)
+	}
+	return b.fs
+}
+
+// exact makes the guards of this instruction go on from it and not from an earlier
+// one if its profile says what they rely on, so that learn can correct it.
+func (b *bld) exact() {
+	if !b.dirty && (b.prof() != 0 || b.cd().jitState/jsTry != 0) {
+		b.fs = -1
+	}
+}
+
+// during is the state for a call this instruction makes.
+func (b *bld) during() int32 {
+	if b.mids < 0 {
+		b.mids = b.makeState(true, int(b.i-b.at0), b.i+b.size)
+	}
+	return b.mids
+}
+
+func (b *bld) guard(op, rep uint8, x, y int32, imm uint64) int32 {
+	if b.cur < 0 {
+		return 0
+	}
+	f := b.state()
+	id := b.emit(op, rep, x, y, -1, imm)
+	b.o.at(id).fs = f
+	b.o.at(id).dep = b.dep
+	b.dep = id
+	return id
+}
+
+func (b *bld) call(op, rep uint8, x, y, z int32, imm uint64) int32 {
+	if b.cur < 0 {
+		return 0
+	}
+	f := b.during()
+	id := b.emit(op, rep, x, y, z, imm)
+	b.o.at(id).fs = f
+	b.effect()
+	return id
+}
+
+func (b *bld) deopt() {
+	if b.cur < 0 {
+		return
+	}
+	_ = b.guard(oDeopt, repNone, -1, -1, 0)
+	b.cur = -1
+}
+
+func (b *const bld) slot(r int) uint64 { return uint64(b.base) + uint64(r) }
+
+// flush writes a register to its place on the JS stack.
+func (b *bld) flush(r int) {
+	v := b.get(r)
+	id := b.emit(oStk, repNone, v, -1, -1, b.slot(r))
+	if r == b.reAt {
+		b.o.at(id).fl |= nfRe
+	}
+}
+
+// reOperand is where, from the callee on, a built-in function has the regular
+// expression that it keeps from script if it is the one in the constants (reOwn,
+// reArgOwn); -1 if it is none of those.
+func reOperand(fn uintptr, argc int) int {
+	switch fn {
+	case rawFn(reTest), rawFn(reExecFn):
+		return 1
+	case rawFn(strMatch), rawFn(strReplace), rawFn(strSearch):
+		if argc > 0 {
+			return 2
+		}
+	default:
+	}
+	return -1
+}
+
+// --- blocks ---
+
+// goTo ends block k, going to the bytecode's block t.
+func (b *bld) goTo(k int32, t int32) {
+	if b.head[int(t)] >= 0 {
+		// Back to a loop.
+		h := b.head[int(t)]
+		b.o.edge(k, h)
+		for i := 0; i < len(b.phis[int(t)]); i++ {
+			p := b.phis[int(t)][i]
+			v := b.get(int(p.reg))
+			n := b.o.at(p.phi)
+			n.in = append(n.in, v)
+		}
+		w := int(b.bc.words)
+		for r := 0; r < len(b.env); r++ {
+			if v := b.heads[int(t)][r]; v >= 0 && b.env[r] != v && b.bc.live[int(t)*w+r>>6]>>uint(r&63)&1 != 0 {
+				b.o.fail(bailLoop)
+				return
+			}
+		}
+		return
+	}
+	if b.passed[int(t)] {
+		// Into a loop from elsewhere than its head.
+		b.o.fail("irreducible")
+		return
+	}
+	s := snap{blk: k}
+	s.regs = append(s.regs, b.env[:]...)
+	b.in[int(t)] = append(b.in[int(t)], move s)
+}
+
+func (b *bld) branch(c int32, yes, no int32) {
+	if b.cur < 0 {
+		return
+	}
+	_ = b.emit(oBr, repNone, c, -1, -1, 0)
+	p, q := b.o.newBlock(), b.o.newBlock()
+	b.o.edge(b.cur, p)
+	b.o.edge(b.cur, q)
+	b.goTo(p, yes)
+	b.goTo(q, no)
+	b.cur = -1
+}
+
+// fork ends the current block with a branch on c; it returns the blocks for
+// yes and no.
+func (b *bld) fork(c int32) (int32, int32) {
+	_ = b.emit(oBr, repNone, c, -1, -1, 0)
+	p, q := b.o.newBlock(), b.o.newBlock()
+	b.o.edge(b.cur, p)
+	b.o.edge(b.cur, q)
+	return p, q
+}
+
+// swRun is a run of labels of an opSwitchInt that jump to the same block.
+type swRun struct {
+	from int32 // the first label, counted from the lowest
+	to   int32
+}
+
+// switchInt is opSwitchInt on register r, low its lowest label: comparisons
+// that halve the table each time. While only int32 came, the labels in the
+// table need no test of their own.
+func (b *bld) switchInt(r int, low int32) {
+	if b.cur < 0 {
+		return
+	}
+	x := b.get(r)
+	ext := b.bc.next(b.i)
+	n := int32(iA(ext))
+	other := b.bc.at[int(b.i+2+iBC(ext))]
+	var runs Vec[swRun]
+	for k := int32(0); k < n; k++ {
+		t := b.bc.at[int(b.bc.caseAt(b.i, k))]
+		if len(runs) == 0 || runs[len(runs)-1].to != t {
+			runs = append(runs, swRun{k, t})
+		}
+	}
+	p := b.prof()
+	if p == 0 || b.o.at(x).rep == repInt {
+		k := b.index(x)
+		if low != 0 {
+			l := b.val(intV(low))
+			k = b.emit(oWsub, repInt, k, l, -1, 0)
+		}
+		size := b.val(intV(n))
+		in := b.emit(oCmpI, repBool, k, size, -1, uint64(asm.LO))
+		yes, no := b.fork(in)
+		b.goTo(no, other)
+		b.cur = yes
+		b.switchRuns(k, runs[:])
+		b.cur = -1
+		return
+	}
+	if p&pfOther != 0 {
+		num := b.emit(oTypeIs, repBool, x, -1, -1, tiNum)
+		yes, no := b.fork(num)
+		b.goTo(no, other)
+		b.cur = yes
+	}
+	d := b.guard(oUntagD, repDbl, x, -1, 0)
+	var labels Vec[swRun]
+	for i := 0; i < len(runs); i++ {
+		if runs[i].to == other {
+			continue
+		}
+		end := n
+		if i+1 < len(runs) {
+			end = runs[i+1].from
+		}
+		for k := runs[i].from; k < end; k++ {
+			labels = append(labels, swRun{k, runs[i].to})
+		}
+	}
+	b.switchLabels(d, low, labels[:], other)
+	b.cur = -1
+}
+
+// switchRuns goes to the block of the run that the int32 k is in; the current
+// block is where k is known to be in one of them.
+func (b *bld) switchRuns(k int32, runs []const swRun) {
+	if len(runs) == 1 {
+		b.goTo(b.cur, runs[0].to)
+		return
+	}
+	m := len(runs) / 2
+	at := b.val(intV(runs[m].from))
+	less := b.emit(oCmpI, repBool, k, at, -1, uint64(asm.LO))
+	yes, no := b.fork(less)
+	b.cur = yes
+	b.switchRuns(k, runs[:m])
+	b.cur = no
+	b.switchRuns(k, runs[m:])
+}
+
+// switchLabels is the same for a double d that may be none of the labels.
+func (b *bld) switchLabels(d int32, low int32, labels []const swRun, other int32) {
+	m := len(labels) / 2
+	at := b.emit(oDbl, repDbl, -1, -1, -1, f64bits(float64(low)+float64(labels[m].from)))
+	if len(labels) == 1 {
+		same := b.emit(oCmpD, repBool, d, at, -1, uint64(asm.EQ))
+		yes, no := b.fork(same)
+		b.goTo(yes, labels[0].to)
+		b.goTo(no, other)
+		return
+	}
+	less := b.emit(oCmpD, repBool, d, at, -1, uint64(fcmpConds[0]))
+	yes, no := b.fork(less)
+	b.cur = yes
+	b.switchLabels(d, low, labels[:m], other)
+	b.cur = no
+	b.switchLabels(d, low, labels[m:], other)
+}
+
+// swCase is a label of a switch that is a constant, and the block for it.
+type swCase struct {
+	v  Value
+	to int32
+}
+
+// chain is for the opJSEq of register r with y that begins a switch with
+// labels that are equal only to themselves: constants of scripts that have
+// their values, null and the like. No order of the tests can be told from
+// another, so the labels are searched by their bits. The chain ends where a
+// label is something else; false if it is too short for this.
+func (b *bld) chain(r int, y int32, jumpTo, fall int32) bool {
+	c, ok := b.constOf(y)
+	if b.cur < 0 || !ok || !sameOnly(c) || b.o.at(b.get(r)).rep != repTag {
+		return false
+	}
+	cases := Vec[swCase]{{c, jumpTo}}
+	var tmps Vec[int32]
+	rest := fall
+	for rest >= 0 {
+		from, next := b.bc.b[int(rest)].from, b.bc.b[int(rest)].s0
+		if b.bc.b[int(rest)].back || b.bc.b[int(rest)].to != from+2 {
+			break
+		}
+		load, test := b.bc.w(from), b.bc.w(from+1)
+		if iop(test) != opJSEq || iA(test) != r || iB(test) != iA(load) || iA(load) == r {
+			break
+		}
+		v := Empty
+		switch iop(load) {
+		case opGetGlobal:
+			v = b.vm.lexFixed(icAt(b.ic(int(iBC(load)))))
+		case opNull:
+			v = Null
+		case opUndef:
+			v = Undefined
+		case opTrue:
+			v = True
+		case opFalse:
+			v = False
+		default:
+		}
+		if v == Empty || !sameOnly(v) {
+			break
+		}
+		tmps = append(tmps, int32(iA(load)))
+		seen := false
+		for i := 0; i < len(cases); i++ {
+			seen = seen || cases[i].v == v
+		}
+		if !seen {
+			cases = append(cases, swCase{v, b.bc.at[int(from+2+int32(int16(iC(test))))]})
+		}
+		rest = next
+	}
+	if len(cases) < 4 || rest < 0 {
+		return false
+	}
+	// The registers the labels were in are not written now.
+	w := int(b.bc.words)
+	for i := 0; i <= len(cases); i++ {
+		t := rest
+		if i < len(cases) {
+			t = cases[i].to
+		}
+		for _, q := range tmps {
+			if bsHas(b.bc.live[int(t)*w:int(t)*w+w], q) {
+				return false
+			}
+		}
+	}
+	slices.SortFunc(cases[:], func(p, q swCase) int { return cmp.Compare(p.v, q.v) })
+	b.cases(b.get(r), cases[:], rest)
+	b.cur = -1
+	return true
+}
+
+func (b *bld) cases(x int32, cs []const swCase, rest int32) {
+	m := len(cs) / 2
+	at := b.val(cs[m].v)
+	if len(cs) == 1 {
+		same := b.emit(oSame, repBool, x, at, -1, 0)
+		yes, no := b.fork(same)
+		b.goTo(yes, cs[0].to)
+		b.goTo(no, rest)
+		return
+	}
+	less := b.emit(oSame, repBool, x, at, -1, uint64(asm.LO))
+	yes, no := b.fork(less)
+	b.cur = yes
+	b.cases(x, cs[:m], rest)
+	b.cur = no
+	b.cases(x, cs[m:], rest)
+}
+
+// start enters the bytecode's block t; false if nothing leads there.
+func (b *bld) start(t int32) bool {
+	b.fs = -1
+	n := len(b.in[int(t)])
+	if n == 0 {
+		return false
+	}
+	w := int(b.bc.words)
+	nregs := len(b.env)
+	back := b.bc.b[int(t)].back
+	if n == 1 && !back {
+		b.cur = b.in[int(t)][0].blk
+		for r := 0; r < nregs; r++ {
+			b.env[r] = b.in[int(t)][0].regs[r]
+		}
+	} else {
+		m := b.o.newBlock()
+		for i := 0; i < n; i++ {
+			b.o.edge(b.in[int(t)][i].blk, m)
+		}
+		b.cur = m
+		for r := 0; r < nregs; r++ {
+			if b.bc.live[int(t)*w+r>>6]>>uint(r&63)&1 == 0 {
+				b.env[r] = -1
+				continue
+			}
+			v := b.in[int(t)][0].regs[r]
+			same := true
+			some := v < 0
+			for i := 1; i < n; i++ {
+				x := b.in[int(t)][i].regs[r]
+				if x != v {
+					same = false
+				}
+				if x < 0 {
+					some = true
+				}
+			}
+			if some {
+				b.env[r] = -1
+				continue
+			}
+			if !same {
+				p := b.o.node(oPhi, repTag, -1, -1, -1, 0)
+				for i := 0; i < n; i++ {
+					b.o.phiIn(p, b.in[int(t)][i].regs[r])
+				}
+				b.put(p)
+				v = p
+			}
+			b.env[r] = v
+		}
+	}
+	b.in[int(t)].Clear()
+	if back {
+		// The block so far is what comes before the loop: guards moved out of
+		// the loop go there.
+		at := b.bc.b[int(t)].from
+		b.blockLive(t)
+		out := b.makeState(false, 0, at)
+		b.o.blk(b.cur).out = out
+		h := b.o.newBlock()
+		b.o.edge(b.cur, h)
+		b.o.blk(h).head = true
+		b.cur = h
+		b.head[int(t)] = h
+		wr := b.bc.written(at, nregs)
+		all := b.o.g().why&whyAllPhis != 0
+		b.heads[int(t)] = make(Vec[int32], nregs)
+		for r := 0; r < nregs; r++ {
+			b.heads[int(t)][r] = -1
+		}
+		for r := 0; r < nregs; r++ {
+			if b.env[r] < 0 {
+				continue
+			}
+			if b.bc.live[int(t)*w+r>>6]>>uint(r&63)&1 == 0 {
+				continue
+			}
+			if !all && !wr[r] {
+				// What it is stays known in the loop: a function can be inlined.
+				b.heads[int(t)][r] = b.env[r]
+				continue
+			}
+			p := b.o.node(oPhi, repTag, -1, -1, -1, 0)
+			b.o.phiIn(p, b.env[r])
+			b.put(p)
+			b.phis[int(t)] = append(b.phis[int(t)], phiReg{int32(r), p})
+			b.env[r] = p
+		}
+	}
+	return true
+}
+
+// blockLive computes what is live at each instruction of the block t.
+func (b *bld) blockLive(t int32) {
+	w := int(b.bc.words)
+	from, to := b.bc.b[int(t)].from, b.bc.b[int(t)].to
+	b.at0 = from
+	b.live.Clear()
+	b.mid.Clear()
+	for i := 0; i < int(to-from)*w; i++ {
+		b.live = append(b.live, 0)
+		b.mid = append(b.mid, 0)
+	}
+	set := make(Vec[uint64], w)
+	var next Vec[int32]
+	b.bc.succs(int(t), &next)
+	if s := b.bc.b[int(t)].later; s >= 0 {
+		next = append(next, s)
+	}
+	for _, s := range next {
+		for q := 0; q < w; q++ {
+			set[q] |= b.bc.live[int(s)*w+q]
+		}
+	}
+	starts := Vec[int32]{}
+	var u bcUse
+	for i := from; i < to; {
+		starts = append(starts, i)
+		bcOperands(&u, b.bc.w(i), b.bc.next(i))
+		i += u.size
+	}
+	for q := len(starts) - 1; q >= 0; q-- {
+		i := starts[q]
+		bcOperands(&u, b.bc.w(i), b.bc.next(i))
+		uses := u
+		// First without the uses: that is the state while it runs.
+		tmp := make(Vec[uint64], w)
+		for z := 0; z < w; z++ {
+			tmp[z] = set[z]
+		}
+		b.bc.step(b.cd(), set[:], i)
+		for z := 0; z < w; z++ {
+			b.live[int(i-from)*w+z] = set[z]
+		}
+		b.bc.stepMid(b.cd(), tmp[:], i)
+		if uses.mut >= 0 {
+			bsDel(tmp[:], uses.mut)
+		}
+		for z := 0; z < w; z++ {
+			b.mid[int(i-from)*w+z] = tmp[z]
+		}
+	}
+}
+
+func (o og) build(vm VM, code *Code, entry int32) {
+	if code.nins > maxInsns || code.nregs > 400 {
+		o.fail("too big")
+		return
+	}
+	fl := analyze(code, entry)
+	if fl.bad != "" {
+		o.fail(fl.bad)
+		return
+	}
+	g := o.g()
+	g.top = int32(code.nregs)
+	first := o.newBlock()
+	b := newBld(vm, o, code, move fl)
+	b.cur = first
+	fn := b.emit(oFrame, repTag, -1, -1, -1, ofFn)
+	env := b.emit(oFrame, repTag, -1, -1, -1, ofEnv)
+	this := b.emit(oThis, repTag, -1, -1, -1, 0)
+	g.inl = append(g.inl, oinl{code: unsafe.Of(code).Addr(), info: code.info, parent: -1, parentFs: -1, fn: fn, nt: -1, env: env, this: this})
+	w := int(b.bc.words)
+	t := b.bc.at[int(entry)]
+	for r := 0; r < len(b.env); r++ {
+		if b.bc.live[int(t)*w+r>>6]>>uint(r&63)&1 != 0 {
+			b.env[r] = b.emit(oArg, repTag, -1, -1, -1, uint64(r))
+		}
+	}
+	b.goTo(first, t)
+	b.body()
+	op := oRet
+	if code.flags&(cfGenerator|cfAsync) != 0 {
+		op = oRetLong
+	}
+	for i := 0; i < len(b.rets); i++ {
+		r := b.rets[i]
+		b.cur = r.blk
+		_ = b.emit(op, repNone, r.v, -1, -1, 0)
+	}
+}
+
+func newBld(vm VM, o og, code *Code, move fl bcFlow) bld {
+	b := bld{vm: vm, o: o, code: unsafe.Of(code).Addr(), cur: -1, fs: -1, mids: -1, dep: -1, empty: -1, tmpArr: -1, tmpTail: -1, restArr: -1, reAt: -1}
+	n := len(fl.b)
+	if len(fl.loops) > 0 {
+		o.g().loops = true
+	}
+	b.bc = move fl
+	for i := 0; i < n; i++ {
+		b.in = append(b.in, Vec[snap]{})
+		b.phis = append(b.phis, Vec[phiReg]{})
+		b.heads = append(b.heads, Vec[int32]{})
+		b.head = append(b.head, -1)
+		b.passed = append(b.passed, false)
+	}
+	for i := uint32(0); i < code.nregs; i++ {
+		b.env = append(b.env, -1)
+	}
+	return move b
+}
+
+func (b *bld) body() {
+	var u bcUse
+	for k := 0; k < len(b.bc.rpo) && !b.o.failed(); k++ {
+		t := b.bc.rpo[k]
+		if !b.start(t) {
+			b.passed[int(t)] = true
+			continue
+		}
+		b.blockLive(t)
+		b.i = b.bc.b[int(t)].from
+		end := b.bc.b[int(t)].to
+		for b.i < end && b.cur >= 0 && !b.o.failed() {
+			bcOperands(&u, b.bc.w(b.i), b.bc.next(b.i))
+			b.size = u.size
+			b.dirty = false
+			b.dep = -1
+			b.mids = -1
+			b.ins(&u, t)
+			b.i += u.size
+		}
+		if b.cur >= 0 {
+			if s := b.bc.b[int(t)].s0; s >= 0 {
+				k2 := b.cur
+				b.goTo(k2, s)
+			}
+			b.cur = -1
+		}
+	}
+}
+
+// --- instructions ---
+
+func (b *const bld) prof() uint8 { return ld8(b.cd().prof + uintptr(b.i)) }
+
+// pcAfter is the address behind an instruction of one word.
+func (b *const bld) pcAfter() uint64 { return uint64(b.cd().ins) + uint64(b.i+1)*8 }
+
+func (b *const bld) ic(k int) uintptr { return b.cd().ics + uintptr(k)*icSize }
+
+func (b *const bld) konst(k int) Value { return valsAt(b.cd().consts, k) }
+
+func (b *bld) ins(u *const bcUse, t int32) {
+	w := b.bc.w(b.i)
+	A, B, C := iA(w), iB(w), iC(w)
+	bc := iBC(w)
+	jumpTo, fall := int32(-1), int32(-1)
+	if u.kind == bkCond || u.kind == bkJump {
+		jumpTo = b.bc.b[int(t)].s1
+		fall = b.bc.b[int(t)].s0
+	}
+	switch op := iop(w); op {
+	case opNop, opExt, opSwitchVals:
+	case opConst:
+		v := b.val(b.konst(int(bc)))
+		b.set(A, v)
+	case opInt:
+		v := b.val(intV(bc))
+		b.set(A, v)
+	case opUndef:
+		b.setVal(A, Undefined)
+	case opNull:
+		b.setVal(A, Null)
+	case opTrue:
+		b.setVal(A, True)
+	case opFalse:
+		b.setVal(A, False)
+	case opEmpty:
+		b.setVal(A, Empty)
+	case opMove:
+		if C != 0 {
+			b.generic(u)
+			return
+		}
+		v := b.get(B)
+		b.set(A, v)
+	case opThis:
+		b.set(A, b.o.g().inl[int(b.inl)].this)
+	case opSloppyThis:
+		b.sloppyThis(A)
+	case opFunc:
+		b.set(A, b.o.g().inl[int(b.inl)].fn)
+	case opNewTarget:
+		if b.inl == 0 {
+			v := b.emit(oFrame, repTag, -1, -1, -1, ofNT)
+			b.set(A, v)
+		} else if b.o.g().inl[int(b.inl)].isNew {
+			b.set(A, b.o.g().inl[int(b.inl)].nt)
+		} else {
+			b.setVal(A, Undefined)
+		}
+	case opNewEnv:
+		p := b.o.g().inl[int(b.inl)].env
+		if B != noReg {
+			p = b.get(B)
+		}
+		v := b.emit(oNewEnv, repTag, p, -1, -1, uint64(C))
+		b.set(A, v)
+	case opGetEnv:
+		p := b.get(B)
+		v := b.ld(p, envHdr+C*8, mEnv)
+		b.set(A, v)
+	case opSetEnv:
+		p := b.get(A)
+		v := b.get(C)
+		b.st(p, envHdr+B*8, v, mEnv)
+	case opGetUp:
+		if n := b.o.at(b.o.g().inl[int(b.inl)].fn); B == 0 && n.op == oVal && infoFlags(b.cd().info)&ifFields != 0 {
+			// Nothing writes to this environment.
+			b.setVal(A, ldv(uintptr(Obj(n.x).f(fnEnv))+envHdr+uintptr(C)*8))
+			return
+		}
+		p := b.up(B)
+		v := b.ld(p, envHdr+C*8, mEnv)
+		b.set(A, v)
+	case opSetUp:
+		p := b.up(A)
+		v := b.get(C)
+		b.st(p, envHdr+B*8, v, mEnv)
+	case opTDZ:
+		v := b.get(A)
+		if n := b.o.at(v); n.op == oVal && n.x == 0 {
+			b.deopt()
+		} else {
+			_ = b.guard(oCkFull, repNone, v, -1, 0)
+		}
+	case opGetRef:
+		p := b.get(B)
+		v := b.ld(p, 8, mEnv)
+		b.set(A, v)
+	case opSetRef:
+		p := b.get(A)
+		v := b.get(B)
+		b.st(p, 8, v, mEnv)
+	case opThrowConst, opThrow, opThrowMsg:
+		b.deopt()
+	case opGetGlobal, opTypeofGlobal:
+		b.getGlobal(op == opTypeofGlobal, A, int(bc))
+	case opSetGlobal:
+		b.setGlobal(A, int(bc))
+	case opGetSuper:
+		if !b.superGet(A, B, C, b.bc.next(b.i)) {
+			b.generic(u)
+		}
+	case opGetProp:
+		b.exact()
+		b.getProp(A, B, C)
+	case opGetLen:
+		if e := icAt(b.ic(C)); e.kind != icNone || e.seen != 0 || b.o.at(b.get(B)).op == oArgsObj || b.prof()&pfOther != 0 {
+			b.getProp(A, B, C)
+			return
+		}
+		a := b.get(B)
+		v := b.guard(oLen, repInt, a, -1, 0)
+		b.set(A, v)
+	case opSetProp:
+		b.exact()
+		b.setProp(A, B, C)
+	case opDefField:
+		b.defField(A, B, C)
+	case opGetElem:
+		b.exact()
+		b.getElem(A, B, C)
+	case opSetElem:
+		b.exact()
+		b.setElem(A, B, C)
+	case opAdd, opSub, opMul, opDiv, opMod, opExp, opAnd, opOr, opXor, opShl, opSar, opShr:
+		x := b.get(B)
+		y := b.get(C)
+		b.arith(op, A, x, y)
+	case opAddI, opSubI, opAndI, opOrI, opShlI, opSarI, opShrI:
+		x := b.get(B)
+		y := b.val(intV(int32(int16(C))))
+		k := op
+		switch op {
+		case opAddI:
+			k = opAdd
+		case opSubI:
+			k = opSub
+		default:
+			k = immToReg(op)
+		}
+		b.arith(k, A, x, y)
+	case opInc, opDec:
+		x := b.get(B)
+		k := int32(1)
+		if op == opDec {
+			k = -1
+		}
+		y := b.val(intV(k))
+		b.arith(opAdd, A, x, y)
+	case opNeg:
+		x := b.get(B)
+		v := int32(0)
+		switch p := b.prof(); {
+		case p == 0:
+			v = b.guard(oIneg, repInt, x, -1, 0)
+		case p&pfOther == 0:
+			v = b.guard(oDneg, repDbl, x, -1, 0)
+		default:
+			z := b.val(intV(0))
+			v = b.call(oArith, repTag, x, z, -1, b.pcAfter())
+		}
+		b.set(A, v)
+	case opBitNot:
+		x := b.get(B)
+		if b.prof() == 0 {
+			v := b.guard(oInot, repInt, x, -1, 0)
+			b.set(A, v)
+			return
+		}
+		if b.prof()&^(pfDouble|pfOdd) == 0 {
+			y := b.guard(oTrunc, repInt, x, -1, 0)
+			v := b.guard(oInot, repInt, y, -1, 0)
+			b.set(A, v)
+			return
+		}
+		z := b.val(intV(0))
+		v := b.call(oArith, repTag, x, z, -1, b.pcAfter())
+		b.set(A, v)
+	case opPlus, opToNumeric:
+		x := b.get(B)
+		if r := b.o.at(x).rep; r == repInt || r == repDbl {
+			b.set(A, x)
+			return
+		}
+		if b.prof()&^pfDouble == 0 {
+			_ = b.guard(oCkNum, repNone, x, -1, 0)
+			b.set(A, x)
+			return
+		}
+		z := b.val(intV(0))
+		v := b.call(oArith, repTag, x, z, -1, b.pcAfter())
+		b.set(A, v)
+	case opNot:
+		x := b.get(B)
+		if c, ok := b.constOf(x); ok && !c.isCell() {
+			b.setVal(A, boolV(!b.vm.truthy(c)))
+			return
+		}
+		v := b.emit(oNot, repBool, x, -1, -1, 0)
+		b.set(A, v)
+	case opTypeof:
+		x := b.get(B)
+		v := b.emit(oTypeof, repTag, x, -1, -1, 0)
+		b.set(A, v)
+	case opEq, opNe, opSEq, opSNe:
+		x := b.get(B)
+		y := b.get(C)
+		v := b.equal(x, y, op >= opSEq, op == opEq || op == opSEq)
+		b.set(A, v)
+	case opLt, opLe, opGt, opGe:
+		x := b.get(B)
+		y := b.get(C)
+		v := b.compare(op-opLt, x, y)
+		b.set(A, v)
+	case opToStr:
+		x := b.get(B)
+		v := b.call(oToStr, repTag, x, -1, -1, uint64(C))
+		b.set(A, v)
+	case opConcat:
+		for r := B; r < B+C; r++ {
+			b.flush(r)
+		}
+		v := b.call(oConcat, repTag, -1, -1, -1, b.slot(B))
+		b.o.at(v).y = uint64(C)
+		b.set(A, v)
+	case opJmp:
+		k := b.cur
+		b.goTo(k, jumpTo)
+		b.cur = -1
+	case opLoop:
+		_ = b.guard(oLoop, repNone, -1, -1, 0)
+	case opJT:
+		x := b.get(A)
+		b.branch(x, jumpTo, fall)
+	case opJF:
+		x := b.get(A)
+		b.branch(x, fall, jumpTo)
+	case opJNullish, opJNotNullish:
+		x := b.get(A)
+		v := b.emit(oNullish, repBool, x, -1, -1, 0)
+		if op == opJNullish {
+			b.branch(v, jumpTo, fall)
+		} else {
+			b.branch(v, fall, jumpTo)
+		}
+	case opJUndef, opJNotUndef:
+		x := b.get(A)
+		y := b.val(Undefined)
+		v := b.emit(oSame, repBool, x, y, -1, 0)
+		if op == opJUndef {
+			b.branch(v, jumpTo, fall)
+		} else {
+			b.branch(v, fall, jumpTo)
+		}
+	case opJLt, opJLe, opJGt, opJGe, opJNLt, opJNLe, opJNGt, opJNGe:
+		x := b.get(A)
+		y := b.get(B)
+		v := b.compare((op-opJLt)&3, x, y)
+		if op < opJNLt {
+			b.branch(v, jumpTo, fall)
+		} else {
+			b.branch(v, fall, jumpTo)
+		}
+	case opJEq, opJNe, opJSEq, opJSNe:
+		x := b.get(A)
+		y := b.get(B)
+		if op == opJSEq && b.chain(A, y, jumpTo, fall) {
+			return
+		}
+		v := b.equal(x, y, op >= opJSEq, true)
+		if op == opJEq || op == opJSEq {
+			b.branch(v, jumpTo, fall)
+		} else {
+			b.branch(v, fall, jumpTo)
+		}
+	case opSwitchInt:
+		b.switchInt(A, bc)
+	case opCall, opNew:
+		b.callOp(op == opNew, A, B, C)
+	case opRet:
+		v := b.get(A)
+		if l := &b.o.g().inl[int(b.inl)]; b.inl != 0 && l.isNew && b.cd().flags&cfDerived == 0 {
+			this := l.this
+			if v != this && !b.ctorValue(v) {
+				return
+			}
+			if n := b.o.at(v); n.op == oVal && !Value(n.x).isObj() {
+				v = this
+			}
+		}
+		b.ret(v)
+	case opGenStart, opYield, opAwait:
+		b.fs = -1
+		_ = b.guard(oSuspend, repNone, -1, -1, 0)
+		b.cur = -1
+	case opRetUndef:
+		v := b.val(Undefined)
+		if l := &b.o.g().inl[int(b.inl)]; b.inl != 0 && l.isNew && b.cd().flags&cfDerived == 0 {
+			v = l.this
+		}
+		b.ret(v)
+	case opCtorRet:
+		x := b.get(A)
+		y := b.get(B)
+		if b.inl != 0 {
+			if n := b.o.at(x); n.op == oVal && Value(n.x) == Undefined && b.o.at(y).op != oVal {
+				b.notEmpty(y)
+				b.ret(y)
+				return
+			}
+			if x == y {
+				b.notEmpty(y)
+				b.ret(y)
+				return
+			}
+			if n := b.o.at(x); n.op == oVal && !Value(n.x).isObj() {
+				b.cd().dataRef().apart = true
+				b.o.fail(bailCtor)
+				return
+			}
+			if b.ctorValue(x) {
+				b.ret(x)
+			}
+			return
+		}
+		v := b.call(oCtorRet, repTag, x, y, -1, 0)
+		_ = b.emit(oRetLong, repNone, v, -1, -1, 0)
+		b.cur = -1
+	case opRegExp, opRegExpOnce, opRegExpArg:
+		// Without g and y nothing can tell a copy from the one it is made of.
+		m := b.konst(B)
+		if !m.isKind(KRegExp) || reDataOf(Obj(m)).flags&(regex.Global|regex.Sticky) != 0 {
+			b.generic(u)
+			return
+		}
+		v := b.emit(oNewRe, repTag, -1, -1, -1, uint64(m))
+		if op == opRegExpOnce {
+			b.o.at(v).y = 1 // see jCopyRe
+		}
+		b.set(A, v)
+	case opNewObject:
+		sh := Shape(b.vm.in(rObjectShape))
+		room := defaultInline
+		if B > defaultInline {
+			sh = b.vm.rootShape(b.vm.in(rObjectProto), B, clsPlain)
+			room = B
+		}
+		v := b.emit(oNewObj, repTag, -1, -1, -1, uint64(sh.id()))
+		b.o.at(v).y = uint64(room)
+		b.set(A, v)
+	case opNewArray:
+		if n := w >> 32; n != 0 {
+			if n > 16 {
+				b.generic(u)
+				return
+			}
+			v := b.emit(oNewArrN, repTag, -1, -1, -1, n)
+			b.set(A, v)
+			return
+		}
+		v := b.emit(oNewArr, repTag, -1, -1, -1, 0)
+		b.set(A, v)
+		b.empty = v
+		b.tmpArr = v
+		b.tmpTail = -1
+		b.tmpElems.Clear()
+	case opArrPush:
+		b.empty = -1
+		o := b.get(A)
+		v := b.get(B)
+		if o == b.tmpArr {
+			b.tmpElems = append(b.tmpElems, v)
+		}
+		id := b.emit(oArrPush, repNone, o, v, -1, 0)
+		b.o.at(id).mem = mElem
+		b.effect()
+	case opClosure:
+		p := b.o.g().inl[int(b.inl)].env
+		if e := iA(b.bc.next(b.i)); e != noReg {
+			p = b.get(e)
+		}
+		v := b.emit(oClosure, repTag, p, -1, -1, uint64(b.konst(int(bc))))
+		b.set(A, v)
+	case opCheckSuper:
+		f := b.nowInFrame(b.get(B))
+		if n := b.o.at(f); n.op == oVal && Value(n.x).isKind(KFunc) {
+			s := Obj(n.x).shape(b.vm)
+			_ = b.guard(oCkShape, repNone, f, -1, uint64(s.id()))
+			b.setVal(A, s.proto())
+			return
+		}
+		b.generic(u)
+	case opSuperCall:
+		args := Vec[int32]{}
+		for i := 0; i < B; i++ {
+			args = append(args, b.get(A+2+i))
+		}
+		f := b.get(A)
+		nt := b.nowInFrame(b.get(A + 1))
+		if !b.super(C, A, f, nt, args[:]) {
+			b.generic(u)
+		}
+	case opRest:
+		l := b.o.g().inl[int(b.inl)]
+		if b.inl == 0 {
+			n := b.emit(oInt, repInt, -1, -1, -1, uint64(B))
+			v := b.call(oRun, repTag, n, -1, -1, uint64(rawFn(jRest)))
+			b.set(A, v)
+			return
+		}
+		if x := b.bc.next(b.i); iop(x) == opSuperSpread && A == iA(x)+2 {
+			// constructor(...args) { super(...args); }: both at once.
+			f := b.get(iA(x))
+			nt := b.get(iA(x) + 1)
+			sh := b.arrayShape(f, nt, b.args[:])
+			if n := b.o.at(f); n.op == oVal && (b.thisShape(nt, Obj(n.x)) != 0 && b.superCode(Value(n.x)) || sh != 0) {
+				b.guardThis(nt)
+				count := int32(-1)
+				if sh != 0 {
+					// What can fail comes before the array left out here is missed.
+					a := int32(-1)
+					if len(b.args) == 1 {
+						a = b.args[0]
+					}
+					count = b.arrayArg(a)
+				}
+				b.i++
+				b.size = 1
+				b.fs = -1
+				b.mids = -1
+				args := Vec[int32]{}
+				for i := 0; i < len(b.args); i++ {
+					args = append(args, b.args[i])
+				}
+				if sh != 0 {
+					b.subArray(iC(x), count, sh)
+					return
+				}
+				_ = b.super(iC(x), iA(x), f, nt, args[:])
+				return
+			}
+		}
+		b.restElems.Clear()
+		if n := int(l.argc) - B; n > 0 {
+			v := b.emit(oNewArrN, repTag, -1, -1, -1, uint64(n))
+			for i := B; i < int(l.argc); i++ {
+				id := b.emit(oArrPush, repNone, v, b.args[i], -1, 0)
+				b.o.at(id).mem = mElem
+				b.restElems = append(b.restElems, b.args[i])
+			}
+			b.set(A, v)
+			b.effect()
+			b.restArr, b.restInl, b.restReg = v, b.inl, int32(A)
+			return
+		}
+		v := b.emit(oNewArr, repTag, -1, -1, -1, 0)
+		b.set(A, v)
+		b.restArr, b.restInl, b.restReg = v, b.inl, int32(A)
+	case opBindThis:
+		if n := b.o.at(b.get(A)); n.op == oVal && Value(n.x) == Empty {
+			return
+		}
+		b.generic(u)
+	case opCheckThis:
+		x := b.get(A)
+		if n := b.o.at(x); n.op == oVal && Value(n.x) == Empty {
+			b.generic(u)
+			return
+		}
+		b.notEmpty(x)
+	case opInstanceOf:
+		if b.prof()&pfOther != 0 {
+			b.generic(u)
+			return
+		}
+		x, f := b.get(B), b.get(C)
+		v := b.guard(oInstOf, repBool, x, f, 0)
+		b.set(A, v)
+	case opFieldsOf:
+		f := b.get(B)
+		if n := b.o.at(f); n.op == oVal {
+			// They are set before anything can call the class.
+			b.setVal(A, fieldsOf(Value(n.x)))
+			return
+		}
+		v := b.ld(f, objFields+fnFields*8, mConst)
+		b.set(A, v)
+	case opInitField:
+		b.addField(u, A, -1, B, C)
+	case opDefPriv:
+		b.addField(u, A, B, C, int(iBC(b.bc.next(b.i))))
+	case opGetPriv:
+		b.getPriv(u, A, B, C, int(iBC(b.bc.next(b.i))))
+	case opSetPriv:
+		b.setPriv(u, A, B, C, int(iBC(b.bc.next(b.i))))
+	case opForIn:
+		x := b.get(B)
+		v := b.call(oRun, repTag, x, -1, -1, uint64(rawFn(jForIn)))
+		b.set(A, v)
+	case opArgs:
+		if b.inl != 0 && b.o.g().why&whyNoArgs == 0 {
+			v := b.emit(oArgsObj, repTag, -1, -1, -1, uint64(b.inl))
+			b.set(A, v)
+			return
+		} else if b.inl != 0 {
+			b.o.fail(bailArgs)
+			return
+		}
+		if B != 0 {
+			b.generic(u)
+			return
+		}
+		v := b.call(oRun, repTag, -1, -1, -1, uint64(rawFn(jPlainArgs)))
+		b.set(A, v)
+	case opForInNext:
+		it := b.get(B)
+		v := b.call(oForNext, repTag, it, -1, -1, 0)
+		b.set(A, v)
+		y := b.val(NotFound)
+		j := b.emit(oSame, repBool, v, y, -1, 0)
+		b.branch(j, jumpTo, fall)
+	case opCheckObj:
+		if b.cd().jitState/jsTry >= 2 {
+			b.generic(u)
+			return
+		}
+		_ = b.guard(oCkObj, repNone, b.get(A), -1, 0)
+	case opToKey:
+		x := b.get(B)
+		if C != 0 {
+			if b.cd().jitState/jsTry >= 2 {
+				b.generic(u)
+				return
+			}
+			_ = b.guard(oCkObj, repNone, x, -1, 0)
+			b.set(A, x)
+			return
+		}
+		if n := b.o.at(x); n.rep == repInt || n.op == oVal && (Value(n.x).isInt() || Value(n.x).isStr()) {
+			b.set(A, x)
+			return
+		}
+		// What it is for says whether it is an index.
+		if w := b.bc.next(b.i); iop(w) == opGetElem && iC(w) == A && ld8(b.cd().prof+uintptr(b.i)+1)&pfOther == 0 {
+			k := b.index(x)
+			b.set(A, k)
+			return
+		}
+		b.generic(u)
+	case opGetIter:
+		if p := b.prof(); C == 0 && p != 0 && p&^(pfMap|pfSet) == 0 {
+			b.collIter(A, B, p)
+			return
+		}
+		if b.prof() != 0 || C != 0 {
+			b.generic(u)
+			return
+		}
+		x := b.get(B)
+		b.iterPlain(x)
+		b.set(A, x)
+		b.setVal(A+1, Undefined)
+		b.setVal(A+2, intV(0))
+	case opIterClose:
+		s := b.get(A + 2)
+		if n := b.o.at(s); n.rep == repInt || n.op == oVal && (Value(n.x).isInt() || Value(n.x) == Null) {
+			return
+		}
+		if n := b.o.at(s); b.prof() != 0 || n.op == oVal && Value(n.x) == Undefined {
+			b.generic(u)
+			return
+		}
+		_ = b.guard(oUntagI, repInt, s, -1, 0)
+	case opArrSpread:
+		x := b.bc.next(b.i)
+		o := b.get(A)
+		if v := b.get(B); o == b.tmpArr && v == b.restArr && b.inl == b.restInl && b.prof() == 0 && b.restOnlySpread() {
+			// ...rest of an inlined function: what it has is known.
+			b.empty = -1
+			b.iterPlain(v)
+			for i := 0; i < len(b.restElems); i++ {
+				id := b.emit(oArrPush, repNone, o, b.restElems[i], -1, 0)
+				b.o.at(id).mem = mElem
+				b.tmpElems = append(b.tmpElems, b.restElems[i])
+			}
+			b.effect()
+			return
+		}
+		if o == b.tmpArr && o != b.empty && iop(x) == opCallSpread && iA(x)+2 == A && b.prof() == 0 && len(b.tmpElems) <= 12 && b.tmpTail < 0 {
+			// f(x, y, ...a): with the array last, its elements go right to the stack.
+			v := b.get(B)
+			b.iterPlain(v)
+			b.tmpTail = v
+			return
+		}
+		if o == b.tmpArr {
+			b.tmpArr = -1
+		}
+		if o == b.empty && iop(x) == opCallSpread && iA(x)+2 == A && b.prof() == 0 {
+			// f(...x): the elements go from there right to the stack.
+			v := b.get(B)
+			b.iterPlain(v)
+			b.set(A, v)
+			return
+		}
+		b.generic(u)
+	case opCallSpread:
+		if a := b.get(A + 2); a == b.tmpArr && b.tmpTail >= 0 {
+			k := len(b.tmpElems)
+			b.flush(A)
+			b.flush(A + 1)
+			for i := 0; i < k; i++ {
+				_ = b.emit(oStk, repNone, b.tmpElems[i], -1, -1, b.slot(A+2+i))
+			}
+			_ = b.emit(oStk, repNone, b.tmpTail, -1, -1, b.slot(A+2+k))
+			b.need(A + 3 + k)
+			b.tmpArr, b.tmpTail = -1, -1
+			v := b.call(oCallArr, repTag, -1, -1, -1, b.slot(A))
+			b.o.at(v).y = 2 | uint64(k)<<8
+			b.set(C, v)
+			return
+		}
+		if a := b.get(A + 2); a == b.tmpArr && len(b.tmpElems) <= 12 && b.cd().jitState/jsTry == 0 {
+			b.tmpArr = -1
+			b.knownSpread(C, A)
+			return
+		}
+		for r := A; r < A+3; r++ {
+			b.flush(r)
+		}
+		b.need(A + 3)
+		v := b.call(oCallArr, repTag, -1, -1, -1, b.slot(A))
+		b.set(C, v)
+	case opIn:
+		x := b.get(B)
+		y := b.get(C)
+		v := b.call(oIn, repTag, x, y, -1, 0)
+		b.set(A, v)
+	case opIterNext:
+		if p := b.prof(); p&pfOther != 0 || jumpTo == fall && p != 0 || p&(pfColl|pfEntries) != 0 && p != pfColl && p != pfEntries {
+			b.genericNext(u, jumpTo, fall)
+			return
+		} else if p&(pfColl|pfEntries) != 0 {
+			b.collNext(A, B, p == pfEntries, jumpTo, fall)
+			return
+		}
+		b.arrayNext(A, B, jumpTo, fall)
+	case opIterResult:
+		b.genericNext(u, jumpTo, fall)
+	default:
+		b.generic(u)
+	}
+}
+
+// iterPlain makes sure that x is an array that nothing special happens to when
+// iterated over.
+func (b *bld) iterPlain(x int32) {
+	vm := b.vm
+	ap := Obj(vm.in(rArrayProto))
+	if b.cd().jitState/jsTry == 0 && vm.arrayIterProtoOK() {
+		vm.holdFuncs(ap)
+		vm.holdFuncs(Obj(vm.in(rArrayIterProto)))
+		_ = b.guard(oCkShape, repNone, x, -1, uint64(Shape(vm.in(rArrayShape)).id()))
+		_ = b.guard(oCkArr, repNone, x, -1, 0)
+		_ = b.guard(oCkEpoch, repNone, -1, -1, uint64(vm.s().epoch))
+		return
+	}
+	v := b.emit(oRun, repTag, x, -1, -1, uint64(rawFn(jIterPlain)))
+	b.o.at(v).fs = b.during()
+	_ = b.guard(oCkVal, repNone, v, -1, uint64(True))
+}
+
+// arrayNext is opIterNext while the iterator is an array and an index.
+func (b *bld) arrayNext(d, it int, jumpTo, fall int32) {
+	a := b.get(it)
+	_ = b.guard(oCkArr, repNone, a, -1, 0)
+	n := b.guard(oLen, repInt, a, -1, 0)
+	i := b.get(it + 2)
+	i = b.index(i)
+	if jumpTo == fall {
+		_ = b.guard(oCkIdx, repNone, i, n, 0)
+	} else {
+		less := b.emit(oCmpI, repBool, i, n, -1, uint64(asm.LO))
+		_ = b.state()
+		_ = b.emit(oBr, repNone, less, -1, -1, 0)
+		more, done := b.o.newBlock(), b.o.newBlock()
+		b.o.edge(b.cur, more)
+		b.o.edge(b.cur, done)
+		old, st := b.env[d], b.env[it+2]
+		b.cur = done
+		b.setVal(d, Undefined)
+		b.setVal(it+2, Null)
+		b.goTo(done, jumpTo)
+		b.env[d], b.env[it+2] = old, st
+		b.cur = more
+	}
+	// There can be fewer elements than the length says.
+	e := b.elems(a)
+	have := b.emit(oLdInt, repInt, e, -1, -1, 8)
+	b.o.at(have).mem = mElem
+	b.o.at(have).dep = b.dep
+	_ = b.guard(oCkIdx, repNone, i, have, 0)
+	v := b.guard(oLdElem, repTag, e, i, 0)
+	b.o.at(v).mem = mElem
+	one := b.emit(oInt, repInt, -1, -1, -1, 1)
+	next := b.guard(oIadd, repInt, i, one, 0)
+	b.set(d, v)
+	b.set(it+2, next)
+	k := b.cur
+	b.goTo(k, fall)
+	b.cur = -1
+}
+
+// collIter is opGetIter of a map, a set, an iterator of one, or a generator: p
+// is the profile.
+func (b *bld) collIter(d, x int, p uint8) {
+	v := b.emit(oRun, repTag, b.get(x), -1, -1, uint64(rawFn(jCollIter)))
+	b.o.at(v).fs = b.during()
+	_ = b.guard(oCkFull, repNone, v, -1, 0)
+	next := b.vm.in(rMapIterNext)
+	switch p {
+	case pfSet:
+		next = b.vm.in(rSetIterNext)
+	case pfMap | pfSet:
+		next = b.vm.in(rGenNext)
+	default:
+	}
+	b.set(d, v)
+	b.setVal(d+1, next)
+	b.setVal(d+2, Undefined)
+	b.effect()
+}
+
+// collNext is opIterNext with such an iterator. What the iterator of a map
+// makes for an entry is the array of a literal here, so that it need not be
+// made when it is only taken apart.
+func (b *bld) collNext(d, it int, entries bool, jumpTo, fall int32) {
+	_ = b.guard(oCkVal, repNone, b.get(it+2), -1, uint64(Undefined))
+	v := b.emit(oCollNext, repTag, b.get(it), b.get(it+1), -1, uint64(b2i(entries)))
+	_ = b.guard(oCkFull, repNone, v, -1, 0)
+	b.effect()
+	last := b.val(NotFound)
+	last = b.emit(oSame, repBool, v, last, -1, 0)
+	done, more := b.fork(last)
+	old, st := b.env[d], b.env[it+2]
+	b.cur = done
+	b.setVal(d, Undefined)
+	b.setVal(it+2, Null)
+	b.goTo(done, jumpTo)
+	b.env[d], b.env[it+2] = old, st
+	b.cur = more
+	if entries {
+		x := b.ld(v, 0, mField)
+		y := b.ld(v, 8, mField)
+		v = b.emit(oNewArr, repTag, -1, -1, -1, 0)
+		x = b.emit(oArrPush, repNone, v, x, -1, 0)
+		b.o.at(x).mem = mElem
+		y = b.emit(oArrPush, repNone, v, y, -1, 0)
+		b.o.at(y).mem = mElem
+		b.effect()
+	}
+	b.set(d, v)
+	k := b.cur
+	b.goTo(k, fall)
+	b.cur = -1
+}
+
+func (b *bld) genericNext(u *const bcUse, jumpTo, fall int32) {
+	b.genericUses(u)
+	j := b.call(oGen, repBool, -1, -1, -1, uint64(b.i))
+	b.genericDefs(u)
+	b.branch(j, jumpTo, fall)
+}
+
+func (b *bld) setVal(r int, v Value) {
+	id := b.val(v)
+	b.set(r, id)
+}
+
+func (b *bld) genericUses(u *const bcUse) {
+	for i := 0; i < int(u.nu); i++ {
+		b.flush(int(u.uses[i]))
+	}
+	for r := u.from; r < u.to; r++ {
+		b.flush(int(r))
+	}
+}
+
+func (b *bld) genericDefs(u *const bcUse) {
+	if u.mut >= 0 {
+		v := b.emit(oLdStk, repTag, -1, -1, -1, b.slot(int(u.mut)))
+		b.set(int(u.mut), v)
+	}
+	for i := 0; i < int(u.nd); i++ {
+		v := b.emit(oLdStk, repTag, -1, -1, -1, b.slot(int(u.defs[i])))
+		b.set(int(u.defs[i]), v)
+	}
+}
+
+// generic runs the instruction as the interpreter does.
+func (b *bld) generic(u *const bcUse) {
+	b.genericUses(u)
+	_ = b.call(oGen, repBool, -1, -1, -1, uint64(b.i))
+	b.genericDefs(u)
+}
+
+func (b *bld) up(n int) int32 {
+	p := b.o.g().inl[int(b.inl)].env
+	for i := 0; i < n; i++ {
+		p = b.ld(p, 8, mConst)
+	}
+	return p
+}
+
+func (b *bld) sloppyThis(r int) {
+	t := b.o.g().inl[int(b.inl)].this
+	n := b.o.at(t)
+	if n.op == oVal && (Value(n.x) == Undefined || Value(n.x) == Null) {
+		b.setVal(r, b.vm.in(rGlobalThis))
+		return
+	}
+	if b.prof()&pfOther != 0 && b.inl == 0 {
+		// Inlined, what is known of the caller's value is worth more.
+		v := b.emit(oSloppy, repTag, t, -1, -1, 0)
+		b.set(r, v)
+		return
+	}
+	_ = b.guard(oCkObj, repNone, t, -1, 0)
+	b.set(r, t)
+}
+
+func (b *bld) arith(op, d int, x, y int32) {
+	p := b.prof()
+	v := int32(0)
+	if p&pfOther != 0 || p&pfOdd != 0 && (op < opAnd || op > opShr) {
+		v = b.call(oArith, repTag, x, y, -1, b.pcAfter())
+		b.set(d, v)
+		return
+	}
+	if b.isFloat(x, 3) || b.isFloat(y, 3) {
+		p |= pfDouble
+	}
+	i, f := oNop, oNop
+	imm := uint64(0)
+	switch op {
+	case opAdd:
+		i, f = oIadd, oDadd
+	case opSub:
+		i, f = oIsub, oDsub
+	case opMul:
+		i, f = oImul, oDmul
+	case opDiv:
+		p = pfDouble
+		f = oDdiv
+	case opMod:
+		i, f = oImod, oDmod
+	case opExp:
+		p = pfDouble
+		f = oDfun
+		imm = uint64(rawFn(jsPow))
+	case opAnd:
+		i = oIand
+	case opOr:
+		i = oIor
+	case opXor:
+		i = oIxor
+	case opShl:
+		i = oIshl
+	case opSar:
+		i = oIsar
+	case opShr:
+		i, f = oIshr, oDshr
+	default:
+	}
+	if p == 0 && (f == oDadd || f == oDsub || f == oDmul) && (b.isDblOp(x) || b.isDblOp(y)) {
+		// That it was a whole number until now is no reason to make an int32 of it.
+		i = oNop
+	}
+	switch {
+	case p == 0 && i != oNop:
+		v = b.guard(i, repInt, x, y, 0)
+	case f != oNop:
+		if f == oDshr {
+			x = b.guard(oTrunc, repInt, x, -1, 0)
+			y = b.guard(oTrunc, repInt, y, -1, 0)
+		} else if p == pfOverflow && (f == oDadd || f == oDsub || f == oDmul) {
+			// Only the result was no int32: with operands known to be int32
+			// the sum is exact, which is what truncate asks for.
+			x = b.index(x)
+			y = b.index(y)
+		}
+		v = b.guard(f, repDbl, x, y, imm)
+	case op >= opAnd && op <= opSar:
+		x = b.guard(oTrunc, repInt, x, -1, 0)
+		y = b.guard(oTrunc, repInt, y, -1, 0)
+		v = b.guard(i, repInt, x, y, 0)
+	default:
+		v = b.call(oArith, repTag, x, y, -1, b.pcAfter())
+	}
+	b.set(d, v)
+}
+
+// maybeInt: x can be an int32 as far as its node tells.
+func (b *const bld) maybeInt(x int32) bool {
+	n := b.o.at(x)
+	return n.rep == repInt || n.rep == repTag && !isAllocOp(n.op) && (n.op != oVal || Value(n.x).isInt())
+}
+
+// isDblOp: x comes from arithmetic with doubles.
+func (b *const bld) isDblOp(x int32) bool {
+	switch b.o.at(x).op {
+	case oDadd, oDsub, oDmul, oDdiv, oDsqrt:
+		return true
+	case oDfun:
+		return true
+	default:
+		return false
+	}
+}
+
+// isFloat: x is a double whatever its value, not just a number that happened to
+// have been one. It looks at n nodes on a path.
+func (b *const bld) isFloat(x int32, depth int) bool {
+	n := b.o.at(x)
+	switch n.op {
+	case oTyGet:
+		return n.x == uint64(etF32) || n.x == uint64(etF64)
+	case oDadd, oDsub, oDmul:
+		return depth > 0 && (b.isFloat(n.a, depth-1) || b.isFloat(n.b, depth-1))
+	default:
+		return false
+	}
+}
+
+func (b *bld) compare(k int, x, y int32) int32 {
+	p := b.prof()
+	if p&pfOther != 0 {
+		v := b.call(oCompare, repBool, x, y, -1, b.pcAfter())
+		b.o.at(v).y = uint64(k)
+		return v
+	}
+	if p == 0 {
+		return b.guard(oCmpI, repBool, x, y, uint64(cmpConds[k]))
+	}
+	return b.guard(oCmpD, repBool, x, y, uint64(fcmpConds[k]))
+}
+
+func (b *const bld) constOf(id int32) (Value, bool) {
+	n := b.o.at(id)
+	switch n.op {
+	case oVal:
+		return Value(n.x), true
+	case oInt:
+		return intV(int32(n.x)), true
+	case oDbl:
+		return Value(n.x + dblOffset), true
+	default:
+		return Empty, false
+	}
+}
+
+// sameOnly tells whether nothing but v itself is strictly equal to v.
+func sameOnly(v Value) bool { return !v.isNum() && (!v.isCell() || v.isObj() || v.isSym()) }
+
+func (b *bld) equal(x, y int32, strict, eq bool) int32 {
+	v := int32(0)
+	c, isC := b.constOf(y)
+	if !isC {
+		if c2, ok := b.constOf(x); ok {
+			c, isC = c2, true
+			x, y = y, x
+		}
+	}
+	switch {
+	case isC && c.isBool() && b.o.at(x).rep == repBool:
+		v = x
+		if c == False {
+			v = b.emit(oNot, repBool, x, -1, -1, 0)
+		}
+	case !strict && isC && (c == Undefined || c == Null):
+		v = b.emit(oEqNull, repBool, x, -1, -1, 0)
+	case b.prof() == 0 && !b.lib && (!isC || c.isInt()) && b.maybeInt(x) && b.maybeInt(y):
+		// Never anything else than two int32, or the first tier would have noted it.
+		x = b.index(x)
+		y = b.index(y)
+		v = b.emit(oCmpI, repBool, x, y, -1, uint64(asm.EQ))
+	case strict && isC && sameOnly(c):
+		v = b.emit(oSame, repBool, x, y, -1, 0)
+	case strict && isC && b.o.at(x).op == oTypeof && typeName(c) >= 0:
+		v = b.emit(oTypeIs, repBool, b.o.at(x).a, -1, -1, uint64(typeName(c)))
+	case strict && isC && c.isStr() && Str(c).isAtom():
+		x = b.emit(oAtom, repTag, x, -1, -1, 0)
+		v = b.emit(oSame, repBool, x, y, -1, 0)
+	case strict:
+		if p := b.prof(); p&pfSeen != 0 && p&(pfNotX|pfNotY) != pfNotX|pfNotY && !isC {
+			// One of them was always an object: only the same one is equal to it. The first is more likely to
+			// be compared with others too.
+			if p&pfNotX == 0 {
+				_ = b.guard(oCkObj, repNone, x, -1, 0)
+			} else {
+				_ = b.guard(oCkObj, repNone, y, -1, 0)
+			}
+			v = b.emit(oSame, repBool, x, y, -1, 0)
+			break
+		}
+		v = b.emit(oSEq, repBool, x, y, -1, 0)
+	case b.prof()&(pfOther|pfSeen|pfLooseX|pfLooseY) == pfSeen && !b.lib && !isC:
+		_ = b.guard(oCkObj, repNone, x, -1, 0) // two objects, always
+		_ = b.guard(oCkObj, repNone, y, -1, 0)
+		v = b.emit(oSame, repBool, x, y, -1, 0)
+	case b.prof()&pfOther == 0 && !b.lib:
+		_ = b.guard(oCkEqv, repNone, x, y, 0)
+		if isC && sameOnly(c) {
+			v = b.emit(oSame, repBool, x, y, -1, 0)
+			break
+		}
+		v = b.emit(oSEq, repBool, x, y, -1, 0)
+	default:
+		v = b.call(oEq, repBool, x, y, -1, 0)
+	}
+	if !eq {
+		v = b.emit(oNot, repBool, v, -1, -1, 0)
+	}
+	return v
+}
+
+// --- properties ---
+
+func (b *bld) getGlobal(typeof bool, d, k int) {
+	p := b.ic(k)
+	e := icAt(p)
+	switch {
+	case typeof:
+		v := b.call(oTypeofGlobal, repTag, -1, -1, -1, uint64(p))
+		b.set(d, v)
+	case b.prof()&pfOther != 0 && e.seen != 0:
+		v := b.call(oGetGlobal, repTag, -1, -1, -1, uint64(p))
+		b.set(d, v)
+	case b.vm.lexFixed(e) != Empty:
+		v := b.val(b.vm.lexFixed(e))
+		b.set(d, v)
+	case e.kind == icRef:
+		h := b.emit(oVal, repTag, -1, -1, -1, uint64(e.holder))
+		v := b.ld(h, 8, mEnv)
+		_ = b.guard(oCkFull, repNone, v, -1, 0)
+		b.set(d, v)
+	case e.kind == icSlots:
+		g := b.val(b.vm.in(rGlobal))
+		_ = b.guard(oCkShape, repNone, g, -1, uint64(e.shape))
+		t := b.ld(g, objSlots, mField)
+		v := b.ld(t, int(e.off), mField)
+		if q := Obj(b.vm.in(rGlobal)); q.shapeID() == e.shape {
+			ng := b.o.g()
+			ng.now = append(ng.now, uint64(v), ld64(q.slots()+uintptr(e.off)))
+		}
+		b.set(d, v)
+	case e.seen == 0:
+		b.deopt()
+	default:
+		v := b.call(oGetGlobal, repTag, -1, -1, -1, uint64(p))
+		b.set(d, v)
+	}
+}
+
+func (b *bld) setGlobal(s, k int) {
+	p := b.ic(k)
+	e := icAt(p)
+	v := b.get(s)
+	if e.kind == icRef && e.holder != 0 {
+		h := b.emit(oVal, repTag, -1, -1, -1, uint64(e.holder))
+		old := b.ld(h, 8, mEnv)
+		_ = b.guard(oCkFull, repNone, old, -1, 0)
+		b.st(h, 8, v, mEnv)
+		return
+	}
+	if e.kind == icSlots {
+		g := b.val(b.vm.in(rGlobal))
+		_ = b.guard(oCkShape, repNone, g, -1, uint64(e.shape))
+		t := b.ld(g, objSlots, mField)
+		b.st(t, int(e.off), v, mField)
+		return
+	}
+	_ = b.call(oSetGlobal, repNone, v, -1, -1, uint64(p))
+}
+
+// typedProf is the element type of the typed arrays seen here, if there was
+// nothing else.
+func (b *const bld) typedProf() (int32, bool) {
+	p := b.prof()
+	k := int32(p>>4) - 1
+	return k, p&15 == pfTyped && k >= 0 && k < etI64 && k != etF16
+}
+
+// mixProf is the same where plain arrays were seen as well.
+func (b *const bld) mixProf() (int32, bool) {
+	p := b.prof()
+	k := int32(p>>4) - 1
+	return k, p&15 == pfTyped|pfMiss && k >= 0 && k < etI64 && k != etF16
+}
+
+// typedAt checks a typed array and an index in it: the address of element 0 and
+// the index as an int32.
+func (b *bld) typedAt(a, k int32, kind int32) (int32, int32) {
+	_ = b.guard(oCkTyped, repNone, a, -1, uint64(kind))
+	n := b.emit(oTyLen, repInt, a, -1, -1, 0)
+	b.o.at(n).dep = b.dep
+	p := b.emit(oTyPtr, repPtr, a, -1, -1, 0)
+	b.o.at(p).dep = b.dep
+	k = b.index(k)
+	_ = b.guard(oCkIdx, repNone, k, n, 0)
+	return p, k
+}
+
+func (b *bld) typedGet(a, k int32, kind int32) int32 {
+	p, i := b.typedAt(a, k, kind)
+	k = i
+	rep := repInt
+	if kind > etU32 {
+		rep = repDbl
+	}
+	at := kind
+	if kind == etU32 {
+		at = etI32
+	}
+	v := b.emit(oTyGet, rep, p, k, -1, uint64(at))
+	b.o.at(v).dep = b.dep
+	if kind == etU32 {
+		// Its double apart: where only the lowest bits matter it is not made.
+		z := b.val(intV(0))
+		v = b.emit(oDshr, repDbl, v, z, -1, 0)
+	}
+	return v
+}
+
+func (b *bld) typedSet(a, k, v int32, kind int32) {
+	if kind <= etU32 && kind != etU8C {
+		v = b.guard(oTrunc, repInt, v, -1, 0)
+	} else if b.o.at(v).rep != repDbl {
+		v = b.guard(oUntagD, repDbl, v, -1, 0)
+	}
+	p, i := b.typedAt(a, k, kind)
+	k = i
+	id := b.emit(oTySet, repNone, p, k, v, uint64(kind))
+	b.o.at(id).mem = mElem
+	b.effect()
+}
+
+// getProp reads through what the cache has seen.
+func (b *bld) getProp(d, r, k int) {
+	p := b.ic(k)
+	e := icAt(p)
+	o := b.get(r)
+	if n := b.o.at(o); n.op == oArgsObj && e.key == Value(b.vm.nm(nLength)) {
+		v := b.val(intV(b.o.g().inl[int(n.x)].argc))
+		b.set(d, v)
+		return
+	}
+	if e.kind == icNone && e.next == 0 || b.prof()&pfOther != 0 {
+		if e.seen == 0 {
+			b.deopt()
+			return
+		}
+		v := b.call(oGetIC, repTag, o, -1, -1, uint64(p))
+		b.set(d, v)
+		return
+	}
+	// Count what is of use.
+	n, simple, nums := 0, true, false
+	only, getter, getters := uintptr(0), uintptr(0), 0
+	for q := p; q != 0; q = icAt(q).next {
+		x := icAt(q)
+		if x.kind == icNone {
+			continue
+		}
+		nums = nums || x.shape == shpNum
+		if x.kind == icGetter {
+			if getter == 0 {
+				getter = x.holder
+			}
+			if getter == x.holder && !b.lib {
+				getters++
+			}
+		}
+		if x.kind == icMega || x.kind == icGetter || x.kind > icMissing {
+			simple = false
+		}
+		n++
+		only = q
+	}
+	if n == 1 {
+		x := icAt(only)
+		if simple || x.kind == icGetter {
+			b.getMono(d, o, x)
+			return
+		}
+	}
+	if nums {
+		// The stub tells numbers from objects.
+		v := b.call(oGetIC, repTag, o, -1, -1, uint64(p))
+		b.set(d, v)
+		return
+	}
+	if q := b.hinted(o, p); q != 0 {
+		x := icAt(q)
+		if (x.kind == icInline || x.kind == icSlots || x.epoch == b.vm.s().epoch) && (x.kind != icGetter || !b.lib) {
+			b.getMono(d, o, x)
+			return
+		}
+	}
+	if same := n > 0 && getters == n; n == 0 || !simple && !same || n > maxPoly {
+		v := b.call(oGetIC, repTag, o, -1, -1, uint64(p))
+		b.set(d, v)
+		return
+	}
+	if off, ok := b.sameField(o, p); ok && simple {
+		v := b.ld(o, off, mField)
+		b.set(d, v)
+		return
+	}
+	if f, ok := b.sameProto(o, p); ok {
+		v := b.val(f)
+		b.set(d, v)
+		return
+	}
+	v := b.poly(o, p)
+	if !simple {
+		b.getter(d, o, getter)
+		return
+	}
+	b.set(d, v)
+}
+
+// sameField: every entry of the cache at p is for a property that the object
+// itself has, in all of the shapes at the same place, as with classes that
+// derive from one that sets it. Then one test for the shapes will do, and the
+// property is an ordinary field at that offset: tests and loads of the same
+// object that follow are known.
+func (b *bld) sameField(o int32, p uintptr) (int, bool) {
+	var shapes [4]uint64
+	n, off := 0, int32(-1)
+	for q := p; q != 0; q = icAt(q).next {
+		e := icAt(q)
+		if e.kind == icNone {
+			continue
+		}
+		if e.kind != icInline || n == 4 || off >= 0 && off != e.off || e.shape == 0 {
+			return 0, false
+		}
+		off = e.off
+		// Kept in rising order, so that the same shapes make the same node.
+		i := n
+		for i > 0 && shapes[i-1] > uint64(e.shape) {
+			shapes[i] = shapes[i-1]
+			i--
+		}
+		if i > 0 && shapes[i-1] == uint64(e.shape) {
+			return 0, false
+		}
+		shapes[i] = uint64(e.shape)
+		n++
+	}
+	if n < 2 || b.cd().jitState/jsTry >= 2 {
+		return 0, false
+	}
+	id := b.guard(oCkShapes, repNone, o, -1, shapes[0]|shapes[1]<<32)
+	b.o.at(id).y = shapes[2] | shapes[3]<<32
+	return int(off), true
+}
+
+// poly loads from object o what one of the entries of the cache at p says: for
+// a getter, the function.
+func (b *bld) poly(o int32, p uintptr) int32 {
+	epoch := false
+	g := b.o.g()
+	at := len(g.polys)
+	for q := p; q != 0; q = icAt(q).next {
+		if icAt(q).kind != icNone {
+			g.polys = append(g.polys, *icAt(q))
+			if k := icAt(q).kind; k != icInline && k != icSlots && (k != icGetter || icAt(q).flag != 0) {
+				epoch = true
+			}
+		}
+	}
+	n := len(g.polys) - at
+	if epoch {
+		_ = b.guard(oCkEpoch, repNone, -1, -1, uint64(b.vm.s().epoch))
+	}
+	v := b.guard(oLdPoly, repTag, o, -1, uint64(at))
+	b.o.at(v).y = uint64(n)
+	b.o.at(v).mem = mField
+	return v
+}
+
+// charCode is the character at i, an int32 unless there was none before: see learn.
+func (b *bld) charCode(s, i int32, whole uint64) int32 {
+	if b.prof()&pfHole != 0 {
+		return b.emit(oCharCode, repTag, s, i, -1, whole)
+	}
+	return b.guard(oCharCode, repInt, s, i, whole)
+}
+
+// sameProto: every entry of the cache at p found the same function in a prototype, as when objects of one class got
+// their properties in different orders. Then one test for the shapes will do, and the function is known.
+func (b *bld) sameProto(o int32, p uintptr) (Value, bool) {
+	var shapes [4]uint64
+	n, f := 0, Empty
+	for q := p; q != 0; q = icAt(q).next {
+		e := icAt(q)
+		if e.kind == icNone {
+			continue
+		}
+		if e.kind != icProtoInline && e.kind != icProtoSlots || n == 4 || e.shape == 0 || e.epoch != b.vm.s().epoch {
+			return Empty, false
+		}
+		h := Obj(e.holder)
+		at := e.holder
+		if e.kind == icProtoSlots {
+			at = h.slots()
+		}
+		v := ldv(at + uintptr(e.off))
+		if !v.isKind(KFunc) || !h.has(OFProto) || h.has(OFExotic) || h.kind() == KGlobal || f != Empty && f != v {
+			return Empty, false
+		}
+		f = v
+		// In rising order, as in sameField.
+		i := n
+		for i > 0 && shapes[i-1] > uint64(e.shape) {
+			shapes[i] = shapes[i-1]
+			i--
+		}
+		if i > 0 && shapes[i-1] == uint64(e.shape) {
+			return Empty, false
+		}
+		shapes[i] = uint64(e.shape)
+		n++
+	}
+	if n < 2 || b.cd().jitState/jsTry >= 2 {
+		return Empty, false
+	}
+	for q := p; q != 0; q = icAt(q).next {
+		if e := icAt(q); e.kind != icNone {
+			b.vm.holdFuncs(Obj(e.holder))
+		}
+	}
+	id := b.guard(oCkShapes, repNone, o, -1, shapes[0]|shapes[1]<<32)
+	b.o.at(id).y = shapes[2] | shapes[3]<<32
+	_ = b.guard(oCkEpoch, repNone, -1, -1, uint64(b.vm.s().epoch))
+	return f, true
+}
+
+func (b *bld) getter(d int, o int32, holder uintptr) {
+	f := b.val(Value(holder))
+	base := int(b.cd().nregs)
+	if Obj(holder).kind() != KFunc {
+		_ = b.emit(oStk, repNone, f, -1, -1, b.slot(base))
+		_ = b.emit(oStk, repNone, o, -1, -1, b.slot(base+1))
+		b.plainCall(d, base, 0, 0)
+		return
+	}
+	b.invoke(d, base, f, o, Vec[int32]{}, Obj(holder).info(), 0, false)
+}
+
+func (b *bld) getMono(d int, o int32, e *const IC) {
+	if e.shape == shpNum {
+		_ = b.guard(oCkNum, repNone, o, -1, 0)
+	} else {
+		_ = b.guard(oCkShape, repNone, o, -1, uint64(e.shape))
+	}
+	if e.kind != icInline && e.kind != icSlots && (e.kind != icGetter || e.flag != 0) {
+		if e.epoch != b.vm.s().epoch {
+			// It has not run since: nothing is known.
+			b.deopt()
+			return
+		}
+		_ = b.guard(oCkEpoch, repNone, -1, -1, uint64(e.epoch))
+	}
+	v := int32(0)
+	switch e.kind {
+	case icInline, icSlots:
+		at := o
+		if e.kind == icSlots {
+			at = b.ld(o, objSlots, mField)
+		}
+		v = b.ld(at, int(e.off), mField)
+		if x := b.peek(o); Value(x).isCell() && Obj(x).shapeID() == e.shape {
+			c := uintptr(x)
+			if e.kind == icSlots {
+				c = ldp(c + objSlots)
+			}
+			g := b.o.g()
+			g.now = append(g.now, uint64(v), ld64(c+uintptr(e.off)))
+		}
+	case icProtoInline, icProtoSlots:
+		o := Obj(e.holder)
+		at := e.holder
+		if e.kind == icProtoSlots {
+			at = o.slots()
+		}
+		if f := ldv(at + uintptr(e.off)); f.isKind(KFunc) && o.has(OFProto) && !o.has(OFExotic) && o.kind() != KGlobal {
+			// The epoch stands for this too.
+			b.vm.holdFuncs(o)
+			v = b.val(f)
+			break
+		}
+		h := b.emit(oVal, repTag, -1, -1, -1, uint64(e.holder))
+		if e.kind == icProtoSlots {
+			h = b.ld(h, objSlots, mField)
+		}
+		v = b.ld(h, int(e.off), mField)
+	case icMissing:
+		v = b.val(Undefined)
+	default: // a getter
+		if Obj(e.holder).kind() == KFunc && ldp(Obj(e.holder).info()+inNative) == rawFn(taLength) {
+			_ = b.guard(oCkTyped, repNone, o, -1, anyKind)
+			n := b.guard(oTyLen, repInt, o, -1, 0)
+			b.set(d, n)
+			return
+		}
+		if Obj(e.holder).kind() == KFunc && ldp(Obj(e.holder).info()+inNative) == rawFn(dvByteLength) {
+			_ = b.guard(oCkTyped, repNone, o, -1, dvKind)
+			n := b.guard(oTyLen, repInt, o, -1, 0)
+			// None is also what a detached buffer leaves, and then this throws.
+			zero := b.emit(oInt, repInt, -1, -1, -1, 0)
+			_ = b.guard(oCkIdx, repNone, zero, n, 0)
+			b.set(d, n)
+			return
+		}
+		b.getter(d, o, e.holder)
+		return
+	}
+	b.set(d, v)
+}
+
+func (b *bld) setProp(r, s, k int) {
+	p := b.ic(k)
+	e := icAt(p)
+	o := b.get(r)
+	v := b.get(s)
+	if e.kind == icNone && e.next == 0 && e.seen == 0 {
+		b.deopt()
+		return
+	}
+	if e.next == 0 && b.prof()&pfOther == 0 && (e.kind == icInline || e.kind == icSlots || e.kind == icAddInline && e.epoch == b.vm.s().epoch) {
+		_ = b.guard(oCkShape, repNone, o, -1, uint64(e.shape))
+		switch e.kind {
+		case icInline:
+			b.st(o, int(e.off), v, mField)
+		case icSlots:
+			t := b.ld(o, objSlots, mField)
+			b.st(t, int(e.off), v, mField)
+		default:
+			_ = b.guard(oCkEpoch, repNone, -1, -1, uint64(e.epoch))
+			b.st(o, int(e.off), v, mField)
+			_ = b.emit(oStShape, repNone, o, -1, -1, uint64(e.newShape))
+		}
+		return
+	}
+	if q := b.hinted(o, p); b.prof()&pfOther == 0 && q != 0 {
+		if x := icAt(q); x.kind == icInline || x.kind == icSlots {
+			_ = b.guard(oCkShape, repNone, o, -1, uint64(x.shape))
+			at := o
+			if x.kind == icSlots {
+				at = b.ld(o, objSlots, mField)
+			}
+			b.st(at, int(x.off), v, mField)
+			return
+		}
+	}
+	if b.prof()&pfOther == 0 && b.polySet(o, v, p) {
+		return
+	}
+	_ = b.call(oSetIC, repNone, o, v, -1, uint64(p))
+}
+
+// hinted is the entry of the cache at p for the shape o has if it is the
+// receiver of a method that polyCall found by it.
+func (b *const bld) hinted(o int32, p uintptr) uintptr {
+	g := b.o.g()
+	if b.cd().jitState/jsTry >= 2 {
+		return 0
+	}
+	for i := len(g.hints) - 1; i >= 0; i-- {
+		if int32(g.hints[i]>>32) != o {
+			continue
+		}
+		for q := p; q != 0; q = icAt(q).next {
+			if e := icAt(q); e.kind != icNone && e.kind <= icMissing && uint32(e.shape) == uint32(g.hints[i]) {
+				return q
+			}
+		}
+		return 0
+	}
+	return 0
+}
+
+// polySet stores through the entries of the cache at p, if they are few and do
+// no more than that.
+func (b *bld) polySet(o, v int32, p uintptr) bool {
+	n, epoch, slow := 0, false, false
+	for q := p; q != 0; q = icAt(q).next {
+		switch e := icAt(q); e.kind {
+		case icNone:
+			continue
+		case icInline, icSlots:
+		case icAddInline, icAddSlots:
+			// The latter calls the runtime, out of the way: often it was only the first time that
+			// the property was new.
+			if e.epoch != b.vm.s().epoch {
+				return false
+			}
+			epoch = true
+			slow = slow || e.kind == icAddSlots
+		default:
+			return false
+		}
+		n++
+	}
+	if n < 2 && !slow || n > maxPoly || b.cd().jitState/jsTry >= 2 {
+		return false
+	}
+	if off, ok := b.sameField(o, p); ok && !slow {
+		b.st(o, off, v, mField)
+		return true
+	}
+	g := b.o.g()
+	at := len(g.polys)
+	for q := p; q != 0; q = icAt(q).next {
+		if icAt(q).kind != icNone {
+			g.polys = append(g.polys, *icAt(q))
+		}
+	}
+	if epoch {
+		_ = b.guard(oCkEpoch, repNone, -1, -1, uint64(b.vm.s().epoch))
+	}
+	id := b.guard(oStPoly, repNone, o, v, uint64(at))
+	b.o.at(id).y = uint64(n)
+	b.effect()
+	return true
+}
+
+func (b *bld) defField(r, s, k int) {
+	p := b.ic(k)
+	e := icAt(p)
+	o := b.get(r)
+	v := b.get(s)
+	if e.kind == icAddInline {
+		_ = b.guard(oCkShape, repNone, o, -1, uint64(e.shape))
+		b.st(o, int(e.off), v, mField)
+		_ = b.emit(oStShape, repNone, o, -1, -1, uint64(e.newShape))
+		return
+	}
+	_ = b.call(oDefIC, repNone, o, v, -1, uint64(p))
+}
+
+func (b *bld) getElem(d, r, q int) {
+	a := b.get(r)
+	k := b.get(q)
+	if n, i := b.o.at(a), b.o.at(k); n.op == oArgsObj && (i.op == oInt || i.op == oVal && Value(i.x).isInt()) {
+		if l := b.o.g().inl[int(n.x)]; uint32(i.x) < uint32(l.argc) {
+			b.set(d, b.o.g().argv[int(l.argAt)+int(uint32(i.x))])
+			return
+		}
+	}
+	if kind, ok := b.typedProf(); ok {
+		v := b.typedGet(a, k, kind)
+		b.set(d, v)
+		return
+	}
+	if kind, ok := b.mixProf(); ok {
+		k = b.index(k)
+		rep := repInt
+		if kind == etU32 {
+			rep = repPtr // an integer of 48 bits
+		} else if kind > etU32 {
+			rep = repDbl
+		}
+		v := b.guard(oElemMix, rep, a, k, uint64(kind))
+		if kind == etU32 {
+			v = b.emit(oW2D, repDbl, v, -1, -1, 0)
+		}
+		b.set(d, v)
+		return
+	}
+	if b.prof() == pfMiss && b.o.at(k).op != oVal && b.o.at(k).op != oDbl {
+		k = b.index(k)
+		v := b.guard(oElemOr, repTag, a, k, 0)
+		b.set(d, v)
+		return
+	}
+	if kn := b.o.at(k); b.prof() != 0 || kn.op == oVal && !(Value(kn.x).isInt() && Value(kn.x).int() >= 0) || kn.op == oDbl {
+		v := b.call(oGetElem, repTag, a, k, -1, 0)
+		b.set(d, v)
+		return
+	}
+	// The array first: what comes after a guard does not leave a loop before it.
+	_ = b.guard(oCkArr, repNone, a, -1, 0)
+	e := b.elems(a)
+	n := b.emit(oLdInt, repInt, e, -1, -1, 8)
+	b.o.at(n).mem = mElem
+	b.o.at(n).dep = b.dep
+	k = b.index(k)
+	_ = b.guard(oCkIdx, repNone, k, n, 0)
+	v := b.guard(oLdElem, repTag, e, k, 0)
+	b.o.at(v).mem = mElem
+	b.set(d, v)
+}
+
+// index is k as an int32.
+func (b *bld) index(k int32) int32 {
+	if b.o.at(k).rep == repInt {
+		return k
+	}
+	return b.guard(oUntagI, repInt, k, -1, 0)
+}
+
+const anyKind = 255
+
+func (b *bld) elems(a int32) int32 {
+	e := b.emit(oLd, repPtr, a, -1, -1, objElems)
+	b.o.at(e).mem = mElem
+	b.o.at(e).dep = b.dep
+	return e
+}
+
+func (b *bld) setElem(r, q, s int) {
+	a := b.get(r)
+	k := b.get(q)
+	v := b.get(s)
+	if kind, ok := b.typedProf(); ok {
+		b.typedSet(a, k, v, kind)
+		return
+	}
+	if kind, ok := b.mixProf(); ok && kind <= etU32 && kind != etU8C && b.o.at(v).rep == repInt {
+		k = b.index(k)
+		id := b.guard(oMixSet, repNone, a, k, uint64(kind))
+		b.o.at(id).c = v
+		b.o.at(id).mem = mElem
+		b.effect()
+		return
+	}
+	if kn := b.o.at(k); b.prof() == pfAppend && kn.op != oVal && kn.op != oDbl && kn.rep != repDbl && b.cd().jitState/jsTry < 2 {
+		_ = b.guard(oCkArr, repNone, a, -1, 1)
+		k = b.index(k)
+		id := b.guard(oPutElem, repNone, a, k, 0)
+		b.o.at(id).c = v
+		b.effect()
+		return
+	}
+	if b.prof() != 0 || b.o.at(k).op == oVal || b.o.at(k).op == oDbl {
+		_ = b.call(oSetElem, repNone, a, k, v, uint64(b2i(b.prof()&pfAppend != 0)))
+		return
+	}
+	_ = b.guard(oCkArr, repNone, a, -1, 1)
+	e := b.elems(a)
+	n := b.emit(oLdInt, repInt, e, -1, -1, 8)
+	b.o.at(n).mem = mElem
+	b.o.at(n).dep = b.dep
+	k = b.index(k)
+	_ = b.guard(oCkIdx, repNone, k, n, 0)
+	old := b.guard(oLdElem, repTag, e, k, 0)
+	b.o.at(old).mem = mElem
+	id := b.emit(oStElem, repNone, e, k, v, 0)
+	b.o.at(id).mem = mElem
+	b.effect()
+}
+
+// --- calls ---
+
+func (b *bld) ret(v int32) {
+	k := b.cur
+	b.rets = append(b.rets, oret{k, v})
+	b.cur = -1
+}
+
+func (b *bld) need(slots int) {
+	g := b.o.g()
+	if n := b.base + int32(slots); n > g.top {
+		g.top = n
+	}
+}
+
+// plainCall calls what has been put on the JS stack at register base.
+func (b *bld) plainCall(d, base, argc int, ic uintptr) {
+	b.need(base + argc + 2)
+	v := b.call(oCall, repTag, -1, -1, -1, b.slot(base))
+	b.o.at(v).y = uint64(argc) | uint64(ic)<<16
+	b.o.at(v).k = b.known
+	b.set(d, v)
+}
+
+// ctorValue makes sure that v, which a constructor returns, is an object and so what it makes. False if that was
+// tried before: then this constructor is not inlined any more.
+func (b *bld) ctorValue(v int32) bool {
+	n := b.o.at(v)
+	if n.op == oVal || isAllocOp(n.op) || n.op == oNew {
+		return true
+	}
+	if g := &b.o.g().inl[0]; unsafe(unsafe.FromAddr[Code](g.code).Raw()).jitState/jsTry != 0 {
+		b.cd().dataRef().apart = true
+		b.o.fail(bailCtor)
+		return false
+	}
+	_ = b.guard(oCkObj, repNone, v, -1, 0)
+	return true
+}
+
+// notEmpty makes sure that x, this of a derived constructor, has been bound.
+func (b *bld) notEmpty(x int32) {
+	switch b.o.at(x).op {
+	case oNewObj, oNewThis, oNew:
+	default:
+		_ = b.guard(oCkFull, repNone, x, -1, 0)
+	}
+}
+
+// thisShape is the shape of what constructor f makes for new.target nt, or 0
+// if that is not known now.
+func (b *const bld) thisShape(nt int32, f Obj) uint32 {
+	n := b.o.at(nt)
+	if n.op != oVal || !Value(n.x).isKind(KFunc) || !f.v().isKind(KFunc) || ldp(f.info()+inNative) != 0 {
+		return 0
+	}
+	t := Obj(n.x)
+	s := t.shape(b.vm)
+	if s.flags()&SLazy != 0 {
+		return 0
+	}
+	i := s.find(b.vm.nm(nPrototype))
+	if i < 0 || prAttrs(s.props(), i)&AA != 0 {
+		return 0
+	}
+	p := t.slot(s, prSlot(s.props(), i))
+	if !p.isObj() {
+		return 0
+	}
+	c := b.vm.rootShape(p, slotsFor(f, t), clsPlain)
+	return c.id()
+}
+
+// guardThis checks what thisShape relied on.
+func (b *bld) guardThis(nt int32) {
+	t := Obj(b.o.at(nt).x)
+	s := t.shape(b.vm)
+	_ = b.guard(oCkShape, repNone, nt, -1, uint64(s.id()))
+	i := s.find(b.vm.nm(nPrototype))
+	if prAttrs(s.props(), i)&AW == 0 {
+		return
+	}
+	at := prSlot(s.props(), i)
+	p := t.slot(s, at)
+	v := int32(0)
+	if c := s.inlineCap(); at < c {
+		v = b.ld(nt, objFields+at*8, mField)
+	} else {
+		sl := b.ld(nt, objSlots, mField)
+		v = b.ld(sl, valsHdr+(at-c)*8, mField)
+	}
+	_ = b.guard(oCkVal, repNone, v, -1, uint64(p))
+}
+
+// superCode tells whether super(…) with parent f can be done in place.
+func (b *const bld) superCode(f Value) bool {
+	if !f.isKind(KFunc) || !b.inlinable(Obj(f).info(), true) {
+		return false
+	}
+	return analyze(unsafe(unsafe.FromAddr[Code](ldp(Obj(f).info() + inCode)).Raw()), 0).bad == ""
+}
+
+// nowInFrame takes the function or new.target, loaded from the frame, for what they are at this moment: a class with a
+// superclass is mostly made as itself, or as one that has a constructor of its own.
+func (b *bld) nowInFrame(id int32) int32 {
+	n := b.o.at(id)
+	if n.op != oFrame || n.x != ofFn && n.x != ofNT || b.inl != 0 || b.cd().jitState/jsTry != 0 {
+		return id
+	}
+	f := frameAt(b.vm.s().frame)
+	if f.code != b.code {
+		return id
+	}
+	v := Value(f.fn)
+	if n.x == ofNT {
+		v = f.newTarget
+	}
+	if !v.isKind(KFunc) {
+		return id
+	}
+	_ = b.guard(oCkVal, repNone, id, -1, uint64(v))
+	return b.val(v)
+}
+
+// arrayShape is the shape of the array that Array as the superclass f makes for new.target nt, 0 if that is not known
+// or cannot be done by jNewArrayIn.
+func (b *const bld) arrayShape(f, nt int32, args []const int32) Shape {
+	n, m := b.o.at(f), b.o.at(nt)
+	if n.op != oVal || Value(n.x) != b.vm.in(rArray) || m.op != oVal || !Value(m.x).isKind(KFunc) || len(args) > 1 || b.cd().jitState/jsTry >= 2 {
+		return 0
+	}
+	if len(args) == 1 {
+		if a := b.o.at(args[0]); a.rep == repDbl || a.op == oVal && !Value(a.x).isInt() {
+			return 0
+		}
+	}
+	t := Obj(m.x)
+	s := t.shape(b.vm)
+	if s.flags()&SLazy != 0 {
+		return 0
+	}
+	i := s.find(b.vm.nm(nPrototype))
+	if i < 0 || prAttrs(s.props(), i)&AA != 0 {
+		return 0
+	}
+	p := t.slot(s, prSlot(s.props(), i))
+	if !p.isObj() || p == b.vm.in(rArrayProto) {
+		return 0
+	}
+	return b.vm.rootShape(p, 0, clsArray)
+}
+
+// arrayLen takes x for a length that new Array(x) makes room for.
+func (b *bld) arrayLen(x int32) int32 {
+	n := b.index(x)
+	most := b.val(intV(1 << 20))
+	most = b.index(most)
+	_ = b.guard(oCkIdx, repNone, n, most, 0)
+	return n
+}
+
+// arrayArg is the length that the only argument of Array, or none (-1), gives.
+func (b *bld) arrayArg(x int32) int32 {
+	if x >= 0 {
+		return b.arrayLen(x)
+	}
+	return b.emit(oInt, repInt, -1, -1, -1, 0)
+}
+
+func (b *bld) subArray(d int, n int32, s Shape) {
+	sh := b.val(Value(s))
+	v := b.call(oRun, repTag, n, sh, -1, uint64(rawFn(jNewArrayIn)))
+	b.set(d, v)
+}
+
+func (b *bld) super(d, base int, f, nt int32, args []const int32) bool {
+	if s := b.arrayShape(f, nt, args); s != 0 {
+		b.guardThis(nt)
+		a := int32(-1)
+		if len(args) == 1 {
+			a = args[0]
+		}
+		n := b.arrayArg(a)
+		b.subArray(d, n, s)
+		return true
+	}
+	n := b.o.at(f)
+	if n.op != oVal || !b.superCode(Value(n.x)) {
+		return false
+	}
+	info := Obj(n.x).info()
+	code := unsafe(unsafe.FromAddr[Code](ldp(info + inCode)).Raw())
+	if code.flags&cfDerived == 0 && b.thisShape(nt, Obj(n.x)) == 0 {
+		return false
+	}
+	fl := analyze(code, 0)
+	b.inlineCall(d, base, f, -1, nt, args, info, true, code, move fl)
+	return true
+}
+
+func (b *bld) callOp(isNew bool, base, argc, d int) {
+	x := b.bc.next(b.i)
+	p := b.ic(int(iBC(x)))
+	e := icAt(p)
+	f := b.get(base)
+	known := uintptr(0)
+	if n := b.o.at(f); !isNew && n.op == oClosure {
+		known = uintptr(n.x)
+	} else if !isNew && b.lib && n.op == oVal && Value(n.x).isKind(KFunc) && ldp(Obj(n.x).info()+inNative) == 0 {
+		known = Obj(n.x).info()
+	}
+	if known != 0 || b.lib {
+		args := Vec[int32]{}
+		for i := 0; i < argc; i++ {
+			args = append(args, b.get(base+2+i))
+		}
+		if known != 0 {
+			this := b.get(base + 1)
+			b.invoke(d, base, f, this, move args, known, 0, false)
+			return
+		}
+		for r := base; r < base+argc+2; r++ {
+			b.flush(r)
+		}
+		b.plainCall(d, base, argc, 0)
+		return
+	}
+	if isNew && argc <= 1 && b.newArray(base, argc, d, f) {
+		return
+	}
+	if e.kind == icNone && e.seen == 0 {
+		b.deopt()
+		return
+	}
+	if !isNew && b.prof()&pfOther != 0 {
+		// Whatever was guessed here kept being wrong, see learn.
+		for r := base; r < base+argc+2; r++ {
+			b.flush(r)
+		}
+		b.plainCall(d, base, argc, p)
+		return
+	}
+	// What was seen can be from another caller: here it may be a constant that is
+	// no function, such as a callback left out.
+	fc := b.o.at(f)
+	other := fc.op == oVal && !Value(fc.x).isKind(KFunc)
+	if e.flag != 0 && fc.op == oLdPoly && !isNew && b.polyCall(d, base, argc, f, p) {
+		return
+	}
+	// Emscripten lazy-init wrappers overwrite Module._foo with the wasm export
+	// after the first call, leaving e.flag == 1 with e.holder set to the wasm
+	// function. Speculate on a direct wasm call once if no deopt has occurred.
+	if e.kind != icNone && e.flag != 0 && !isNew && !other && e.holder != 0 && b.cd().jitState/jsTry == 0 {
+		if _, _, _, _, ok := b.vm.wasmDirectCheck(e.holder, argc); ok {
+			args := Vec[int32]{}
+			for i := 0; i < argc; i++ {
+				args = append(args, b.get(base+2+i))
+			}
+			if b.native(d, base, f, args[:], e.holder) {
+				return
+			}
+		}
+	}
+	if e.kind != icNone && e.flag == 0 && !other {
+		args := Vec[int32]{}
+		for i := 0; i < argc; i++ {
+			args = append(args, b.get(base+2+i))
+		}
+		if !isNew && ldp(e.holder+inNative) != 0 {
+			if b.native(d, base, f, args[:], e.holder) || b.library(d, base, f, args[:], e.holder) {
+				return
+			}
+			if ldp(e.holder+inRealm) == b.vm.s().realm {
+				if ldp(e.holder+inNative) == rawFn(fnCall) && argc > 0 {
+					// f.call(t, x) is f(x) with this = t, one register up.
+					_ = b.guard(oCkFunc, repNone, f, -1, uint64(e.holder))
+					// Which f is not noted anywhere; the one that is there now is a
+					// guess that holds for a constructor calling the one above it.
+					t := b.get(base + 1)
+					if x := Value(b.peek(t)); x.isKind(KFunc) && b.cd().jitState/jsTry == 0 && ldp(Obj(x).info()+inNative) == 0 && ldp(Obj(x).info()+inCode) != 0 {
+						if b.o.at(t).op != oVal {
+							_ = b.guard(oCkVal, repNone, t, -1, uint64(x))
+							t = b.val(x)
+						}
+						var rest Vec[int32]
+						rest = append(rest, args[1:]...)
+						// Little of what it calls in turn goes in with it: each class
+						// that derives from another would hold all of that one's code.
+						g := b.o.g()
+						was := g.room
+						g.room = min(was, callRoom-maxInlined/2)
+						low := g.room
+						b.invoke(d, base+1, t, args[0], move rest, Obj(x).info(), 0, false)
+						g.room = was - (low - g.room)
+						return
+					}
+					for r := base + 1; r < base+argc+2; r++ {
+						b.flush(r)
+					}
+					b.plainCall(d, base+1, argc-1, 0)
+					return
+				}
+				_ = b.guard(oCkFunc, repNone, f, -1, uint64(e.holder))
+				if ldp(e.holder+inNative) == rawFn(fnApply) && argc == 2 && b.o.at(args[1]).op == oArgsObj {
+					b.applyArgs(d, base, args[0], b.o.at(args[1]).x)
+					return
+				}
+				if ldp(e.holder+inNative) == rawFn(fnApply) && argc == 2 {
+					for r := base + 1; r < base+4; r++ {
+						b.flush(r)
+					}
+					v := b.call(oCallArr, repTag, -1, -1, -1, b.slot(base+1))
+					b.o.at(v).y = 1
+					b.set(d, v)
+					return
+				}
+				if r := reOperand(ldp(e.holder+inNative), argc); r >= 0 && b.o.at(b.get(base+r)).op == oNewRe {
+					b.reAt = base + r
+				}
+				for r := base; r < base+argc+2; r++ {
+					b.flush(r)
+				}
+				b.reAt = -1
+				b.known = e.holder
+				b.plainCall(d, base, argc, p)
+				b.known = 0
+				return
+			}
+		} else if ldp(e.holder+inNative) == 0 {
+			this := b.get(base + 1)
+			if !isNew {
+				f = b.constFunc(f, e.holder)
+			}
+			if isNew && e.key.isKind(KFunc) {
+				c := b.val(e.key)
+				if f != c {
+					_ = b.guard(oCkVal, repNone, f, -1, uint64(e.key))
+				}
+				f = c
+			}
+			b.invoke(d, base, f, this, move args, e.holder, p, isNew)
+			return
+		}
+	}
+	for r := base; r < base+argc+2; r++ {
+		b.flush(r)
+	}
+	if isNew {
+		v := b.call(oNew, repTag, -1, -1, -1, b.slot(base))
+		b.o.at(v).y = uint64(argc) | uint64(p)<<16
+		b.set(d, v)
+		return
+	}
+	b.plainCall(d, base, argc, p)
+}
+
+// newArray is new Array() and new Array(n) for a small number.
+func (b *bld) newArray(base, argc, d int, f int32) bool {
+	x := b.peek(f)
+	if b.cd().jitState/jsTry >= 2 || Value(x) != b.vm.in(rArray) {
+		return false
+	}
+	if b.o.at(f).op != oVal {
+		_ = b.guard(oCkVal, repNone, f, -1, x)
+	}
+	n := int32(0)
+	if argc == 1 {
+		n = b.get(base + 2)
+		if m := b.o.at(n); m.rep == repDbl || m.op == oVal && !Value(m.x).isInt() {
+			return false
+		}
+		n = b.arrayLen(n)
+	} else {
+		// new Array() is [].
+		v := b.emit(oNewArr, repTag, -1, -1, -1, 0)
+		b.set(d, v)
+		return true
+	}
+	v := b.call(oRun, repTag, n, -1, -1, uint64(rawFn(jNewArrayOf)))
+	b.set(d, v)
+	return true
+}
+
+// constFunc takes function f, of which the code is info, for the one that is
+// there now: most are made once. If that fails the next code does not try.
+func (b *bld) constFunc(f int32, info uintptr) int32 {
+	if n := b.o.at(f); n.op == oVal || n.op == oClosure || b.cd().jitState/jsTry != 0 {
+		return f
+	}
+	x := Value(b.peek(f))
+	if !x.isKind(KFunc) || Obj(x).info() != info {
+		return f
+	}
+	_ = b.guard(oCkVal, repNone, f, -1, uint64(x))
+	return b.val(x)
+}
+
+// applyArgs is f.apply(this, arguments), f being where a method call has this.
+func (b *bld) applyArgs(d, base int, this int32, inl uint64) {
+	l := b.o.g().inl[int(inl)]
+	args := Vec[int32]{}
+	for i := 0; i < int(l.argc); i++ {
+		args = append(args, b.o.g().argv[int(l.argAt)+i])
+	}
+	f := b.get(base + 1)
+	if x := b.peek(f); Value(x).isKind(KFunc) && b.cd().jitState/jsTry == 0 && ldp(Obj(x).info()+inNative) == 0 && b.inlinable(Obj(x).info(), false) {
+		if b.o.at(f).op != oVal {
+			_ = b.guard(oCkVal, repNone, f, -1, x)
+			f = b.val(Value(x))
+		}
+		b.invoke(d, base, f, this, move args, Obj(x).info(), 0, false)
+		return
+	}
+	_ = b.emit(oStk, repNone, f, -1, -1, b.slot(base))
+	_ = b.emit(oStk, repNone, this, -1, -1, b.slot(base+1))
+	for i := 0; i < len(args); i++ {
+		_ = b.emit(oStk, repNone, args[i], -1, -1, b.slot(base+2+i))
+	}
+	b.need(base + len(args) + 2)
+	b.plainCall(d, base, len(args), 0)
+}
+
+// restOnlySpread tells whether the rest parameter of the function being built is
+// used for nothing but spreading it: then nobody can have changed it.
+func (b *const bld) restOnlySpread() bool {
+	r := b.restReg // where it is
+	old := int32(-1) // where opRest made it before it was moved to its variable, until that is written again
+	var u bcUse
+	for i := int32(0); i < b.bc.n; i += u.size {
+		w := b.bc.w(i)
+		bcOperands(&u, w, b.bc.next(i))
+		if u.kind == bkBad || u.size < 1 || r >= u.from && r < u.to || old >= u.from && old < u.to {
+			return false
+		}
+		op := iop(w)
+		if op == opMove && int32(iB(w)) == r && old < 0 && r == b.restReg && int32(iA(w)) != r {
+			old, r = r, int32(iA(w))
+			continue
+		}
+		for k := 0; k < int(u.nu); k++ {
+			if u.uses[k] == old || u.uses[k] == r && !(op == opArrSpread && iB(w) == int(r) && iA(w) != int(r)) {
+				return false
+			}
+		}
+		if u.mut >= 0 && (u.mut == r || u.mut == old) {
+			return false
+		}
+		for k := 0; k < int(u.nd); k++ {
+			if u.defs[k] == old {
+				old = -2 // free again
+			} else if u.defs[k] == r && op != opRest {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// knownSpread is a call with spread arguments that are all known: tmpElems.
+func (b *bld) knownSpread(d, base int) {
+	args := Vec[int32]{}
+	for i := 0; i < len(b.tmpElems); i++ {
+		args = append(args, b.tmpElems[i])
+	}
+	f := b.get(base)
+	this := b.get(base + 1)
+	if n := b.o.at(f); n.op == oClosure {
+		b.invoke(d, base, f, this, move args, uintptr(n.x), 0, false)
+		return
+	}
+	if x := b.peek(f); Value(x).isKind(KFunc) && ldp(Obj(x).info()+inNative) == 0 && b.inlinable(Obj(x).info(), false) {
+		if b.o.at(f).op != oVal {
+			_ = b.guard(oCkVal, repNone, f, -1, x)
+			f = b.val(Value(x))
+		}
+		b.invoke(d, base, f, this, move args, Obj(x).info(), 0, false)
+		return
+	}
+	_ = b.emit(oStk, repNone, f, -1, -1, b.slot(base))
+	_ = b.emit(oStk, repNone, this, -1, -1, b.slot(base+1))
+	for i := 0; i < len(args); i++ {
+		_ = b.emit(oStk, repNone, args[i], -1, -1, b.slot(base+2+i))
+	}
+	b.need(base + len(args) + 2)
+	b.plainCall(d, base, len(args), 0)
+}
+
+// superGet is super.k in a method whose function is known, for a method found
+// in the prototypes of its home object: the function itself, as long as the
+// home keeps its prototype and the epoch stays (see noteMethod).
+func (b *bld) superGet(d, fr, kr int, x uint64) bool {
+	vm := b.vm
+	if iB(x) != 0 || b.cd().jitState/jsTry >= 2 {
+		return false
+	}
+	f := b.get(fr)
+	fv := Value(b.peek(f))
+	kn := b.o.at(b.get(kr))
+	if !fv.isKind(KFunc) || kn.op != oVal || !Value(kn.x).isStr() && !Value(kn.x).isSym() {
+		return false
+	}
+	k, ok := vm.toKey(Value(kn.x))
+	h := Obj(fv).f(fnHome)
+	if !ok || !h.isObj() || Obj(h).has(OFExotic) || Obj(h).shape(vm).flags()&(SLazy|SExotic) != 0 {
+		return false
+	}
+	for p := Obj(h).shape(vm).proto(); p != Null; p = Obj(p).shape(vm).proto() {
+		q := Obj(p)
+		if q.has(OFExotic) || q.kind() == KGlobal {
+			return false
+		}
+		if !q.has(OFProto) {
+			vm.markAsProto(q)
+		}
+		vm.holdFuncs(q)
+		ps := q.shape(vm)
+		if ps.flags()&(SLazy|SExotic) != 0 {
+			return false
+		}
+		i := ps.find(k)
+		if i < 0 {
+			continue
+		}
+		m := q.slot(ps, prSlot(ps.props(), i))
+		if prAttrs(ps.props(), i)&AA != 0 || !m.isKind(KFunc) {
+			return false
+		}
+		if b.o.at(f).op != oVal {
+			_ = b.guard(oCkVal, repNone, f, -1, uint64(fv))
+		}
+		hv := b.val(h)
+		_ = b.guard(oCkShape, repNone, hv, -1, uint64(Obj(h).shapeID()))
+		_ = b.guard(oCkEpoch, repNone, -1, -1, uint64(vm.s().epoch))
+		b.setVal(d, m)
+		return true
+	}
+	return false
+}
+
+// peek is what a node would be if the code ran now, 0 if that is not known: a
+// guess to be checked, for functions kept in variables or as properties.
+func (b *const bld) peek(id int32) uint64 {
+	n := b.o.at(id)
+	switch {
+	case n.op == oVal:
+		return n.x
+	case n.op == oLd && (n.mem == mConst || n.mem == mEnv):
+		if p := b.peek(n.a); Value(p).isCell() {
+			return ld64(uintptr(p) + uintptr(n.x))
+		}
+	case n.op == oLd:
+		now := &b.o.g().now
+		for i := 0; i < len(now); i += 2 {
+			if now[i] == uint64(id) {
+				return now[i+1]
+			}
+		}
+	default:
+	}
+	return 0
+}
+
+// polyCall calls a method that was found in different prototypes by comparing it
+// with what they have now, each in place where possible. When all entries are
+// prototype methods on this and nothing mutated shapes since oLdPoly, dispatch
+// directly on this's shape so inner field accesses inherit the known shape and
+// oLdPoly can be dropped.
+func (b *bld) polyCall(d, base, argc int, f int32, ic uintptr) bool {
+	g := b.o.g()
+	at, n := int(b.o.at(f).x), int(b.o.at(f).y)
+	var fs Vec[Value]
+	var only Vec[uint32] // the shape the function was found by, 0 if there are more
+	var groups Vec[Vec[uint32]]
+	any := false
+	// Nothing but these can be called: then what else there might be is not in the
+	// way of what goes out of loops.
+	all := b.cd().jitState/jsTry < 3
+	this := b.get(base + 1)
+	byShape := all && b.o.at(f).a == this && b.o.at(f).blk == b.cur
+	if byShape {
+		// Make sure nothing mutated shapes or epoch since oLdPoly.
+		bn := &g.b[int(b.cur)].n
+		seen := false
+		for z := 0; z < len(bn); z++ {
+			id := bn[z]
+			if id == f {
+				seen = true
+				continue
+			}
+			if !seen {
+				continue
+			}
+			m := b.o.at(id)
+			if m.fl&nfDead != 0 {
+				continue
+			}
+			w := b.o.writes(m)
+			if w == -1 || w == 0 || w == 2 {
+				byShape = false
+				break
+			}
+		}
+		if !seen {
+			byShape = false
+		}
+	}
+	for i := 0; i < n; i++ {
+		e := &g.polys[at+i]
+		v := Undefined
+		switch e.kind {
+		case icProtoInline:
+			v = ldv(e.holder + uintptr(e.off))
+		case icProtoSlots:
+			v = ldv(ldp(e.holder+objSlots) + uintptr(e.off))
+		default:
+		}
+		if !v.isKind(KFunc) || ldp(Obj(v).info()+inNative) != 0 {
+			all = false
+			byShape = false
+			continue
+		}
+		if byShape {
+			h := Obj(e.holder)
+			if e.shape <= shpNum || !h.has(OFProto) || h.has(OFExotic) || h.kind() == KGlobal {
+				byShape = false
+			} else {
+				b.vm.holdFuncs(h)
+			}
+		}
+		have := false
+		for k := 0; k < len(fs); k++ {
+			if fs[k] == v {
+				have = true
+				only[k] = 0
+				groups[k] = append(groups[k], uint32(e.shape))
+			}
+		}
+		if !have && !b.inlinable(Obj(v).info(), false) {
+			all = false
+			byShape = false
+		} else if !have {
+			fs = append(fs, v)
+			only = append(only, uint32(e.shape))
+			groups = append(groups, Vec[uint32]{uint32(e.shape)})
+			any = true
+		}
+	}
+	if !any {
+		return false
+	}
+	if byShape {
+		lastLen := len(groups[len(fs)-1])
+		if lastLen == 0 || lastLen > 4 {
+			byShape = false
+		}
+	}
+	callFs := b.fs
+	sh := int32(-1)
+	canDrop := false
+	if byShape {
+		// Check whether oLdPoly can be dropped completely: only when b.fs is
+		// still oLdPoly's state (before opGetProp) and nothing else references f.
+		if callFs >= 0 && callFs == b.o.at(f).fs {
+			canDrop = true
+			for r := 0; r < len(b.env); r++ {
+				if r != base && b.env[r] == f {
+					canDrop = false
+					break
+				}
+			}
+			w := int(b.bc.words)
+			if canDrop && bsHas(b.mid[int(b.i-b.at0)*w:int(b.i-b.at0)*w+w], int32(base)) {
+				canDrop = false
+			}
+			if canDrop {
+				bn := &g.b[int(b.cur)].n
+				seen := false
+				for z := 0; z < len(bn); z++ {
+					id := bn[z]
+					if id == f {
+						seen = true
+						continue
+					}
+					if !seen {
+						continue
+					}
+					m := b.o.at(id)
+					if m.fl&nfDead == 0 && (m.a == f || m.b == f || m.c == f) {
+						canDrop = false
+						break
+					}
+				}
+			}
+			if canDrop {
+				for q := int(callFs) + 1; q < len(g.fs); q++ {
+					s := g.fs[q]
+					for k := 0; k < int(s.n); k++ {
+						if g.regs[int(s.at)+k*2+1] == f {
+							canDrop = false
+							break
+						}
+					}
+					if !canDrop {
+						break
+					}
+				}
+			}
+		}
+		if len(fs) > 1 {
+			_ = b.guard(oCkObj, repNone, this, -1, 0)
+			sh = b.emit(oLdInt, repInt, this, -1, -1, 0)
+			b.o.at(sh).mem = mShape
+			b.o.at(sh).dep = b.dep
+		}
+	}
+	was, dep := b.env[d], b.dep
+	var ends Vec[oret]
+	dirty := b.dirty
+	for i := 0; i < len(fs) && b.cur >= 0; i++ {
+		fn := b.val(fs[i])
+		no := int32(-1)
+		if byShape {
+			shapes := groups[i][:]
+			if i == len(fs)-1 {
+				if len(shapes) == 1 {
+					_ = b.guard(oCkShape, repNone, this, -1, uint64(shapes[0]))
+				} else {
+					var s4 [4]uint64
+					for k := 0; k < len(shapes); k++ {
+						v := uint64(shapes[k])
+						j := k
+						for j > 0 && s4[j-1] > v {
+							s4[j] = s4[j-1]
+							j--
+						}
+						s4[j] = v
+					}
+					id := b.guard(oCkShapes, repNone, this, -1, s4[0]|s4[1]<<32)
+					b.o.at(id).y = s4[2] | s4[3]<<32
+				}
+			} else if len(shapes) == 1 {
+				c := b.emit(oHasShape, repBool, sh, -1, -1, uint64(shapes[0]))
+				_ = b.emit(oBr, repNone, c, -1, -1, 0)
+				yes := b.o.newBlock()
+				no = b.o.newBlock()
+				b.o.edge(b.cur, yes)
+				b.o.edge(b.cur, no)
+				b.cur = yes
+				_ = b.emit(oAssumeShape, repNone, this, -1, -1, uint64(shapes[0]))
+			} else {
+				yes := b.o.newBlock()
+				cur := b.cur
+				for k := 0; k < len(shapes); k++ {
+					b.cur = cur
+					c := b.emit(oHasShape, repBool, sh, -1, -1, uint64(shapes[k]))
+					_ = b.emit(oBr, repNone, c, -1, -1, 0)
+					nxt := b.o.newBlock()
+					b.o.edge(cur, yes)
+					b.o.edge(cur, nxt)
+					cur = nxt
+				}
+				no = cur
+				b.cur = yes
+			}
+		} else if all && i == len(fs)-1 {
+			_ = b.guard(oCkVal, repNone, f, -1, uint64(fs[i]))
+		} else {
+			c := b.emit(oSame, repBool, f, fn, -1, 0)
+			_ = b.emit(oBr, repNone, c, -1, -1, 0)
+			yes := b.o.newBlock()
+			no = b.o.newBlock()
+			b.o.edge(b.cur, yes)
+			b.o.edge(b.cur, no)
+			b.cur = yes
+		}
+		args := Vec[int32]{}
+		for q := 0; q < argc; q++ {
+			args = append(args, b.get(base+2+q))
+		}
+		shape := uint32(0)
+		if b.o.at(f).a == this {
+			shape = only[i]
+		}
+		if shape != 0 {
+			g.hints = append(g.hints, uint64(uint32(this))<<32|uint64(shape))
+		}
+		b.invoke(d, base, fn, this, move args, Obj(fs[i]).info(), 0, false)
+		if shape != 0 {
+			_ = g.hints.Pop()
+		}
+		if b.o.failed() {
+			return true
+		}
+		if b.cur >= 0 {
+			ends = append(ends, oret{b.cur, b.env[d]})
+		}
+		b.cur = no
+		b.env[d] = was
+		b.dirty = dirty
+		if canDrop {
+			b.fs = callFs
+		} else {
+			b.fs = -1
+		}
+		b.dep = dep
+	}
+	if canDrop {
+		b.o.at(f).fl |= nfDead
+	}
+	if b.cur >= 0 {
+		for r := base; r < base+argc+2; r++ {
+			b.flush(r)
+		}
+		b.plainCall(d, base, argc, ic)
+		ends = append(ends, oret{b.cur, b.env[d]})
+	}
+	if len(ends) == 0 {
+		return true
+	}
+	m := b.o.newBlock()
+	v := b.o.node(oPhi, repTag, -1, -1, -1, 0)
+	for i := 0; i < len(ends); i++ {
+		b.o.edge(ends[i].blk, m)
+		b.o.phiIn(v, ends[i].v)
+	}
+	b.cur = m
+	b.put(v)
+	b.set(d, v)
+	b.effect()
+	b.dep = dep
+	return true
+}
+
+// inLoop tells whether the current instruction is in a loop of its function.
+func (b *const bld) inLoop() bool {
+	for k := 0; k < len(b.bc.loops); k += 2 {
+		if b.i >= b.bc.loops[k] && b.i < b.bc.loops[k+1] {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *const bld) inlinable(info uintptr, isNew bool) bool {
+	c := ldp(info + inCode)
+	if c == 0 {
+		return false
+	}
+	code := unsafe(unsafe.FromAddr[Code](c).Raw())
+	bad := cfGenerator | cfAsync | cfDerived | cfProgram | cfHasTry
+	if !isNew {
+		bad |= cfClassCtor
+	} else if code.flags&(cfCtorBase|cfDerived) == 0 {
+		return false
+	} else {
+		bad &^= cfDerived
+	}
+	if code.flags&cfExtras != 0 && code.dataRef().restAt < 0 && (code.dataRef().argsAt < 0 || b.o.g().why&whyNoArgs != 0) {
+		return false
+	}
+	g := b.o.g()
+	me := g.inl[int(b.inl)]
+	if code.dataRef().apart || code.flags&bad != 0 || len(code.dataRef().handlers) != 0 || ldp(info+inRealm) != b.vm.s().realm || me.depth >= maxInline {
+		return false
+	}
+	if code.entry == 0 {
+		// It ran, but too rarely for code of its own, which is where what is
+		// inlined goes on when a guard fails: one of several methods at a call,
+		// say, that is seldom the one.
+		if code.nins > 120 || code.jitState != 0 || b.vm.s().jitOn <= 0 {
+			return false
+		}
+		b.vm.tierUp(code)
+		if code.entry == 0 {
+			return false
+		}
+	}
+	n := int32(code.nins)
+	if n <= smallInline && g.room > -maxInlined/2 && (g.roomy || me.depth < deepInline) {
+		return !b.recursive(info) // costs no more than the call
+	}
+	if me.depth >= deepInline {
+		return false
+	}
+	if n > 120 && (n > 300 || me.depth > 0) || n > g.room || me.depth >= 3 && n > 60 {
+		return false
+	}
+	if g.loops && me.hot == 0 && !b.inLoop() && n > 30 && n > g.room-maxInlined/2 {
+		return false // keep the room for what the loops call
+	}
+	return !b.recursive(info)
+}
+
+func (b *const bld) recursive(info uintptr) bool {
+	g := b.o.g()
+	for k := b.inl; k >= 0; k = g.inl[int(k)].parent {
+		if g.inl[int(k)].info == info {
+			return true
+		}
+	}
+	return false
+}
+
+// invoke calls a function of which the code is known; base is where a frame
+// for it goes.
+func (b *bld) invoke(d, base int, f, this int32, move args Vec[int32], info uintptr, ic uintptr, isNew bool) {
+	if b.inlinable(info, isNew) {
+		code := unsafe(unsafe.FromAddr[Code](ldp(info + inCode)).Raw())
+		fl := analyze(code, 0)
+		if fl.bad == "" && (code.flags&cfDerived == 0 || b.o.at(f).op == oVal && Value(b.o.at(f).x).isKind(KFunc)) {
+			nt := int32(-1)
+			if isNew {
+				nt = f
+			}
+			b.inlineCall(d, base, f, this, nt, args[:], info, isNew, code, move fl)
+			return
+		}
+	}
+	_ = b.emit(oStk, repNone, f, -1, -1, b.slot(base))
+	_ = b.emit(oStk, repNone, this, -1, -1, b.slot(base+1))
+	for i := 0; i < len(args); i++ {
+		_ = b.emit(oStk, repNone, args[i], -1, -1, b.slot(base+2+i))
+	}
+	b.need(base + len(args) + 2)
+	if isNew {
+		v := b.call(oNew, repTag, -1, -1, -1, b.slot(base))
+		b.o.at(v).y = uint64(len(args)) | uint64(ic)<<16
+		b.set(d, v)
+		return
+	}
+	b.plainCall(d, base, len(args), ic)
+	if n := b.o.at(b.env[d]); b.directly(info, len(args)) {
+		n.k = info
+		if m := b.o.at(f); m.op == oClosure || m.op == oVal && Value(m.x).isKind(KFunc) && Obj(m.x).info() == info {
+			n.fl |= nfWrap // no need to look
+			if m.op == oVal {
+				n.a = f
+			}
+		}
+	}
+}
+
+// directly tells whether cg.direct can make the frame for a call of info.
+func (b *const bld) directly(info uintptr, argc int) bool {
+	c := ldp(info + inCode)
+	if c == 0 || ldp(info+inRealm) != b.vm.s().realm {
+		return false
+	}
+	code := unsafe(unsafe.FromAddr[Code](c).Raw())
+	return code.flags&cfClassCtor == 0 && argc < 16 && int(code.nparams) < 16
+}
+
+func (b *bld) inlineCall(d, base int, f, this, nt int32, args []const int32, info uintptr, isNew bool, code *Code, move fl bcFlow) {
+	o := b.o
+	if n := o.at(f); (n.op != oVal || !Value(n.x).isKind(KFunc) || Obj(n.x).info() != info) && (n.op != oClosure || uintptr(n.x) != info) {
+		_ = b.guard(oCkFunc, repNone, f, -1, uint64(info))
+	}
+	if isNew && code.flags&cfDerived != 0 {
+		this = b.val(Empty)
+	} else if isNew {
+		sh := uint32(0)
+		if n := b.o.at(f); n.op == oVal {
+			sh = b.thisShape(nt, Obj(n.x))
+		}
+		if sh != 0 {
+			if !b.dirty {
+				b.guardThis(nt)
+			}
+			room := Shape(b.vm.shapeAt(sh)).inlineCap()
+			this = b.emit(oNewObj, repTag, -1, -1, -1, uint64(sh))
+			b.o.at(this).y = uint64(room)
+		} else {
+			this = b.call(oNewThis, repTag, f, -1, -1, 0)
+		}
+	}
+	// Stack traces tell the type of this.
+	noThis := isNew
+	if n := o.at(this); n.op == oVal && Value(n.x).isNullish() {
+		noThis = true
+	}
+	if !noThis {
+		s := b.emit(oStk, repNone, this, -1, -1, b.slot(base+1))
+		b.o.at(s).y = uint64(len(o.g().inl))
+		b.need(base + 2)
+	}
+	below := int32(0)
+	kept := b.vm.s().keepArgs != 0
+	if code.flags&cfExtras != 0 || kept && len(args) > int(code.nparams) {
+		below = int32(len(args))
+	}
+	if kept {
+		// Where f.arguments looks for them.
+		for i := 0; i < len(args); i++ {
+			s := b.emit(oStk, repNone, args[i], -1, -1, b.slot(base+2+i))
+			if o.at(args[i]).op == oNewRe {
+				o.at(s).fl |= nfRe // activeArgs makes the copy
+			}
+		}
+		b.need(base + len(args) + 2)
+	}
+	parentFs := b.during()
+	env := o.at(f).a
+	if o.at(f).op != oClosure {
+		if n := o.at(f); n.op == oVal && Value(n.x).isKind(KFunc) {
+			env = b.val(Obj(n.x).f(fnEnv))
+		} else {
+			env = b.ld(f, objFields+fnEnv*8, mConst)
+		}
+	}
+	g := o.g()
+	g.room -= int32(code.nins)
+	id := int32(len(g.inl))
+	depth := g.inl[int(b.inl)].depth + 1
+	hot := g.inl[int(b.inl)].hot
+	if b.inLoop() {
+		hot++
+	}
+	g.inl = append(g.inl, oinl{hot: hot, code: unsafe.Of(code).Addr(), info: info, base: b.base + int32(base) + 2 + below, below: below, parent: b.inl, parentFs: parentFs,
+		fn: f, this: this, nt: nt, env: env, argc: int32(len(args)), dst: int32(d), depth: depth, isNew: isNew, kept: kept, noThis: noThis, argAt: int32(len(g.argv))})
+	if code.dataRef().argsAt >= 0 {
+		for i := 0; i < len(args); i++ {
+			g.argv = append(g.argv, args[i])
+		}
+	}
+	k := newBld(b.vm, o, code, move fl)
+	k.lib = b.nextLib
+	b.nextLib = false
+	k.inl = id
+	k.base = b.base + int32(base) + 2 + below
+	k.need(int(code.nregs))
+	for i := 0; i < len(args); i++ {
+		k.args = append(k.args, args[i])
+	}
+	for r := 0; r < int(code.nparams); r++ {
+		if r < len(args) {
+			k.env[r] = args[r]
+		} else {
+			k.env[r] = b.val(Undefined)
+		}
+	}
+	k.goTo(b.cur, k.bc.at[0])
+	k.body()
+	b.cur = -1
+	b.effect()
+	if len(k.rets) == 0 {
+		return
+	}
+	// Where the returns meet.
+	v := int32(-1)
+	if len(k.rets) == 1 {
+		b.cur = k.rets[0].blk
+		v = k.rets[0].v
+	} else {
+		m := o.newBlock()
+		p := o.node(oPhi, repTag, -1, -1, -1, 0)
+		same := true
+		for i := 0; i < len(k.rets); i++ {
+			r := k.rets[i]
+			o.edge(r.blk, m)
+			o.phiIn(p, r.v)
+			if r.v != k.rets[0].v {
+				same = false
+			}
+		}
+		b.cur = m
+		v = k.rets[0].v
+		if !same {
+			b.put(p)
+			v = p
+		}
+	}
+	b.set(d, v)
+}
+
+// dataView is a call of one of the get and set methods of a DataView, of which
+// info is the function.
+func (b *bld) dataView(d, base int, f int32, args []const int32, info uintptr, set bool) bool {
+	name := b.vm.goStr(Str(ldv(info + inName)))
+	kind := int32(-1)
+	for k := int32(0); k < etI64; k++ {
+		if t := typedNames[int(k)]; k != etF16 && k != etU8C && name[3:] == t[:len(t)-5] {
+			kind = k
+		}
+	}
+	need := 1 + b2i(set)
+	if kind < 0 || len(args) < need || len(args) > need+1 || b.cd().jitState/jsTry >= 2 {
+		return false
+	}
+	_ = b.guard(oCkFunc, repNone, f, -1, uint64(info))
+	o := b.get(base + 1)
+	v := int32(-1)
+	if set {
+		v = args[1]
+		if kind <= etU32 {
+			v = b.guard(oTrunc, repInt, v, -1, 0)
+		} else if b.o.at(v).rep != repDbl {
+			v = b.guard(oUntagD, repDbl, v, -1, 0)
+		}
+	}
+	_ = b.guard(oCkTyped, repNone, o, -1, dvKind)
+	n := b.emit(oTyLen, repInt, o, -1, -1, 0)
+	b.o.at(n).dep = b.dep
+	p := b.emit(oTyPtr, repPtr, o, -1, -1, 0)
+	b.o.at(p).dep = b.dep
+	k := b.index(args[0])
+	_ = b.guard(oCkIdx, repNone, k, n, 0)
+	if size := 1 << elemShift[int(kind)]; size > 1 {
+		more := b.emit(oInt, repInt, -1, -1, -1, uint64(size-1))
+		last := b.guard(oIadd, repInt, k, more, 0)
+		_ = b.guard(oCkIdx, repNone, last, n, 0)
+	}
+	at := b.emit(oDvAt, repPtr, p, k, -1, 0)
+	le := b.val(False)
+	if len(args) > need {
+		le = args[need]
+	}
+	if set {
+		id := b.emit(oTySet, repNone, at, le, v, uint64(kind)|dvMode)
+		b.o.at(id).mem = mElem
+		b.effect()
+		b.setVal(d, Undefined)
+		return true
+	}
+	rep := repInt
+	if kind >= etU32 {
+		rep = repDbl
+	}
+	id := b.emit(oTyGet, rep, at, le, -1, uint64(kind)|dvMode)
+	b.o.at(id).dep = b.dep
+	b.set(d, id)
+	return true
+}
+
+// native replaces calls of built-in functions that are simple to do in place.
+func (b *bld) native(d, base int, f int32, args []const int32, info uintptr) bool {
+	if b.cd().jitState/jsTry < 2 {
+		if wf, gPtr, fv, retRep, ok := b.vm.wasmDirectCheck(info, len(args)); ok {
+			if b.o.at(f).op != oVal || Value(b.o.at(f).x) != fv {
+				_ = b.guard(oCkFunc, repNone, f, -1, uint64(info))
+			}
+			in := [3]int32{-1, -1, -1}
+			for i := 0; i < len(args); i++ {
+				x := args[i]
+				switch wasmParamRep(gPtr, i) {
+				case repInt:
+					x = b.index(x)
+				case repDbl:
+					switch b.o.at(x).rep {
+					case repDbl:
+					case repInt:
+						x = b.emit(oI2D, repDbl, x, -1, -1, 0)
+					default:
+						x = b.guard(oUntagD, repDbl, x, -1, 0)
+					}
+				}
+				in[i] = x
+			}
+			v := b.call(oWasmCall, retRep, in[0], in[1], in[2], uint64(wf))
+			b.o.at(v).y = uint64(gPtr)
+			b.o.at(v).k = uintptr(fv)
+			if retRep == repNone {
+				b.setVal(d, Undefined)
+			} else {
+				b.set(d, v)
+			}
+			return true
+		}
+	}
+	fn := ldp(info + inNative)
+	if fn == rawFn(strCharCodeAt) && len(args) == 1 {
+		_ = b.guard(oCkFunc, repNone, f, -1, uint64(info))
+		s := b.get(base + 1)
+		_ = b.guard(oCkShape, repNone, s, -1, uint64(shpStr))
+		i := b.index(args[0])
+		v := b.charCode(s, i, 0)
+		b.set(d, v)
+		return true
+	}
+	if fn == rawFn(strLocaleCompare) && len(args) == 1 && b.cd().jitState/jsTry < 2 {
+		_ = b.guard(oCkFunc, repNone, f, -1, uint64(info))
+		s := b.get(base + 1)
+		_ = b.guard(oCkShape, repNone, s, -1, uint64(shpStr))
+		_ = b.guard(oCkShape, repNone, args[0], -1, uint64(shpStr))
+		v := b.call(oRun, repTag, s, args[0], -1, uint64(rawFn(jLocaleCompare)))
+		b.set(d, v)
+		return true
+	}
+	if fn == rawFn(strCodePointAt) && len(args) == 1 && b.o.at(args[0]).rep != repDbl && b.cd().jitState/jsTry < 2 {
+		_ = b.guard(oCkFunc, repNone, f, -1, uint64(info))
+		s := b.get(base + 1)
+		_ = b.guard(oCkShape, repNone, s, -1, uint64(shpStr))
+		i := b.index(args[0])
+		v := b.charCode(s, i, 1)
+		b.set(d, v)
+		return true
+	}
+	if fn == rawFn(dvGet) || fn == rawFn(dvSet) {
+		return b.dataView(d, base, f, args, info, fn == rawFn(dvSet))
+	}
+	op, rep := oNop, repDbl
+	imm := uint64(0)
+	n := 1
+	switch fn {
+	case rawFn(mathSqrt):
+		op = oDsqrt
+	case rawFn(mathAbs):
+		op = oDabs
+	case rawFn(mathFloor):
+		op = oDround
+	case rawFn(mathCeil):
+		op, imm = oDround, 1
+	case rawFn(mathTrunc):
+		op, imm = oDround, 2
+	case rawFn(mathRound):
+		op, imm = oDround, 3
+	case rawFn(mathFround):
+		op, imm = oDround, 4
+	case rawFn(mathMin):
+		op, n = oDmin, 2
+	case rawFn(mathMax):
+		op, n = oDmax, 2
+	case rawFn(mathClz32):
+		op = oIclz
+	case rawFn(mathImul):
+		op, n = oImul, 2
+	default:
+		if imm, n = mathFn(fn); imm == 0 {
+			return false
+		}
+		op = oDfun
+	}
+	if len(args) != n {
+		return false
+	}
+	_ = b.guard(oCkFunc, repNone, f, -1, uint64(info))
+	y := int32(-1)
+	if n == 2 {
+		y = args[1]
+	}
+	if op == oIclz || op == oImul {
+		x := b.guard(oTrunc, repInt, args[0], -1, 0)
+		if op == oImul {
+			y = b.guard(oTrunc, repInt, y, -1, 0)
+		}
+		v := b.emit(op, repInt, x, y, -1, 0)
+		b.o.at(v).fl |= nfWrap
+		b.set(d, v)
+		return true
+	}
+	v := b.guard(op, rep, args[0], y, imm)
+	b.set(d, v)
+	return true
+}
+
+var _ = asm.EQ

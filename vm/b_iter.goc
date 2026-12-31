@@ -1,0 +1,1401 @@
+package vm
+
+import "github.com/qizhanchan/goc-jsvm/syntax"
+
+// Iterators, generators, Map, Set, weak collections, disposable stacks.
+
+const (
+	fnAsyncFlag = syntax.FnAsync
+	fnGenFlag   = syntax.FnGenerator
+)
+
+func (vm VM) setupIterator() {
+	op := vm.in(rObjectProto)
+	ip := vm.protoObj(rIteratorProto, op)
+	_ = vm.fnSym(ip, syIterator, "[Symbol.iterator]", 0, returnThis)
+	ap := vm.protoObj(rAsyncIteratorProto, op)
+	_ = vm.fnSym(ap, syAsyncIterator, "[Symbol.asyncIterator]", 0, returnThis)
+	_ = vm.fnSym(ap, syAsyncDispose, "[Symbol.asyncDispose]", 0, asyncIterDispose)
+
+	gp := vm.protoObj(rGeneratorProto, ip.v())
+	vm.setIn(rGenNext, vm.fn(gp, "next", 1, genNext).v())
+	_ = vm.fn(gp, "return", 1, genReturn)
+	_ = vm.fn(gp, "throw", 1, genThrow)
+	vm.tag(gp, "Generator")
+	vm.linkFuncProto(rGenFuncProto, gp)
+	ag := vm.protoObj(rAsyncGeneratorProto, ap.v())
+	vm.setIn(rAsyncGenNext, vm.fn(ag, "next", 1, asyncGenNext).v())
+	_ = vm.fn(ag, "return", 1, asyncGenReturn)
+	_ = vm.fn(ag, "throw", 1, asyncGenThrow)
+	vm.tag(ag, "AsyncGenerator")
+	vm.linkFuncProto(rAsyncGenFuncProto, ag)
+
+	fs := vm.protoObj(rAsyncFromSyncProto, ap.v())
+	vm.setIn(rAsyncFromSyncNext, vm.fn(fs, "next", 1, afsNext).v())
+	_ = vm.fn(fs, "return", 1, afsReturn)
+	_ = vm.fn(fs, "throw", 1, afsThrow)
+}
+
+func (vm VM) linkFuncProto(fn int, p Obj) {
+	f := Obj(vm.in(fn))
+	vm.putA(f, vm.nm(nPrototype), p.v(), AC)
+	vm.putA(p, vm.nm(nConstructor), f.v(), AC)
+}
+
+func returnThis(vm VM, a Args) Value { return a.this() }
+
+func genNext(vm VM, a Args) Value   { return vm.genResume(a.this(), a.at(0), 0, "next") }
+func genReturn(vm VM, a Args) Value { return vm.genResume(a.this(), a.at(0), 1, "return") }
+func genThrow(vm VM, a Args) Value  { return vm.genResume(a.this(), a.at(0), 2, "throw") }
+
+func asyncGenNext(vm VM, a Args) Value   { return vm.asyncGenCall(a.this(), a.at(0), 0, "next") }
+func asyncGenReturn(vm VM, a Args) Value { return vm.asyncGenCall(a.this(), a.at(0), 1, "return") }
+func asyncGenThrow(vm VM, a Args) Value  { return vm.asyncGenCall(a.this(), a.at(0), 2, "throw") }
+
+func asyncIterDispose(vm VM, a Args) Value {
+	p := vm.newPromise(vm.in(rPromiseProto))
+	r := vm.method(a.this(), vm.nm(nReturn))
+	if r != Exc && r != Undefined {
+		r = vm.call(r, a.this())
+		if r != Exc {
+			r = vm.promiseResolve(r)
+		}
+		if r != Exc {
+			vm.addReaction(Obj(r), rcNative, Value(vm.newRec(intV(ncVoid), p.v())), Undefined, Undefined)
+			return p.v()
+		}
+	}
+	if r == Exc {
+		vm.settle(p, vm.takeExc(), false)
+	} else {
+		vm.settle(p, Undefined, true)
+	}
+	return p.v()
+}
+
+// --- async-from-sync iterators ---
+
+func afsNext(vm VM, a Args) Value {
+	o := Obj(a.this())
+	r := Exc
+	if a.len() > 0 {
+		r = vm.call(o.f(1), o.f(0), a.at(0))
+	} else {
+		r = vm.call(o.f(1), o.f(0))
+	}
+	return vm.afsContinue(o, r, true)
+}
+
+func afsReturn(vm VM, a Args) Value {
+	o := Obj(a.this())
+	m := vm.method(o.f(0), vm.nm(nReturn))
+	if m == Undefined {
+		p := vm.newPromise(vm.in(rPromiseProto))
+		vm.settle(p, vm.iterResult(a.at(0), true), true)
+		return p.v()
+	}
+	r := m
+	if m != Exc {
+		if a.len() > 0 {
+			r = vm.call(m, o.f(0), a.at(0))
+		} else {
+			r = vm.call(m, o.f(0))
+		}
+	}
+	return vm.afsContinue(o, r, false)
+}
+
+func afsThrow(vm VM, a Args) Value {
+	o := Obj(a.this())
+	m := vm.method(o.f(0), vm.nm(nThrow))
+	if m == Undefined {
+		// The iterator cannot take it: close it and complain.
+		var it [3]Value
+		it[0] = o.f(0)
+		it[1] = o.f(1)
+		it[2] = Undefined
+		r := Exc
+		if vm.iterClose(unsafe.Of(&it[0]).Addr()) {
+			r = vm.throwType("The iterator does not provide a 'throw' method")
+		}
+		return vm.afsContinue(o, r, false)
+	}
+	r := m
+	if m != Exc {
+		if a.len() > 0 {
+			r = vm.call(m, o.f(0), a.at(0))
+		} else {
+			r = vm.call(m, o.f(0))
+		}
+	}
+	return vm.afsContinue(o, r, true)
+}
+
+// afsContinue is AsyncFromSyncIteratorContinuation, starting from the result.
+func (vm VM) afsContinue(o Obj, r Value, closeOnReject bool) Value {
+	p := vm.newPromise(vm.in(rPromiseProto))
+	if r != Exc && !r.isObj() {
+		r = vm.throwTypeK("Iterator result %v is not an object", 0, r)
+	}
+	if r == Exc {
+		vm.settle(p, vm.takeExc(), false)
+		return p.v()
+	}
+	d := vm.getN(Obj(r), nDone)
+	v := Exc
+	if d != Exc {
+		v = vm.getN(Obj(r), nValue)
+	}
+	if v == Exc {
+		vm.settle(p, vm.takeExc(), false)
+		return p.v()
+	}
+	done := vm.truthy(d)
+	q := vm.promiseResolve(v)
+	if q == Exc {
+		if !done && closeOnReject {
+			vm.closeQuiet(o)
+		}
+		vm.settle(p, vm.takeExc(), false)
+		return p.v()
+	}
+	c := Undefined
+	if !done && closeOnReject {
+		c = o.v()
+	}
+	vm.addReaction(Obj(q), rcNative, Value(vm.newRec(intV(ncFromSync), p.v(), boolV(done), c)), Undefined, Undefined)
+	return p.v()
+}
+
+// closeQuiet closes the iterator behind o, keeping the pending exception.
+func (vm VM) closeQuiet(o Obj) {
+	var it [3]Value
+	it[0] = o.f(0)
+	it[1] = o.f(1)
+	it[2] = Undefined
+	_ = vm.stopIter(unsafe.Of(&it[0]).Addr())
+}
+
+const (
+	ncVoid int32 = 10 + iota // promise: fulfil it with undefined
+	ncFromSync               // promise, done, the iterator to close on rejection
+	ncStack                // see disposeAsyncGo
+	ncUser                   // for the other built-in files
+)
+
+func (vm VM) moreReactions(r uintptr, v Value, ok bool) {
+	switch recAt(r, 0).int() {
+	case ncVoid:
+		if ok {
+			v = Undefined
+		}
+		vm.settle(Obj(recAt(r, 1)), v, ok)
+	case ncFromSync:
+		if ok {
+			vm.settle(Obj(recAt(r, 1)), vm.iterResult(v, recAt(r, 2) == True), true)
+			return
+		}
+		if c := recAt(r, 3); c != Undefined {
+			_ = vm.throw(v)
+			vm.closeQuiet(Obj(c))
+			v = vm.takeExc()
+		}
+		vm.settle(Obj(recAt(r, 1)), v, false)
+	case ncStack:
+		if !ok {
+			vm.noteDisposeError(uintptr(recAt(r, 2)), v)
+		}
+		vm.disposeAsyncGo(r)
+	default:
+		vm.userReaction(r, v, ok)
+	}
+}
+
+// --- Map and Set ---
+
+func (vm VM) setupCollections() {
+	op := vm.in(rObjectProto)
+	ip := vm.in(rIteratorProto)
+	m := vm.protoObj(rMapProto, op)
+	c := vm.ctorG("Map", 0, mapCtor, m.v())
+	vm.setIn(rMap, c.v())
+	_ = vm.fn(c, "groupBy", 2, mapGroupBy)
+	_ = vm.getterSym(c, sySpecies, "[Symbol.species]", returnThis)
+	_ = vm.fn(m, "get", 1, mapGet)
+	vm.setIn(rMapSet, vm.fn(m, "set", 2, mapSet).v())
+	_ = vm.fn(m, "has", 1, mapHas)
+	_ = vm.fn(m, "delete", 1, mapDelete)
+	_ = vm.fn(m, "clear", 0, mapClear)
+	e := vm.fn(m, "entries", 0, mapEntries)
+	vm.putA(m, vm.sy(syIterator), e.v(), AWC)
+	_ = vm.fn(m, "forEach", 1, mapForEach)
+	_ = vm.fn(m, "keys", 0, mapKeys)
+	_ = vm.getter(m, "size", mapSize)
+	_ = vm.fn(m, "values", 0, mapValues)
+	_ = vm.fn(m, "getOrInsert", 2, mapGetOrInsert)
+	_ = vm.fn(m, "getOrInsertComputed", 2, mapGetOrInsertComputed)
+	vm.tag(m, "Map")
+	mi := vm.protoObj(rMapIterProto, ip)
+	vm.setIn(rMapIterNext, vm.fn(mi, "next", 0, mapIterNext).v())
+	vm.tag(mi, "Map Iterator")
+
+	s := vm.protoObj(rSetProto, op)
+	c = vm.ctorG("Set", 0, setCtor, s.v())
+	vm.setIn(rSet, c.v())
+	_ = vm.getterSym(c, sySpecies, "[Symbol.species]", returnThis)
+	_ = vm.fn(s, "has", 1, setHas)
+	vm.setIn(rSetAdd, vm.fn(s, "add", 1, setAdd).v())
+	_ = vm.fn(s, "delete", 1, setDelete)
+	_ = vm.fn(s, "clear", 0, setClear)
+	_ = vm.fn(s, "entries", 0, setEntries)
+	_ = vm.fn(s, "forEach", 1, setForEach)
+	_ = vm.getter(s, "size", setSize)
+	v := vm.fn(s, "values", 0, setValues)
+	vm.setIn(rSetValues, v.v())
+	vm.putA(s, vm.atomKey("keys"), v.v(), AWC)
+	vm.putA(s, vm.sy(syIterator), v.v(), AWC)
+	_ = vm.fn(s, "union", 1, setUnion)
+	_ = vm.fn(s, "intersection", 1, setIntersection)
+	_ = vm.fn(s, "difference", 1, setDifference)
+	_ = vm.fn(s, "symmetricDifference", 1, setSymmetric)
+	_ = vm.fn(s, "isSubsetOf", 1, setIsSubset)
+	_ = vm.fn(s, "isSupersetOf", 1, setIsSuperset)
+	_ = vm.fn(s, "isDisjointFrom", 1, setIsDisjoint)
+	vm.tag(s, "Set")
+	si := vm.protoObj(rSetIterProto, ip)
+	vm.setIn(rSetIterNext, vm.fn(si, "next", 0, setIterNext).v())
+	vm.tag(si, "Set Iterator")
+
+	w := vm.protoObj(rWeakMapProto, op)
+	_ = vm.ctorG("WeakMap", 0, weakMapCtor, w.v())
+	_ = vm.fn(w, "delete", 1, weakMapDelete)
+	_ = vm.fn(w, "get", 1, weakMapGet)
+	_ = vm.fn(w, "set", 2, weakMapSet)
+	_ = vm.fn(w, "has", 1, weakMapHas)
+	_ = vm.fn(w, "getOrInsert", 2, weakMapGetOrInsert)
+	_ = vm.fn(w, "getOrInsertComputed", 2, weakMapGetOrInsertComputed)
+	vm.tag(w, "WeakMap")
+	x := vm.protoObj(rWeakSetProto, op)
+	_ = vm.ctorG("WeakSet", 0, weakSetCtor, x.v())
+	_ = vm.fn(x, "delete", 1, weakSetDelete)
+	_ = vm.fn(x, "has", 1, weakSetHas)
+	_ = vm.fn(x, "add", 1, weakSetAdd)
+	vm.tag(x, "WeakSet")
+	r := vm.protoObj(rWeakRefProto, op)
+	_ = vm.ctorG("WeakRef", 1, weakRefCtor, r.v())
+	_ = vm.fn(r, "deref", 0, weakRefDeref)
+	vm.tag(r, "WeakRef")
+	f := vm.protoObj(rFinRegProto, op)
+	_ = vm.ctorG("FinalizationRegistry", 1, finRegCtor, f.v())
+	_ = vm.fn(f, "register", 2, finRegRegister)
+	_ = vm.fn(f, "unregister", 1, finRegUnregister)
+	vm.tag(f, "FinalizationRegistry")
+}
+
+// recvSelf is recv for a function whose name the message takes.
+func (vm VM) recvSelf(a Args, kind uint8, cls string) Obj {
+	if a.this().isKind(kind) {
+		return Obj(a.this())
+	}
+	_ = vm.throwReceiver(cls+vm.selfName(), a.this())
+	return 0
+}
+
+func (vm VM) recv(a Args, kind uint8, name string) Obj {
+	if a.this().isKind(kind) {
+		return Obj(a.this())
+	}
+	_ = vm.throwReceiver(name, a.this())
+	return 0
+}
+
+// newColl constructs a Map, Set, WeakMap or WeakSet and fills it from the
+// iterable by calling its set or add method, or directly if that is the original.
+func (vm VM) newColl(a Args, kind uint8, proto int, name string, adder int, builtin Value, pairs bool) Value {
+	if !a.isNew() {
+		return vm.throwType("Constructor " + name + " requires 'new'")
+	}
+	p := Undefined
+	if nt := a.newTarget(); kind == KMap && nt == vm.in(rMap) || kind == KSet && nt == vm.in(rSet) {
+		p = vm.in(proto) // their prototype property cannot be changed
+	} else {
+		p = vm.protoFrom(nt, proto)
+		if p == Exc {
+			return Exc
+		}
+	}
+	o := vm.newObj(kind, p, 1)
+	weak := kind == KWeakMap || kind == KWeakSet
+	if weak {
+		o.setF(vm, 0, Value(vm.newEphemeron(8)))
+	} else {
+		o.setF(vm, 0, Value(vm.newHash(4, 0)))
+	}
+	it := a.at(0)
+	if it.isNullish() {
+		return o.v()
+	}
+	add := vm.getN(o, adder)
+	if add == Exc {
+		return Exc
+	}
+	if !isCallable(add) {
+		return vm.throwTypeK("'%v' returned for property '"+vm.keyText(vm.nm(adder))+"' of object '#<"+name+">' is not a function", 0, add)
+	}
+	direct := add == builtin && !weak
+	ok := false
+	if direct && !pairs {
+		if vm.fillSet(o, it) {
+			return o.v()
+		}
+	}
+	if pairs {
+		ok = vm.entries(it, func(k, v Value) bool {
+			if direct {
+				vm.hashPut(o, k, v)
+				return true
+			}
+			return vm.call(add, o.v(), k, v) != Exc
+		})
+	} else {
+		ok = vm.iterate(it, func(v Value) bool {
+			if direct {
+				vm.hashPut(o, v, True)
+				return true
+			}
+			return vm.call(add, o.v(), v) != Exc
+		})
+	}
+	if !ok {
+		return Exc
+	}
+	return o.v()
+}
+
+// fillSet adds the values of an array or a Set that iterate as the engine
+// made them to the new, empty set o, without the iterator. False: not done.
+func (vm VM) fillSet(o Obj, it Value) bool {
+	if vm.arrayIterPlain(it) && !Obj(it).has(OFSparse) {
+		a := Obj(it)
+		n := int(a.arrLen())
+		if n != valsLen(a.elems()) || vm.s().protoElems != 0 || n > 1<<20 {
+			return false
+		}
+		if n > 4 {
+			o.setF(vm, 0, Value(vm.newHash(uint32(n), 0)))
+		}
+		// Nothing here runs script, so the array stays as it is.
+		for i := 0; i < n; i++ {
+			v := valsAt(a.elems(), i)
+			if v == Empty {
+				v = Undefined
+			}
+			vm.hashPut(o, v, True)
+		}
+		return true
+	}
+	if vm.plainSet(it) {
+		// The keys are different already.
+		src := Obj(it)
+		c := vm.newHash(uint32(max(4, src.hashSize())), 0)
+		o.setF(vm, 0, Value(c))
+		var cur hashCursor
+		seq := uint32(0)
+		for {
+			e := vm.hashNext(src, &cur)
+			if e == 0 {
+				break
+			}
+			k := ldv(e)
+			_, h := vm.hashKey(k)
+			hashAppend(c, k, h, True, seq)
+			seq++
+		}
+		st32(c+hsSeq, seq)
+		vm.barrier(c)
+		return true
+	}
+	return false
+}
+
+func (vm VM) newMap() Obj {
+	o := vm.newObj(KMap, vm.in(rMapProto), 1)
+	o.setF(vm, 0, Value(vm.newHash(4, 0)))
+	return o
+}
+
+func (vm VM) newSet() Obj {
+	o := vm.newObj(KSet, vm.in(rSetProto), 1)
+	o.setF(vm, 0, Value(vm.newHash(4, 0)))
+	return o
+}
+
+func mapCtor(vm VM, a Args) Value { return vm.newColl(a, KMap, rMapProto, "Map", nSet, vm.in(rMapSet), true) }
+func setCtor(vm VM, a Args) Value { return vm.newColl(a, KSet, rSetProto, "Set", nAdd, vm.in(rSetAdd), false) }
+
+func (vm VM) mapLookup(m Obj, k Value) Value {
+	e := vm.hashFind(uintptr(m.f(0)), k)
+	if e == 0 {
+		return NotFound
+	}
+	return ldv(e + 8)
+}
+
+func mapGet(vm VM, a Args) Value {
+	m := vm.recv(a, KMap, "Map.prototype.get")
+	if m == 0 {
+		return Exc
+	}
+	v := vm.mapLookup(m, a.at(0))
+	if v == NotFound {
+		return Undefined
+	}
+	return v
+}
+
+func mapSet(vm VM, a Args) Value {
+	m := vm.recv(a, KMap, "Map.prototype.set")
+	if m == 0 {
+		return Exc
+	}
+	vm.hashPut(m, a.at(0), a.at(1))
+	return m.v()
+}
+
+func mapHas(vm VM, a Args) Value {
+	m := vm.recv(a, KMap, "Map.prototype.has")
+	if m == 0 {
+		return Exc
+	}
+	return boolV(vm.hashFind(uintptr(m.f(0)), a.at(0)) != 0)
+}
+
+func mapDelete(vm VM, a Args) Value {
+	m := vm.recv(a, KMap, "Map.prototype.delete")
+	if m == 0 {
+		return Exc
+	}
+	return boolV(vm.hashDel(m, a.at(0)))
+}
+
+func mapClear(vm VM, a Args) Value {
+	m := vm.recv(a, KMap, "Map.prototype.clear")
+	if m == 0 {
+		return Exc
+	}
+	vm.hashClear(m)
+	return Undefined
+}
+
+func (m Obj) hashSize() int { return int(ld32(uintptr(m.f(0)) + hsLive)) }
+
+func mapSize(vm VM, a Args) Value {
+	m := vm.recv(a, KMap, "get Map.prototype.size")
+	if m == 0 {
+		return Exc
+	}
+	return intN(m.hashSize())
+}
+
+func (vm VM) collForEach(a Args, m Obj, set bool) Value {
+	if m == 0 {
+		return Exc
+	}
+	f := a.at(0)
+	if !isCallable(f) {
+		return vm.throwNotFunction(f)
+	}
+	var it hashCursor
+	for {
+		e := vm.hashNext(m, &it)
+		if e == 0 {
+			return Undefined
+		}
+		k := ldv(e)
+		v := ldv(e + 8)
+		if set {
+			v = k
+		}
+		if vm.call(f, a.at(1), v, k, m.v()) == Exc {
+			return Exc
+		}
+	}
+}
+
+func mapForEach(vm VM, a Args) Value {
+	return vm.collForEach(a, vm.recv(a, KMap, "Map.prototype.forEach"), false)
+}
+
+func setForEach(vm VM, a Args) Value {
+	return vm.collForEach(a, vm.recv(a, KSet, "Set.prototype.forEach"), true)
+}
+
+func (vm VM) mapInsert(m Obj, a Args, computed bool) Value {
+	if m == 0 {
+		return Exc
+	}
+	if computed && !isCallable(a.at(1)) {
+		return vm.throwNotFunction(a.at(1))
+	}
+	v := vm.mapLookup(m, a.at(0))
+	if v != NotFound {
+		return v
+	}
+	v = a.at(1)
+	k, _ := vm.hashKey(a.at(0))
+	if computed {
+		v = vm.call(v, Undefined, k)
+		if v == Exc {
+			return Exc
+		}
+	}
+	vm.hashPut(m, k, v)
+	return v
+}
+
+func mapGetOrInsert(vm VM, a Args) Value {
+	return vm.mapInsert(vm.recv(a, KMap, "Map.prototype.getOrInsert"), a, false)
+}
+
+func mapGetOrInsertComputed(vm VM, a Args) Value {
+	return vm.mapInsert(vm.recv(a, KMap, "Map.prototype.getOrInsertComputed"), a, true)
+}
+
+func mapGroupBy(vm VM, a Args) Value {
+	v, f := a.at(0), a.at(1)
+	if v.isNullish() {
+		return vm.throwNotIterable(v)
+	}
+	if !isCallable(f) {
+		return vm.throwNotFunction(f)
+	}
+	m := vm.newMap()
+	i := int64(0)
+	if !vm.iterate(v, func(x Value) bool {
+		k := vm.call(f, Undefined, x, numV(float64(i)))
+		if k == Exc {
+			return false
+		}
+		i++
+		g := vm.mapLookup(m, k)
+		if g == NotFound {
+			g = vm.newArray(0).v()
+			vm.hashPut(m, k, g)
+		}
+		vm.push(Obj(g), x)
+		return true
+	}) {
+		return Exc
+	}
+	return m.v()
+}
+
+// Fields of KMapIter and KSetIter: the collection (undefined at the end), what
+// it gives (0 keys, 1 values, 2 entries), the cursor's sequence number, table
+// and position. The table is only compared, so it can be kept raw.
+func (vm VM) collIter(m Obj, kind uint8, proto, what int) Value {
+	if m == 0 {
+		return Exc
+	}
+	o := vm.newObj(kind, vm.in(proto), 5)
+	o.setF(vm, 0, m.v())
+	o.setF(vm, 1, intV(int32(what)))
+	o.setF(vm, 2, rawV(0))
+	o.setF(vm, 3, m.f(0))
+	o.setF(vm, 4, rawV(0))
+	return o.v()
+}
+
+func mapEntries(vm VM, a Args) Value {
+	return vm.collIter(vm.recv(a, KMap, "Map.prototype.entries"), KMapIter, rMapIterProto, 2)
+}
+func mapKeys(vm VM, a Args) Value {
+	return vm.collIter(vm.recv(a, KMap, "Map.prototype.keys"), KMapIter, rMapIterProto, 0)
+}
+func mapValues(vm VM, a Args) Value {
+	return vm.collIter(vm.recv(a, KMap, "Map.prototype.values"), KMapIter, rMapIterProto, 1)
+}
+func setEntries(vm VM, a Args) Value {
+	return vm.collIter(vm.recv(a, KSet, "Set.prototype.entries"), KSetIter, rSetIterProto, 2)
+}
+func setValues(vm VM, a Args) Value {
+	return vm.collIter(vm.recv(a, KSet, "Set.prototype.values"), KSetIter, rSetIterProto, 0)
+}
+
+func (vm VM) collIterNext(it Obj, set bool) Value {
+	if it == 0 {
+		return Exc
+	}
+	return vm.iterAnswer(vm.collIterStep(it, set))
+}
+
+// collIterStep is the next value, NotFound at the end.
+func (vm VM) collIterStep(it Obj, set bool) Value {
+	e := vm.collEntry(it)
+	if e == 0 {
+		return NotFound
+	}
+	k := ldv(e)
+	v := ldv(e + 8)
+	if set {
+		v = k
+	}
+	switch it.f(1).int() {
+	case 0:
+		return k
+	case 1:
+		return v
+	default:
+		return vm.arrayOf(k, v).v()
+	}
+}
+
+// collEntry is the next entry in the table, 0 at the end.
+func (vm VM) collEntry(it Obj) uintptr {
+	m := it.f(0)
+	if m == Undefined {
+		return 0
+	}
+	tab := uintptr(it.f(3))
+	cur := hashCursor{tab: tab, seq: uint32(rawP(it.f(2))), pos: uint32(rawP(it.f(4)))}
+	e := vm.hashNext(Obj(m), &cur)
+	if e == 0 {
+		it.setF(vm, 0, Undefined)
+		it.setF(vm, 3, Undefined)
+		return 0
+	}
+	stv(uintptr(it)+objFields+2*8, rawV(uintptr(cur.seq)))
+	if cur.tab != tab {
+		it.setF(vm, 3, Value(cur.tab))
+	}
+	stv(uintptr(it)+objFields+4*8, rawV(uintptr(cur.pos)))
+	return e
+}
+
+func mapIterNext(vm VM, a Args) Value {
+	return vm.collIterNext(vm.recv(a, KMapIter, "Map Iterator.prototype.next"), false)
+}
+func setIterNext(vm VM, a Args) Value {
+	return vm.collIterNext(vm.recv(a, KSetIter, "Set Iterator.prototype.next"), true)
+}
+
+func setHas(vm VM, a Args) Value {
+	m := vm.recv(a, KSet, "Set.prototype.has")
+	if m == 0 {
+		return Exc
+	}
+	return boolV(vm.hashFind(uintptr(m.f(0)), a.at(0)) != 0)
+}
+
+func setAdd(vm VM, a Args) Value {
+	m := vm.recv(a, KSet, "Set.prototype.add")
+	if m == 0 {
+		return Exc
+	}
+	if vm.hashFind(uintptr(m.f(0)), a.at(0)) == 0 {
+		vm.hashPut(m, a.at(0), True)
+	}
+	return m.v()
+}
+
+func setDelete(vm VM, a Args) Value {
+	m := vm.recv(a, KSet, "Set.prototype.delete")
+	if m == 0 {
+		return Exc
+	}
+	return boolV(vm.hashDel(m, a.at(0)))
+}
+
+func setClear(vm VM, a Args) Value {
+	m := vm.recv(a, KSet, "Set.prototype.clear")
+	if m == 0 {
+		return Exc
+	}
+	vm.hashClear(m)
+	return Undefined
+}
+
+func setSize(vm VM, a Args) Value {
+	m := vm.recv(a, KSet, "get Set.prototype.size")
+	if m == 0 {
+		return Exc
+	}
+	return intN(m.hashSize())
+}
+
+// A setRec is a Set Record: the other operand of the set methods.
+type setRec struct {
+	o    Value
+	size float64
+	has  Value
+	keys Value
+}
+
+func (vm VM) toSetRec(v Value, r *setRec) bool {
+	if !v.isObj() {
+		_ = vm.throwType("Set.prototype." + vm.selfName() + " argument must be an object")
+		return false
+	}
+	r.o = v
+	s := vm.getN(Obj(v), nSize)
+	if s == Exc {
+		return false
+	}
+	n, ok := vm.toNum(s)
+	if !ok {
+		return false
+	}
+	if n != n {
+		_ = vm.throwType("The .size property is NaN")
+		return false
+	}
+	n = truncInt(n)
+	if n < 0 {
+		_ = vm.throwRange("'" + fmtNum(n) + "' is an invalid size")
+		return false
+	}
+	r.size = n
+	r.has = vm.getN(Obj(v), nHas)
+	if r.has == Exc {
+		return false
+	}
+	if !isCallable(r.has) {
+		_ = vm.throwType("string \"has\" is not a function")
+		return false
+	}
+	r.keys = vm.getN(Obj(v), nKeys)
+	if r.keys == Exc {
+		return false
+	}
+	if !isCallable(r.keys) {
+		_ = vm.throwType("string \"keys\" is not a function")
+		return false
+	}
+	return true
+}
+
+// recHas asks the other set: 1, 0, -1 thrown.
+func (vm VM) recHas(r *const setRec, k Value) int {
+	v := vm.call(r.has, r.o, k)
+	if v == Exc {
+		return -1
+	}
+	return b2i(vm.truthy(v))
+}
+
+// recKeys walks the other set's keys.
+func (vm VM) recKeys(r *const setRec, f func(k Value) bool) bool { return vm.recKeysAt(r, 0, 0, f) }
+
+// recKeysAt fills copy_ from the set when the iterator is there.
+func (vm VM) recKeysAt(r *const setRec, from, copy_ Obj, f func(k Value) bool) bool {
+	it := vm.call(r.keys, r.o)
+	if it == Exc {
+		return false
+	}
+	if !it.isObj() {
+		_ = vm.throwTypeK("%v is not an object", 0, it)
+		return false
+	}
+	n := vm.getN(Obj(it), nNext)
+	if n == Exc {
+		return false
+	}
+	var regs [3]Value
+	regs[0] = it
+	regs[1] = n
+	regs[2] = Undefined
+	if copy_ != 0 {
+		copy_.setF(vm, 0, vm.copySet(from).f(0))
+	}
+	p := unsafe.Of(&regs[0]).Addr()
+	for {
+		v := vm.iterNext(p)
+		if v == Exc {
+			return false
+		}
+		if v == NotFound {
+			return true
+		}
+		if !f(v) {
+			return vm.stopIter(p)
+		}
+	}
+}
+
+func (vm VM) copySet(m Obj) Obj {
+	o := vm.newSet()
+	var it hashCursor
+	for {
+		e := vm.hashNext(m, &it)
+		if e == 0 {
+			return o
+		}
+		vm.hashPut(o, ldv(e), True)
+	}
+}
+
+func (vm VM) setOpen(a Args, name string, r *setRec) Obj {
+	m := vm.recv(a, KSet, "Set.prototype."+name)
+	if m == 0 || !vm.toSetRec(a.at(0), r) {
+		return 0
+	}
+	return m
+}
+
+func setUnion(vm VM, a Args) Value {
+	var r setRec
+	m := vm.setOpen(a, "union", &r)
+	if m == 0 {
+		return Exc
+	}
+	o := vm.copySet(m)
+	if !vm.recKeysAt(&r, m, o, func(k Value) bool {
+		vm.hashPut(o, k, True)
+		return true
+	}) {
+		return Exc
+	}
+	return o.v()
+}
+
+func setIntersection(vm VM, a Args) Value {
+	var r setRec
+	m := vm.setOpen(a, "intersection", &r)
+	if m == 0 {
+		return Exc
+	}
+	o := vm.newSet()
+	if float64(m.hashSize()) <= r.size {
+		var it hashCursor
+		for {
+			e := vm.hashNext(m, &it)
+			if e == 0 {
+				return o.v()
+			}
+			k := ldv(e)
+			h := vm.recHas(&r, k)
+			if h < 0 {
+				return Exc
+			}
+			if h > 0 {
+				vm.hashPut(o, k, True)
+			}
+		}
+	}
+	if !vm.recKeys(&r, func(k Value) bool {
+		if vm.hashFind(uintptr(m.f(0)), k) != 0 {
+			vm.hashPut(o, k, True)
+		}
+		return true
+	}) {
+		return Exc
+	}
+	return o.v()
+}
+
+func setDifference(vm VM, a Args) Value {
+	var r setRec
+	m := vm.setOpen(a, "difference", &r)
+	if m == 0 {
+		return Exc
+	}
+	if float64(m.hashSize()) <= r.size {
+		// What has does to the set itself does not matter.
+		o := vm.copySet(m)
+		var it hashCursor
+		for {
+			e := vm.hashNext(o, &it)
+			if e == 0 {
+				return o.v()
+			}
+			k := ldv(e)
+			h := vm.recHas(&r, k)
+			if h < 0 {
+				return Exc
+			}
+			if h > 0 {
+				_ = vm.hashDel(o, k)
+			}
+		}
+	}
+	o := vm.copySet(m)
+	if !vm.recKeys(&r, func(k Value) bool {
+		_ = vm.hashDel(o, k)
+		return true
+	}) {
+		return Exc
+	}
+	return o.v()
+}
+
+func setSymmetric(vm VM, a Args) Value {
+	var r setRec
+	m := vm.setOpen(a, "symmetricDifference", &r)
+	if m == 0 {
+		return Exc
+	}
+	o := vm.copySet(m)
+	if !vm.recKeysAt(&r, m, o, func(k Value) bool {
+		if vm.hashFind(uintptr(m.f(0)), k) != 0 {
+			_ = vm.hashDel(o, k)
+		} else {
+			vm.hashPut(o, k, True)
+		}
+		return true
+	}) {
+		return Exc
+	}
+	return o.v()
+}
+
+func setIsSubset(vm VM, a Args) Value {
+	var r setRec
+	m := vm.setOpen(a, "isSubsetOf", &r)
+	if m == 0 {
+		return Exc
+	}
+	if float64(m.hashSize()) > r.size {
+		return False
+	}
+	var it hashCursor
+	for {
+		e := vm.hashNext(m, &it)
+		if e == 0 {
+			return True
+		}
+		h := vm.recHas(&r, ldv(e))
+		if h < 0 {
+			return Exc
+		}
+		if h == 0 {
+			return False
+		}
+	}
+}
+
+func setIsSuperset(vm VM, a Args) Value {
+	var r setRec
+	m := vm.setOpen(a, "isSupersetOf", &r)
+	if m == 0 {
+		return Exc
+	}
+	if float64(m.hashSize()) < r.size {
+		return False
+	}
+	all := true
+	if !vm.recKeys(&r, func(k Value) bool {
+		all = vm.hashFind(uintptr(m.f(0)), k) != 0
+		return all
+	}) {
+		return Exc
+	}
+	return boolV(all)
+}
+
+func setIsDisjoint(vm VM, a Args) Value {
+	var r setRec
+	m := vm.setOpen(a, "isDisjointFrom", &r)
+	if m == 0 {
+		return Exc
+	}
+	if float64(m.hashSize()) <= r.size {
+		var it hashCursor
+		for {
+			e := vm.hashNext(m, &it)
+			if e == 0 {
+				return True
+			}
+			h := vm.recHas(&r, ldv(e))
+			if h < 0 {
+				return Exc
+			}
+			if h > 0 {
+				return False
+			}
+		}
+	}
+	none := true
+	if !vm.recKeys(&r, func(k Value) bool {
+		none = vm.hashFind(uintptr(m.f(0)), k) == 0
+		return none
+	}) {
+		return Exc
+	}
+	return boolV(none)
+}
+
+// --- weak collections ---
+
+func canBeWeak(v Value) bool {
+	return v.isObj() || v.isSym() && Sym(v).flags()&symRegistered == 0
+}
+
+func weakMapCtor(vm VM, a Args) Value {
+	return vm.newColl(a, KWeakMap, rWeakMapProto, "WeakMap", nSet, Undefined, true)
+}
+func weakSetCtor(vm VM, a Args) Value {
+	return vm.newColl(a, KWeakSet, rWeakSetProto, "WeakSet", nAdd, Undefined, false)
+}
+
+func (o Obj) ephGet(k Value) Value {
+	if !k.isCell() {
+		return NotFound
+	}
+	e := ephFind(uintptr(o.f(0)), k)
+	if e == 0 {
+		return NotFound
+	}
+	return ldv(e + 8)
+}
+
+func weakMapGet(vm VM, a Args) Value {
+	m := vm.recv(a, KWeakMap, "WeakMap.prototype.get")
+	if m == 0 {
+		return Exc
+	}
+	v := m.ephGet(a.at(0))
+	if v == NotFound {
+		return Undefined
+	}
+	return v
+}
+
+func weakMapSet(vm VM, a Args) Value {
+	m := vm.recv(a, KWeakMap, "WeakMap.prototype.set")
+	if m == 0 {
+		return Exc
+	}
+	if !canBeWeak(a.at(0)) {
+		return vm.throwTypeK("Invalid value used as weak map key", 0, a.at(0))
+	}
+	vm.ephPut(m, a.at(0), a.at(1))
+	return m.v()
+}
+
+func weakMapHas(vm VM, a Args) Value {
+	m := vm.recv(a, KWeakMap, "WeakMap.prototype.has")
+	if m == 0 {
+		return Exc
+	}
+	return boolV(m.ephGet(a.at(0)) != NotFound)
+}
+
+func weakMapDelete(vm VM, a Args) Value {
+	m := vm.recv(a, KWeakMap, "WeakMap.prototype.delete")
+	if m == 0 {
+		return Exc
+	}
+	return boolV(a.at(0).isCell() && vm.ephDel(m, a.at(0)))
+}
+
+func (vm VM) weakInsert(m Obj, a Args, computed bool) Value {
+	if m == 0 {
+		return Exc
+	}
+	if !canBeWeak(a.at(0)) {
+		return vm.throwTypeK("Invalid value used as weak map key", 0, a.at(0))
+	}
+	if computed && !isCallable(a.at(1)) {
+		return vm.throwNotFunction(a.at(1))
+	}
+	v := m.ephGet(a.at(0))
+	if v != NotFound {
+		return v
+	}
+	v = a.at(1)
+	if computed {
+		v = vm.call(v, Undefined, a.at(0))
+		if v == Exc {
+			return Exc
+		}
+	}
+	vm.ephPut(m, a.at(0), v)
+	return v
+}
+
+func weakMapGetOrInsert(vm VM, a Args) Value {
+	return vm.weakInsert(vm.recv(a, KWeakMap, "WeakMap.prototype.getOrInsert"), a, false)
+}
+func weakMapGetOrInsertComputed(vm VM, a Args) Value {
+	return vm.weakInsert(vm.recv(a, KWeakMap, "WeakMap.prototype.getOrInsertComputed"), a, true)
+}
+
+func weakSetAdd(vm VM, a Args) Value {
+	m := vm.recv(a, KWeakSet, "WeakSet.prototype.add")
+	if m == 0 {
+		return Exc
+	}
+	if !canBeWeak(a.at(0)) {
+		return vm.throwTypeK("Invalid value used in weak set", 0, a.at(0))
+	}
+	vm.ephPut(m, a.at(0), True)
+	return m.v()
+}
+
+func weakSetHas(vm VM, a Args) Value {
+	m := vm.recv(a, KWeakSet, "WeakSet.prototype.has")
+	if m == 0 {
+		return Exc
+	}
+	return boolV(m.ephGet(a.at(0)) != NotFound)
+}
+
+func weakSetDelete(vm VM, a Args) Value {
+	m := vm.recv(a, KWeakSet, "WeakSet.prototype.delete")
+	if m == 0 {
+		return Exc
+	}
+	return boolV(a.at(0).isCell() && vm.ephDel(m, a.at(0)))
+}
+
+func weakRefCtor(vm VM, a Args) Value {
+	if !a.isNew() {
+		return vm.throwType("Constructor WeakRef requires 'new'")
+	}
+	t := a.at(0)
+	if !canBeWeak(t) {
+		return vm.throwType("WeakRef: invalid target")
+	}
+	p := vm.protoFrom(a.newTarget(), rWeakRefProto)
+	if p == Exc {
+		return Exc
+	}
+	o := vm.newObj(KWeakRef, p, 1)
+	stv(uintptr(o)+objFields, rawV(uintptr(t)))
+	x := vm.x()
+	x.weakAlive = append(x.weakAlive, t)
+	return o.v()
+}
+
+func weakRefDeref(vm VM, a Args) Value {
+	o := vm.recv(a, KWeakRef, "WeakRef.prototype.deref")
+	if o == 0 {
+		return Exc
+	}
+	t := rawP(o.f(0))
+	if t == 0 {
+		return Undefined
+	}
+	// It stays until the job ends.
+	l := &vm.x().weakAlive
+	if n := len(l); n == 0 || l[n-1] != Value(t) {
+		*l = append(*l, Value(t))
+	}
+	return Value(t)
+}
+
+func finRegCtor(vm VM, a Args) Value {
+	if !a.isNew() {
+		return vm.throwType("Constructor FinalizationRegistry requires 'new'")
+	}
+	if !isCallable(a.at(0)) {
+		return vm.throwType("FinalizationRegistry: cleanup must be callable")
+	}
+	p := vm.protoFrom(a.newTarget(), rFinRegProto)
+	if p == Exc {
+		return Exc
+	}
+	o := vm.newObj(KFinReg, p, 2)
+	o.setF(vm, 0, a.at(0))
+	o.setF(vm, 1, Value(vm.newVals(0, 6, Undefined)))
+	return o.v()
+}
+
+func finRegRegister(vm VM, a Args) Value {
+	o := vm.recv(a, KFinReg, "FinalizationRegistry.prototype.register")
+	if o == 0 {
+		return Exc
+	}
+	t, held, tok := a.at(0), a.at(1), a.at(2)
+	if !canBeWeak(t) {
+		return vm.throwType("FinalizationRegistry.prototype.register: invalid target")
+	}
+	if sameValue(t, held) {
+		return vm.throwType("FinalizationRegistry.prototype.register: target and holdings must not be same")
+	}
+	if !canBeWeak(tok) {
+		if tok != Undefined {
+			return vm.throwTypeK("Invalid unregisterToken ('%v')", 0, tok)
+		}
+	} else {
+		tok = rawV(uintptr(tok))
+	}
+	l := uintptr(o.f(1))
+	n := valsLen(l)
+	if n+3 > valsCap(l) {
+		c := vm.newVals(n, n*2+6, Undefined)
+		copyMem(c+valsHdr, l+valsHdr, n*8)
+		l = c
+		o.setF(vm, 1, Value(l))
+	}
+	st32(l+8, uint32(n+3))
+	stv(l+valsHdr+uintptr(n)*8, rawV(uintptr(t)))
+	stv(l+valsHdr+uintptr(n+1)*8, held)
+	stv(l+valsHdr+uintptr(n+2)*8, tok)
+	vm.barrier(l)
+	vm.barrier(uintptr(o))
+	return Undefined
+}
+
+func finRegUnregister(vm VM, a Args) Value {
+	o := vm.recv(a, KFinReg, "FinalizationRegistry.prototype.unregister")
+	if o == 0 {
+		return Exc
+	}
+	tok := a.at(0)
+	if !canBeWeak(tok) {
+		return vm.throwTypeK("Invalid unregisterToken ('%v')", 0, tok)
+	}
+	tok = rawV(uintptr(tok))
+	l := uintptr(o.f(1))
+	n := valsLen(l)
+	out := 0
+	for i := 0; i < n; i += 3 {
+		if valsAt(l, i+2) == tok {
+			continue
+		}
+		for j := 0; j < 3; j++ {
+			stv(l+valsHdr+uintptr(out+j)*8, valsAt(l, i+j))
+		}
+		out += 3
+	}
+	st32(l+8, uint32(out))
+	return boolV(out != n)
+}
+
+// --- disposable resources ---
+
+// The stack of a using scope is an engine array of value, method, kind (0 sync,
+// 1 async, 2 async with a sync method) triples, then the exception so far.
+
+func (vm VM) usingOp(ra uintptr, v Value, c int) bool {
+	st := ldv(ra)
+	if st == Undefined {
+		st = vm.newRec2()
+		stv(ra, st)
+	}
+	rec := uintptr(st)
+	if c == 2 {
+		vm.noteDisposeError(rec, v)
+		return true
+	}
+	if v.isNullish() {
+		if c == 1 {
+			vm.push(Obj(recAt(rec, 0)), Undefined)
+			vm.push(Obj(recAt(rec, 0)), Undefined)
+			vm.push(Obj(recAt(rec, 0)), intV(1))
+		}
+		return true
+	}
+	m, kind, ok := vm.disposeMethod(v, c == 1)
+	if !ok {
+		return false
+	}
+	vm.push(Obj(recAt(rec, 0)), v)
+	vm.push(Obj(recAt(rec, 0)), m)
+	vm.push(Obj(recAt(rec, 0)), intV(kind))
+	return true
+}
+
+func (vm VM) newRec2() Value {
+	return Value(vm.newRec(vm.newArray(0).v(), Empty, False, False))
+}
+
+// disposeMethod is GetDisposeMethod with its checks.
+func (vm VM) disposeMethod(v Value, isAsync bool) (m Value, kind int32, ok bool) {
+	if !v.isObj() {
+		_ = vm.throwType("An object is expected with `using` declarations")
+		return Exc, 0, false
+	}
+	if isAsync {
+		m = vm.method(v, vm.sy(syAsyncDispose))
+		if m == Exc {
+			return Exc, 0, false
+		}
+		if m != Undefined {
+			return m, 1, true
+		}
+		kind = 2
+	}
+	m = vm.method(v, vm.sy(syDispose))
+	if m == Exc {
+		return Exc, 0, false
+	}
+	if m == Undefined {
+		_ = vm.throwType("Symbol(Symbol.dispose) is not a function")
+		return Exc, 0, false
+	}
+	return m, kind, true
+}
+
+func (vm VM) noteDisposeError(rec uintptr, e Value) {
+	if old := recAt(rec, 1); old != Empty {
+		e = vm.suppressed(e, old)
+	}
+	vm.recSet(rec, 1, e)
+}
+
+// disposeStep disposes entries from the last until one has to be awaited, and
+// returns what to await (null for nothing in particular); undefined at the end.
+// comp is the completion of the block: type and value; type 1 is an exception.
+func (vm VM) disposeStep(ra, comp uintptr) Value {
+	st := ldv(ra)
+	if st == Undefined {
+		return Undefined
+	}
+	rec := uintptr(st)
+	if recAt(rec, 2) == False {
+		vm.recSet(rec, 2, True)
+		if ldv(comp) == intV(1) {
+			vm.recSet(rec, 1, ldv(comp+8))
+		}
+	}
+	l := Obj(recAt(rec, 0))
+	for l.arrLen() > 0 {
+		n := int(l.arrLen()) - 3
+		e := l.elems()
+		v, m, kind := valsAt(e, n), valsAt(e, n+1), valsAt(e, n+2).int()
+		l.setArrLen(uint32(n))
+		st32(e+8, uint32(n))
+		if kind == 1 && m == Undefined {
+			// await using x = null: one await for all of them, and none if there
+			// was one already (3 is Null then).
+			if recAt(rec, 3) == False {
+				vm.recSet(rec, 3, True)
+			}
+			continue
+		}
+		if kind == 0 && recAt(rec, 3) == True {
+			// The await that null resources ask for comes before a sync one.
+			vm.recSet(rec, 3, False)
+			vm.push(l, v)
+			vm.push(l, m)
+			vm.push(l, intV(0))
+			return Null
+		}
+		r := vm.call(m, v)
+		if r == Exc {
+			if vm.s().interrupt&intTerminate != 0 {
+				return Exc
+			}
+			vm.noteDisposeError(rec, vm.takeExc())
+			continue
+		}
+		if kind != 0 {
+			vm.recSet(rec, 3, Null)
+			if kind == 2 || r == Undefined {
+				return Null
+			}
+			return r
+		}
+	}
+	if recAt(rec, 3) == True {
+		vm.recSet(rec, 3, False)
+		return Null
+	}
+	if e := recAt(rec, 1); e != Empty {
+		stv(comp, intV(1))
+		stv(comp+8, e)
+	}
+	return Undefined
+}

@@ -1,0 +1,59 @@
+package syntax
+
+import (
+	"mem"
+	"sync/atomic"
+)
+
+// The nodes of a large script take some ten times its size. Fresh memory for that
+// costs more than filling it, so that of the last tree given back is used again.
+
+type spareBufs struct {
+	nodes  Vec[Node]
+	lists  Vec[int32]
+	events Vec[int32]
+}
+
+var spare atomic.Uintptr // *spareBufs, or 0
+
+const (
+	minSpare = 1 << 12 // nodes
+	maxSpare = 1 << 20
+)
+
+func takeSpare(nodes int) spareBufs {
+	if nodes < minSpare {
+		return spareBufs{}
+	}
+	p := spare.Swap(0)
+	if p == 0 {
+		return spareBufs{}
+	}
+	b := unsafe(unsafe.Adopt(unsafe.FromAddr[spareBufs](p)))
+	return spareBufs{nodes: mem.Take(&b.nodes), lists: mem.Take(&b.lists), events: mem.Take(&b.events)}
+}
+
+func giveSpare(move b spareBufs) {
+	if n := cap(b.nodes); n < minSpare || n > maxSpare {
+		return
+	}
+	b.nodes.Truncate(0)
+	b.lists.Truncate(0)
+	b.events.Truncate(0)
+	old := spare.Swap(unsafe.Leak(Box(move b)).Addr())
+	if old != 0 {
+		_ = unsafe(unsafe.Adopt(unsafe.FromAddr[spareBufs](old)))
+	}
+}
+
+// Recycle takes a tree that is not needed any more.
+func Recycle(move t Tree) {
+	giveSpare(spareBufs{nodes: mem.Take(&t.Nodes), lists: mem.Take(&t.Lists), events: mem.Take(&t.events)})
+}
+
+// DropSpare gives the memory back that is kept for the next tree.
+func DropSpare() {
+	if p := spare.Swap(0); p != 0 {
+		_ = unsafe(unsafe.Adopt(unsafe.FromAddr[spareBufs](p)))
+	}
+}

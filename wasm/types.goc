@@ -1,0 +1,515 @@
+package wasm
+
+import (
+	"strconv"
+	"strings"
+	"sync"
+)
+
+// ValType is a value type. The low byte is its code in the binary format; for
+// a reference the rest is the heap type: an index into the module's types, or
+// an abstract one (hFunc …).
+type ValType uint32
+
+const (
+	Bottom ValType = 0 // the unknown type of unreachable code
+	I32    ValType = 0x7f
+	I64    ValType = 0x7e
+	F32    ValType = 0x7d
+	F64    ValType = 0x7c
+	V128   ValType = 0x7b
+	// Storage types of fields only.
+	I8  ValType = 0x78
+	I16 ValType = 0x77
+
+	FuncRef   = ValType(kRefNull | hFunc<<8)
+	ExternRef = ValType(kRefNull | hExtern<<8)
+	ExnRef    = ValType(kRefNull | hExn<<8)
+)
+
+const (
+	kRef     = 0x64
+	kRefNull = 0x63
+
+	hAbstract = 0xffff00
+	hArray    = hAbstract | 0x6a
+	hStruct   = hAbstract | 0x6b
+	hI31      = hAbstract | 0x6c
+	hEq       = hAbstract | 0x6d
+	hAny      = hAbstract | 0x6e
+	hExtern   = hAbstract | 0x6f
+	hFunc     = hAbstract | 0x70
+	hNone     = hAbstract | 0x71
+	hNoExtern = hAbstract | 0x72
+	hNoFunc   = hAbstract | 0x73
+	hNoExn    = hAbstract | 0x74
+	hExn      = hAbstract | 0x69
+)
+
+func refType(heap uint32, null bool) ValType {
+	if null {
+		return ValType(kRefNull | heap<<8)
+	}
+	return ValType(kRef | heap<<8)
+}
+
+func (t ValType) kind() uint8 { return uint8(t) }
+
+// IsRef reports whether t is a reference type.
+func (t ValType) IsRef() bool { return t.kind() == kRef || t.kind() == kRefNull }
+
+// Nullable reports whether t is a reference type with a null value.
+func (t ValType) Nullable() bool { return t.kind() == kRefNull }
+
+func (t ValType) heap() uint32 { return uint32(t) >> 8 }
+
+func (t ValType) indexed() bool { return t.IsRef() && t.heap() < hAbstract }
+
+func (t ValType) nonNull() ValType {
+	if t.kind() == kRefNull {
+		return t&^0xff | kRef
+	}
+	return t
+}
+
+// defaultable: a value of the type exists without an initializer.
+func (t ValType) defaultable() bool { return t.kind() != kRef }
+
+// words returns how many 64-bit slots a value takes.
+func (t ValType) words() int {
+	if t == V128 {
+		return 2
+	}
+	return 1
+}
+
+// IsExtern reports whether values of the type are opaque ones of the embedder:
+// externref, any nullability.
+func (t ValType) IsExtern() bool {
+	return t.IsRef() && (t.heap() == hExtern || t.heap() == hNoExtern)
+}
+
+// IsExn is the same for exception references.
+func (t ValType) IsExn() bool {
+	return t.IsRef() && (t.heap() == hExn || t.heap() == hNoExn)
+}
+
+// IsFunc is the same for function references, for a canonical type (what the
+// objects of a store have); see Module.isFunc for those of a module.
+func (t ValType) IsFunc() bool {
+	return t.IsRef() && (t.heap() == hFunc || t.heap() == hNoFunc || t.heap() < canonData)
+}
+
+func heapName(h uint32) string {
+	switch h {
+	case hArray:
+		return "array"
+	case hStruct:
+		return "struct"
+	case hI31:
+		return "i31"
+	case hEq:
+		return "eq"
+	case hAny:
+		return "any"
+	case hExtern:
+		return "extern"
+	case hFunc:
+		return "func"
+	case hNone:
+		return "none"
+	case hNoExtern:
+		return "noextern"
+	case hNoFunc:
+		return "nofunc"
+	case hNoExn:
+		return "noexn"
+	case hExn:
+		return "exn"
+	}
+	return strconv.Itoa(int(h))
+}
+
+// String is the name V8 uses in its messages.
+func (t ValType) String() string {
+	switch t {
+	case Bottom:
+		return "<bot>"
+	case I32:
+		return "i32"
+	case I64:
+		return "i64"
+	case F32:
+		return "f32"
+	case F64:
+		return "f64"
+	case V128:
+		return "v128"
+	case I8:
+		return "i8"
+	case I16:
+		return "i16"
+	}
+	h := t.heap()
+	if t.kind() == kRef {
+		return "(ref " + heapName(h) + ")"
+	}
+	switch h {
+	case hNone:
+		return "nullref"
+	case hNoExtern:
+		return "nullexternref"
+	case hNoFunc:
+		return "nullfuncref"
+	case hNoExn:
+		return "nullexnref"
+	}
+	if h >= hAbstract {
+		return heapName(h) + "ref"
+	}
+	return "(ref null " + heapName(h) + ")"
+}
+
+// FuncType is a signature.
+type FuncType struct {
+	Params  Vec[ValType]
+	Results Vec[ValType]
+}
+
+func (f *const FuncType) clone() FuncType {
+	var r FuncType
+	r.Params = append(r.Params, f.Params...)
+	r.Results = append(r.Results, f.Results...)
+	return r
+}
+
+func wordsOf(ts []const ValType) int {
+	n := 0
+	for _, t := range ts {
+		n += t.words()
+	}
+	return n
+}
+
+// ParamWords and ResultWords are the sizes of the argument and result arrays
+// of a call, in 64-bit words: one each, two for a v128.
+func (f *const FuncType) ParamWords() int  { return wordsOf(f.Params[:]) }
+func (f *const FuncType) ResultWords() int { return wordsOf(f.Results[:]) }
+
+type typeKind uint8
+
+const (
+	defFunc typeKind = iota
+	defStruct
+	defArray
+)
+
+type fieldType struct {
+	t   ValType
+	mut bool
+}
+
+// typeDef is one entry of a type section. The types in it refer to the
+// module's own indices.
+type typeDef struct {
+	kind   typeKind
+	final  bool
+	super  int32 // -1: none
+	depth  int32
+	canon  uint32 // the same number for equal types of all modules
+	sig    FuncType
+	fields Vec[fieldType]
+	offs   Vec[int32] // of a struct: where they are
+	size   int32
+	rtt    uintptr // of a struct or array type, see gcobj.goc
+}
+
+func (d *const typeDef) isI16Array() bool { return d.kind == defArray && d.fields[0].t == I16 && d.fields[0].mut }
+
+// canonData is a bit in the canonical number of a struct or array type.
+const canonData = 0x800000
+
+func canonID(i uint32, k typeKind) uint32 {
+	if k == defFunc {
+		return i
+	}
+	return i | canonData
+}
+
+// The canonical types: recursion groups that are equal get the same numbers in
+// every module of the process, so that a signature check compares two words.
+
+type canonType struct {
+	kind  typeKind
+	super int64 // canonical, -1: none
+	sig   FuncType // of canonical types
+	rtt   uintptr
+	final bool
+}
+
+type canonTable struct {
+	groups map[string]uint32
+	types  Vec[canonType]
+}
+
+var canon = sync.NewMutex(canonTable{groups: map[string]uint32{}})
+
+func canonizeType(types []const typeDef, t ValType) ValType {
+	if !t.indexed() {
+		return t
+	}
+	return ValType(uint32(t.kind()) | types[int(t.heap())].canon<<8)
+}
+
+// groupKey writes a type of the group [start, …) so that equal groups have
+// equal keys: references into the group are relative.
+func groupKey(b *strings.Builder, types []const typeDef, start int, d *const typeDef) {
+	b.WriteByte("fsa"[int(d.kind)])
+	if d.final {
+		b.WriteByte('!')
+	}
+	if d.super >= 0 {
+		b.WriteByte('<')
+		keyIndex(b, types, start, int(d.super))
+	}
+	b.WriteByte('(')
+	for _, t := range d.sig.Params {
+		keyType(b, types, start, t)
+	}
+	b.WriteByte(')')
+	for _, t := range d.sig.Results {
+		keyType(b, types, start, t)
+	}
+	for _, f := range d.fields {
+		keyType(b, types, start, f.t)
+		if f.mut {
+			b.WriteByte('m')
+		}
+	}
+	b.WriteByte('/')
+}
+
+func keyIndex(b *strings.Builder, types []const typeDef, start, i int) {
+	if i >= start {
+		b.WriteByte('.')
+		b.WriteString(strconv.Itoa(i - start))
+	} else {
+		b.WriteByte('#')
+		b.WriteString(strconv.Itoa(int(types[i].canon)))
+	}
+}
+
+func keyType(b *strings.Builder, types []const typeDef, start int, t ValType) {
+	b.WriteByte(t.kind())
+	if t.IsRef() {
+		if t.indexed() {
+			keyIndex(b, types, start, int(t.heap()))
+		} else {
+			b.WriteByte(byte(t.heap()))
+		}
+		b.WriteByte(';')
+	}
+}
+
+// canonize gives the types of a recursion group, the last n, their canonical
+// numbers.
+func canonize(types *Vec[typeDef], n int) {
+	start := len(types) - n
+	var b strings.Builder
+	for i := start; i < len(types); i++ {
+		groupKey(&b, types[:], start, &types[i])
+	}
+	key := b.String()
+	for i := start; i < len(types); i++ {
+		types[i].layoutFields()
+	}
+	canon.With(func(c *canonTable) {
+		if base, ok := c.groups[key]; ok {
+			for i := range n {
+				types[start+i].canon = canonID(base+uint32(i), types[start+i].kind)
+				types[start+i].rtt = c.types[int(base)+i].rtt
+			}
+			return
+		}
+		base := uint32(len(c.types))
+		if base+uint32(n) >= canonData-0x100 {
+			panic("wasm: too many types")
+		}
+		c.groups[key] = base
+		for i := range n {
+			types[start+i].canon = canonID(base+uint32(i), types[start+i].kind)
+		}
+		for i := range n {
+			ct := canonType{kind: types[start+i].kind, super: -1, final: types[start+i].final}
+			if up := types[start+i].super; up >= 0 {
+				ct.super = int64(types[int(up)].canon)
+			}
+			ct.sig = canonSig(types[:], &types[start+i].sig)
+			if ct.kind != defFunc {
+				super := uintptr(0)
+				if up := types[start+i].super; up >= 0 {
+					super = types[int(up)].rtt
+				}
+				ct.rtt = makeRTT(&types[start+i], types[:], super)
+				types[start+i].rtt = ct.rtt
+			}
+			c.types = append(c.types, move ct)
+		}
+	})
+}
+
+func canonSig(types []const typeDef, s *const FuncType) FuncType {
+	var r FuncType
+	for _, t := range s.Params {
+		r.Params = append(r.Params, canonizeType(types, t))
+	}
+	for _, t := range s.Results {
+		r.Results = append(r.Results, canonizeType(types, t))
+	}
+	return r
+}
+
+// canonFuncType gives a signature that uses no module's types (or canonical
+// ones) its number.
+func canonFuncType(s *const FuncType) uint32 {
+	// The types it mentions are canonical already: put them where canonize
+	// finds them. No indexed types is the only case that occurs outside a
+	// module, so that suffices.
+	for _, t := range s.Params {
+		if t.indexed() {
+			panic("wasm: indexed type in a host signature")
+		}
+	}
+	for _, t := range s.Results {
+		if t.indexed() {
+			panic("wasm: indexed type in a host signature")
+		}
+	}
+	var v Vec[typeDef]
+	v = append(v, typeDef{kind: defFunc, final: true, super: -1, sig: s.clone()})
+	canonize(&v, 1)
+	return v[0].canon
+}
+
+// canonIsSub reports whether canonical type a is b or below it.
+func canonIsSub(a, b uint32) bool {
+	if a == b {
+		return true
+	}
+	r := false
+	canon.With(func(c *canonTable) {
+		x := int64(a)
+		for x >= 0 {
+			if x == int64(b) {
+				r = true
+				return
+			}
+			x = c.types[int(x&^canonData)].super
+		}
+	})
+	return r
+}
+
+// canonFuncSig returns the signature with a canonical number.
+func canonFuncSig(id uint32) FuncType {
+	var r FuncType
+	canon.With(func(c *canonTable) { r = c.types[int(id&^canonData)].sig.clone() })
+	return r
+}
+
+func canonKind(id uint32) typeKind {
+	k := defFunc
+	canon.With(func(c *canonTable) { k = c.types[int(id&^canonData)].kind })
+	return k
+}
+
+// canonFinal is whether a type has no subtypes, and its rtt.
+func canonFinal(id uint32) (bool, uintptr) {
+	f, r := false, uintptr(0)
+	canon.With(func(c *canonTable) { f, r = c.types[int(id&^canonData)].final, c.types[int(id&^canonData)].rtt })
+	return f, r
+}
+
+func canonRTT(id uint32) uintptr {
+	r := uintptr(0)
+	canon.With(func(c *canonTable) { r = c.types[int(id&^canonData)].rtt })
+	return r
+}
+
+// heapSub reports whether heap type a is below b; index and kind tell about
+// concrete types.
+func heapSub(a, b uint32, sub func(a, b uint32) bool, kind func(i uint32) typeKind) bool {
+	if a == b {
+		return true
+	}
+	if a < hAbstract {
+		if b < hAbstract {
+			return sub(a, b)
+		}
+		switch kind(a) {
+		case defFunc:
+			return b == hFunc
+		case defStruct:
+			return b == hStruct || b == hEq || b == hAny
+		default:
+			return b == hArray || b == hEq || b == hAny
+		}
+	}
+	switch a {
+	case hNone:
+		if b < hAbstract {
+			return kind(b) != defFunc
+		}
+		return b == hI31 || b == hStruct || b == hArray || b == hEq || b == hAny
+	case hNoFunc:
+		if b < hAbstract {
+			return kind(b) == defFunc
+		}
+		return b == hFunc
+	case hNoExtern:
+		return b == hExtern
+	case hNoExn:
+		return b == hExn
+	case hI31, hStruct, hArray:
+		return b == hEq || b == hAny
+	case hEq:
+		return b == hAny
+	}
+	return false
+}
+
+// valSub reports whether a value of type a can stand where b is wanted; the
+// indices are those of types.
+func valSub(types []const typeDef, a, b ValType) bool {
+	if a == b {
+		return true
+	}
+	if !a.IsRef() || !b.IsRef() {
+		return a == Bottom
+	}
+	if a.Nullable() && !b.Nullable() {
+		return false
+	}
+	return heapSub(a.heap(), b.heap(), func(x, y uint32) bool {
+		want := types[int(y)].canon
+		i := int32(x)
+		for i >= 0 {
+			if types[int(i)].canon == want {
+				return true
+			}
+			i = types[int(i)].super
+		}
+		return false
+	}, func(i uint32) typeKind { return types[int(i)].kind })
+}
+
+// canonSub is valSub for canonical types.
+func canonSub(a, b ValType) bool {
+	if a == b {
+		return true
+	}
+	if !a.IsRef() || !b.IsRef() || a.Nullable() && !b.Nullable() {
+		return false
+	}
+	return heapSub(a.heap(), b.heap(), canonIsSub, canonKind)
+}

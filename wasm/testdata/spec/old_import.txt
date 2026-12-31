@@ -1,0 +1,41 @@
+3 module - AGFzbQEAAAABEwRgAX8AYAF+AGACf30AYAJ+fAACiQEICHNwZWN0ZXN0BXByaW50AAAIc3BlY3Rlc3QFcHJpbnQAAQhzcGVjdGVzdAVwcmludAAACHNwZWN0ZXN0BXByaW50AAEIc3BlY3Rlc3QFcHJpbnQAAghzcGVjdGVzdAVwcmludAADCHNwZWN0ZXN0BXByaW50AAAIc3BlY3Rlc3QFcHJpbnQAAQMDAgABBxUCB3ByaW50MzIACAdwcmludDY0AAkKOwIaACAAEAAgAEEBakMAAChCEAQgABACIAAQBgseACAAEAEgAEIBfEQAAAAAAIBKQBAFIAAQAyAAEAcL
+36 return invoke - =7072696e743332 | i32:13 | 
+37 return invoke - =7072696e743634 | i64:24 | 
+56 module - AGFzbQEAAAABBQFgAAF/Al0ECHNwZWN0ZXN0Cmdsb2JhbF9pMzIDfwAIc3BlY3Rlc3QKZ2xvYmFsX2kzMgN/AAhzcGVjdGVzdApnbG9iYWxfaTMyA38ACHNwZWN0ZXN0Cmdsb2JhbF9pMzIDfwADBQQAAAAAByEEBWdldC0wAAAFZ2V0LTEAAQVnZXQteAACBWdldC15AAMKFQQEACMACwQAIwELBAAjAgsEACMDCw==
+75 return invoke - =6765742d30 |  | i32:666
+76 return invoke - =6765742d31 |  | i32:666
+77 return invoke - =6765742d78 |  | i32:666
+78 return invoke - =6765742d79 |  | i32:666
+81 unlinkable AGFzbQEAAAACFQEIc3BlY3Rlc3QHdW5rbm93bgN/AA== unknown import
+85 unlinkable AGFzbQEAAAACEwEIc3BlY3Rlc3QFcHJpbnQDfwA= type mismatch
+89 module - AGFzbQEAAAACGAEIc3BlY3Rlc3QKZ2xvYmFsX2k2NAN+AA==
+92 unlinkable AGFzbQEAAAACGAEIc3BlY3Rlc3QKZ2xvYmFsX2k2NAN9AA== type mismatch
+96 unlinkable AGFzbQEAAAACGAEIc3BlY3Rlc3QKZ2xvYmFsX2k2NAN8AA== type mismatch
+103 module - AGFzbQEAAAABCgJgAAF/YAF/AX8CFQEIc3BlY3Rlc3QFdGFibGUBcAEKFAMEAwEAAAcIAQRjYWxsAAAJCAEAQQELAgECChMDBwAgABEAAAsEAEELCwQAQRYL
+113 trap invoke - =63616c6c | i32:0 | uninitialized element
+114 return invoke - =63616c6c | i32:1 | i32:11
+115 return invoke - =63616c6c | i32:2 | i32:22
+116 trap invoke - =63616c6c | i32:3 | uninitialized element
+117 trap invoke - =63616c6c | i32:100 | undefined element
+120 module - AGFzbQEAAAABCgJgAAF/YAF/AX8CFQEIc3BlY3Rlc3QFdGFibGUBcAEKFAMEAwEAAAcIAQRjYWxsAAAJCAEAQQELAgECChMDBwAgABEAAAsEAEELCwQAQRYL
+130 trap invoke - =63616c6c | i32:0 | uninitialized element
+131 return invoke - =63616c6c | i32:1 | i32:11
+132 return invoke - =63616c6c | i32:2 | i32:22
+133 trap invoke - =63616c6c | i32:3 | uninitialized element
+134 trap invoke - =63616c6c | i32:100 | undefined element
+156 module - AGFzbQEAAAABBgFgAX8BfwIVAQhzcGVjdGVzdAZtZW1vcnkCAQECAwIBAAcIAQRsb2FkAAAKCQEHACAAKAIACwsHAQBBCgsBEA==
+163 return invoke - =6c6f6164 | i32:0 | i32:0
+164 return invoke - =6c6f6164 | i32:10 | i32:16
+165 return invoke - =6c6f6164 | i32:8 | i32:1048576
+166 trap invoke - =6c6f6164 | i32:1000000 | out of bounds memory access
+168 module - AGFzbQEAAAABBgFgAX8BfwIVAQhzcGVjdGVzdAZtZW1vcnkCAQECAwIBAAcIAQRsb2FkAAAKCQEHACAAKAIACwsHAQBBCgsBEA==
+174 return invoke - =6c6f6164 | i32:0 | i32:0
+175 return invoke - =6c6f6164 | i32:10 | i32:16
+176 return invoke - =6c6f6164 | i32:8 | i32:1048576
+177 trap invoke - =6c6f6164 | i32:1000000 | out of bounds memory access
+196 module - AGFzbQEAAAABBgFgAX8BfwIVAQhzcGVjdGVzdAZtZW1vcnkCAQADAwIBAAcIAQRncm93AAAKCAEGACAAQAAL
+200 return invoke - =67726f77 | i32:0 | i32:1
+201 return invoke - =67726f77 | i32:1 | i32:1
+202 return invoke - =67726f77 | i32:0 | i32:2
+203 return invoke - =67726f77 | i32:1 | i32:4294967295
+204 return invoke - =67726f77 | i32:0 | i32:2

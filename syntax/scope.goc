@@ -1,0 +1,275 @@
+package syntax
+
+// Declarations. While its scope is open, a variable is on the chain of its
+// name: p.top[name] is the innermost one, varX.prev the next one out. That
+// makes the checks for redeclaration a look at the first links of one chain.
+
+type varExtra struct {
+	prev VarID // the variable of the same name further out
+	next VarID // the next one of the same scope
+	last uint32 // VarVar: where it was declared last
+	// The binding is initialized (a private name visible) for code that runs from init on, up to limit.
+	init, limit uint32
+}
+
+type scopeExtra struct {
+	first, last VarID
+	start       uint32
+	body        uint32 // ScopeClass: where its { is
+	ev          int32 // the event that opens it
+	depth       int32 // while resolving: how deep it is
+	dyn         int32 // while resolving: what lastDyn was outside
+}
+
+type funcExtra struct {
+	declScope ScopeID // the scope a declaration is hoisted to the start of
+	class     ScopeID // of the members of a class: its scope
+}
+
+// hoist is a function declared in a block that may also get a var (Annex
+// B.3.3).
+type hoist struct {
+	node  NodeID
+	name  StrID
+	scope ScopeID // where it has got to
+	moved bool    // out of its own block
+	pos   uint32
+}
+
+func (p *parser) openScope(kind ScopeKind, pos uint32) ScopeID {
+	ev := len(p.events)
+	p.events = append(p.events, 0)
+	return p.openScopeAt(kind, pos, ev)
+}
+
+// openScopeAt opens a scope that begins at the event ev, which is free.
+func (p *parser) openScopeAt(kind ScopeKind, pos uint32, ev int) ScopeID {
+	id := ScopeID(len(p.tree.Scopes))
+	p.tree.Scopes = append(p.tree.Scopes, Scope{Kind: kind, Parent: p.scope, Func: p.c.fn})
+	p.scopeX = append(p.scopeX, scopeExtra{start: pos, ev: int32(ev)})
+	p.events[ev] = -2 * id
+	p.scope = id
+	return id
+}
+
+// closeScope closes the current scope. It returns 0 if nothing is left of it,
+// because it declares nothing.
+func (p *parser) closeScope() ScopeID {
+	id := p.scope
+	if id == 0 {
+		return 0
+	}
+	kind := p.tree.Scopes[id].Kind
+	outer := p.tree.Scopes[id].Parent
+	if len(p.annexB) > int(p.c.annexB) && kind >= ScopeBlock {
+		p.moveHoists(id, outer)
+	}
+	p.scope = outer
+	v := p.scopeX[id].first
+	if v == 0 && kind >= ScopeBlock && kind != ScopeWith {
+		p.events[p.scopeX[id].ev] = 0
+		if int(id) == len(p.tree.Scopes)-1 {
+			p.tree.Scopes.Truncate(int(id))
+			p.scopeX.Truncate(int(id))
+		} else {
+			p.tree.Scopes[id].Kind = ScopeNone
+		}
+		return 0
+	}
+	for v != 0 {
+		p.top[p.tree.Vars[v].Name] = p.varX[v].prev
+		v = p.varX[v].next
+	}
+	p.events = append(p.events, -2*id-1)
+	return id
+}
+
+// addVar declares name in scope s, which must not have it.
+func (p *parser) addVar(name StrID, kind VarKind, s ScopeID, pos uint32) VarID {
+	id := p.newVar(name, kind, s, pos)
+	p.varX[id].prev = p.top[name]
+	p.top[name] = id
+	return id
+}
+
+func (p *parser) newVar(name StrID, kind VarKind, s ScopeID, pos uint32) VarID {
+	id := VarID(len(p.tree.Vars))
+	p.tree.Vars = append(p.tree.Vars, Var{Name: name, Kind: kind, Scope: s, Pos: pos})
+	init := uint32(0)
+	switch kind {
+	case VarLet, VarConst, VarClass, VarClassName, VarUsing, VarParam:
+		init = noPos
+	}
+	p.varX = append(p.varX, varExtra{last: pos, init: init, limit: noPos})
+	if last := p.scopeX[s].last; last != 0 {
+		p.varX[last].next = id
+	} else {
+		p.scopeX[s].first = id
+	}
+	p.scopeX[s].last = id
+	return id
+}
+
+// initVars: the lexical variables from first on that belong to the current
+// scope are initialized from pos on.
+func (p *parser) initVars(first int, pos uint32) {
+	for v := first; v < len(p.tree.Vars); v++ {
+		if p.varX[v].init == noPos && p.tree.Vars[v].Scope == p.scope {
+			p.varX[v].init = pos
+		}
+	}
+}
+
+func (p *parser) redeclared(name StrID, pos uint32) {
+	p.failAt("Identifier '"+p.name(name)+"' has already been declared", pos, pos+uint32(len(p.name(name))))
+}
+
+// declare makes a binding for a declaration of the current scope.
+func (p *parser) declare(name StrID, kind VarKind, pos uint32) VarID {
+	switch kind {
+	case VarVar:
+		return p.declareVar(name, pos)
+	case VarParam:
+		if t := p.top[name]; t != 0 && p.tree.Vars[t].Scope == p.scope {
+			p.c.dupParam = pos
+			return t
+		}
+		return p.addVar(name, kind, p.scope, pos)
+	}
+	return p.declareLexical(name, kind, pos, false)
+}
+
+// declareVar declares a var (or a function at function level) from the current
+// scope.
+func (p *parser) declareVar(name StrID, pos uint32) VarID {
+	target := p.c.varScope
+	inner := VarID(0) // the outermost variable of the name in a scope between
+	for t := p.top[name]; t != 0; t = p.varX[t].prev {
+		s := p.tree.Vars[t].Scope
+		k := p.tree.Vars[t].Kind
+		if s == target {
+			if k != VarVar && k != VarParam {
+				p.redeclared(name, pos)
+			}
+			p.varX[t].last = pos
+			return t
+		}
+		if s < target {
+			break
+		}
+		if k != VarCatch {
+			p.redeclared(name, pos)
+			return t
+		}
+		inner = t
+	}
+	id := p.newVar(name, VarVar, target, pos)
+	if inner == 0 {
+		p.varX[id].prev = p.top[name]
+		p.top[name] = id
+	} else {
+		p.varX[id].prev = p.varX[inner].prev
+		p.varX[inner].prev = id
+	}
+	return id
+}
+
+// declareLexical declares in the current scope. plain: a plain function, of
+// which sloppy code may have several.
+func (p *parser) declareLexical(name StrID, kind VarKind, pos uint32, plain bool) VarID {
+	s := p.scope
+	for t := p.top[name]; t != 0; t = p.varX[t].prev {
+		ts := p.tree.Vars[t].Scope
+		k := p.tree.Vars[t].Kind
+		if ts == s {
+			if plain && k == VarFunc && !p.c.strict && p.tree.Vars[t].Flags&VIsFunc != 0 {
+				return t
+			}
+			p.redeclared(name, pos)
+			return t
+		}
+		if ts < s {
+			outer := p.tree.Scopes[s].Parent
+			if ts == outer && (p.tree.Scopes[ts].Kind == ScopeCatch && p.tree.Scopes[s].Kind == ScopeBlock ||
+				p.tree.Scopes[s].Kind == ScopeBody) {
+				// The body of a catch, or of a function with its parameters
+				// apart.
+				p.redeclared(name, pos)
+				return t
+			}
+			if p.tree.Scopes[ts].Func != p.c.fn {
+				break
+			}
+			// A var declared since this scope began went through it.
+			if k == VarVar && p.varX[t].last >= p.scopeX[s].start && (p.scopeX[s].start > p.scopeX[ts].start || ts == 1) {
+				p.redeclared(name, pos)
+				return t
+			}
+		}
+	}
+	id := p.addVar(name, kind, s, pos)
+	if plain && !p.c.strict {
+		// VIsFunc marks the plain ones.
+		p.tree.Vars[id].Flags |= VIsFunc
+	}
+	return id
+}
+
+// --- Annex B.3.3 ---
+
+// moveHoists takes the pending functions of a block that closes one scope
+// further out, except those that would clash with what the block declares.
+func (p *parser) moveHoists(id, outer ScopeID) {
+	n := len(p.annexB)
+	i := n
+	for i > int(p.c.annexB) && p.annexB[i-1].scope == id {
+		i--
+	}
+	keep := i
+	for ; i < n; i++ {
+		h := p.annexB[i]
+		if h.moved {
+			t := p.top[h.name]
+			if t != 0 && p.tree.Vars[t].Scope == id && p.tree.Vars[t].Kind != VarCatch {
+				continue
+			}
+		}
+		h.moved = true
+		h.scope = outer
+		p.annexB[keep] = h
+		keep++
+	}
+	p.annexB.Truncate(keep)
+}
+
+// hoistFunctions gives the functions declared in blocks of the current
+// function their var.
+func (p *parser) hoistFunctions() {
+	n := len(p.annexB)
+	target := p.c.varScope
+	for i := int(p.c.annexB); i < n; i++ {
+		h := p.annexB[i]
+		if p.name(h.name) == "arguments" && p.tree.Funcs[p.c.fn].Flags&(FnArrow|FnProgram) == 0 {
+			continue // V8 does assign it, test262 has it both ways
+		}
+		t := p.top[h.name]
+		if t != 0 {
+			s := p.tree.Vars[t].Scope
+			k := p.tree.Vars[t].Kind
+			if s == target {
+				if k == VarVar {
+					p.tree.Nodes[h.node].C = t
+					p.tree.Vars[t].Flags |= VAssigned
+				}
+				continue
+			}
+			if k == VarParam && p.tree.Scopes[s].Func == p.c.fn {
+				continue
+			}
+		}
+		v := p.addVar(h.name, VarVar, target, h.pos)
+		p.tree.Vars[v].Flags |= VAssigned | VBlockFunc
+		p.tree.Nodes[h.node].C = v
+	}
+	p.annexB.Truncate(int(p.c.annexB))
+}

@@ -1,0 +1,395 @@
+package wasm
+
+import "github.com/qizhanchan/goc-jsvm/asm"
+
+// Between the graph and the registers: what is alive, where it is computed, and
+// which nodes become one instruction.
+
+const loopMoves = 16 // nodes that a loop may have moved out of it
+
+func isFloatKind(k uint8) bool { return isFP(k) }
+
+// operands calls f for every node that the instruction i reads; must is set if
+// it has to be in a register. Constants that are part of the instruction are
+// left out, and folded nodes stand for what they read.
+func (g *const graph) operands(i int32, f func(v int32, must bool)) {
+	n := g.nodes[int(i)]
+	one := func(v int32) {
+		if v < 0 {
+			return
+		}
+		x := g.nodes[int(v)]
+		if x.flag&fFolded != 0 {
+			g.operands(v, f)
+		} else if x.op != nConst || x.flag&fNeedReg != 0 {
+			f(v, true)
+		}
+	}
+	switch n.op {
+	case nCall, nRet, nBulk, nThrow, nNew:
+		for k := int(n.a); k < int(n.a+n.b); k++ {
+			v := g.list[k]
+			if n.op == nCall && uint8(n.c) == uint8(callRef) && k == int(n.a+n.b)-1 {
+				one(v)
+			} else if !g.isConst(v) {
+				f(v, false)
+			}
+		}
+	case nTable, nBr:
+		one(n.a)
+	case nJump, nProj, nPhi, nConst, nMayThrow, nCaught:
+	default:
+		one(n.a)
+		if n.flag&fImmB == 0 {
+			one(n.b)
+		}
+		one(n.c)
+	}
+}
+
+// succs lists the edges out of a block.
+func (g *const graph) succs(b int) Vec[int32] {
+	var r Vec[int32]
+	n := g.nodes[int(g.order[int(g.blocks[b].last)-1])]
+	switch n.op {
+	case nJump:
+		r = append(r, n.b)
+	case nBr:
+		r = append(r, n.b, n.c)
+	case nMayThrow:
+		if n.b >= 0 {
+			r = append(r, n.b)
+		}
+		for k := range int(n.c) {
+			r = append(r, g.list[int(n.a)+2*k+1])
+		}
+	case nTable:
+		for k := int(n.b); k < int(n.b+n.c); k++ {
+			e := g.list[k]
+			again := false
+			for _, x := range r {
+				again = again || x == e
+			}
+			if !again {
+				r = append(r, e)
+			}
+		}
+	}
+	return move r
+}
+
+// see counts a use of v.
+func (g *graph) see(v int32) {
+	if v >= 0 {
+		g.nodes[int(v)].uses++
+		if g.nodes[int(v)].flag&fLive == 0 {
+			g.nodes[int(v)].flag |= fLive
+			g.work = append(g.work, v)
+		}
+	}
+}
+
+func (g *graph) markLive() {
+	g.work.Clear()
+	for i := range len(g.nodes) {
+		n := g.nodes[i]
+		if n.flag&fPure == 0 && n.op != nPhi && n.op != nParam && n.op != nSlot && n.op != nProj {
+			g.nodes[i].flag |= fLive
+			g.work = append(g.work, int32(i))
+		}
+	}
+	for {
+		i := g.work.Pop() ?? -1
+		if i < 0 {
+			break
+		}
+		n := g.nodes[int(i)]
+		switch n.op {
+		case nCall, nRet, nBulk, nThrow, nNew:
+			for k := int(n.a); k < int(n.a+n.b); k++ {
+				g.see(g.list[k])
+			}
+		case nTable, nBr:
+			g.see(n.a)
+		case nJump, nConst, nParam, nSlot, nMayThrow, nCaught:
+		case nPhi:
+			for k := range len(g.blocks[int(n.block)].preds) {
+				e := g.blocks[int(n.block)].preds[k]
+				g.see(g.list[int(g.edges[int(e)].vals)+int(n.imm)])
+			}
+		default:
+			g.see(n.a)
+			g.see(n.b)
+			g.see(n.c)
+		}
+	}
+}
+
+// hoist moves pure nodes before the loops they do not depend on.
+func (g *graph) hoist() {
+	for i := range len(g.nodes) {
+		n := g.nodes[i]
+		if n.flag&fLive == 0 || n.flag&fPure == 0 {
+			continue
+		}
+		if n.op != nConst && (isCompareI(int(n.op)) || isCompareF(int(n.op))) {
+			continue
+		}
+		at := n.block
+		for {
+			l := g.blocks[int(at)].loop
+			if l < 0 {
+				break
+			}
+			x := g.loops[int(l)]
+			if n.op != nConst && (x.calls || x.hoisted >= loopMoves || g.blocks[int(x.end)-1].last-g.blocks[int(x.head)].first > smallLoop) {
+				break
+			}
+			if g.inside(n.a, x) || g.inside(n.b, x) || g.inside(n.c, x) {
+				break
+			}
+			if n.op != nConst {
+				g.loops[int(l)].hoisted++
+			}
+			at = x.pre
+		}
+		g.nodes[i].block = at
+	}
+}
+
+func (g *const graph) inside(v int32, l gloop) bool {
+	return v >= 0 && g.nodes[int(v)].op != nConst && g.nodes[int(v)].block >= l.head
+}
+
+// need asks for a constant in a register; zero has one anyway.
+func (g *graph) need(v int32, zero bool) {
+	if v >= 0 && g.isConst(v) && !(zero && g.nodes[int(v)].imm == 0 && !isFP(g.kindOf(v))) {
+		g.nodes[int(v)].flag |= fNeedReg
+	}
+}
+
+// foldable reports whether v can be part of its user u.
+func (g *const graph) foldable(v, u int32) bool {
+	x := g.nodes[int(v)]
+	return x.uses == 1 && x.block == g.nodes[int(u)].block && x.flag&(fRaw|fFolded) == 0
+}
+
+func (g *graph) fold(v int32) { g.nodes[int(v)].flag |= fFolded }
+
+func isShiftOp(op int16) bool {
+	switch int(op) {
+	case opI32Shl, opI32ShrS, opI32ShrU, opI64Shl, opI64ShrS, opI64ShrU:
+		return true
+	}
+	return false
+}
+
+// is64Op reports whether an integer instruction works on 64 bits.
+func is64Op(op int16) bool { return int(op) >= opI64Clz && int(op) <= opI64Ror || int(op) >= opI64Eq && int(op) <= opI64GeU }
+
+// shifted reports whether v, a shift by a constant, can be a shifted operand.
+func (g *const graph) shifted(v, u int32) bool {
+	x := g.nodes[int(v)]
+	return isShiftOp(x.op) && g.isConst(x.b) && is64Op(x.op) == is64Op(g.op(u)) && g.foldable(v, u)
+}
+
+func addImm(kind uint8, c uint64) bool {
+	v := signed(kind, c)
+	return asm.IsAddImm(v) || v != -v && asm.IsAddImm(-v)
+}
+
+// lowMask returns k if c has the lower k bits set and no others.
+func lowMask(c uint64) int {
+	if c == 0 || c&(c+1) != 0 {
+		return -1
+	}
+	if c == ^uint64(0) {
+		return 64
+	}
+	return log2(c + 1)
+}
+
+func (g *graph) selectFor(i int32) {
+	n := g.nodes[int(i)]
+	if n.flag&fLive == 0 || n.op == nConst {
+		return
+	}
+	kind := tI32
+	if is64Op(n.op) {
+		kind = tI64
+	}
+	switch n.op {
+	case nBr:
+		if c := g.nodes[int(n.a)]; (isCompareI(int(c.op)) || isCompareF(int(c.op)) || c.op == nIsA || c.op == nIs) && g.foldable(n.a, i) {
+			g.fold(n.a)
+		}
+		g.need(n.a, false)
+		return
+	case nTable, nNull, nAddr, nIndirect, nThrowRef, nPayload, nIs, nField, nLen, nIsA, nCast, nBox31, nIntern:
+		g.need(n.a, false)
+		return
+	case nCall:
+		if uint8(n.c) == uint8(callRef) {
+			g.need(g.list[int(n.a+n.b)-1], false)
+		}
+		return
+	case nBounds, nElem:
+		g.need(n.a, false)
+		g.need(n.b, false)
+		return
+	case nSetField:
+		g.need(n.a, false)
+		g.need(n.b, true)
+		return
+	case nSetElem:
+		g.need(n.a, false)
+		g.need(n.b, false)
+		g.need(n.c, true)
+		return
+	case nNew, nThrow, nMayThrow, nCaught, nRet, nBulk, nJump, nPhi, nProj, nParam, nSlot, nPoll, nFlag, nDead:
+		return
+	case nUmulh:
+		g.need(n.a, false)
+		g.need(n.b, false)
+		return
+	}
+	op := int(n.op)
+	if n.flag&fRaw != 0 {
+		g.need(n.a, false)
+		g.need(n.b, false)
+		g.need(n.c, false)
+		return
+	}
+	switch op {
+	case opSelect:
+		if c := g.nodes[int(n.c)]; (isCompareI(int(c.op)) || isCompareF(int(c.op))) && g.foldable(n.c, i) {
+			g.fold(n.c)
+		}
+		g.need(n.c, false)
+	case opI32Add, opI64Add, opI32Sub, opI64Sub:
+		if g.isConst(n.b) && (op == opI32Add || op == opI64Add) && addImm(kind, g.value(n.b)) {
+			g.nodes[int(i)].flag |= fImmB
+			return
+		}
+		add := op == opI32Add || op == opI64Add
+		if add && !g.shifted(n.b, i) && !g.product(n.b, i) && (g.shifted(n.a, i) || g.product(n.a, i)) {
+			n.a, n.b = n.b, n.a
+			g.nodes[int(i)].a, g.nodes[int(i)].b = n.a, n.b
+		}
+		if g.shifted(n.b, i) || g.product(n.b, i) {
+			g.fold(n.b)
+		}
+	case opI32And, opI64And, opI32Ior, opI64Ior, opI32Xor, opI64Xor:
+		if g.isConst(n.b) {
+			c := g.value(n.b)
+			if (op == opI32And || op == opI64And) && lowMask(c) > 0 && g.shifted(n.a, i) {
+				// A field: the shift right and the mask are one instruction.
+				x := g.nodes[int(n.a)]
+				if (int(x.op) == opI32ShrU || int(x.op) == opI64ShrU) && lowMask(c)+int(g.value(x.b)) <= 32<<(kind-tI32) {
+					g.fold(n.a)
+					g.nodes[int(i)].flag |= fImmB
+					return
+				}
+			}
+			if asm.IsLogicalImm(c, kind == tI64) {
+				g.nodes[int(i)].flag |= fImmB
+				return
+			}
+		} else {
+			if !g.shifted(n.b, i) && g.shifted(n.a, i) {
+				n.a, n.b = n.b, n.a
+				g.nodes[int(i)].a, g.nodes[int(i)].b = n.a, n.b
+			}
+			if g.shifted(n.b, i) {
+				g.fold(n.b)
+			}
+		}
+	case opI32Shl, opI64Shl, opI32ShrS, opI64ShrS, opI32ShrU, opI64ShrU, opI32Ror, opI64Ror:
+		if g.isConst(n.b) {
+			g.nodes[int(i)].flag |= fImmB
+			return
+		}
+	default:
+		if isCompareI(op) {
+			if g.isConst(n.b) && addImm(kind, g.value(n.b)) {
+				g.nodes[int(i)].flag |= fImmB
+				if g.value(n.b) == 0 && (op == opI32Eq || op == opI32Ne || op == opI64Eq || op == opI64Ne) {
+					x := g.nodes[int(n.a)]
+					if (int(x.op) == opI32And || int(x.op) == opI64And) && is64Op(x.op) == is64Op(n.op) && g.foldable(n.a, i) {
+						g.fold(n.a)
+					}
+				}
+				return
+			}
+		}
+		if t := opTab[op]; t.cls == clsLoad || t.cls == clsStore {
+			g.need(n.a, false)
+			g.need(n.b, true)
+			return
+		}
+	}
+	g.need(n.a, true)
+	g.need(n.b, true)
+}
+
+// product reports whether v is a multiplication to be joined with an addition.
+func (g *const graph) product(v, u int32) bool {
+	x := g.nodes[int(v)]
+	return (int(x.op) == opI32Mul && !is64Op(g.op(u)) || int(x.op) == opI64Mul && is64Op(g.op(u))) && g.foldable(v, u)
+}
+
+// schedule fills g.order.
+func (g *graph) schedule() {
+	g.markLive()
+	g.hoist()
+	for i := len(g.nodes) - 1; i >= 0; i-- {
+		g.selectFor(int32(i))
+	}
+	nb := len(g.blocks)
+	var next Vec[int32]
+	for range nb + 1 {
+		next = append(next, 0)
+	}
+	placed := func(n node) bool {
+		return n.flag&fLive != 0 && n.flag&fFolded == 0 && n.op != nCaught && (n.op != nConst || n.flag&fNeedReg != 0)
+	}
+	total := int32(0)
+	for i := range len(g.nodes) {
+		if n := g.nodes[i]; placed(n) {
+			next[int(n.block)]++
+			total++
+		}
+	}
+	at := int32(0)
+	var ends Vec[int32]
+	for b := range nb {
+		term := g.blocks[b].last - 1
+		c := next[b]
+		next[b] = at
+		at += c
+		ends = append(ends, term)
+		g.blocks[b].first = next[b]
+		g.blocks[b].last = at
+	}
+	g.order.Clear()
+	for range int(total) {
+		g.order = append(g.order, 0)
+	}
+	g.at.Clear()
+	for i := range len(g.nodes) {
+		g.at = append(g.at, -1)
+		n := g.nodes[i]
+		if !placed(n) {
+			continue
+		}
+		b := int(n.block)
+		k := next[b]
+		if ends[b] == int32(i) {
+			k = g.blocks[b].last - 1
+		} else {
+			next[b]++
+		}
+		g.order[int(k)] = int32(i)
+		g.at[i] = k
+	}
+}

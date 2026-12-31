@@ -1,0 +1,485 @@
+package vm
+
+import "github.com/qizhanchan/goc-jsvm/asm"
+
+// Generators in machine code: a step that is nothing special (next() of one
+// that waits at a plain yield, with first tier code at least) is taken and
+// left again without the runtime. See docs/design.md §7.
+
+const (
+	ofCo   = 56
+	ofDst  = 68
+	ocOsr  = 64
+	ocBase = 72
+	ocRes  = 112
+)
+
+// resBase in Code.res: the second tier could not be made for this place, the
+// first tier's code is all there will be.
+const resBase = 1
+
+// setRes notes the second tier's code p (0: there will be none) for resuming
+// the coroutine code c at instruction at.
+func (c *Code) setRes(at int32, p uintptr) {
+	if c.flags&(cfGenerator|cfAsync) == 0 {
+		return
+	}
+	if c.res == 0 {
+		c.res = unsafe(cCalloc(uint64(c.nins)+1, 8))
+	}
+	if p == 0 {
+		p = resBase
+	}
+	stp(c.res+uintptr(at)*8, p)
+}
+
+func (c *Code) clearRes() {
+	if c.res != 0 {
+		unsafe(cFree(c.res))
+		c.res = 0
+	}
+}
+
+// genFast is a step of generator o by genStub: Empty if that is not for it.
+func (vm VM) genFast(o Obj) Value {
+	j := vm.j()
+	s := vm.s()
+	sp := s.sp
+	r := Value(unsafe(asm.Call4(j.enter, uint64(vm), uint64(s.frame), uint64(j.genIn), uint64(o))))
+	s.sp = sp
+	return r
+}
+
+// genRawV is what genStub returns when the generator stopped in a yield*: the
+// result object of the other iterator is in Ext.genRaw.
+const genRawV Value = 0x16
+
+// jGenRaw is the end of such a step for one who wants the value.
+func jGenRaw(vm VM) Value {
+	r := vm.x().genRaw
+	d := vm.getN(Obj(r), nDone)
+	if d == Exc {
+		return Exc
+	}
+	if d != False && vm.truthy(d) {
+		vm.x().genRet = Undefined
+		return NotFound
+	}
+	return vm.getN(Obj(r), nValue)
+}
+
+// genStub: X0 is a generator. It runs to its next yield: X0 is then the value,
+// NotFound at its end (Ext.genRet has what it returned), genRawV, Exc, or Empty with
+// nothing done if this is a case for the runtime.
+func (j *jitState) genStub(vm VM) {
+	a := asmAt(j.as)
+	const F = objFields
+	slow, ready, base, has, out, only := a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel()
+	deleg, top := a.NewLabel(), a.NewLabel()
+	a.Bind(top)
+	a.Stp(asm.FP, asm.LR, asm.PreIdx(asm.SP, -32))
+	a.Mov(asm.FP, asm.SP)
+	a.Str(asm.X0, asm.Ptr(asm.SP, 16))
+	a.Ldr(asm.X10, asm.Ptr(asm.X0, F+coPromise*8))
+	a.CmpI(asm.X10, int64(Undefined))
+	a.Bcond(asm.NE, slow)
+	a.Ldr(asm.X11, asm.Ptr(asm.X0, F+coFunc*8))
+	a.Ldr(asm.X12, asm.Ptr(asm.X11, objFields+fnInfo*8))
+	a.Ldr(asm.X13, asm.Ptr(asm.X12, inCode))
+	a.Ldr(asm.X14, asm.Ptr(asm.X13, ocEntry))
+	a.Cbz(asm.X14, slow)
+	a.Ldr(asm.X14, asm.Ptr(asm.X12, inRealm))
+	a.Ldr(asm.X15, asm.Ptr(xVM, osRealm))
+	a.Cmp(asm.X14, asm.X15)
+	a.Bcond(asm.NE, slow)
+	a.Ldr(asm.W1, asm.Ptr(asm.X0, F+coPC*8))
+	a.Ldr(asm.X2, asm.Ptr(asm.X13, ocIns))
+	a.AddSh(asm.X2, asm.X2, asm.X1, asm.LSL, 3)
+	a.Ldr(asm.W9, asm.Ptr(asm.X0, F+coState*8))
+	a.MovImm(asm.X3, 0) // the yield it waits at, 0 at the start
+	a.CmpI(asm.W9, int64(csStart))
+	a.Bcond(asm.EQ, ready)
+	a.CmpI(asm.W9, int64(csYield))
+	a.Bcond(asm.NE, slow)
+	a.Ldr(asm.X3, asm.Ptr(asm.X2, -8))
+	a.LsrI(asm.X4, asm.X3, 48)
+	a.Cbnz(asm.X4, deleg)
+	a.Bind(ready)
+	// Where it goes on: X15, and X9 for the first tier's code.
+	a.Ldr(asm.X15, asm.Ptr(asm.X13, ocRes))
+	a.Cbz(asm.X15, base)
+	a.Ldr(asm.X15, asm.Idx(asm.X15, asm.X1, 3))
+	a.CmpI(asm.X15, resBase)
+	a.Bcond(asm.HI, has)
+	a.Bcond(asm.EQ, only)
+	a.Bind(base)
+	a.Ldr(asm.W4, asm.Ptr(asm.X13, ocHeat))
+	a.SubsI(asm.W4, asm.W4, callOpt)
+	a.Str(asm.W4, asm.Ptr(asm.X13, ocHeat))
+	a.Bcond(asm.LE, slow) // the runtime has the second tier made
+	a.Bind(only)
+	a.Ldr(asm.X15, asm.Ptr(asm.X13, ocOsr))
+	a.Ldr(asm.W15, asm.Idx(asm.X15, asm.X1, 2))
+	a.Ldr(asm.X4, asm.Ptr(asm.X13, ocBase))
+	a.Add(asm.X9, asm.X4, asm.X15)
+	a.LoadConst(asm.X15, uint64(j.osr))
+	a.Bind(has)
+	// Room for the frame.
+	a.Ldr(asm.X5, asm.Ptr(asm.X0, F+coRegs*8))
+	a.Ldr(asm.W6, asm.Ptr(asm.X5, 8))
+	a.Ldr(asm.X7, asm.Ptr(xVM, osSP))
+	a.AddSh(asm.X8, asm.X7, asm.X6, asm.LSL, 3)
+	a.AddI(asm.X8, asm.X8, 16)
+	a.Ldr(asm.X4, asm.Ptr(xVM, osSPLim))
+	a.Cmp(asm.X8, asm.X4)
+	a.Bcond(asm.HI, slow)
+	a.Ldr(asm.X4, asm.Ptr(xVM, osFrEnd))
+	a.Cmp(xFrame, asm.X4)
+	a.Bcond(asm.HS, slow)
+	a.Mov(asm.X8, asm.SP)
+	a.Ldr(asm.X4, asm.Ptr(xVM, osLow))
+	a.Cmp(asm.X8, asm.X4)
+	a.Bcond(asm.LO, slow)
+	// The function, this, the arguments and the registers.
+	a.Str(asm.X11, asm.Ptr(asm.X7, 0))
+	a.AddI(asm.X8, asm.X7, 8)
+	a.AddI(asm.X4, asm.X5, valsHdr)
+	copy, copied := a.NewLabel(), a.NewLabel()
+	a.Bind(copy)
+	a.Cbz(asm.W6, copied)
+	a.Ldr(asm.X14, asm.PostIdx(asm.X4, 8))
+	a.Str(asm.X14, asm.PostIdx(asm.X8, 8))
+	a.SubI(asm.W6, asm.W6, 1)
+	a.B(copy)
+	a.Bind(copied)
+	a.Ldr(asm.W14, asm.Ptr(asm.X13, ocNRegs))
+	a.SubSh(asm.X10, asm.X8, asm.X14, asm.LSL, 3)
+	a.AddI(asm.X4, asm.X7, 16)
+	a.AddI(xFrame, xFrame, frameSize)
+	a.Stp(asm.X10, asm.X4, asm.Ptr(xFrame, ofRegs))
+	a.Stp(asm.X11, asm.X13, asm.Ptr(xFrame, ofFn))
+	a.Ldr(asm.X14, asm.Ptr(asm.X0, F+coEnv*8))
+	a.Stp(asm.X2, asm.X14, asm.Ptr(xFrame, ofPC))
+	a.Ldr(asm.X14, asm.Ptr(asm.X0, F+coNew*8))
+	a.Stp(asm.X14, asm.X0, asm.Ptr(xFrame, ofNT))
+	a.Ldr(asm.W14, asm.Ptr(asm.X0, F+coArgc*8))
+	a.Str(asm.W14, asm.Ptr(xFrame, ofArgc))
+	a.Str(asm.WZR, asm.Ptr(xFrame, ofDst))
+	a.Str(asm.WZR, asm.Ptr(xFrame, ofFlags))
+	a.Str(asm.X8, asm.Ptr(xVM, osSP))
+	a.Str(xFrame, asm.Ptr(xVM, osFrame))
+	a.LoadConst(asm.X14, uint64(intV(csRun)))
+	a.Str(asm.X14, asm.Ptr(asm.X0, F+coState*8))
+	a.Mov(xRegs, asm.X10)
+	call := a.NewLabel()
+	a.Cbz(asm.X3, call)
+	a.Ubfx(asm.X4, asm.X3, 16, 16)
+	a.LoadConst(asm.X14, uint64(Undefined))
+	a.Str(asm.X14, asm.Idx(xRegs, asm.X4, 3))
+	a.Ubfx(asm.X4, asm.X3, 32, 16)
+	a.LoadConst(asm.X14, uint64(intV(0)))
+	a.Str(asm.X14, asm.Idx(xRegs, asm.X4, 3))
+	a.Bind(call)
+	a.Blr(asm.X15)
+	a.Ldr(asm.X1, asm.Ptr(asm.SP, 16))
+	a.CmpI(asm.X0, int64(Exc))
+	a.Bcond(asm.EQ, out)
+	yielded := a.NewLabel()
+	a.Ldr(asm.W9, asm.Ptr(asm.X1, F+coState*8))
+	a.CmpI(asm.W9, int64(csDone))
+	a.Bcond(asm.NE, yielded)
+	a.LoadConst(asm.X9, uint64(unsafe.Of(&vm.x().genRet).Addr()))
+	a.Str(asm.X0, asm.Ptr(asm.X9, 0))
+	a.LoadConst(asm.X0, uint64(NotFound))
+	a.B(out)
+	a.Bind(yielded)
+	a.Ldr(asm.W9, asm.Ptr(asm.X1, F+coPC*8))
+	a.Ldr(asm.X10, asm.Ptr(asm.X1, F+coFunc*8))
+	a.Ldr(asm.X10, asm.Ptr(asm.X10, objFields+fnInfo*8))
+	a.Ldr(asm.X10, asm.Ptr(asm.X10, inCode))
+	a.Ldr(asm.X10, asm.Ptr(asm.X10, ocIns))
+	a.AddSh(asm.X10, asm.X10, asm.X9, asm.LSL, 3)
+	a.Ldr(asm.X10, asm.Ptr(asm.X10, -8))
+	a.Tbz(asm.X10, 48, out)
+	a.LoadConst(asm.X9, uint64(unsafe.Of(&vm.x().genRaw).Addr()))
+	a.Str(asm.X0, asm.Ptr(asm.X9, 0))
+	a.MovImm(asm.X0, uint64(genRawV))
+	a.Bind(out)
+	a.Ldp(asm.FP, asm.LR, asm.PostIdx(asm.SP, 32))
+	a.Ret()
+	a.Bind(slow)
+	a.MovImm(asm.X0, uint64(Empty))
+	a.B(out)
+	// A yield* of another generator: that one makes the step; this one is only
+	// woken when it ends or throws, see genStep.
+	more := a.NewLabel()
+	a.Bind(deleg)
+	a.CmpI(asm.X4, ycRaw|ycThrow)
+	a.Bcond(asm.NE, slow)
+	a.Ldr(asm.X5, asm.Ptr(asm.X0, F+coRegs*8))
+	a.Ldr(asm.W6, asm.Ptr(asm.X5, 8))
+	a.Ldr(asm.W14, asm.Ptr(asm.X13, ocNRegs))
+	a.Sub(asm.X6, asm.X6, asm.X14)
+	a.Ubfx(asm.X4, asm.X3, 16, 16)
+	a.Add(asm.X6, asm.X6, asm.X4)
+	a.AddSh(asm.X5, asm.X5, asm.X6, asm.LSL, 3)
+	a.Ldr(asm.X6, asm.Ptr(asm.X5, valsHdr-3*8)) // the iterator is right before the value
+	a.Ldr(asm.X7, asm.Ptr(asm.X5, valsHdr-2*8))
+	a.Ldr(asm.X8, asm.Ptr(xVM, osRealm))
+	a.Ldr(asm.X8, asm.Ptr(asm.X8, valsHdr+rGenNext*8))
+	a.Cmp(asm.X7, asm.X8)
+	a.Bcond(asm.NE, slow)
+	cell(a, asm.X6, slow)
+	a.Ldrb(asm.W8, asm.Ptr(asm.X6, 4))
+	a.CmpI(asm.W8, int64(KGenerator))
+	a.Bcond(asm.NE, slow)
+	a.Ldrb(asm.W8, asm.Ptr(asm.X6, 6))
+	a.CmpI(asm.W8, 2)
+	a.Bcond(asm.HS, slow)
+	a.Mov(asm.X8, asm.SP)
+	a.Ldr(asm.X4, asm.Ptr(xVM, osLow))
+	a.Cmp(asm.X8, asm.X4)
+	a.Bcond(asm.LO, slow)
+	a.LoadConst(asm.X8, uint64(intV(csRun)))
+	a.Str(asm.X8, asm.Ptr(asm.X0, F+coState*8))
+	a.Str(asm.X0, asm.Ptr(asm.X6, F+coQueue*8))
+	a.Str(asm.X6, asm.Ptr(asm.SP, 24))
+	a.Mov(asm.X0, asm.X6)
+	a.Bl(top)
+	a.Ldp(asm.X1, asm.X6, asm.Ptr(asm.SP, 16))
+	a.LoadConst(asm.X8, uint64(Undefined))
+	a.Str(asm.X8, asm.Ptr(asm.X6, F+coQueue*8))
+	a.LoadConst(asm.X8, uint64(intV(csYield)))
+	a.Str(asm.X8, asm.Ptr(asm.X1, F+coState*8))
+	a.Cbz(asm.X0, out)
+	a.CmpI(asm.X0, int64(Exc))
+	a.Bcond(asm.EQ, more)
+	a.CmpI(asm.X0, int64(NotFound))
+	a.Bcond(asm.EQ, more)
+	a.CmpI(asm.X0, int64(genRawV))
+	a.Bcond(asm.NE, out)
+	a.Bind(more)
+	a.Mov(asm.X3, asm.X0)
+	a.Mov(asm.X2, asm.X6)
+	callGo(a, rawFn(jGenInner), 3)
+	a.B(out)
+	j.gen = j.install()
+
+	// genIn: entered from the runtime with the generator in X9.
+	a.Mov(asm.X0, asm.X9)
+	_ = a.JumpCode(j.gen)
+	j.genIn = j.install()
+}
+
+// yieldStub: X1 is the address of a plain opYield of the current frame. The
+// frame is stored in its generator and popped, X0 is the value; or it is Empty
+// and nothing was done.
+func (j *jitState) yieldStub() {
+	a := asmAt(j.as)
+	const F = objFields
+	slow := a.NewLabel()
+	a.Ldr(asm.X3, asm.Ptr(asm.X1, 0))
+	a.LsrI(asm.X4, asm.X3, 48)
+	a.Cbnz(asm.X4, slow)
+	a.Ldr(asm.W4, asm.Ptr(xFrame, ofFlags))
+	a.TstI(asm.W4, uint64(frRealm))
+	a.Bcond(asm.NE, slow)
+	a.Ldr(asm.X9, asm.Ptr(xFrame, ofCo))
+	a.Ldr(asm.X5, asm.Ptr(asm.X9, F+coRegs*8))
+	cell(a, asm.X5, slow)
+	a.Ldrb(asm.W6, asm.Ptr(asm.X5, 4))
+	a.CmpI(asm.W6, int64(KVals))
+	a.Bcond(asm.NE, slow)
+	a.Ldrb(asm.W6, asm.Ptr(asm.X5, 6))
+	a.CmpI(asm.W6, 2)
+	a.Bcond(asm.HS, slow) // an old cell that is not noted as written to
+	a.Ldp(asm.X7, asm.X8, asm.Ptr(xFrame, ofRegs))
+	a.Ldr(asm.X10, asm.Ptr(xFrame, ofCode))
+	a.Ldr(asm.W11, asm.Ptr(asm.X10, ocNRegs))
+	a.Sub(asm.X12, asm.X7, asm.X8)
+	a.AddSh(asm.X12, asm.X11, asm.X12, asm.LSR, 3)
+	a.AddI(asm.X12, asm.X12, 1)
+	a.Ldr(asm.W13, asm.Ptr(asm.X5, 8))
+	a.Cmp(asm.X12, asm.X13)
+	a.Bcond(asm.NE, slow)
+	a.SubI(asm.X8, asm.X8, 8)
+	a.AddI(asm.X14, asm.X5, valsHdr)
+	copy, copied := a.NewLabel(), a.NewLabel()
+	a.Bind(copy)
+	a.Cbz(asm.X12, copied)
+	a.Ldr(asm.X15, asm.PostIdx(asm.X8, 8))
+	a.Str(asm.X15, asm.PostIdx(asm.X14, 8))
+	a.SubI(asm.X12, asm.X12, 1)
+	a.B(copy)
+	a.Bind(copied)
+	a.Ldr(asm.X13, asm.Ptr(asm.X10, ocIns))
+	a.Sub(asm.X13, asm.X1, asm.X13)
+	a.LsrI(asm.X13, asm.X13, 3)
+	a.AddI(asm.X13, asm.X13, 1)
+	a.Orr(asm.X13, asm.X13, xNum)
+	a.Str(asm.X13, asm.Ptr(asm.X9, F+coPC*8))
+	a.LoadConst(asm.X14, uint64(intV(csYield)))
+	a.Str(asm.X14, asm.Ptr(asm.X9, F+coState*8))
+	a.Ubfx(asm.X4, asm.X3, 16, 16)
+	a.Ldr(asm.X0, asm.Idx(asm.X7, asm.X4, 3))
+	// Pop the frame.
+	nosp := a.NewLabel()
+	a.SubI(asm.X9, xFrame, frameSize)
+	a.Str(asm.X9, asm.Ptr(xVM, osFrame))
+	a.Ldr(asm.X10, asm.Ptr(asm.X9, ofCode))
+	a.Cbz(asm.X10, nosp)
+	a.Ldr(asm.W11, asm.Ptr(asm.X10, ocNRegs))
+	a.Ldr(asm.X12, asm.Ptr(asm.X9, ofRegs))
+	a.AddSh(asm.X12, asm.X12, asm.X11, asm.LSL, 3)
+	a.Str(asm.X12, asm.Ptr(xVM, osSP))
+	a.Bind(nosp)
+	a.Ret()
+	a.Bind(slow)
+	a.MovImm(asm.X0, uint64(Empty))
+	a.Ret()
+	j.yield = j.install()
+}
+
+// genStartStub: X1 is the address of the opGenStart of a generator function
+// that is no async one: X0 is the generator, with the frame stored in it and
+// popped, or 0 and nothing was done. See genStart.
+func (j *jitState) genStartStub(vm VM) {
+	a := asmAt(j.as)
+	const F = objFields
+	slow := a.NewLabel()
+	a.Ldr(asm.W4, asm.Ptr(xFrame, ofFlags))
+	a.TstI(asm.W4, uint64(frRealm))
+	a.Bcond(asm.NE, slow)
+	a.Ldp(asm.X9, asm.X10, asm.Ptr(xFrame, ofFn)) // and the code
+	a.Ubfx(asm.X11, asm.X9, 6, 5)
+	a.LoadConst(asm.X12, uint64(unsafe.Of(&vm.x().extra.genShapes[0]).Addr()))
+	a.AddSh(asm.X12, asm.X12, asm.X11, asm.LSL, 5)
+	a.Ldr(asm.X13, asm.Ptr(asm.X12, 0))
+	a.Cmp(asm.X9, asm.X13)
+	a.Bcond(asm.NE, slow)
+	a.Ldr(asm.W11, asm.Ptr(asm.X9, 0))
+	a.Ldp(asm.W13, asm.W14, asm.Ptr(asm.X12, 8))
+	a.Cmp(asm.W11, asm.W13)
+	a.Bcond(asm.NE, slow)
+	a.Ldr(asm.X11, asm.Ptr(asm.X9, objSlots))
+	a.Ldr(asm.X11, asm.Idx(asm.X11, asm.X14, 0))
+	a.Ldp(asm.X13, asm.X3, asm.Ptr(asm.X12, 16))
+	a.Cmp(asm.X11, asm.X13)
+	a.Bcond(asm.NE, slow)
+	// What is kept of the frame: this, the arguments and the registers.
+	a.Ldp(asm.X7, asm.X8, asm.Ptr(xFrame, ofRegs))
+	a.Ldr(asm.W11, asm.Ptr(asm.X10, ocNRegs))
+	a.Sub(asm.X12, asm.X7, asm.X8)
+	a.AddSh(asm.X12, asm.X11, asm.X12, asm.LSR, 3)
+	a.AddI(asm.X12, asm.X12, 1)
+	a.CmpI(asm.X12, 30) // 256 bytes: the classes go up by 16 till there
+	a.Bcond(asm.HI, slow)
+	cl := int64(osFree) + int64(vm.h().classOf[(objFields+coCount*8+15)>>4])*8
+	a.Ldr(asm.X4, asm.Ptr(xVM, cl))
+	a.Cbz(asm.X4, slow)
+	a.AddI(asm.X6, asm.X12, 1)
+	a.LsrI(asm.X6, asm.X6, 1)
+	a.Ldr(asm.X13, asm.Ptr(asm.X4, 8))
+	a.Str(asm.X13, asm.Ptr(xVM, cl))
+	a.AddI(asm.X14, xVM, osFree)
+	a.Ldr(asm.X5, asm.Idx(asm.X14, asm.X6, 3))
+	a.Cbz(asm.X5, slow) // the other cell is found again by the next sweep
+	a.Ldr(asm.X13, asm.Ptr(asm.X5, 8))
+	a.Str(asm.X13, asm.Idx(asm.X14, asm.X6, 3))
+	a.LoadConst(asm.X13, header(0, KVals, vfRegs, 0))
+	a.OrrSh(asm.X14, asm.X12, asm.X12, asm.LSL, 32)
+	a.Stp(asm.X13, asm.X14, asm.Ptr(asm.X5, 0))
+	// The generator.
+	a.Ldr(asm.W3, asm.Ptr(asm.X3, 0))
+	a.LoadConst(asm.X13, header(0, KGenerator, 0, uint8(coCount)))
+	a.Orr(asm.X13, asm.X13, asm.X3)
+	a.Stp(asm.X13, asm.XZR, asm.Ptr(asm.X4, 0))
+	a.Ldr(asm.X13, asm.Ptr(xVM, osNoEl))
+	a.Stp(asm.X13, asm.X9, asm.Ptr(asm.X4, objElems))
+	a.Ldr(asm.X13, asm.Ptr(asm.X10, ocIns))
+	a.Sub(asm.X13, asm.X1, asm.X13)
+	a.LsrI(asm.X13, asm.X13, 3)
+	a.AddI(asm.X13, asm.X13, 1)
+	a.Orr(asm.X13, asm.X13, xNum)
+	a.Stp(asm.X5, asm.X13, asm.Ptr(asm.X4, F+coRegs*8))
+	a.Ldr(asm.X13, asm.Ptr(xFrame, ofEnv))
+	a.LoadConst(asm.X14, uint64(intV(csStart)))
+	a.Stp(asm.X13, asm.X14, asm.Ptr(asm.X4, F+coEnv*8))
+	a.MovImm(asm.X14, uint64(Undefined))
+	a.Ldr(asm.X13, asm.Ptr(xFrame, ofNT))
+	a.Stp(asm.X14, asm.X13, asm.Ptr(asm.X4, F+coPromise*8))
+	a.Ldr(asm.W13, asm.Ptr(xFrame, ofArgc))
+	a.Orr(asm.X13, asm.X13, xNum)
+	a.Stp(asm.X14, asm.X13, asm.Ptr(asm.X4, F+coQueue*8))
+	a.SubI(asm.X8, asm.X8, 8)
+	a.AddI(asm.X14, asm.X5, valsHdr)
+	copyPairs(a, asm.X14, asm.X8, asm.X12, asm.X15, asm.X3, asm.X10, asm.X11)
+	popFrame(a)
+	a.Mov(asm.X0, asm.X4)
+	a.Ret()
+	a.Bind(slow)
+	a.MovImm(asm.X0, 0)
+	a.Ret()
+	j.genStart = j.install()
+}
+
+// genNext is opIterNext w at pc for an iterator that is a generator with its
+// own next: X0 is as from jSlowOpt then, at got.
+func (c *const cg) genNext(w uint64, pc uint64, got asm.Label) {
+	a := asmAt(c.as)
+	A, B := int64(iA(w))*8, int64(iB(w))*8
+	slow, end, exc, val := a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel()
+	a.Ldr(asm.X9, asm.Ptr(xFrame, ofRegs))
+	a.Ldr(asm.X0, asm.Ptr(asm.X9, B))
+	a.Ldr(asm.X10, asm.Ptr(asm.X9, B+16))
+	a.CmpI(asm.X10, int64(Undefined))
+	a.Bcond(asm.NE, slow)
+	cell(a, asm.X0, slow)
+	a.Ldrb(asm.W10, asm.Ptr(asm.X0, 4))
+	a.CmpI(asm.W10, int64(KGenerator))
+	a.Bcond(asm.NE, slow)
+	a.Ldr(asm.X10, asm.Ptr(asm.X9, B+8))
+	a.LoadConst(asm.X11, uint64(c.o.g().rlm.genNext))
+	a.Cmp(asm.X10, asm.X11)
+	a.Bcond(asm.NE, slow)
+	_ = a.CallCode(c.j.gen)
+	a.Cbz(asm.X0, slow)
+	a.CmpI(asm.X0, int64(genRawV))
+	a.Bcond(asm.NE, val)
+	callGo(a, rawFn(jGenRaw), 0)
+	a.Bind(val)
+	a.Ldr(asm.X9, asm.Ptr(xFrame, ofRegs))
+	a.CmpI(asm.X0, int64(Exc))
+	a.Bcond(asm.EQ, exc)
+	a.CmpI(asm.X0, int64(NotFound))
+	a.Bcond(asm.EQ, end)
+	a.Str(asm.X0, asm.Ptr(asm.X9, A))
+	a.LoadConst(asm.X0, pc+16)
+	a.B(got)
+	a.Bind(end)
+	a.LoadConst(asm.X10, uint64(Null))
+	a.Str(asm.X10, asm.Ptr(asm.X9, B+16))
+	a.LoadConst(asm.X10, uint64(Undefined))
+	a.Str(asm.X10, asm.Ptr(asm.X9, A))
+	a.LoadConst(asm.X0, uint64(int64(pc)+16+int64(iBC(ld64(uintptr(pc)+8)))*8))
+	a.B(got)
+	a.Bind(exc)
+	a.LoadConst(asm.X10, uint64(Null))
+	a.Str(asm.X10, asm.Ptr(asm.X9, B+16))
+	a.MovImm(asm.X0, 0)
+	a.B(got)
+	a.Bind(slow)
+	// The engine's other iterators, without the ceremony of slowOp.
+	a.Ldr(asm.X9, asm.Ptr(xFrame, ofRegs))
+	a.AddI(asm.X1, asm.X9, B)
+	callGo(a, rawFn(jIterQuick), 1)
+	a.Cbnz(asm.X0, val)
+}
+
+// jIterQuick is quickNext for an iterator that is not done.
+func jIterQuick(vm VM, it uintptr) Value {
+	if ldv(it+16) != Undefined {
+		return Empty
+	}
+	return vm.quickNext(it)
+}

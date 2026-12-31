@@ -1,0 +1,463 @@
+package vm
+
+import (
+	"mem"
+	"sync"
+	"thread"
+
+	"github.com/qizhanchan/goc-jsvm/wasm"
+)
+
+// WebAssembly.compile, instantiate and their streaming forms. Modules are
+// compiled on threads of their own, at most four in the process. When one is
+// done the VM's mailbox is rung like for Atomics.waitAsync: the function of
+// SetWaitWaker is called, and PollWaits settles the promise.
+
+// A compileTask is a module on its way.
+type compileTask struct {
+	vm      uintptr // 0: nobody waits for it any more
+	bytes   Vec[byte]
+	opts    wasm.Options
+	promise int32 // kept by the VM: gets the module
+	done    bool
+	module  ?wasm.ModuleRef
+	err     string
+	what    string
+}
+
+type compileList struct {
+	todo    Vec[uintptr] // *compileTask
+	done    Vec[uintptr]
+	busy    Vec[uintptr]
+	workers int
+}
+
+var compiles = sync.NewMutex(compileList{})
+
+func taskAt(p uintptr) *compileTask { return unsafe(unsafe.FromAddr[compileTask](p).Raw()) }
+
+func freeTask(p uintptr) { mem.Drop(unsafe(unsafe.Adopt(unsafe.FromAddr[compileTask](p)))) }
+
+const wasmWorkers = 4
+
+func wasmWorker() {
+	for {
+		p := uintptr(0)
+		compiles.With(func(l *compileList) {
+			if len(l.todo) == 0 {
+				l.workers--
+				return
+			}
+			p = l.todo.Remove(0)
+			l.busy = append(l.busy, p)
+		})
+		if p == 0 {
+			return
+		}
+		t := taskAt(p)
+		b := mem.Take(&t.bytes)
+		m, err := wasm.CompileWith(move b, t.opts)
+		if err != nil {
+			t.err = err.Error()
+		} else {
+			t.module = move m
+		}
+		drop_ := false
+		compiles.With(func(l *compileList) {
+			for i := 0; i < len(l.busy); i++ {
+				if l.busy[i] == p {
+					_ = l.busy.Remove(i)
+					break
+				}
+			}
+			if t.vm == 0 {
+				drop_ = true
+				return
+			}
+			l.done = append(l.done, p)
+			VM(t.vm).ringMail()
+		})
+		if drop_ {
+			freeTask(p)
+		}
+	}
+}
+
+// startCompile compiles on another thread and resolves promise with the module.
+func (vm VM) startCompile(move b Vec[byte], opts wasm.Options, promise Obj, what string) {
+	_ = vm.newBell(true)
+	vm.x().extra.mail.open++
+	vm.x().extra.mail.compiles++
+	t := compileTask{vm: uintptr(vm), bytes: move b, opts: opts, promise: vm.keepPromise(promise), what: what, module: nil}
+	p := unsafe.Leak(Box(move t)).Addr()
+	spawn := false
+	compiles.With(func(l *compileList) {
+		l.todo = append(l.todo, p)
+		if l.workers < wasmWorkers {
+			l.workers++
+			spawn = true
+		}
+	})
+	if spawn {
+		h := thread.SpawnStack(1<<20, Box(move func() { wasmWorker() }))
+		h.Detach()
+	}
+}
+
+// pollCompiles settles the promises of modules that are done.
+func (vm VM) pollCompiles() bool {
+	if vm.x().extra.mail.compiles == 0 {
+		return false
+	}
+	var mine Vec[uintptr]
+	compiles.With(func(l *compileList) {
+		out := 0
+		for i := 0; i < len(l.done); i++ {
+			if taskAt(l.done[i]).vm == uintptr(vm) {
+				mine = append(mine, l.done[i])
+				continue
+			}
+			l.done[out] = l.done[i]
+			out++
+		}
+		l.done.Truncate(out)
+	})
+	for _, p := range mine {
+		vm.x().extra.mail.open--
+		vm.x().extra.mail.compiles--
+		t := taskAt(p)
+		r := uintptr(vm.kept(t.promise))
+		vm.drop(t.promise)
+		m := mem.Take(&t.module)
+		vm.compiled(r, move m, t.err, t.what)
+		freeTask(p)
+	}
+	return len(mine) > 0
+}
+
+// keepPromise keeps a promise with the current realm.
+func (vm VM) keepPromise(p Obj) int32 { return vm.keep(Value(vm.newRec(p.v(), vm.realmV()))) }
+
+func (vm VM) compiled(r uintptr, move m ?wasm.ModuleRef, err, what string) {
+	pr := Obj(recAt(r, 0))
+	old := vm.s().realm
+	vm.s().realm = uintptr(recAt(r, 1))
+	if m != nil {
+		vm.settle(pr, vm.newWasmModule(move m, vm.in(rWasmModuleProto)), true)
+	} else {
+		_ = vm.wasmErr(rWasmCompileErrorProto, what, err)
+		vm.settle(pr, vm.takeExc(), false)
+	}
+	vm.s().realm = old
+}
+
+// forgetCompiles: the VM is closed.
+func (vm VM) forgetCompiles() {
+	if vm.x().extra.mail.compiles == 0 {
+		return
+	}
+	var mine Vec[uintptr]
+	compiles.With(func(l *compileList) {
+		for _, p := range l.busy {
+			if taskAt(p).vm == uintptr(vm) {
+				taskAt(p).vm = 0
+			}
+		}
+		for k := 0; k < 2; k++ {
+			q := &l.done
+			if k == 1 {
+				q = &l.todo
+			}
+			out := 0
+			for i := 0; i < len(*q); i++ {
+				if taskAt((*q)[i]).vm == uintptr(vm) {
+					mine = append(mine, (*q)[i])
+					continue
+				}
+				(*q)[out] = (*q)[i]
+				out++
+			}
+			q.Truncate(out)
+		}
+	})
+	for _, p := range mine {
+		freeTask(p)
+	}
+}
+
+// --- the functions ---
+
+func (vm VM) wasmPromise() Obj { return vm.newPromise(vm.in(rPromiseProto)) }
+
+// failed rejects a promise with the pending exception and returns it.
+func (vm VM) failPromise(p Obj) Value {
+	if vm.s().interrupt&intTerminate != 0 {
+		return Exc
+	}
+	vm.settle(p, vm.takeExc(), false)
+	return p.v()
+}
+
+func wasmCompile(vm VM, a Args) Value {
+	const what = "WebAssembly.compile()"
+	p := vm.wasmPromise()
+	if !vm.wasmMayCompile(what) {
+		return vm.failPromise(p)
+	}
+	b, ok := vm.wasmBytes(a.at(0), what)
+	if !ok {
+		return vm.failPromise(p)
+	}
+	o, good := vm.wasmOptions(a.at(1))
+	if !good {
+		return vm.failPromise(p)
+	}
+	vm.startCompile(move b, o, p, what)
+	return p.v()
+}
+
+func wasmInstantiate(vm VM, a Args) Value {
+	const what = "WebAssembly.instantiate()"
+	p := vm.wasmPromise()
+	x := a.at(0)
+	if !x.isObj() {
+		_ = vm.wasmTypeErr(what, "Argument 0 must be a buffer source or a WebAssembly.Module object")
+		return vm.failPromise(p)
+	}
+	ffi := a.at(1)
+	if ffi != Undefined && !ffi.isObj() {
+		_ = vm.wasmTypeErr(what, "Argument 1 must be an object")
+		return vm.failPromise(p)
+	}
+	if isWasm(x, wcModule) {
+		vm.instantiateTo(p, x, ffi, false, what)
+		return p.v()
+	}
+	b, ok := vm.wasmBytes(x, what)
+	if !ok {
+		return vm.failPromise(p)
+	}
+	c := vm.instantiateAfter(p, ffi, what)
+	if !vm.wasmMayCompile(what) {
+		_ = vm.failPromise(c)
+		return p.v()
+	}
+	o, good := vm.wasmOptions(a.at(2))
+	if !good {
+		if vm.failPromise(c) == Exc {
+			return Exc
+		}
+		return p.v()
+	}
+	vm.startCompile(move b, o, c, what)
+	return p.v()
+}
+
+// instantiateAfter makes a promise for a module; p gets its instance.
+func (vm VM) instantiateAfter(p Obj, ffi Value, what string) Obj {
+	c := vm.wasmPromise()
+	vm.addReaction(c, rcNative, Value(vm.newRec(intV(ncWasmInst), p.v(), ffi, vm.atomValue(what))), Undefined, Undefined)
+	return c
+}
+
+// instantiateTo settles p with an instance, or with it and its module.
+func (vm VM) instantiateTo(p Obj, module, ffi Value, both bool, what string) {
+	i := vm.wasmLink(module, ffi, vm.in(rWasmInstanceProto), what)
+	if i == Exc {
+		_ = vm.failPromise(p)
+		return
+	}
+	if both {
+		o := vm.newPlain()
+		vm.putN(o, nModule, module)
+		vm.putN(o, nInstance, i)
+		i = o.v()
+	}
+	vm.resolvePromise(p, i)
+}
+
+const (
+	ncWasmInst   int32 = 1000 + iota // promise, imports, name: a module is compiled
+	ncWasmStream                     // handle: the argument of a streaming function is settled
+	ncWasmResume                     // see b_wasm_jspi.goc
+)
+
+// wasmReaction is the reaction of a promise that this file waits for.
+func (vm VM) wasmReaction(r uintptr, v Value, ok bool) {
+	switch recAt(r, 0).int() {
+	case ncWasmInst:
+		p := Obj(recAt(r, 1))
+		if !ok {
+			vm.settle(p, v, false)
+			return
+		}
+		vm.instantiateTo(p, v, recAt(r, 2), true, vm.goStr(Str(recAt(r, 3))))
+	case ncWasmStream:
+		vm.streamReady(recAt(r, 1).int(), v, ok)
+	case ncWasmResume:
+		vm.jspiResume(r, v, ok)
+	}
+}
+
+// --- streaming ---
+
+// wasmStreams is what compileStreaming needs from the embedder.
+type wasmStreams struct {
+	start unsafe.Ptr[func(ctx uintptr, vm VM, response Value, stream int32)]
+	ctx   uintptr
+	on    bool
+	open  map[int]wasmStream
+	next  int
+}
+
+type wasmStream struct {
+	promise int32 // kept: of the module
+	bytes   Vec[byte]
+	opts    wasm.Options
+	what    string
+}
+
+// SetWasmStreaming gives the current realm WebAssembly.compileStreaming and
+// instantiateStreaming. start is called with what their argument, a Response or
+// a promise of one, resolved to. It checks it, and then, at once or later but on
+// the VM's thread, hands over the module with WasmStreamWrite and
+// WasmStreamFinish, or rejects the promise with WasmStreamAbort.
+func (vm VM) SetWasmStreaming(start unsafe.Ptr[func(ctx uintptr, vm VM, response Value, stream int32)], ctx uintptr) {
+	s := &vm.ws().streams
+	s.start = start
+	s.ctx = ctx
+	s.on = true
+	w := Obj(vm.in(rWebAssembly))
+	vm.wasmMethod(w, "compileStreaming", 1, wasmCompileStreaming)
+	vm.wasmMethod(w, "instantiateStreaming", 1, wasmInstantiateStreaming)
+}
+
+// WasmStreamWrite adds bytes of the module.
+func (vm VM) WasmStreamWrite(stream int32, b []const byte) {
+	s := &vm.ws().streams
+	if t := &s.open[int(stream)]; t != nil {
+		t.bytes = append(t.bytes, b...)
+	}
+}
+
+// WasmStreamFinish ends the module; it is compiled like by WebAssembly.compile.
+func (vm VM) WasmStreamFinish(stream int32) {
+	t := vm.ws().streams.open.Take(int(stream))
+	if t == nil {
+		return
+	}
+	p := Obj(recAt(uintptr(vm.kept(t.promise)), 0))
+	vm.drop(t.promise)
+	if len(t.bytes) == 0 {
+		_ = vm.wasmErr(rWasmCompileErrorProto, t.what, "BufferSource argument is empty")
+		_ = vm.failPromise(p)
+		return
+	}
+	b := mem.Take(&t.bytes)
+	vm.startCompile(move b, t.opts, p, t.what)
+}
+
+// WasmStreamAbort rejects the promise with a reason.
+func (vm VM) WasmStreamAbort(stream int32, reason Value) {
+	t := vm.ws().streams.open.Take(int(stream))
+	if t == nil {
+		return
+	}
+	p := Obj(recAt(uintptr(vm.kept(t.promise)), 0))
+	vm.drop(t.promise)
+	vm.settle(p, reason, false)
+}
+
+// WasmStreamSource ends a stream with a buffer source instead of a response.
+func (vm VM) WasmStreamSource(stream int32, v Value) {
+	b, ok := vm.wasmBytes(v, "WebAssembly.compile()")
+	if !ok {
+		vm.WasmStreamAbort(stream, vm.takeExc())
+		return
+	}
+	vm.WasmStreamWrite(stream, b[:])
+	vm.WasmStreamFinish(stream)
+}
+
+// stream begins to wait for the response; p gets the module.
+func (vm VM) stream(p Obj, response, opts Value, what string) {
+	if !vm.wasmMayCompile(what) {
+		_ = vm.failPromise(p)
+		return
+	}
+	o, good := vm.wasmOptions(opts)
+	if !good {
+		_ = vm.failPromise(p)
+		return
+	}
+	q := vm.newPromise(vm.in(rPromiseProto))
+	vm.resolvePromise(q, response)
+	s := &vm.ws().streams
+	s.next++
+	n := s.next
+	s.open[n] = wasmStream{promise: vm.keepPromise(p), opts: o, what: what}
+	vm.addReaction(q, rcNative, Value(vm.newRec(intV(ncWasmStream), intV(int32(n)))), Undefined, Undefined)
+}
+
+func (vm VM) streamReady(n int32, v Value, ok bool) {
+	if !ok {
+		vm.WasmStreamAbort(n, v)
+		return
+	}
+	s := &vm.ws().streams
+	f, ctx := s.start, s.ctx
+	unsafe(f(ctx, vm, v, n))
+}
+
+func wasmCompileStreaming(vm VM, a Args) Value {
+	p := vm.wasmPromise()
+	vm.stream(p, a.at(0), a.at(1), "WebAssembly.compileStreaming()")
+	return p.v()
+}
+
+func wasmInstantiateStreaming(vm VM, a Args) Value {
+	const what = "WebAssembly.instantiateStreaming()"
+	p := vm.wasmPromise()
+	if f := a.at(1); f != Undefined && !f.isObj() {
+		_ = vm.wasmTypeErr(what, "Argument 1 must be an object")
+		return vm.failPromise(p)
+	}
+	vm.stream(vm.instantiateAfter(p, a.at(1), what), a.at(0), a.at(2), what)
+	return p.v()
+}
+
+// --- modules and memories between VMs ---
+
+// ShareWasmModule returns a reference to the module behind a WebAssembly.Module
+// (0: v is none) for structured cloning; it may go to any thread and must end in
+// NewWasmModule or DropWasmModule.
+func (vm VM) ShareWasmModule(v Value) uintptr {
+	if !isWasm(v, wcModule) {
+		return 0
+	}
+	r := *wasmModule(v)
+	return unsafe.Leak(Box(move r)).Addr()
+}
+
+// NewWasmModule makes a WebAssembly.Module of such a reference.
+func (vm VM) NewWasmModule(ref uintptr) Value {
+	return vm.newWasm(wcModule, ref, vm.in(rWasmModuleProto)).v()
+}
+
+// DropWasmModule gives a reference up.
+func DropWasmModule(ref uintptr) { mem.Drop(unsafe(unsafe.Adopt(unsafe.FromAddr[wasm.ModuleRef](ref)))) }
+
+// ShareWasmMemory, NewWasmMemory and DropWasmMemory do the same for a shared
+// WebAssembly.Memory; ShareWasmMemory returns 0 for one that is not shared.
+func (vm VM) ShareWasmMemory(v Value) uintptr {
+	if !isWasm(v, wcMemory) || !wasm.Memory(wasmPtr(v)).Type().Shared {
+		return 0
+	}
+	return uintptr(wasm.Memory(wasmPtr(v)).Share())
+}
+
+func (vm VM) NewWasmMemory(ref uintptr) Value {
+	return vm.wasmObj(wcMemory, uintptr(vm.store().AdoptMemory(wasm.SharedMemory(ref))))
+}
+
+func DropWasmMemory(ref uintptr) { wasm.SharedMemory(ref).Release() }

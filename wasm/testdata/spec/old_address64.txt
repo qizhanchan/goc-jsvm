@@ -1,0 +1,6 @@
+1 module - AGFzbQEAAAABCQJgAX8AYAF+AAISAQhzcGVjdGVzdAVwcmludAAAAwMCAQEFAwEEAQcOAgRnb29kAAEDYmFkAAIKbAJdACAALQAAEAAgAC0AARAAIAAtAAIQACAALQAZEAAgAC8BABAAIAAvAAAQACAALwABEAAgAC8BAhAAIAAvABkQACAAKAIAEAAgACgAARAAIAAoAQIQACAAKAAZEAALDAAgACgC/////w8aCwsgAQBCAAsaYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo=
+30 action invoke - =676f6f64 | i64:0 | 
+31 action invoke - =676f6f64 | i64:65507 | 
+32 trap invoke - =676f6f64 | i64:65508 | out of bounds memory access
+33 trap invoke - =626164 | i64:0 | out of bounds memory access
+34 trap invoke - =626164 | i64:1 | out of bounds memory access

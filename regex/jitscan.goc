@@ -1,0 +1,731 @@
+package regex
+
+import "github.com/qizhanchan/goc-jsvm/asm"
+
+// The start of the generated code, the search for start positions, and the
+// tests of 16 units at once that it shares with the loops.
+
+type vecKind uint8
+
+const (
+	vecEq    vecKind = iota // u == c0
+	vecRange                // u - c0 <= c1
+	vecMask                 // u|c0 == c1
+	vecNib                  // tables by the two halves of a byte, for units below 128
+	vecNib2                 // the same for all bytes
+)
+
+// vecTest is a test of 16 units with constants in registers.
+type vecTest struct {
+	kind  vecKind
+	base  int  // the first constant
+	lanes bool // on 16-bit lanes; otherwise units above 255 count as 255
+	inv   bool // the result is inverted
+	exact bool // for every unit, those above 255 included
+	limit int  // if not exact, units from here on may be wrong
+}
+
+func vreg(n int) asm.FReg { return asm.FReg(n) | asm.V0 }
+
+func splat16(u int) uint64 { return uint64(u) * 0x0001000100010001 }
+func splat8(u int) uint64  { return uint64(u) * 0x0101010101010101 }
+
+// interval returns lo and hi if the class is one range of units, or everything
+// but one range with inv.
+func (g *const gen) interval(c cls) (int, int, bool, bool) {
+	r := Vec[Range]{}
+	add := func(lo, hi int) {
+		if n := len(r); n > 0 && int(r[n-1].Hi)+1 == lo {
+			r[n-1].Hi = rune(hi)
+		} else {
+			r = append(r, Range{rune(lo), rune(hi)})
+		}
+	}
+	for u := range 256 {
+		if c.w[u>>6]>>(u&63)&1 != 0 {
+			add(u, u)
+		}
+	}
+	if c.hi == hiAll {
+		add(256, 0xffff)
+	} else if c.hi == hiSome {
+		h := g.ranges16(c.id)
+		for i := 0; i < len(h); i += 2 {
+			add(int(h[i]), int(h[i+1]))
+		}
+	}
+	if len(r) == 1 {
+		return int(r[0].Lo), int(r[0].Hi), false, true
+	}
+	if len(r) == 2 && r[0].Lo == 0 && r[1].Hi == 0xffff {
+		return int(r[0].Hi) + 1, int(r[1].Lo) - 1, true, true
+	}
+	return 0, 0, false, false
+}
+
+// vecPrepare loads the constants of a test for a class to registers from base
+// on, at most 5. For 16-bit subjects the test may not be exact: then it finds
+// more units if more is set, and fewer otherwise.
+func (g *gen) vecPrepare(c cls, more bool, base int) vecTest {
+	t := vecTest{base: base, exact: true, limit: 255}
+	w := c.w
+	if !more && bitCount([4]uint64{w[2], w[3], 0, 0}) < 8 && w[2]|w[3] != 0 {
+		// Leave a few rare ones out, like the no-break space.
+		t.exact = false
+		t.limit = 128
+		w[2] = 0
+		w[3] = 0
+	}
+	if g.u16 {
+		last := w[3]>>63 != 0
+		if c.hi == hiSome || last != (c.hi == hiAll) {
+			if lo, hi, inv, ok := g.interval(c); ok {
+				t.lanes = true
+				t.exact = true
+				t.inv = inv
+				if lo == hi {
+					g.a.LoadVec(vreg(base), splat16(lo), splat16(lo))
+				} else {
+					t.kind = vecRange
+					g.a.LoadVec(vreg(base), splat16(lo), splat16(lo))
+					g.a.LoadVec(vreg(base+1), splat16(hi-lo), splat16(hi-lo))
+				}
+				return t
+			}
+			t.exact = false
+			t.limit = min(t.limit, 255)
+		}
+		w[3] &^= 1 << 63
+		if more && (last || c.hi != hiNone) || last && c.hi == hiAll {
+			w[3] |= 1 << 63
+		}
+	}
+	const (
+		ones = ^uint64(0)
+	)
+	n := andNot4([4]uint64{ones, ones, ones, ones}, w)
+	for k := range 2 {
+		x := w
+		if k == 1 {
+			x = n
+		}
+		lo, hi := lowest(x), highest(x)
+		if lo > hi {
+			continue
+		}
+		t.inv = k == 1
+		if lo == hi {
+			g.a.LoadVec(vreg(base), splat8(lo), splat8(lo))
+			return t
+		}
+		y := n
+		if k == 1 {
+			y = w
+		}
+		if !between(y, lo, hi) {
+			t.kind = vecRange
+			g.a.LoadVec(vreg(base), splat8(lo), splat8(lo))
+			g.a.LoadVec(vreg(base+1), splat8(hi-lo), splat8(hi-lo))
+			return t
+		}
+		if d := lo ^ hi; bitCount(x) == 2 && d&(d-1) == 0 {
+			t.kind = vecMask
+			g.a.LoadVec(vreg(base), splat8(d), splat8(d))
+			g.a.LoadVec(vreg(base+1), splat8(lo|hi), splat8(lo|hi))
+			return t
+		}
+	}
+	t.inv = n[2]|n[3] == 0
+	if t.inv {
+		w = n
+	}
+	// rows[c&15] has bit h if the unit h<<4|c is in the set.
+	var rows [2][2]uint64
+	for u := range 256 {
+		if w[u>>6]>>(u&63)&1 != 0 {
+			rows[u>>7][u>>3&1] |= 1 << (u>>4&7 + (u&7)*8)
+		}
+	}
+	const bits = uint64(0x8040201008040201)
+	g.a.LoadVec(vreg(base), rows[0][0], rows[0][1])
+	g.a.LoadVec(vreg(base+1), bits, 0)
+	g.a.LoadVec(vreg(base+2), splat8(15), splat8(15))
+	t.kind = vecNib
+	if w[2]|w[3] != 0 {
+		t.kind = vecNib2
+		g.a.LoadVec(vreg(base+3), rows[1][0], rows[1][1])
+		g.a.LoadVec(vreg(base+4), 0, bits)
+	}
+	return t
+}
+
+// vecEmit tests the units in V0, and V1 for 16-bit ones. d gets a byte of ones
+// or zeros for each. V2 to V5 change.
+func (g *gen) vecEmit(t vecTest, d asm.FReg) {
+	c0, c1 := vreg(t.base), vreg(t.base+1)
+	a := &g.a
+	if t.lanes {
+		for i := range 2 {
+			u, r := vreg(i), vreg(4+i)
+			if t.kind == vecEq {
+				a.VCmeq(asm.T8H, r, u, c0)
+			} else {
+				a.VSub(asm.T8H, r, u, c0)
+				a.VCmhs(asm.T8H, r, c1, r)
+			}
+		}
+		a.VUzp1(asm.T16B, d, asm.V4, asm.V5)
+		return
+	}
+	u := asm.V0
+	if g.u16 {
+		u = asm.V3
+		a.VUqxtn(asm.T8B, asm.V3, asm.V0)
+		a.VUqxtn(asm.T16B, asm.V3, asm.V1)
+	}
+	switch t.kind {
+	case vecEq:
+		a.VCmeq(asm.T16B, d, u, c0)
+	case vecRange:
+		a.VSub(asm.T16B, asm.V4, u, c0)
+		a.VCmhs(asm.T16B, d, c1, asm.V4)
+	case vecMask:
+		a.VOrr(asm.T16B, asm.V4, u, c0)
+		a.VCmeq(asm.T16B, d, asm.V4, c1)
+	default:
+		a.VAnd(asm.T16B, asm.V4, u, vreg(t.base+2))
+		a.VUshrI(asm.T16B, asm.V5, u, 4)
+		if t.kind == vecNib {
+			a.VTbl(asm.T16B, asm.V4, c0, 1, asm.V4)
+			a.VTbl(asm.T16B, asm.V5, c1, 1, asm.V5)
+			a.VCmtst(asm.T16B, d, asm.V4, asm.V5)
+			return
+		}
+		a.VTbl(asm.T16B, asm.V2, vreg(t.base+3), 1, asm.V4)
+		a.VTbl(asm.T16B, asm.V3, vreg(t.base+4), 1, asm.V5)
+		a.VTbl(asm.T16B, asm.V4, c0, 1, asm.V4)
+		a.VTbl(asm.T16B, asm.V5, c1, 1, asm.V5)
+		a.VCmtst(asm.T16B, asm.V2, asm.V2, asm.V3)
+		a.VCmtst(asm.T16B, asm.V4, asm.V4, asm.V5)
+		a.VOrr(asm.T16B, d, asm.V2, asm.V4)
+	}
+}
+
+// vecLoad loads 16 units from the address in p, off units further.
+func (g *gen) vecLoad(p asm.Reg, off int32) {
+	if g.u16 {
+		g.a.LdrF(asm.Q0, asm.Ptr(p, int64(off)*2))
+		g.a.LdrF(asm.Q1, asm.Ptr(p, int64(off)*2+16))
+	} else {
+		g.a.LdrF(asm.Q0, asm.Ptr(p, int64(off)))
+	}
+}
+
+// vecBits turns the bytes in v, ones or zeros, into 4 bits each in d.
+func (g *gen) vecBits(d asm.Reg, v asm.FReg) {
+	g.a.VShrnI(asm.T8B, v, v, 4)
+	g.a.FmovToGP(d, v.D())
+}
+
+// probes is how many units of a run are worth testing one by one first: the
+// vector test has a longer latency, but does not mispredict the end.
+func probes(c cls) int {
+	n := bitCount(c.w)
+	switch {
+	case n > 100:
+		return 0
+	case n >= 10:
+		return 3
+	}
+	return 2
+}
+
+// run takes units of the class as long as possible. The first is one of k.
+func (g *gen) run(c cls, k first) {
+	done, tail := g.label(), g.label()
+	any := g.all()
+	for i := range probes(c) {
+		if i > 0 {
+			k = any
+		}
+		if k.end {
+			g.a.Cmp(rP, rN)
+			g.a.Bcond(asm.HS, done)
+		}
+		if o := k.out(c); !o.none() || c.hi == hiSome && k.hi {
+			g.load(rC, rP, 0)
+			g.branchSet(rC, c, units(k), false, done)
+		}
+		g.a.AddI(rP, rP, 1)
+	}
+	t := g.vecTake(c, tail)
+	if t.exact {
+		g.a.B(done)
+	} else {
+		g.a.Cmp(rP, rN)
+		g.a.Bcond(asm.HS, done)
+		g.load(rC, rP, 0)
+		g.a.CmpI(rC, int64(t.limit))
+		g.a.Bcond(asm.LO, done)
+	}
+	g.a.Bind(tail)
+	g.a.Cmp(rP, rN)
+	g.a.Bcond(asm.HS, done)
+	g.load(rC, rP, 0)
+	g.branchSet(rC, c, any, false, done)
+	g.a.AddI(rP, rP, 1)
+	g.a.B(tail)
+	g.a.Bind(done)
+}
+
+// vecRun takes units of the class, perhaps not all, 16 at a time.
+func (g *gen) vecRun(c cls, k first) {
+	done := g.label()
+	g.vecTake(c, done)
+	g.a.Bind(done)
+}
+
+// vecTake moves rP to the first unit that is not in the class, or goes to tail
+// with rP on the way there when fewer than 16 units are left. If the test is not
+// exact, the class may go on at rP with a unit from its limit on.
+func (g *gen) vecTake(c cls, tail asm.Label) vecTest {
+	long, found := g.label(), g.label()
+	g.a.Sub(rT, rN, rP)
+	g.a.CmpI(rT, 16)
+	g.a.Bcond(asm.LO, tail)
+	t := g.vecPrepare(c, false, 16)
+	step := func(g *gen) {
+		g.a.AddSh(rT, rS, rP, asm.LSL, g.shift())
+		g.vecLoad(rT, 0)
+		g.vecEmit(t, asm.V6)
+		g.vecBits(rT, asm.V6)
+		if !t.inv {
+			g.a.Mvn(rT, rT)
+		}
+	}
+	over := g.label()
+	step(g)
+	g.a.Cbz(rT, long)
+	g.a.Bind(found)
+	g.a.Rbit(rT, rT)
+	g.a.Clz(rT, rT)
+	g.a.AddSh(rP, rP, rT, asm.LSR, 2)
+	g.a.B(over)
+	g.a.Bind(long)
+	g.a.AddI(rP, rP, 16)
+	g.a.SubI(rBudget, rBudget, 1)
+	g.a.Sub(rT, rN, rP)
+	g.a.CmpI(rT, 16)
+	g.a.Bcond(asm.LO, tail)
+	step(g)
+	g.a.Cbz(rT, long)
+	g.a.B(found)
+	g.a.Bind(over)
+	return t
+}
+
+// backTo moves rP back over units, 16 at a time but not below rA, that are
+// not u.
+func (g *gen) backTo(u int32) {
+	loop, hit, over := g.label(), g.label(), g.label()
+	g.a.Sub(rT, rP, rA)
+	g.a.CmpI(rT, 15)
+	g.a.Bcond(asm.LT, over)
+	t := g.vecPrepare(g.maskOf(u), true, 16)
+	g.a.Bind(loop)
+	g.a.SubI(rT, rP, 15)
+	g.a.AddSh(rT, rS, rT, asm.LSL, g.shift())
+	g.vecLoad(rT, 0)
+	g.vecEmit(t, asm.V6)
+	g.vecBits(rT, asm.V6)
+	g.a.Cbnz(rT, hit)
+	g.a.SubI(rP, rP, 16)
+	g.a.Sub(rT, rP, rA)
+	g.a.CmpI(rT, 15)
+	g.a.Bcond(asm.GE, loop)
+	g.a.B(over)
+	g.a.Bind(hit)
+	g.a.Clz(rT, rT)
+	g.a.SubSh(rP, rP, rT, asm.LSR, 2)
+	g.a.Bind(over)
+}
+
+// unitID+u is the id of the set of the single unit u above 255.
+const unitID = int32(1 << 24)
+
+func (g *const gen) maskOf(u int32) cls {
+	c := g.maskClass(uint32(u), 0)
+	if u > 255 {
+		c.id = unitID + u
+	}
+	return c
+}
+
+// ---- searching ----------------------------------------------------------------
+
+func (g *const gen) filterClass(f filter) cls {
+	if f.unit >= 0 {
+		return g.maskOf(f.unit)
+	}
+	return classOf(f.set)
+}
+
+// testFilters goes to miss if the filters exclude the position in r. minAvail
+// units are known to follow it; before is the least value of r.
+func (g *gen) testFilters(r asm.Reg, fs []const filter, minAvail, before int32, miss asm.Label) {
+	any := g.all()
+	for i := range len(fs) {
+		f := fs[i]
+		skip := g.label()
+		if before < -f.off {
+			g.a.CmpI(r, int64(-f.off))
+			g.a.Bcond(asm.LO, skip)
+		}
+		if f.off >= minAvail {
+			g.a.AddI(rT, r, int64(f.off))
+			g.a.Cmp(rT, rN)
+			g.a.Bcond(asm.HS, skip)
+		}
+		g.load(rC, r, f.off)
+		g.branchSet(rC, g.filterClass(f), any, false, miss)
+		g.a.Bind(skip)
+	}
+}
+
+// filterBlock tests the filters for the 16 positions from off units behind the
+// address in rU on; d gets the bytes. V6 changes.
+func (g *gen) filterBlock(tests []const vecTest, fs []const filter, off int32, d asm.FReg) {
+	for i, t := range tests {
+		g.vecLoad(rU, fs[i].off+off)
+		switch {
+		case i == 0:
+			g.vecEmit(t, d)
+			if t.inv {
+				g.a.VNot(asm.T16B, d, d)
+			}
+		case t.inv:
+			g.vecEmit(t, asm.V6)
+			g.a.VBic(asm.T16B, d, d, asm.V6)
+		default:
+			g.vecEmit(t, asm.V6)
+			g.a.VAnd(asm.T16B, d, d, asm.V6)
+		}
+	}
+}
+
+// search moves r to the next position up to last that passes the filters, and
+// on; without one it goes to none.
+func (g *gen) search(r, last asm.Reg, fs []const filter, minAvail int32, none asm.Label) {
+	tail, loop, hit, found := g.label(), g.label(), g.label(), g.label()
+	far := int32(0)
+	for i := range len(fs) {
+		far = max(far, fs[i].off)
+	}
+	g.a.SubI(rB, rN, int64(far+16))
+	g.a.Cmp(r, rB)
+	g.a.Bcond(asm.GT, tail)
+	tests := Vec[vecTest]{}
+	for i := range len(fs) {
+		tests = append(tests, g.vecPrepare(g.filterClass(fs[i]), true, 16+5*i))
+	}
+	g.a.AddSh(rU, rS, r, asm.LSL, g.shift())
+	cheap := len(fs) <= 2
+	for _, t := range tests {
+		cheap = cheap && t.kind <= vecMask
+	}
+	g.a.Bind(loop)
+	g.filterBlock(tests, fs, 0, asm.V7)
+	g.vecBits(rT, asm.V7)
+	g.a.Cbnz(rT, hit)
+	g.a.AddI(r, r, 16)
+	g.a.AddI(rU, rU, 16<<g.shift())
+	if cheap {
+		// Go on with 64 units at a time.
+		near, big := g.label(), g.label()
+		g.a.SubI(rT, rB, 48)
+		g.a.Cmp(r, rT)
+		g.a.Bcond(asm.GT, near)
+		g.a.Bind(big)
+		for k := range 4 {
+			g.filterBlock(tests, fs, int32(16*k), vreg(24+k))
+		}
+		g.a.VOrr(asm.T16B, asm.V6, vreg(24), vreg(25))
+		g.a.VOrr(asm.T16B, asm.V7, vreg(26), vreg(27))
+		g.a.VOrr(asm.T16B, asm.V7, asm.V6, asm.V7)
+		g.a.VUmaxp(asm.T16B, asm.V7, asm.V7, asm.V7)
+		g.a.FmovToGP(rT, asm.D7)
+		some := g.label()
+		g.a.Cbnz(rT, some)
+		g.a.AddI(r, r, 64)
+		g.a.AddI(rU, rU, 64<<g.shift())
+		g.a.SubI(rT, rB, 48)
+		g.a.Cmp(r, rT)
+		g.a.Bcond(asm.LE, big)
+		g.a.B(near)
+		g.a.Bind(some)
+		for k := range 4 {
+			g.vecBits(rT, vreg(24+k))
+			if k < 3 {
+				g.a.Cbnz(rT, hit)
+				g.a.AddI(r, r, 16)
+			}
+		}
+		g.a.B(hit)
+		g.a.Bind(near)
+	}
+	g.a.Cmp(r, rB)
+	g.a.Bcond(asm.LE, loop)
+	next := g.label()
+	g.a.Bind(tail)
+	g.a.Cmp(r, last)
+	g.a.Bcond(asm.GT, none)
+	g.testFilters(r, fs, minAvail, 1<<20, next)
+	g.a.B(found)
+	g.a.Bind(next)
+	g.a.AddI(r, r, 1)
+	g.a.B(tail)
+	g.a.Bind(hit)
+	g.a.Rbit(rT, rT)
+	g.a.Clz(rT, rT)
+	g.a.AddSh(r, r, rT, asm.LSR, 2)
+	g.a.Cmp(r, last)
+	g.a.Bcond(asm.GT, none)
+	g.a.Bind(found)
+}
+
+// ---- the start -----------------------------------------------------------------
+
+// resetRegs sets the registers to -1 that are read before they are written.
+func (g *gen) resetRegs() {
+	l := g.live[1]
+	first := true
+	for r := int32(0); r < 256; r++ {
+		if !l.has(r) {
+			continue
+		}
+		if first {
+			g.a.MovImm(rT, ^uint64(0))
+			first = false
+		}
+		if r&1 == 0 && l.has(r+1) {
+			g.a.Str(rT, regAt(r))
+			r++
+		} else {
+			g.a.Str(rT.W(), regAt(r))
+		}
+	}
+}
+
+// start emits the entry and the search, up to where an attempt starts.
+func (g *gen) start(pl *const scanPlan) {
+	g.a.Push(asm.X29, asm.X30)
+	g.a.Mov(asm.X29, asm.SP)
+	g.a.Ldp(rS, rN, asm.Ptr(rCtx, ctxS))
+	g.a.Ldp(rP, rRegs, asm.Ptr(rCtx, ctxStart))
+	g.a.Ldr(rSticky.X(), asm.Ptr(rCtx, ctxSticky))
+	g.a.MovImm(rBudget, pollEvery)
+	if g.stack {
+		g.a.Ldp(rSP, rLim, asm.Ptr(rCtx, ctxBase))
+		g.codeOf(rT, 0)
+		g.a.Str(rT, asm.Ptr(rSP, 0))
+	}
+	g.resetRegs()
+	g.lSticky = g.label()
+	g.lScan = g.label()
+	g.a.Cbnz(rSticky, g.lSticky)
+	g.a.Bind(g.lScan)
+	min := int64(g.p.Scan.MinLen)
+	switch pl.kind {
+	case planOnce:
+		g.a.B(g.lSticky)
+	case planAll, planFilter:
+		g.findFilter(pl, min)
+	case planLiteral:
+		g.findLiteral(pl, min)
+	}
+	g.a.Bind(g.lAttempt)
+	g.a.Mov(rStart, rP)
+	if g.stack {
+		g.a.Ldr(rSP, asm.Ptr(rCtx, ctxBase))
+		g.a.AddI(rSP, rSP, 8)
+	}
+}
+
+func (g *gen) findFilter(pl *const scanPlan, min int64) {
+	any := g.all()
+	any.end = false
+	if pl.before > 0 {
+		g.a.MovImm(rT, uint64(pl.before))
+		g.a.Cmp(rP, rT)
+		g.a.Csel(rP, rP, rT, asm.HS)
+	}
+	last := rN
+	if min > 0 {
+		last = rA
+		g.a.SubI(rA, rN, min)
+	}
+	g.a.Cmp(rP, last)
+	g.a.Bcond(asm.GT, g.lNo)
+	if pl.kind == planAll {
+		return
+	}
+	alone := pl.zero
+	for _, f := range pl.filters {
+		alone = alone || pl.before < -f.off
+	}
+	if alone {
+		skip, next := g.label(), g.label()
+		g.a.Cbnz(rP, skip)
+		if pl.zero {
+			if min == 0 {
+				g.a.Cbz(rN, g.lAttempt)
+			}
+			if pl.zeroSet == any {
+				g.a.B(g.lAttempt)
+			} else {
+				g.load(rC, rP, 0)
+				g.branchSet(rC, classOf(pl.zeroSet), any, true, g.lAttempt)
+			}
+		} else {
+			g.testFilters(rP, pl.filters, int32(min), 0, next)
+			g.a.B(g.lAttempt)
+		}
+		g.a.Bind(next)
+		g.a.AddI(rP, rP, 1)
+		g.a.Cmp(rP, last)
+		g.a.Bcond(asm.GT, g.lNo)
+		g.a.Bind(skip)
+	}
+	found := g.label()
+	if pl.density > 500 {
+		// Often it is here or one further.
+		for range 2 {
+			next := g.label()
+			g.testFilters(rP, pl.filters, int32(min), 1<<20, next)
+			g.a.B(found)
+			g.a.Bind(next)
+			g.a.AddI(rP, rP, 1)
+			g.a.Cmp(rP, last)
+			g.a.Bcond(asm.GT, g.lNo)
+		}
+	}
+	g.search(rP, last, pl.filters, int32(min), g.lNo)
+	g.a.Bind(found)
+	if g.u16 && g.p.Unicode() {
+		// Not in the middle of a pair.
+		g.a.Cbz(rP, g.lAttempt)
+		g.a.Cmp(rP, rN)
+		g.a.Bcond(asm.HS, g.lAttempt)
+		g.load(rU.W(), rP, 0)
+		g.a.LsrI(rU.W(), rU.W(), 10)
+		g.a.CmpI(rU.W(), 0xdc00>>10)
+		g.a.Bcond(asm.NE, g.lAttempt)
+		g.load(rU.W(), rP, -1)
+		g.a.LsrI(rU.W(), rU.W(), 10)
+		g.a.CmpI(rU.W(), 0xd800>>10)
+		g.a.Bcond(asm.NE, g.lAttempt)
+		g.a.AddI(rP, rP, 1)
+		g.a.B(g.lScan)
+	}
+}
+
+// findLiteral looks for the text behind the leading loop with rHold and then
+// for the start of the loop's units before it with rRunEnd.
+func (g *gen) findLiteral(pl *const scanPlan, min int64) {
+	loop := g.code[int(g.lead)]
+	again, back, stop, short := g.label(), g.label(), g.label(), g.label()
+	any := g.all()
+	g.a.SubI(rA, rN, min)
+	g.a.Cmp(rP, rA)
+	g.a.Bcond(asm.GT, g.lNo)
+	g.a.SubI(rStart, rN, int64(pl.litLen))
+	g.a.AddI(rHold, rP, int64(loop.Y))
+	g.a.Bind(again)
+	g.search(rHold, rStart, pl.filters, pl.litLen, g.lNo)
+	g.a.Mov(rRunEnd, rHold)
+	g.a.Bind(back)
+	g.a.Cmp(rRunEnd, rP)
+	g.a.Bcond(asm.LS, stop)
+	g.load(rC, rRunEnd, -1)
+	g.branchSet(rC, g.loopClass(loop), any, false, stop)
+	g.a.SubI(rRunEnd, rRunEnd, 1)
+	g.a.B(back)
+	g.a.Bind(short)
+	g.a.AddI(rHold, rHold, 1)
+	g.a.B(again)
+	g.a.Bind(stop)
+	if loop.Y > 0 {
+		g.a.Sub(rT, rHold, rRunEnd)
+		g.a.CmpI(rT, int64(loop.Y))
+		g.a.Bcond(asm.LO, short)
+	}
+	g.a.Mov(rP, rRunEnd)
+	g.a.Cmp(rP, rA)
+	g.a.Bcond(asm.GT, g.lNo)
+}
+
+// failed emits what follows a failed attempt, and the entry for sticky.
+func (g *gen) failed(pl *const scanPlan) {
+	g.a.Bind(g.lFail)
+	any := g.all()
+	if pl.kind == planOnce {
+		g.a.B(g.lNo)
+	} else {
+		g.a.Cbnz(rSticky, g.lNo)
+		g.resetRegs()
+		g.count()
+		if g.lead >= 0 {
+			g.a.Mov(rP, rRunEnd)
+		} else {
+			g.a.Mov(rP, rStart)
+			if g.p.Scan.Run >= 0 {
+				g.run(g.sets[g.p.Scan.Run], any)
+			}
+		}
+		g.a.Cmp(rP, rN)
+		g.a.Bcond(asm.HS, g.lNo)
+		g.a.AddI(rP, rP, 1)
+		if g.u16 && g.p.Unicode() {
+			g.a.Cmp(rP, rN)
+			g.a.Bcond(asm.HS, g.lScan)
+			g.load(rU.W(), rP, 0)
+			g.a.LsrI(rU.W(), rU.W(), 10)
+			g.a.CmpI(rU.W(), 0xdc00>>10)
+			g.a.Bcond(asm.NE, g.lScan)
+			g.load(rU.W(), rP, -1)
+			g.a.LsrI(rU.W(), rU.W(), 10)
+			g.a.CmpI(rU.W(), 0xd800>>10)
+			g.a.Bcond(asm.NE, g.lScan)
+			g.a.AddI(rP, rP, 1)
+		}
+		g.a.B(g.lScan)
+	}
+	g.a.Bind(g.lSticky)
+	if pl.kind == planOnce {
+		g.a.Cbnz(rP, g.lNo)
+	}
+	if g.p.Scan.MinLen > 0 {
+		g.a.Sub(rT, rN, rP)
+		g.a.CmpI(rT, int64(g.p.Scan.MinLen))
+		g.a.Bcond(asm.LO, g.lNo)
+	}
+	// Establish what the search would have.
+	if pl.kind != planOnce {
+		ok := g.label()
+		if pl.start.next.end {
+			g.a.Cmp(rP, rN)
+			g.a.Bcond(asm.HS, ok)
+		}
+		if f := units(pl.start.next); f != units(any) {
+			g.load(rC, rP, 0)
+			g.branchSet(rC, classOf(f), any, false, g.lNo)
+		}
+		g.a.Bind(ok)
+		if f := units(pl.start.prev); f != units(any) {
+			g.a.Cbz(rP, g.lAttempt)
+			g.load(rC, rP, -1)
+			g.branchSet(rC, classOf(f), any, false, g.lNo)
+		}
+	}
+	g.a.B(g.lAttempt)
+}

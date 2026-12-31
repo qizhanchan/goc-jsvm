@@ -1,0 +1,343 @@
+package vm
+
+import (
+	"os"
+	"sync"
+	"sync/atomic"
+	"thread"
+)
+
+// Sweeping on another thread. After a collection the pages with garbage are
+// listed, and a thread of the heap's own frees their dead cells and links the
+// free ones while the script runs on. Dead cells that need finalize it leaves,
+// and counts in pgTodo: sweepRest does them on the script's thread. A page
+// belongs to whoever changes its pgState from psPending: the helper, which
+// leaves it psReady with the list in pgHead and the count in pgFree, or the
+// script's thread, which sweeps it as it always did. So no page is swept by
+// both, and the helper writes only to dead cells and to the header of a page
+// it holds: live cells are written to by the script meanwhile.
+//
+// Nothing is marked and no page is given back while the helper may run:
+// finishSweep, which every collection begins with, waits for it.
+
+unsafe @extern("sched_yield")
+unsafe func cYield() int32
+
+// pgState.
+const (
+	psMine    uint32 = iota // the script's thread's
+	psPending               // listed for the helper, not begun
+	psBusy                  // the helper is in it
+	psReady                 // swept: pgHead is the list of its free cells, pgFree their number
+)
+
+// What the two threads share, outside the heap.
+const (
+	swWake  = 0   // u32: 1 when there is a list, or the thread is to end
+	swBusy  = 4   // u32: the list is the helper's
+	swQuit  = 8   // u32
+	swGone  = 12  // u32: the thread has ended
+	swColor = 16  // u32
+	swCap   = 20  // u32
+	swList  = 24  // the pages, by class; bit 0: nothing in it lives, bit 1: pgFinal
+	swStart = 32  // [numClasses+1]u32: where the pages of a class begin in the list
+	swHint  = 196 // u32: the class the script's thread took a page of last
+	swArmed = 200 // u32: the helper sleeps, or is about to, until swGate is counted down
+	swGate  = 208 // sync.WaitGroup: at 1 while the helper is to sleep
+	swBytes = 256
+)
+
+// finalAbove has the bits of finalKinds that are of kinds from 64 on, where
+// they are: a kind below shares each of them.
+const finalAbove = uint64(1)<<(KHost&63) | 1<<(KWasm&63) | 1<<(KIntl&63)
+
+const (
+	sweepMin  = 8 // fewer pages are not worth waking a thread for
+	sweepTurn = 4 // pages of a class the helper sweeps before it looks at the next
+)
+
+// GOCJS_SWEEP=0 leaves all sweeping to the script's thread; with "wait" that
+// thread waits after every collection until the helper is done, for tests.
+var sweepMode = os.Getenv("GOCJS_SWEEP")
+
+func atom32(a uintptr) *const atomic.Uint32 { return unsafe(unsafe.FromAddr[atomic.Uint32](a).Raw()) }
+
+func sweepGate(sw uintptr) *const sync.WaitGroup {
+	return unsafe(unsafe.FromAddr[sync.WaitGroup](sw + swGate).Raw())
+}
+
+// sweepWake lets the helper look at swWake. The helper arms the gate before it
+// looks, and this sets swWake before it looks at swArmed: one sees the other.
+func sweepWake(sw uintptr) {
+	atom32(sw + swWake).Store(1)
+	if atom32(sw + swArmed).CompareAndSwap(1, 0) {
+		sweepGate(sw).Done()
+	}
+}
+
+// sweeper is the helper thread.
+func sweeper(sw uintptr) {
+	gate := sweepGate(sw)
+	for {
+		gate.Wait()
+		gate.Add(1)
+		atom32(sw + swArmed).Store(1)
+		if atom32(sw+swWake).Swap(0) == 0 {
+			continue
+		}
+		if atom32(sw+swQuit).Load() != 0 {
+			break
+		}
+		list := ldp(sw + swList)
+		color := uint64(ld32(sw + swColor))
+		var at [numClasses]uint32
+		for c := 0; c < numClasses; c++ {
+			at[c] = ld32(sw + swStart + uintptr(c)*4)
+		}
+		// The class the script allocates in goes first, so that the helper is
+		// ahead of it there; then a few pages of every class in turn.
+		for c, left := 0, numClasses; left > 0; {
+			k := int(ld32(sw + swHint))
+			if at[k] == ld32(sw+swStart+uintptr(k+1)*4) {
+				k = c
+				c = (c + 1) % numClasses
+			}
+			end := ld32(sw + swStart + uintptr(k+1)*4)
+			if at[k] == end {
+				left--
+				continue
+			}
+			left = numClasses
+			for n := 0; n < sweepTurn && at[k] < end; {
+				e := ldp(list + uintptr(at[k])*8)
+				at[k]++
+				n += sweepAway(e&^3, e&3, color)
+			}
+		}
+		atom32(sw + swBusy).Store(0)
+	}
+	atom32(sw + swGone).Store(1)
+}
+
+// sweepAway is the helper's sweepPage, of a page that is still psPending. It
+// returns 0 for a page that is not.
+func sweepAway(pg, what uintptr, live uint64) int {
+	st := atom32(pg + pgState)
+	if st.Load() != psPending || !st.CompareAndSwap(psPending, psBusy) {
+		return 0
+	}
+	size := uintptr(ld32(pg + pgSize))
+	n := int(ld32(pg + pgCells))
+	var first uintptr
+	last := unsafe.Of(&first).Addr() - 8
+	free := uint64(n)
+	todo := uint64(0)
+	c := pg + pageHdr
+	if what&1 != 0 {
+		for ; n > 0; n-- {
+			st64(c, 0)
+			stp(last+8, c)
+			last = c
+			c += size
+		}
+	} else {
+		// As in sweepPage, without a branch; but the header of a live cell is
+		// not written, the zero goes elsewhere.
+		var none uint64
+		aside := unsafe.Of(&none).Addr()
+		final := finalKinds &^ finalAbove & -uint64(what>>1)
+		above := finalAbove & -uint64(what>>1) // of the kinds from 64 on
+		free = 0
+		for ; n > 0; n-- {
+			w := ld64(c)
+			g := w >> 48 & 0xff
+			d := b2u(g != live) & b2u(g != 1)
+			k := w >> 32 & 63
+			f := d & (final>>k&^(w>>38) | above>>k&(w>>38))
+			d &^= f
+			st64(aside^(aside^c)&uintptr(-d), 0)
+			stp(last+8, c)
+			last ^= (last ^ c) & uintptr(-d)
+			free += d
+			todo += f
+			c += size
+		}
+	}
+	stp(last+8, 0)
+	stp(pg+pgHead, ldp(unsafe.Of(&first).Addr()))
+	st32(pg+pgFree, uint32(free))
+	st32(pg+pgTodo, uint32(todo))
+	st32(pg+pgFlags, ld32(pg+pgFlags)&^pfSweep)
+	st.Store(psReady)
+	return 1
+}
+
+// sweepRest finalizes and frees the dead cells the helper left in a page.
+func (vm VM) sweepRest(pg uintptr) {
+	size := uintptr(ld32(pg + pgSize))
+	color := vm.s().color
+	head := ldp(pg + pgHead)
+	free := ld32(pg + pgFree)
+	c := pg + pageHdr
+	for n := ld32(pg + pgCells); n > 0; n-- {
+		w := ld64(c)
+		if g := uint8(w >> 48); w != 0 && g != color && g != 1 {
+			if needsFinal(uint8(w >> 32)) {
+				vm.finalize(c)
+			}
+			st64(c, 0)
+			stp(c+8, head)
+			head = c
+			free++
+		}
+		c += size
+	}
+	stp(pg+pgHead, head)
+	st32(pg+pgFree, free)
+	st32(pg+pgTodo, 0)
+}
+
+// sweepAsync runs at the end of a collection: it hands the pages to the helper.
+func (vm VM) sweepAsync() {
+	s := vm.s()
+	h := vm.h()
+	if sweepMode == "0" {
+		return
+	}
+	n := 0
+	for c := 0; c < numClasses; c++ {
+		for _, p := range h.classes[c].pages {
+			pg := s.heapBase + uintptr(p)<<pageShift
+			if ld32(pg+pgFlags)&pfSweep != 0 {
+				n++
+			}
+		}
+	}
+	if n < sweepMin && (n == 0 || sweepMode != "wait") {
+		return
+	}
+	sw := h.sweeper
+	if sw == 0 {
+		sw = unsafe(cCalloc(1, swBytes))
+		h.sweeper = sw
+		t := thread.SpawnStack(256<<10, Box(move func() { sweeper(sw) }))
+		t.Detach()
+	}
+	if int(ld32(sw+swCap)) < n {
+		st32(sw+swCap, uint32(n+n/2))
+		stp(sw+swList, unsafe(cRealloc(ldp(sw+swList), uint64(n+n/2)*8)))
+	}
+	list := ldp(sw + swList)
+	i := uint32(0)
+	for c := 0; c < numClasses; c++ {
+		st32(sw+swStart+uintptr(c)*4, i)
+		for _, p := range h.classes[c].pages {
+			pg := s.heapBase + uintptr(p)<<pageShift
+			if ld32(pg+pgFlags)&pfSweep != 0 {
+				stp(list+uintptr(i)*8, pg|uintptr(b2u(ld16(pg+pgLive) == 0)|b2u(ld8(pg+pgFinal) != 0)<<1))
+				i++
+				st32(pg+pgState, psPending)
+			}
+		}
+	}
+	st32(sw+swStart+numClasses*4, i)
+	st32(sw+swColor, uint32(s.color))
+	h.sweeping = true
+	atom32(sw + swBusy).Store(1)
+	sweepWake(sw)
+	if sweepMode == "wait" {
+		for atom32(sw+swBusy).Load() != 0 {
+			_ = unsafe(cYield())
+		}
+	}
+}
+
+// sweepJoin takes back the pages the helper has not begun and waits until it
+// has left the others. After it every page is psMine or psReady.
+func (vm VM) sweepJoin() {
+	h := vm.h()
+	if !h.sweeping {
+		return
+	}
+	h.sweeping = false
+	sw := h.sweeper
+	if atom32(sw + swWake).CompareAndSwap(1, 0) {
+		// It sleeps still, and need not wake for this.
+		atom32(sw + swBusy).Store(0)
+	}
+	list := ldp(sw + swList)
+	for i := int(ld32(sw+swStart+numClasses*4)) - 1; i >= 0; i-- {
+		_ = atom32(ldp(list+uintptr(i)*8)&^3 + pgState).CompareAndSwap(psPending, psMine)
+	}
+	for n := 0; atom32(sw+swBusy).Load() != 0; n++ {
+		if n > 100 {
+			_ = unsafe(cYield())
+		}
+	}
+}
+
+// sweepEnd ends the helper thread.
+func (vm VM) sweepEnd() {
+	h := vm.h()
+	vm.sweepJoin()
+	sw := h.sweeper
+	if sw == 0 {
+		return
+	}
+	h.sweeper = 0
+	atom32(sw + swQuit).Store(1)
+	sweepWake(sw)
+	for atom32(sw+swGone).Load() == 0 {
+		_ = unsafe(cYield())
+	}
+	unsafe(cFree(ldp(sw + swList)))
+	unsafe(cFree(sw))
+}
+
+// takeSwept makes the free cells of a psReady page the allocation list: its
+// head and their number.
+func (vm VM) takeSwept(pg uintptr) (uintptr, int) {
+	if ld32(pg+pgTodo) != 0 {
+		vm.sweepRest(pg)
+	}
+	head := ldp(pg + pgHead)
+	n := int(ld32(pg + pgFree))
+	st32(pg+pgState, psMine)
+	stp(pg+pgHead, 0)
+	if n == 0 {
+		return 0, 0
+	}
+	if n == int(ld32(pg+pgCells)) {
+		st16(pg+pgLive, 0) // and pgFinal
+	}
+	st32(pg+pgFree, 0)
+	st32(pg+pgFlags, ld32(pg+pgFlags)|pfDirty)
+	if vm.x().opts.Verify {
+		vm.verifyList(pg, head, n)
+	}
+	return head, n
+}
+
+// verifyList checks what the helper left of a page.
+func (vm VM) verifyList(pg, head uintptr, n int) {
+	size := uintptr(ld32(pg + pgSize))
+	end := pg + pageHdr + uintptr(ld32(pg+pgCells))*size
+	all := n
+	for c := head; c != 0; c = ldp(c + 8) {
+		if n == 0 || c >= end || c < pg+pageHdr || (c-pg-pageHdr)%size != 0 || ld64(c) != 0 {
+			panic("goc-jsvm: the list of a swept page is broken")
+		}
+		n--
+	}
+	free := 0
+	for c := pg + pageHdr; c < end; c += size {
+		if ld64(c) == 0 {
+			free++
+		} else if g := gcOf(c); g != vm.s().color && g != 1 && !vm.h().marking {
+			panic("goc-jsvm: a dead cell was left in a swept page")
+		}
+	}
+	if n != 0 || free != all {
+		panic("goc-jsvm: the list of a swept page is short")
+	}
+}

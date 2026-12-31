@@ -1,0 +1,16 @@
+package syntax
+
+import "github.com/qizhanchan/goc-jsvm/unicodex"
+
+func isIDStart(r rune) bool { return unicodex.IsIDStart(r) }
+
+func isIDContinue(r rune) bool { return unicodex.IsIDContinue(r) }
+
+// isSpace reports the white space of JavaScript above ASCII.
+func isSpace(r rune) bool {
+	switch r {
+	case 0xA0, 0xFEFF, 0x1680, 0x202F, 0x205F, 0x3000:
+		return true
+	}
+	return r >= 0x2000 && r <= 0x200A
+}

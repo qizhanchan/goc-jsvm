@@ -1,0 +1,749 @@
+package wasm
+
+import "slices"
+
+// Register allocation by linear scan, after Wimmer and Franz, "Linear Scan
+// Register Allocation on SSA Form".
+//
+// The place k in the order has the positions 4k, before the instruction; 4k+1,
+// where it reads; 4k+2, where a call overwrites all registers; and 4k+3, where
+// its result appears. A value has one interval from its definition to its last
+// use without holes: blocks are in the order of the code, so that loops are in
+// one piece, and what is alive at the start of a loop is so until its end.
+//
+// Intervals are split where they run out of registers and at calls. The part
+// behind is in memory up to the next instruction that needs a register, or up to
+// the loop around that if there is no call in it. A value that is in memory
+// anywhere is stored once, where it is defined; constants are made again instead.
+
+const (
+	farAway int32 = 1 << 30
+)
+
+type piece struct {
+	node, start, end int32
+	use  int32 // the next one, in uses
+	next int32 // the piece of the value that follows
+	reg  uint8 // regNone: in memory
+}
+
+type usePos struct {
+	pos, next int32
+	must bool
+}
+
+type allocator struct {
+	pieces Vec[piece]
+	uses   Vec[usePos]
+	first  Vec[int32] // node: its first piece, -1: it has none
+	lo, hi Vec[int32]
+	use    Vec[int32] // node: its first use
+	hint   Vec[int32] // node: another one, or ^register; 0x7fffffff: none
+	slot   Vec[int32] // node: offset in the frame, -1: none
+	heap   Vec[int32]
+	clob   Vec[int32] // positions of calls
+	cold   Vec[int32] // the same of cold ones
+	saves  Vec[uint64] // cold call: registers that are in use
+	wide   Vec[uint64] // of these, those with all of a vector
+	active [64]int32
+	busy   uint64
+	mask   uint64
+	where  Vec[int32] // place in order: its block
+	global Vec[int32] // node: its bit in the live sets, -1: used in its block only
+	nodeOf Vec[int32]
+	words  int
+	live   Vec[uint64] // per block, at its start
+	split  Vec[uint64]
+	reload Vec[int32] // pieces that start inside of a block, in memory before
+	busyTo Vec[int32] // slots
+	frame  int32
+	spills Vec[bool] // node: it is in memory somewhere
+}
+
+const (
+	smallLoop = 300 // nodes
+	farUse    = 100
+)
+
+const noHint int32 = 0x7fffffff
+
+const optMaxLive = 6 << 20 // words
+
+func fill(v *Vec[int32], n int, x int32) {
+	v.Clear()
+	for range n {
+		*v = append(*v, x)
+	}
+}
+
+// allocate gives every value a place; false if the function is too large.
+func (g *graph) allocate(m *const Module) bool {
+	if !g.intervals(m) {
+		return false
+	}
+	g.ra.mask = (gpMask | fpMask) &^ (3 << 60) // v28, v29: for the baseline compiler's use
+	if g.temps {
+		g.ra.mask &^= 0xf000
+	}
+	g.ra.busy = 0
+	for i := range 64 {
+		g.ra.active[i] = -1
+	}
+	g.ra.reload.Clear()
+	for {
+		p := g.ra.popHeap()
+		if p < 0 {
+			break
+		}
+		g.place1(p)
+		if len(g.ra.pieces) > 4<<20 {
+			return false
+		}
+	}
+	g.slots()
+	g.coldRegs()
+	return true
+}
+
+// coldRegs finds what is in registers at cold calls, their arguments included.
+func (g *graph) coldRegs() {
+	if len(g.ra.cold) == 0 {
+		return
+	}
+	for i := range len(g.ra.pieces) {
+		x := g.ra.pieces[i]
+		if x.reg == regNone {
+			continue
+		}
+		lo, hi := 0, len(g.ra.cold)
+		for lo < hi {
+			mid := (lo + hi) / 2
+			if g.ra.cold[mid] <= x.start {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		for ; lo < len(g.ra.cold) && g.ra.cold[lo] <= x.end; lo++ {
+			g.ra.saves[lo] |= 1 << x.reg
+			if g.kindOf(x.node) == tV128 {
+				g.ra.wide[lo] |= 1 << x.reg
+			}
+		}
+	}
+}
+
+func (g *graph) intervals(m *const Module) bool {
+	n := len(g.nodes)
+	nb := len(g.blocks)
+	a := &g.ra
+	a.pieces.Clear()
+	a.uses.Clear()
+	a.heap.Clear()
+	a.clob.Clear()
+	a.cold.Clear()
+	a.saves.Clear()
+	a.wide.Clear()
+	fill(&a.first, n, -1)
+	fill(&a.lo, n, farAway)
+	fill(&a.hi, n, -1)
+	fill(&a.use, n, -1)
+	fill(&a.hint, n, noHint)
+	fill(&a.slot, n, -1)
+	fill(&a.global, n, -1)
+	a.nodeOf.Clear()
+	a.spills.Clear()
+	for range n {
+		a.spills = append(a.spills, false)
+	}
+	a.where.Clear()
+	for b := range nb {
+		for range int(g.blocks[b].last - g.blocks[b].first) {
+			a.where = append(a.where, int32(b))
+		}
+	}
+	// Which values are used outside of their blocks.
+	var out Vec[int32]
+	for b := range nb {
+		for k := int(g.blocks[b].first); k < int(g.blocks[b].last); k++ {
+			i := g.order[k]
+			g.operands(i, func(v int32, must bool) {
+				if int(g.nodes[int(v)].block) != b {
+					out = append(out, v)
+				}
+			})
+			if g.clobbers(m, i) {
+				g.ra.clob = append(g.ra.clob, int32(4*k+2))
+			} else if n := g.nodes[int(i)]; n.op == nCall && n.c&callCold != 0 {
+				g.ra.cold = append(g.ra.cold, int32(4*k+2))
+				g.ra.saves = append(g.ra.saves, 0)
+				g.ra.wide = append(g.ra.wide, 0)
+			}
+		}
+		for _, e := range g.succs(b) {
+			s := g.edges[int(e)]
+			for k := range int(g.blocks[int(s.to)].nphi) {
+				if v := g.list[int(s.vals)+k]; !g.isConst(v) && v != g.caught && int(g.nodes[int(v)].block) != b {
+					out = append(out, v)
+				}
+			}
+		}
+	}
+	for _, v := range out {
+		if g.ra.global[int(v)] < 0 {
+			g.ra.global[int(v)] = int32(len(g.ra.nodeOf))
+			g.ra.nodeOf = append(g.ra.nodeOf, v)
+		}
+	}
+	words := (len(g.ra.nodeOf) + 63) / 64
+	g.ra.words = words
+	if words*nb > optMaxLive {
+		return false
+	}
+	g.ra.live.Clear()
+	for range words * nb {
+		g.ra.live = append(g.ra.live, 0)
+	}
+	g.ra.split.Clear()
+	for range words {
+		g.ra.split = append(g.ra.split, 0)
+	}
+	var live Vec[uint64]
+	for range words {
+		live = append(live, 0)
+	}
+	for b := nb - 1; b >= 0; b-- {
+		from, to := 4*g.blocks[b].first, 4*g.blocks[b].last
+		for w := range words {
+			live[w] = 0
+		}
+		term := to - 3
+		for _, e := range g.succs(b) {
+			at := int(g.edges[int(e)].to) * words
+			for w := range words {
+				live[w] |= g.ra.live[at+w]
+			}
+		}
+		for w := range words {
+			for x := live[w]; x != 0; x &= x - 1 {
+				v := g.ra.nodeOf[w*64+int(lowBit(x))]
+				g.ra.extend(v, from, to)
+			}
+		}
+		var in Vec[int32]
+		for _, e := range g.succs(b) {
+			s := g.edges[int(e)]
+			for k := range int(g.blocks[int(s.to)].nphi) {
+				v := g.list[int(s.vals)+k]
+				phi := g.phi(int(s.to), k)
+				if phi < 0 || g.isConst(v) || v == g.caught {
+					continue
+				}
+				in = append(in, v)
+				if g.ra.hint[int(v)] == noHint {
+					g.ra.hint[int(v)] = phi
+				}
+				if g.ra.hint[int(phi)] == noHint || int(s.to) > b {
+					g.ra.hint[int(phi)] = v
+				}
+			}
+		}
+		for _, v := range in {
+			g.ra.addUse(v, term, false)
+			g.ra.extend(v, from, term+1)
+			if x := g.ra.global[int(v)]; x >= 0 {
+				live[int(x)/64] |= 1 << uint(x&63)
+			}
+		}
+		for k := int(g.blocks[b].last) - 1; k >= int(g.blocks[b].first); k-- {
+			i := g.order[k]
+			nd := g.nodes[int(i)]
+			if nd.kind != tNone {
+				d := int32(4*k + 3)
+				switch nd.op {
+				case nPhi, nParam, nSlot:
+					d = from
+				case nProj:
+					d = 4*g.at[int(nd.a)] + 3
+				}
+				g.ra.lo[int(i)] = d
+				g.ra.hi[int(i)] = max(g.ra.hi[int(i)], d+1)
+				if x := g.ra.global[int(i)]; x >= 0 {
+					live[int(x)/64] &^= 1 << uint(x&63)
+				}
+			}
+			end := int32(4*k + 2)
+			if nd.op == nNew {
+				end += 2 // they are read when the result has its register
+			}
+			in.Clear()
+			var musts Vec[bool]
+			g.operands(i, func(v int32, must bool) {
+				in = append(in, v)
+				musts = append(musts, must)
+			})
+			for j, v := range in {
+				g.ra.addUse(v, int32(4*k+1), musts[j])
+				g.ra.extend(v, from, end)
+				if x := g.ra.global[int(v)]; x >= 0 {
+					live[int(x)/64] |= 1 << uint(x&63)
+				}
+			}
+			if nd.op == nCall && nd.c&callCold == 0 {
+				g.hints(m, i)
+			} else if nd.op == nRet {
+				_ = assignLocs(m.sigOf(uint32(g.root)).Results[:], &g.b.locs)
+				for j := range int(nd.b) {
+					v := g.list[int(nd.a)+j]
+					if r := g.b.locs[j].reg; r != regNone && !g.isConst(v) {
+						g.ra.hint[int(v)] = ^int32(r)
+					}
+				}
+			}
+		}
+		if l := g.blocks[b].loop; l >= 0 && int(g.loops[int(l)].head) == b {
+			last := int(g.loops[int(l)].end) - 1
+			stop := 4 * g.blocks[last].last
+			for w := range words {
+				for x := live[w]; x != 0; x &= x - 1 {
+					v := g.ra.nodeOf[w*64+int(lowBit(x))]
+					g.ra.extend(v, from, stop)
+					g.ra.again(v, stop-1)
+				}
+				for o := b + 1; o <= last; o++ {
+					g.ra.live[o*words+w] |= live[w]
+				}
+			}
+		}
+		for w := range words {
+			g.ra.live[b*words+w] = live[w]
+		}
+	}
+	for _, i := range g.order {
+		if g.nodes[int(i)].kind == tNone {
+			continue
+		}
+		p := int32(len(g.ra.pieces))
+		g.ra.first[int(i)] = p
+		g.ra.pieces = append(g.ra.pieces, piece{node: i, start: g.ra.lo[int(i)], end: g.ra.hi[int(i)], use: g.ra.use[int(i)], next: -1, reg: regNone})
+		g.ra.pushHeap(p)
+	}
+	return true
+}
+
+// phi is the node of a block's phi; -1 if nobody needs it.
+func (g *const graph) phi(b, k int) int32 {
+	// Dead ones are not in the order.
+	for x := int(g.blocks[b].first); x < int(g.blocks[b].last); x++ {
+		n := g.nodes[int(g.order[x])]
+		if n.op != nPhi || int(n.imm) > k {
+			break
+		}
+		if int(n.imm) == k {
+			return g.order[x]
+		}
+	}
+	return -1
+}
+
+// clobbers reports whether an instruction overwrites the registers.
+func (g *const graph) clobbers(m *const Module, i int32) bool {
+	n := g.nodes[int(i)]
+	switch n.op {
+	case nCall:
+		return n.c&(callTail|callCold) == 0
+	case nBulk, nThrow, nThrowRef:
+		return true
+	case nIndirect:
+		return !m.types[int(uint32(n.imm))].final
+	}
+	return false
+}
+
+// hints asks for the registers of arguments and results.
+func (g *graph) hints(m *const Module, i int32) {
+	n := g.nodes[int(i)]
+	sig := g.sigOfCall(m, n)
+	_ = assignLocs(sig.Params[:], &g.b.locs)
+	for k := range len(sig.Params) {
+		v := g.list[int(n.a)+k]
+		if r := g.b.locs[k].reg; r != regNone && !g.isConst(v) && g.op(v) != nPhi {
+			g.ra.hint[int(v)] = ^int32(r)
+		}
+	}
+	if n.c&256 != 0 {
+		return
+	}
+	_ = assignLocs(sig.Results[:], &g.b.locs)
+	for k := range len(sig.Results) {
+		if r := g.b.locs[k].reg; r != regNone && g.ra.hint[int(i)+1+k] == noHint {
+			g.ra.hint[int(i)+1+k] = ^int32(r)
+		}
+	}
+}
+
+func (g *const graph) sigOfCall(m *const Module, n node) *const FuncType from m {
+	if uint8(n.c) == uint8(callRef) {
+		return &m.types[int(n.imm)].sig
+	}
+	return m.sigOf(uint32(n.imm))
+}
+
+func (a *allocator) extend(v, from, to int32) {
+	a.lo[int(v)] = min(a.lo[int(v)], from)
+	a.hi[int(v)] = max(a.hi[int(v)], to)
+}
+
+// addUse puts a use before all others: they are found from the end.
+func (a *allocator) addUse(v, pos int32, must bool) {
+	if u := a.use[int(v)]; u >= 0 && a.uses[int(u)].pos == pos {
+		a.uses[int(u)].must = a.uses[int(u)].must || must
+		return
+	}
+	a.uses = append(a.uses, usePos{pos: pos, next: a.use[int(v)], must: must})
+	a.use[int(v)] = int32(len(a.uses) - 1)
+}
+
+// again notes that a value used in a loop is needed when that starts over.
+func (a *allocator) again(v, pos int32) {
+	u := a.use[int(v)]
+	if u < 0 || a.uses[int(u)].pos > pos {
+		return
+	}
+	for range 64 {
+		n := a.uses[int(u)].next
+		if n < 0 || a.uses[int(n)].pos >= pos {
+			a.uses = append(a.uses, usePos{pos: pos, next: n})
+			a.uses[int(u)].next = int32(len(a.uses) - 1)
+			return
+		}
+		u = n
+	}
+}
+
+// A heap of pieces by start.
+
+func (a *const allocator) before(x, y int32) bool {
+	p, q := a.pieces[int(x)].start, a.pieces[int(y)].start
+	return p < q || p == q && x < y
+}
+
+func (a *allocator) pushHeap(p int32) {
+	a.heap = append(a.heap, p)
+	i := len(a.heap) - 1
+	for i > 0 {
+		up := (i - 1) / 2
+		if !a.before(a.heap[i], a.heap[up]) {
+			break
+		}
+		a.heap[i], a.heap[up] = a.heap[up], a.heap[i]
+		i = up
+	}
+}
+
+func (a *allocator) popHeap() int32 {
+	n := len(a.heap)
+	if n == 0 {
+		return -1
+	}
+	r := a.heap[0]
+	x := a.heap.Pop() ?? 0
+	n--
+	if n == 0 {
+		return r
+	}
+	a.heap[0] = x
+	i := 0
+	for {
+		c := 2*i + 1
+		if c >= n {
+			break
+		}
+		if c+1 < n && a.before(a.heap[c+1], a.heap[c]) {
+			c++
+		}
+		if !a.before(a.heap[c], a.heap[i]) {
+			break
+		}
+		a.heap[i], a.heap[c] = a.heap[c], a.heap[i]
+		i = c
+	}
+	return r
+}
+
+// nextUse is the position of the next use of a piece's value from pos on.
+func (a *allocator) nextUse(p, pos int32) int32 {
+	u := a.pieces[int(p)].use
+	for u >= 0 && a.uses[int(u)].pos < pos {
+		u = a.uses[int(u)].next
+	}
+	a.pieces[int(p)].use = u
+	if u < 0 {
+		return farAway
+	}
+	return a.uses[int(u)].pos
+}
+
+func (a *const allocator) nextClobber(pos int32) int32 {
+	lo, hi := 0, len(a.clob)
+	for lo < hi {
+		k := (lo + hi) / 2
+		if a.clob[k] < pos {
+			lo = k + 1
+		} else {
+			hi = k
+		}
+	}
+	if lo == len(a.clob) {
+		return farAway
+	}
+	return a.clob[lo]
+}
+
+// place1 finds a register for a piece, or leaves it in memory.
+func (g *graph) place1(p int32) {
+	x := g.ra.pieces[int(p)]
+	for b := g.ra.busy; b != 0; b &= b - 1 {
+		r := lowBit(b)
+		if g.ra.pieces[int(g.ra.active[int(r)])].end <= x.start {
+			g.ra.active[int(r)] = -1
+			g.ra.busy &^= 1 << r
+		}
+	}
+	if g.isConst(x.node) && x.start == g.ra.lo[int(x.node)] {
+		g.spill(p, x.start) // made where it is needed first
+		return
+	}
+	kind := g.kindOf(x.node)
+	class := g.ra.mask & maskFor(kind)
+	if g.op(x.node) == nPhi && x.start == g.ra.lo[int(x.node)] {
+		b := g.nodes[int(x.node)].block
+		if l := g.blocks[int(b)].loop; l >= 0 && g.loops[int(l)].head == b && !g.small(l) && g.ra.nextUse(p, x.start) > x.start+4*farUse {
+			// It would have to be back in its register at every turn.
+			g.spill(p, x.start)
+			return
+		}
+	}
+	free := class &^ g.ra.busy
+	r := regNone
+	if free == 0 {
+		// Whoever needs its register last gives it up.
+		far, who := int32(-1), regNone
+		for b := class; b != 0; b &= b - 1 {
+			c := lowBit(b)
+			if u := g.ra.nextUse(g.ra.active[int(c)], x.start); u > far {
+				far, who = u, c
+			}
+		}
+		if op := g.op(x.node); op == nPhi || op == nParam || op == nSlot {
+			if x.start == g.ra.lo[int(x.node)] && g.ra.nextUse(p, x.start) >= far {
+				g.spill(p, x.start)
+				return
+			}
+		}
+		g.spill(g.ra.active[int(who)], x.start)
+		r = who
+	} else {
+		r = g.choice(x, free)
+	}
+	g.ra.pieces[int(p)].reg = r
+	g.ra.active[int(r)] = p
+	g.ra.busy |= 1 << r
+	if x.start&3 == 0 && x.start != g.ra.lo[int(x.node)] && x.start != 4*g.blocks[int(g.ra.where[int(x.start/4)])].first {
+		g.ra.reload = append(g.ra.reload, p)
+	}
+	stop := g.ra.nextClobber(x.start)
+	if g.isConst(x.node) {
+		stop = min(stop, g.constUntil(x))
+	}
+	if stop < x.end {
+		g.spill(p, stop)
+	}
+}
+
+// small reports whether a loop is worth registers of its own for what does not
+// change in it: it calls nothing and is not long.
+func (g *const graph) small(l int32) bool {
+	x := g.loops[int(l)]
+	return !x.calls && g.blocks[int(x.end)-1].last-g.blocks[int(x.head)].first < smallLoop
+}
+
+// constUntil is how long a constant that was made keeps its register: to the end
+// of the small loop it was made for, or to its last use in the block.
+func (g *const graph) constUntil(x piece) int32 {
+	at := g.ra.where[int(x.start/4)]
+	if l := g.blocks[int(at)].loop; l >= 0 && 4*g.blocks[int(g.loops[int(l)].head)].first == x.start && g.small(l) {
+		for {
+			up := g.loops[int(l)].parent
+			if up < 0 || 4*g.blocks[int(g.loops[int(up)].head)].first != x.start || !g.small(up) {
+				break
+			}
+			l = up
+		}
+		return 4 * g.blocks[int(g.loops[int(l)].end)-1].last
+	}
+	end := x.start + 2
+	for u := x.use; u >= 0 && g.ra.uses[int(u)].pos < 4*g.blocks[int(at)].last; u = g.ra.uses[int(u)].next {
+		end = max(end, g.ra.uses[int(u)].pos+1)
+	}
+	return end
+}
+
+func (g *graph) choice(x piece, free uint64) uint8 {
+	h := g.ra.hint[int(x.node)]
+	for range 3 {
+		if h == noHint {
+			break
+		}
+		if h < 0 {
+			if r := uint8(^h); free>>r&1 != 0 {
+				return r
+			}
+			break
+		}
+		p := g.ra.first[int(h)]
+		if p >= 0 {
+			// The last place it had so far.
+			for {
+				q := g.ra.pieces[int(p)].next
+				if q < 0 || g.ra.pieces[int(q)].reg == regNone {
+					break
+				}
+				p = q
+			}
+			if r := g.ra.pieces[int(p)].reg; r != regNone {
+				if free>>r&1 != 0 {
+					return r
+				}
+				break
+			}
+		}
+		h = g.ra.hint[int(h)]
+	}
+	// Leave those of arguments to them.
+	if f := free &^ (0xff | 0xff<<32); f != 0 {
+		return lowBit(f)
+	}
+	return lowBit(free)
+}
+
+// spill puts a piece in memory from pos on, up to where its value has to be in a
+// register again.
+func (g *graph) spill(p, pos int32) {
+	x := g.ra.pieces[int(p)]
+	u := x.use
+	for u >= 0 && (g.ra.uses[int(u)].pos < pos || !g.ra.uses[int(u)].must) {
+		u = g.ra.uses[int(u)].next
+	}
+	back := farAway
+	if u >= 0 && g.ra.uses[int(u)].pos < x.end {
+		at := g.ra.uses[int(u)].pos
+		back = at &^ 3
+		// Rather before a loop than at each turn.
+		for l := g.blocks[int(g.ra.where[int(at/4)])].loop; l >= 0; l = g.loops[int(l)].parent {
+			head := 4 * g.blocks[int(g.loops[int(l)].head)].first
+			if head <= pos || g.loops[int(l)].calls || g.isConst(x.node) && !g.small(l) {
+				break
+			}
+			back = head
+		}
+		back = max(back, pos)
+	}
+	if !g.isConst(x.node) {
+		g.ra.spills[int(x.node)] = true
+	}
+	if v := g.ra.global[int(x.node)]; v >= 0 {
+		g.ra.split[int(v)/64] |= 1 << uint(v&63)
+	}
+	last := p
+	if back > pos {
+		end := min(back, x.end)
+		if x.start == pos {
+			g.ra.pieces[int(p)].reg = regNone
+			g.ra.pieces[int(p)].end = end
+		} else {
+			last = int32(len(g.ra.pieces))
+			g.ra.pieces[int(p)].end = pos
+			g.ra.pieces[int(p)].next = last
+			g.ra.pieces = append(g.ra.pieces, piece{node: x.node, start: pos, end: end, use: u, next: x.next, reg: regNone})
+		}
+		if back >= x.end {
+			return
+		}
+	} else {
+		if x.start == pos {
+			panic("wasm: out of registers")
+		}
+		g.ra.pieces[int(p)].end = pos
+	}
+	n := int32(len(g.ra.pieces))
+	g.ra.pieces[int(last)].next = n
+	g.ra.pieces = append(g.ra.pieces, piece{node: x.node, start: back, end: x.end, use: u, next: x.next, reg: regNone})
+	g.ra.pushHeap(n)
+}
+
+// slots gives places in the frame to the values that are in memory somewhere,
+// those of 16 bytes at its bottom.
+func (g *graph) slots() {
+	a := &g.ra
+	a.frame = 0
+	for _, wide := range [2]bool{true, false} {
+		size := int32(8)
+		if wide {
+			size = 16
+		}
+		var all Vec[int32]
+		for _, i := range g.order {
+			if a.spills[int(i)] && (g.nodes[int(i)].kind == tV128) == wide {
+				all = append(all, i)
+			}
+		}
+		slices.SortStableFunc(all[:], func(x, y int32) int { return int(a.lo[int(x)] - a.lo[int(y)]) })
+		a.busyTo.Clear()
+		for _, i := range all {
+			at := -1
+			for k := range len(a.busyTo) {
+				if a.busyTo[k] <= a.lo[int(i)] {
+					at = k
+					break
+				}
+			}
+			if at < 0 {
+				at = len(a.busyTo)
+				a.busyTo = append(a.busyTo, 0)
+			}
+			a.busyTo[at] = a.hi[int(i)]
+			a.slot[int(i)] = a.frame + int32(at)*size
+		}
+		a.frame += int32(len(a.busyTo)) * size
+	}
+}
+
+// loc is where a value is at a position.
+func (g *const graph) loc(v, pos int32) vslot {
+	n := g.nodes[int(v)]
+	if n.op == nCaught {
+		return vslot{kind: tRef, loc: lReg, reg: 0} // at the start of a pad
+	}
+	if n.op == nConst {
+		p := g.ra.first[int(v)]
+		for p >= 0 && g.ra.pieces[int(p)].end <= pos {
+			p = g.ra.pieces[int(p)].next
+		}
+		if p >= 0 && g.ra.pieces[int(p)].start <= pos && g.ra.pieces[int(p)].reg != regNone {
+			return vslot{kind: n.kind, loc: lReg, reg: g.ra.pieces[int(p)].reg}
+		}
+		return vslot{kind: n.kind, loc: lConst, c: n.imm}
+	}
+	p := g.ra.first[int(v)]
+	for p >= 0 && g.ra.pieces[int(p)].end <= pos {
+		p = g.ra.pieces[int(p)].next
+	}
+	if p < 0 || g.ra.pieces[int(p)].start > pos {
+		panic("wasm: value without a place")
+	}
+	if r := g.ra.pieces[int(p)].reg; r != regNone {
+		return vslot{kind: n.kind, loc: lReg, reg: r, off: g.ra.slot[int(v)]}
+	}
+	return vslot{kind: n.kind, loc: lMem, off: g.ra.slot[int(v)], mem: true}
+}

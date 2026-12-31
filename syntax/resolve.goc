@@ -1,0 +1,391 @@
+package syntax
+
+// Resolution runs once over the events of the parse, in source order:
+//
+//	 n > 0         node n: a use or binding of a name, this, super, new.target, a direct eval
+//	 -2*s          scope s begins
+//	 -2*s-1        scope s ends
+//	 0             nothing (a scope that turned out not to be needed)
+//
+// p.top is again the innermost variable of each name; all chains are empty
+// when the parse is over.
+
+type resolver struct {
+	scopes  Vec[ScopeID] // the open ones
+	fn      FuncID
+	lastDyn int32 // depth of the innermost scope that may get names at run time, -1 if none
+}
+
+func (p *parser) resolve() {
+	if p.evals > 0 {
+		p.markSloppyEvals()
+	}
+	r := resolver{lastDyn: -1}
+	r.scopes = append(r.scopes, 0)
+	n := len(p.events)
+	for i := 0; i < n; i++ {
+		e := p.events[i]
+		if e > 0 {
+			switch p.tree.Nodes[e].Kind {
+			case KIdent:
+				p.resolveIdent(&r, e)
+			case KPrivateName:
+				p.resolvePrivate(&r, e)
+			case KThis:
+				p.usesThis(r.fn, FnUsesThis)
+			case KNewTarget:
+				p.usesThis(r.fn, FnUsesNewTarget)
+			case KSuper:
+				if p.tree.Nodes[e].A != 0 {
+					p.usesThis(r.fn, FnUsesThis|FnUsesNewTarget|FnSuperCall)
+				} else {
+					p.usesThis(r.fn, FnUsesThis|FnUsesSuper)
+				}
+			case KCall:
+				p.resolveEval(&r)
+			}
+		} else if e < 0 {
+			s := ScopeID(-e >> 1)
+			if e&1 == 0 {
+				p.enterScope(&r, s)
+			} else {
+				p.exitScope(&r, s)
+			}
+		}
+	}
+	p.finishScopes()
+}
+
+func (p *parser) enterScope(r *resolver, s ScopeID) {
+	outer := r.scopes[len(r.scopes)-1]
+	depth := int32(len(r.scopes))
+	r.scopes = append(r.scopes, s)
+	sc := &p.tree.Scopes[s]
+	sc.Parent = outer
+	switch sc.Kind {
+	case ScopeFunc, ScopeFuncName, ScopeScript, ScopeModule, ScopeEval:
+		if sc.Func != r.fn {
+			p.tree.Funcs[sc.Func].Parent = r.fn
+			p.tree.Funcs[r.fn].Flags |= FnInnerFunc
+			r.fn = sc.Func
+		}
+	default:
+		sc.Func = r.fn
+	}
+	fl := sc.Flags
+	kind := sc.Kind
+	if of := p.tree.Scopes[outer]; of.Flags&SInWith != 0 || of.Kind == ScopeWith {
+		p.tree.Scopes[s].Flags |= SInWith
+	}
+	x := &p.scopeX[s]
+	x.depth = depth
+	x.dyn = r.lastDyn
+	if kind == ScopeWith || fl&SSloppyEval != 0 && (kind == ScopeFunc || kind == ScopeBody) {
+		r.lastDyn = depth
+	}
+	for v := x.first; v != 0; v = p.varX[v].next {
+		name := p.tree.Vars[v].Name
+		p.varX[v].prev = p.top[name]
+		p.top[name] = v
+	}
+}
+
+func (p *parser) exitScope(r *resolver, s ScopeID) {
+	r.scopes.Truncate(len(r.scopes) - 1)
+	outer := r.scopes[len(r.scopes)-1]
+	eval := p.tree.Scopes[s].Flags&SHasEval != 0
+	if eval {
+		p.tree.Scopes[outer].Flags |= SHasEval
+	}
+	r.lastDyn = p.scopeX[s].dyn
+	for v := p.scopeX[s].first; v != 0; v = p.varX[v].next {
+		if p.tree.Vars[v].Kind != VarArguments {
+			p.top[p.tree.Vars[v].Name] = p.varX[v].prev
+		}
+		if eval {
+			fl := VCaptured | VReferenced
+			switch p.tree.Vars[v].Kind {
+			case VarLet, VarConst, VarClass, VarUsing, VarClassName:
+				fl |= VNeedsTDZ
+			case VarParam:
+				if p.tree.Funcs[p.tree.Scopes[s].Func].Flags&FnParamExprs != 0 {
+					fl |= VNeedsTDZ
+				}
+			}
+			p.tree.Vars[v].Flags |= fl | VAssigned
+			p.tree.Scopes[s].Flags |= SHasCaptured
+		}
+	}
+	r.fn = p.tree.Scopes[outer].Func
+}
+
+// markSloppyEvals sets SSloppyEval, which must be known before the names in
+// front of the eval are resolved.
+func (p *parser) markSloppyEvals() {
+	open := Vec[ScopeID]{}
+	for _, e := range p.events {
+		if e > 0 {
+			if n := &p.tree.Nodes[e]; n.Kind != KCall || n.B != 0 {
+				continue
+			}
+			for i := len(open) - 1; i >= 0; i-- {
+				k := p.tree.Scopes[open[i]].Kind
+				if k <= ScopeBody {
+					p.tree.Scopes[open[i]].Flags |= SSloppyEval
+					break
+				}
+			}
+		} else if e < 0 {
+			if e&1 == 0 {
+				open = append(open, ScopeID(-e>>1))
+			} else {
+				open.Truncate(len(open) - 1)
+			}
+		}
+	}
+}
+
+func (p *parser) resolveIdent(r *resolver, e NodeID) {
+	name := p.tree.Nodes[e].Str
+	v := p.top[name]
+	if name == sArguments {
+		v = p.resolveArguments(r, v, e)
+		if p.failed {
+			return
+		}
+	}
+	if v == 0 {
+		if r.lastDyn >= 0 || p.cx.dynamic {
+			p.tree.Nodes[e].Flags |= FDynamic
+		}
+		return
+	}
+	p.tree.Nodes[e].A = v
+	flags, pos := p.tree.Nodes[e].Flags, p.tree.Nodes[e].Pos
+	x := p.tree.Vars[v]
+	s := x.Scope
+	fl := uint16(0)
+	if flags&FBinding == 0 {
+		fl = VReferenced
+	}
+	if flags&FStore != 0 {
+		fl |= VAssigned
+	}
+	fn := p.tree.Scopes[s].Func
+	if fn != r.fn {
+		fl |= VCaptured
+		p.tree.Scopes[s].Flags |= SHasCaptured
+	}
+	if r.lastDyn > p.scopeX[s].depth {
+		p.tree.Nodes[e].Flags |= FDynamic
+	}
+	if flags&FBinding == 0 {
+		check := false
+		switch x.Kind {
+		case VarLet, VarConst, VarClass, VarUsing, VarClassName:
+			check = true
+		case VarParam:
+			check = p.tree.Funcs[fn].Flags&FnParamExprs != 0
+		case VarImport:
+			if x.Flags&VNeedsTDZ != 0 {
+				p.tree.Nodes[e].Flags |= FTDZ
+			}
+		}
+		if check {
+			ok := pos >= p.varX[v].init && pos < p.varX[v].limit
+			if fn != r.fn {
+				ok = p.initializedFor(r.fn, fn, v, pos)
+			}
+			if !ok {
+				p.tree.Nodes[e].Flags |= FTDZ
+				fl |= VNeedsTDZ
+			}
+		}
+	}
+	p.tree.Vars[v].Flags |= fl
+}
+
+// initializedFor reports whether v, of function target, is sure to be
+// initialized when code at pos of the inner function f runs: the function
+// around it exists only from its place in the source on, a declaration from
+// the start of its scope on.
+func (p *const parser) initializedFor(f, target FuncID, v VarID, pos uint32) bool {
+	for f != target && f != 0 {
+		x := &p.funcX[f]
+		if x.class != 0 && x.class == p.tree.Vars[v].Scope {
+			// A member runs only once the class has its name.
+			return p.tree.Vars[v].Kind == VarClassName
+		}
+		if p.tree.Funcs[f].Flags&FnDecl != 0 {
+			pos = p.scopeX[x.declScope].start
+		} else {
+			pos = p.tree.Funcs[f].ParamsPos
+		}
+		f = p.tree.Funcs[f].Parent
+	}
+	return pos >= p.varX[v].init && pos < p.varX[v].limit
+}
+
+// thisFunc is the function whose this, arguments and new.target f sees.
+func (p *const parser) thisFunc(f FuncID) FuncID {
+	for f != 0 && p.tree.Funcs[f].Flags&FnArrow != 0 {
+		f = p.tree.Funcs[f].Parent
+	}
+	return f
+}
+
+func (p *parser) usesThis(f FuncID, flags uint32) {
+	through := uint32(0)
+	for f != 0 {
+		p.tree.Funcs[f].Flags |= flags | through
+		if p.tree.Funcs[f].Flags&FnArrow == 0 {
+			return
+		}
+		through = FnCapturesThis
+		f = p.tree.Funcs[f].Parent
+	}
+}
+
+const hasArguments = "'arguments' is not allowed in class field initializer or static initialization block"
+
+// resolveArguments finds the variable for the name arguments, of which v is
+// the innermost ordinary one. It makes the implicit one if that is meant.
+func (p *parser) resolveArguments(r *resolver, v VarID, e NodeID) VarID {
+	f := p.thisFunc(r.fn)
+	if f == 0 {
+		return v
+	}
+	if p.tree.Funcs[f].Flags&FnProgram != 0 {
+		if v == 0 && p.cx.inField {
+			p.failNode(hasArguments, e)
+		}
+		return v
+	}
+	own := p.tree.Funcs[f].Scope
+	if v != 0 && p.scopeX[p.tree.Vars[v].Scope].depth >= p.scopeX[own].depth {
+		x := p.tree.Vars[v]
+		if x.Kind == VarVar && x.Flags&VIsFunc == 0 {
+			if x.Scope == own {
+				p.tree.Funcs[f].Arguments = v
+				p.tree.Funcs[f].Flags |= FnUsesArguments
+			} else if x.Scope == p.tree.Funcs[f].BodyScope {
+				p.needArguments(f)
+			}
+		}
+		return v
+	}
+	if p.tree.Funcs[f].Flags&(FnFieldInit|FnStaticBlock) != 0 {
+		p.failNode(hasArguments, e)
+		return 0
+	}
+	return p.needArguments(f)
+}
+
+// needArguments returns the arguments variable of f, an ordinary function.
+func (p *parser) needArguments(f FuncID) VarID {
+	p.tree.Funcs[f].Flags |= FnUsesArguments
+	if v := p.tree.Funcs[f].Arguments; v != 0 {
+		return v
+	}
+	v := p.newVar(sArguments, VarArguments, p.tree.Funcs[f].Scope, p.tree.Funcs[f].ParamsPos)
+	p.tree.Funcs[f].Arguments = v
+	// It does not join the chain of its name: resolveArguments looks here.
+	return v
+}
+
+func (p *parser) resolveEval(r *resolver) {
+	s := r.scopes[len(r.scopes)-1]
+	p.tree.Scopes[s].Flags |= SHasEval
+	p.tree.Funcs[r.fn].Flags |= FnHasEval
+	f := p.thisFunc(r.fn)
+	fl := FnUsesThis | FnUsesNewTarget
+	if f == 0 || p.tree.Funcs[f].Flags&FnProgram != 0 {
+		if p.cx.inMethod {
+			fl |= FnUsesSuper
+		}
+		if p.cx.inDerived {
+			fl |= FnSuperCall
+		}
+	} else {
+		of := p.tree.Funcs[f].Flags
+		if of&(FnMethod|FnGetter|FnSetter|FnCtor|FnFieldInit|FnStaticBlock) != 0 {
+			fl |= FnUsesSuper
+		}
+		if of&FnDerived != 0 {
+			fl |= FnSuperCall
+		}
+		if of&(FnFieldInit|FnStaticBlock) == 0 {
+			p.evalArguments(f)
+		}
+	}
+	p.usesThis(r.fn, fl)
+	if f != 0 {
+		p.tree.Funcs[f].Flags |= FnCapturesThis
+	}
+}
+
+// evalArguments makes sure that a direct eval in f finds arguments.
+func (p *parser) evalArguments(f FuncID) {
+	own := p.tree.Funcs[f].Scope
+	for v := p.scopeX[own].first; v != 0; v = p.varX[v].next {
+		if x := p.tree.Vars[v]; x.Name == sArguments {
+			if x.Kind == VarVar && x.Flags&VIsFunc == 0 {
+				p.tree.Funcs[f].Arguments = v
+				p.tree.Funcs[f].Flags |= FnUsesArguments
+			}
+			return
+		}
+	}
+	p.needArguments(f)
+}
+
+func (p *parser) resolvePrivate(r *resolver, e NodeID) {
+	v := p.top[p.tree.Nodes[e].B]
+	for v != 0 && p.tree.Nodes[e].Pos < p.varX[v].init {
+		// In the heritage of the class, which does not see its private names.
+		v = p.varX[v].prev
+	}
+	if v != 0 {
+		p.tree.Nodes[e].A = v
+		s := p.tree.Vars[v].Scope
+		fl := VReferenced
+		if p.tree.Scopes[s].Func != r.fn {
+			fl |= VCaptured
+			p.tree.Scopes[s].Flags |= SHasCaptured
+		}
+		p.tree.Vars[v].Flags |= fl
+		return
+	}
+	for _, s := range p.privNames {
+		if s == p.tree.Nodes[e].B {
+			return
+		}
+	}
+	if p.alone || p.tree.Funcs[1].Flags&FnProgram != 0 {
+		p.failNode("Private field '"+p.name(p.tree.Nodes[e].B)+"' must be declared in an enclosing class", e)
+	}
+}
+
+// finishScopes writes the variables of each scope to ScopeVars.
+func (p *parser) finishScopes() {
+	p.tree.ScopeVars = make(Vec[VarID], 0, len(p.tree.Vars))
+	n := len(p.tree.Scopes)
+	for s := 1; s < n; s++ {
+		at := int32(len(p.tree.ScopeVars))
+		for v := p.scopeX[s].first; v != 0; v = p.varX[v].next {
+			p.tree.ScopeVars = append(p.tree.ScopeVars, v)
+		}
+		p.tree.Scopes[s].L = at
+		p.tree.Scopes[s].N = int32(len(p.tree.ScopeVars)) - at
+	}
+	if k := p.tree.Scopes[1].Kind; k == ScopeScript {
+		for v := p.scopeX[1].first; v != 0; v = p.varX[v].next {
+			if k := p.tree.Vars[v].Kind; k == VarLet || k == VarConst || k == VarClass {
+				p.tree.Vars[v].Flags |= VNeedsTDZ
+			}
+		}
+	}
+	// Funcs[0] took the marks of what is outside.
+	p.tree.Funcs[0] = Func{}
+	p.tree.Scopes[0] = Scope{}
+}

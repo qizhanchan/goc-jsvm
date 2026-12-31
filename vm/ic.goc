@@ -1,0 +1,696 @@
+package vm
+
+// Inline caches (docs/design.md §4).
+
+const (
+	stubEntries = 4096
+	stubSize    = icSize
+	maxPoly     = 6
+)
+
+func icAt(p uintptr) *IC { return unsafe(unsafe.FromAddr[IC](p).Raw()) }
+
+// storeBit sets the stores apart from the loads: often a property is written in one shape and read in the next.
+const storeBit = 15
+
+func (vm VM) stubSlot(shape uint32, key Value, set uint8) uintptr {
+	h := shape*0x9E3779B1 ^ Key(key).hash() ^ uint32(set)<<storeBit
+	return vm.s().stubCache + uintptr(h>>4&(stubEntries-1))*stubSize
+}
+
+// icFind is the entry of a cache for a shape, 0 if there is none.
+func (vm VM) icFind(p uintptr, shape uint32) uintptr {
+	ic := icAt(p)
+	if ic.kind == icMega {
+		q := vm.stubSlot(shape, ic.key, ic.set)
+		e := icAt(q)
+		if e.shape == shape && e.key == ic.key && e.set == ic.set && e.kind != icNone {
+			return q
+		}
+		return 0
+	}
+	for p != 0 {
+		e := icAt(p)
+		if e.shape == shape && e.kind != icNone {
+			return p
+		}
+		p = e.next
+	}
+	return 0
+}
+
+// icNew returns the entry to fill for a shape.
+func (vm VM) icNew(p uintptr, shape uint32) uintptr {
+	ic := icAt(p)
+	if ic.kind == icNone {
+		ic.n = 1
+		return p
+	}
+	if ic.kind != icMega {
+		q := p
+		last := p
+		for q != 0 {
+			e := icAt(q)
+			if e.shape == shape || e.kind == icNone {
+				return q
+			}
+			last = q
+			q = e.next
+		}
+		if ic.n < maxPoly {
+			ic.n++
+			c := unsafe(cCalloc(1, icSize))
+			icAt(c).key = ic.key
+			icAt(c).set = ic.set
+			icAt(last).next = c
+			return c
+		}
+		vm.freeChain(p)
+		icAt(p).kind = icMega
+	}
+	q := vm.stubSlot(shape, ic.key, ic.set)
+	icAt(q).key = ic.key
+	icAt(q).set = ic.set
+	return q
+}
+
+func (vm VM) freeChain(p uintptr) {
+	q := icAt(p).next
+	icAt(p).next = 0
+	icAt(p).holder = 0
+	for q != 0 {
+		n := icAt(q).next
+		unsafe(cFree(q))
+		q = n
+	}
+}
+
+func (vm VM) dropPoly(c *const Code) {
+	for i := uint32(0); i < c.nics; i++ {
+		vm.freeChain(c.ics + uintptr(i)*icSize)
+	}
+}
+
+func (vm VM) traceICs(code *const Code) {
+	for i := uint32(0); i < code.nics; i++ {
+		p := code.ics + uintptr(i)*icSize
+		for p != 0 {
+			e := icAt(p)
+			if e.holder != 0 {
+				vm.markV(Value(e.holder))
+			}
+			if e.key.isKind(KFunc) || e.key.isKind(KSym) { // see newFeedback, privFor
+				vm.markV(e.key)
+			}
+			p = e.next
+		}
+	}
+}
+
+func (vm VM) icDead(e *const IC) bool {
+	if e.shape >= 8 && vm.shapeAt(e.shape) == 0 || e.newShape >= 8 && vm.shapeAt(e.newShape) == 0 {
+		return true
+	}
+	return e.holder != 0 && gcOf(e.holder) != vm.s().color
+}
+
+// sweepCodes forgets dead infos and, after a full collection, what the inline
+// caches of the others know of dead shapes and objects.
+func (vm VM) sweepCodes(full bool) {
+	x := vm.x()
+	color := vm.s().color
+	out := 0
+	for i := 0; i < len(x.codes); i++ {
+		info := x.codes[i]
+		if gcOf(info) != color {
+			continue
+		}
+		x.codes[out] = info
+		out++
+		if !full || ldp(info+inCode) == 0 {
+			continue
+		}
+		c := codeOf(info)
+		for k := uint32(0); k < c.nics; k++ {
+			p := c.ics + uintptr(k)*icSize
+			for p != 0 {
+				e := icAt(p)
+				if e.kind != icNone && e.kind != icMega && vm.icDead(e) {
+					e.kind = icNone
+					e.holder = 0
+					e.shape = 0
+					e.newShape = 0
+				}
+				p = e.next
+			}
+		}
+	}
+	x.codes.Truncate(out)
+	zeroMem(vm.s().instCache, instEntries*instSize)
+	if full {
+		zeroMem(vm.s().stubCache, stubEntries*stubSize)
+	} else {
+		// Its holders were not marked.
+		s := vm.s()
+		for i := uintptr(0); i < stubEntries; i++ {
+			e := icAt(s.stubCache + i*stubSize)
+			if e.holder != 0 && gcOf(e.holder) != color {
+				e.kind = icNone
+				e.holder = 0
+			}
+		}
+	}
+}
+
+func slotPlace(s Shape, slot int) (bool, int32) {
+	ic := s.inlineCap()
+	if slot < ic {
+		return true, int32(objFields + slot*8)
+	}
+	return false, int32(valsHdr + (slot-ic)*8)
+}
+
+// getIC is rX.key for the cache at p of a function's code.
+func (vm VM) getIC(v Value, p uintptr, info uintptr) Value {
+	icAt(p).seen = 1
+	s := vm.s()
+	if v.isCell() || v.isNum() {
+		if q := vm.icFind(p, shapeOf(v)); q != 0 {
+			e := icAt(q)
+			switch e.kind {
+			case icInline:
+				return ldv(uintptr(v) + uintptr(e.off))
+			case icSlots:
+				return ldv(ldp(uintptr(v)+objSlots) + uintptr(e.off))
+			case icProtoInline:
+				if e.epoch == s.epoch {
+					return ldv(e.holder + uintptr(e.off))
+				}
+			case icProtoSlots:
+				if e.epoch == s.epoch {
+					return ldv(ldp(e.holder+objSlots) + uintptr(e.off))
+				}
+			case icMissing:
+				if e.epoch == s.epoch {
+					return Undefined
+				}
+			case icGetter:
+				if e.flag == 0 || e.epoch == s.epoch {
+					return vm.call(Value(e.holder), v)
+				}
+			case icOwnGet:
+				t := uintptr(v)
+				if e.flag != 0 {
+					t = ldp(t + objSlots)
+				}
+				if x := ldv(t + uintptr(e.off)); x.isKind(KAccessor) && accGet(x) != Undefined {
+					return vm.call(accGet(x), v)
+				}
+			default:
+			}
+		}
+	}
+	return vm.getMiss(v, p, info)
+}
+
+// shapeOf is what the caches know v by, a cell or a number.
+func shapeOf(v Value) uint32 {
+	if v.isNum() {
+		return shpNum
+	}
+	return ld32(uintptr(v))
+}
+
+func (vm VM) getMiss(v Value, p uintptr, info uintptr) Value {
+	k := Key(icAt(p).key)
+	if !v.isCell() && !v.isNum() {
+		return vm.getV(v, k)
+	}
+	o := Obj(v)
+	if !v.isObj() {
+		if v.isStr() && k == vm.nm(nLength) {
+			return intV(int32(Str(v).len()))
+		}
+		o = Obj(vm.protoOfPrim(v))
+	}
+	start := o
+	own := v.isObj()
+	for {
+		if o.has(OFExotic) && !vm.plainKey(o, k) {
+			return vm.getV(v, k)
+		}
+		if o.kind() == KArray && k == vm.nm(nLength) {
+			if o.v() == v {
+				return o.f(0)
+			}
+			return vm.getV(v, k)
+		}
+		s := o.shape(vm)
+		if s.flags()&SLazy != 0 {
+			if vm.lazyHas(o, k) {
+				vm.fillFunc(o)
+				s = o.shape(vm)
+			} else if o.v() == v && (k == vm.nm(nPrototype) || k == vm.nm(nCaller) || k == vm.nm(nArguments)) {
+				// This function has none, but others of the same shape do.
+				return vm.getV(v, k)
+			}
+		}
+		if i := s.find(k); i >= 0 {
+			t := s.props()
+			at := prAttrs(t, i)
+			slot := prSlot(t, i)
+			x := o.slot(s, slot)
+			if v.isObj() && Obj(v).shape(vm).isDict() && o.v() != v {
+				addFlags(uintptr(Obj(v).shape(vm)), SMissed)
+			}
+			sh := shapeOf(v)
+			e := icAt(vm.icNew(p, sh))
+			e.shape = sh
+			e.newShape = 0
+			e.epoch = vm.s().epoch
+			inl, off := slotPlace(s, slot)
+			e.off = off
+			mine := o.v() == v
+			if at&AA != 0 {
+				g := accGet(x)
+				if g == Undefined {
+					e.kind = icNone
+					return Undefined
+				}
+				e.kind = icGetter
+				e.flag = uint8(b2i(!mine))
+				e.holder = uintptr(g)
+				vm.barrier(info)
+				if mine {
+					// Another object of the shape may have another getter.
+					e.kind = icOwnGet
+					e.flag = uint8(b2i(!inl))
+					e.holder = 0
+				}
+				return vm.call(g, v)
+			}
+			if mine {
+				e.holder = 0
+				e.kind = icSlots
+				if inl {
+					e.kind = icInline
+				}
+				return x
+			}
+			e.holder = uintptr(o)
+			e.kind = icProtoSlots
+			if inl {
+				e.kind = icProtoInline
+			}
+			vm.barrier(info)
+			return x
+		}
+		q := s.proto()
+		if q == Null {
+			if v.isObj() && Obj(v).shape(vm).isDict() {
+				addFlags(uintptr(Obj(v).shape(vm)), SMissed)
+			}
+			sh := shapeOf(v)
+			e := icAt(vm.icNew(p, sh))
+			e.shape = sh
+			e.newShape = 0
+			e.holder = 0
+			e.epoch = vm.s().epoch
+			e.kind = icMissing
+			return Undefined
+		}
+		o = Obj(q)
+		if !o.has(OFProto) {
+			vm.markAsProto(o)
+		}
+	}
+	return vm.getV(v, k)
+}
+
+// addSlot gives o the property that next has more than its shape, in the slots
+// at off.
+func (vm VM) addSlot(o Obj, val Value, next Shape, off int) {
+	// Making room may collect, which clears caches whose shapes nothing else
+	// holds; the address keeps this one.
+	c := uintptr(o)
+	t := ldp(c + objSlots)
+	if t == 0 || valsHdr+valsLen(t)*8 <= off {
+		sh := Shape(vm.shapeAt(ld32(c)))
+		vm.ensureSlot(o, sh.inlineCap(), sh.slotsUsed())
+		t = ldp(c + objSlots)
+	}
+	stv(t+uintptr(off), val)
+	vm.barrier(t)
+	st32(c, next.id())
+	vm.barrier(c)
+}
+
+// jAddSlot is addSlot for oStPoly: to has the number of the shape and off.
+func jAddSlot(vm VM, o Obj, val Value, to uint64) {
+	vm.addSlot(o, val, Shape(vm.shapeAt(uint32(to))), int(to>>32))
+}
+
+// setIC is rX.key = val.
+func (vm VM) setIC(v Value, val Value, p uintptr, info uintptr, strict bool) bool {
+	icAt(p).set = 1
+	icAt(p).seen = 1
+	s := vm.s()
+	if v.isCell() {
+		c := uintptr(v)
+		if q := vm.icFind(p, ld32(c)); q != 0 {
+			e := icAt(q)
+			switch e.kind {
+			case icInline:
+				stv(c+uintptr(e.off), val)
+				if val.isCell() {
+					vm.barrier(c)
+				}
+				return true
+			case icSlots:
+				t := ldp(c + objSlots)
+				stv(t+uintptr(e.off), val)
+				if val.isCell() {
+					vm.barrier(t)
+				}
+				return true
+			case icAddInline:
+				if e.epoch == s.epoch {
+					stv(c+uintptr(e.off), val)
+					st32(c, e.newShape)
+					vm.barrier(c)
+					return true
+				}
+			case icAddSlots:
+				if e.epoch == s.epoch {
+					vm.addSlot(Obj(v), val, Shape(vm.shapeAt(e.newShape)), int(e.off))
+					return true
+				}
+			case icSetter:
+				if e.flag == 0 || e.epoch == s.epoch {
+					return vm.call(Value(e.holder), v, val) != Exc
+				}
+			default:
+			}
+		}
+	}
+	return vm.setMiss(v, val, p, info, strict)
+}
+
+func (vm VM) setMiss(v Value, val Value, p uintptr, info uintptr, strict bool) bool {
+	k := Key(icAt(p).key)
+	if !v.isObj() {
+		return vm.setV(v, k, val, strict)
+	}
+	r := Obj(v)
+	if r.kind() == KArray && k == vm.nm(nLength) && r.flags()&ofSlowWrite == 0 && val.isInt() && val.int() >= 0 {
+		return vm.truncate(r, uint32(val.int()))
+	}
+	if r.has(OFExotic) && !vm.plainKey(r, k) || r.kind() == KArray && k == vm.nm(nLength) {
+		return vm.setV(v, k, val, strict)
+	}
+	s := r.shape(vm)
+	if s.flags()&SLazy != 0 {
+		vm.fillFunc(r)
+		s = r.shape(vm)
+	}
+	id := s.id()
+	if i := s.find(k); i >= 0 {
+		t := s.props()
+		if prAttrs(t, i)&(AW|AA) == AW {
+			slot := prSlot(t, i)
+			inl, off := slotPlace(s, slot)
+			e := icAt(vm.icNew(p, id))
+			e.shape = id
+			e.newShape = 0
+			e.off = off
+			e.holder = 0
+			e.kind = icSlots
+			if inl {
+				e.kind = icInline
+			}
+			if s.isDict() {
+				addFlags(uintptr(s), SStored)
+			}
+			vm.replace(r, s, slot, val)
+			return true
+		}
+		return vm.setV(v, k, val, strict)
+	}
+	// Not its own: look for a setter or a read-only property above.
+	o := r
+	for {
+		q := o.shape(vm).proto()
+		if q == Null {
+			break
+		}
+		o = Obj(q)
+		if o.has(OFExotic) && !vm.plainKey(o, k) || o.kind() == KArray && k == vm.nm(nLength) {
+			return vm.setV(v, k, val, strict)
+		}
+		if !o.has(OFProto) {
+			vm.markAsProto(o)
+		}
+		h := o.shape(vm)
+		if h.flags()&SLazy != 0 && vm.lazyHas(o, k) {
+			vm.fillFunc(o)
+			h = o.shape(vm)
+		}
+		i := h.find(k)
+		if i < 0 {
+			continue
+		}
+		at := prAttrs(h.props(), i)
+		if at&AA != 0 {
+			f := accSet(o.slot(h, prSlot(h.props(), i)))
+			if f == Undefined {
+				return vm.setV(v, k, val, strict)
+			}
+			if s.isDict() {
+				addFlags(uintptr(s), SMissed)
+			}
+			e := icAt(vm.icNew(p, id))
+			e.shape = id
+			e.newShape = 0
+			e.epoch = vm.s().epoch
+			e.flag = 1
+			e.holder = uintptr(f)
+			e.kind = icSetter
+			vm.barrier(info)
+			return vm.call(f, v, val) != Exc
+		}
+		if at&AW == 0 {
+			return vm.setV(v, k, val, strict)
+		}
+		break
+	}
+	if r.has(OFNoExt) {
+		return vm.setV(v, k, val, strict)
+	}
+	proto := r.has(OFProto)
+	vm.addNamed(r, k, val, AttrAll, maxNamedProps)
+	n := r.shape(vm)
+	if !s.isDict() && !n.isDict() && !proto {
+		inl, off := slotPlace(n, s.slotsUsed())
+		e := icAt(vm.icNew(p, id))
+		e.shape = id
+		e.newShape = n.id()
+		e.off = off
+		e.epoch = vm.s().epoch
+		e.holder = 0
+		e.kind = icAddSlots
+		if inl {
+			e.kind = icAddInline
+		}
+	}
+	return true
+}
+
+// setV is v[k] = val for any value.
+func (vm VM) setV(v Value, k Key, val Value, strict bool) bool {
+	if v.isObj() {
+		done, ok := vm.set(Obj(v), k, val, v)
+		if ok && !done && strict {
+			_ = vm.throwReadOnly(Obj(v), k)
+			return false
+		}
+		return ok
+	}
+	p := vm.protoOfPrim(v)
+	if p == Empty {
+		_ = vm.throwSetOf(v, k)
+		return false
+	}
+	if v.isStr() && (k == vm.nm(nLength) || k.isIdx() && int(k.idx()) < Str(v).len()) {
+		if strict {
+			_ = vm.throwTypeK("Cannot assign to read only property '%k' of string '%v'", k, v)
+			return false
+		}
+		return true
+	}
+	done, ok := vm.set(Obj(p), k, val, v)
+	if ok && !done && strict {
+		_ = vm.throwTypeK("Cannot create property '%k' on "+vm.goStr(Str(vm.typeOf(v)))+" '%v'", k, v)
+		return false
+	}
+	return ok
+}
+
+// defIC is the definition of a field of an object literal.
+func (vm VM) defIC(o Obj, val Value, p uintptr) {
+	id := o.shapeID()
+	c := uintptr(o)
+	if q := vm.icFind(p, id); q != 0 {
+		e := icAt(q)
+		if e.kind == icAddInline {
+			stv(c+uintptr(e.off), val)
+			st32(c, e.newShape)
+			vm.barrier(c)
+			return
+		}
+	}
+	k := Key(icAt(p).key)
+	s := o.shape(vm)
+	if s.find(k) >= 0 {
+		vm.putA(o, k, val, AttrAll)
+		return
+	}
+	vm.addProp(o, k, val, AttrAll)
+	n := o.shape(vm)
+	if n.isDict() || s.isDict() {
+		return
+	}
+	inl, off := slotPlace(n, s.slotsUsed())
+	if !inl {
+		return
+	}
+	e := icAt(vm.icNew(p, id))
+	e.shape = id
+	e.newShape = n.id()
+	e.off = off
+	e.holder = 0
+	e.kind = icAddInline
+}
+
+// getElem is a[k].
+func (vm VM) getElem(a, k Value) Value {
+	if k.isInt() && a.isCell() {
+		i := k.int()
+		c := uintptr(a)
+		kind := kindOf(c)
+		if kind == KTyped && i >= 0 {
+			if v := vm.typedGet(Obj(a), int(i)); v != Empty {
+				return v
+			}
+			return Undefined
+		}
+		if kind >= KObject && flagsOf(c)&(OFExotic|OFSparse) == 0 && i >= 0 {
+			e := ldp(c + objElems)
+			if int(i) < valsLen(e) {
+				if v := valsAt(e, int(i)); v != Empty {
+					return v
+				}
+			}
+			if vm.s().protoElems == 0 && kind != KProxy && !vm.oddChain(Obj(a)) {
+				return Undefined
+			}
+		}
+		if kind == KStr && i >= 0 && int(i) < Str(a).len() {
+			t := vm.textOf(Str(a))
+			return vm.charStr(t.at(int(i))).v()
+		}
+	}
+	if !a.isCell() && a.isNullish() {
+		if k.isObj() {
+			// The key is not converted.
+			return vm.throwTypeK("Cannot read properties of %v", 0, a)
+		}
+		key, ok := vm.toKey(k)
+		if !ok {
+			return Exc
+		}
+		return vm.throwReadOf(a, key)
+	}
+	key, ok := vm.toKey(k)
+	if !ok {
+		return Exc
+	}
+	return vm.getKey(a, key)
+}
+
+// oddChain: something on the prototype chain answers for indexes itself.
+func (vm VM) oddChain(o Obj) bool {
+	p := o.shape(vm).proto()
+	for p != Null {
+		if Obj(p).has(OFExotic) {
+			return true
+		}
+		p = Obj(p).shape(vm).proto()
+	}
+	return false
+}
+
+// setElem is a[k] = v.
+func (vm VM) setElem(a, k, v Value, strict bool) bool {
+	if k.isInt() && a.isCell() && k.int() >= 0 {
+		i := uint32(k.int())
+		c := uintptr(a)
+		kind := kindOf(c)
+		if kind == KTyped {
+			return vm.typedSet(Obj(a), int(i), v)
+		}
+		if kind >= KObject && flagsOf(c)&(OFExotic|OFSparse|OFFrozen|OFNoExt) == 0 {
+			o := Obj(a)
+			e := o.elems()
+			n := uint32(valsLen(e))
+			if i < n && valsAt(e, int(i)) != Empty {
+				vm.valsSet(e, int(i), v)
+				return true
+			}
+			if vm.s().protoElems == 0 && !vm.oddChain(o) && (i <= n || vm.staysDense(e, i)) {
+				if o.has(OFProto) {
+					vm.s().protoElems = 1
+				}
+				vm.setElemRaw(o, i, v)
+				if kind == KArray && i >= o.arrLen() {
+					o.setArrLen(i + 1)
+				}
+				return true
+			}
+		}
+	}
+	if a.isNullish() {
+		if k.isObj() {
+			_ = vm.throwTypeK("Cannot set properties of %v", 0, a)
+			return false
+		}
+		key, ok := vm.toKey(k)
+		if !ok {
+			return false
+		}
+		_ = vm.throwSetOf(a, key)
+		return false
+	}
+	key, ok := vm.toKey(k)
+	if !ok {
+		return false
+	}
+	return vm.setKey(a, key, v, strict)
+}
+
+// getKey is v[k] for a name found out at run time: through the cache that
+// megamorphic places share.
+func (vm VM) getKey(v Value, k Key) Value {
+	if !v.isCell() || k.isIdx() {
+		return vm.getV(v, k)
+	}
+	ic := IC{kind: icMega, key: Value(k)}
+	return vm.getIC(v, unsafe.Of(&ic).Addr(), uintptr(v))
+}
+
+func (vm VM) setKey(v Value, k Key, val Value, strict bool) bool {
+	if !v.isObj() || k.isIdx() {
+		return vm.setV(v, k, val, strict)
+	}
+	ic := IC{kind: icMega, key: Value(k)}
+	return vm.setIC(v, val, unsafe.Of(&ic).Addr(), uintptr(v), strict)
+}

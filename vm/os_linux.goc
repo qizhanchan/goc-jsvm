@@ -1,0 +1,34 @@
+package vm
+
+const mapReserve = 0x4022 // PRIVATE | ANON | NORESERVE
+
+unsafe @extern("pthread_self")
+unsafe func cPthreadSelf() uintptr
+
+unsafe @extern("pthread_getattr_np")
+unsafe func cGetattr(t uintptr, attr unsafe.Ptr[uint64]) int32
+
+unsafe @extern("pthread_attr_getstack")
+unsafe func cAttrStack(attr unsafe.Ptr[uint64], lo unsafe.Ptr[uintptr], size unsafe.Ptr[uint64]) int32
+
+unsafe @extern("pthread_attr_destroy")
+unsafe func cAttrDestroy(attr unsafe.Ptr[uint64]) int32
+
+// stackBounds returns the calling thread's stack, lowest address first.
+func stackBounds() (uintptr, uintptr) {
+	var attr [16]uint64
+	var lo uintptr
+	var size uint64
+	a := unsafe.Of(&attr[0])
+	_ = unsafe(cGetattr(unsafe(cPthreadSelf()), a))
+	_ = unsafe(cAttrStack(a, unsafe.Of(&lo), unsafe.Of(&size)))
+	_ = unsafe(cAttrDestroy(a))
+	return lo, lo + uintptr(size)
+}
+
+// reuseMem has nothing to do here: memory given back is there again when it is
+// written to.
+func reuseMem(a uintptr, n int) {}
+
+// releaseMem gives the memory back; its content is lost.
+func releaseMem(a uintptr, n int) { _ = unsafe(cMadvise(a, uint64(n), 4)) }

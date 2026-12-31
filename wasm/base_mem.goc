@@ -1,0 +1,218 @@
+package wasm
+
+import "github.com/qizhanchan/goc-jsvm/asm"
+
+// Memory accesses of the baseline compiler.
+//
+// With guard pages the address of a 32-bit memory, up to 4 GB, plus the
+// constant offset, up to 4 GB, always falls into the reservation, so an access
+// is one instruction, and the signal handler finds its place in the list of
+// sites. Otherwise the end of the access is compared with the length first.
+
+func (b *baseline) memBase(mem uint32) asm.Reg {
+	if mem == 0 {
+		return asm.X27
+	}
+	r := gr(b.alloc(tI64), tI64)
+	b.a.Ldr(r, asm.Ptr(asm.X28, int64(b.memsAt+int(mem)*imSize+imBase)))
+	return r
+}
+
+// address pops the index and returns the operand for an access of so many
+// bytes. If plain is set the operand is a bare register, which atomics need.
+func (b *baseline) address(im memImm, is64 bool, size uint8, align, plain bool) asm.Mem {
+	v := b.popSlot()
+	if v.loc == lConst && !is64 {
+		v.c = uint64(uint32(v.c))
+	}
+	guard := b.guard && !is64
+	n := uint64(1) << size
+	if guard && !align && !plain && v.loc == lConst && asm.IsMemOffset(int64(v.c+im.off), int(n)) {
+		return asm.Ptr(b.memBase(uint32(im.mem)), int64(v.c+im.off))
+	}
+	if !is64 && v.loc == lMem {
+		// Loading 32 bits clears the upper half.
+		v.kind = tI32
+	}
+	x := gr(b.inReg(v), tI64)
+	ea := x
+	if im.off != 0 {
+		ea = asm.X17
+		switch {
+		case asm.IsAddImm(int64(im.off)) && int64(im.off) > 0 && !is64:
+			b.a.AddI(ea, x, int64(im.off))
+		default:
+			b.a.LoadConst(ea, im.off)
+			if is64 {
+				b.a.Adds(ea, ea, x)
+				l := b.trapLabel(TrapMemory)
+				b.a.Bcond(asm.CS, l)
+			} else {
+				b.a.Add(ea, ea, x)
+			}
+		}
+	}
+	if align && size > 0 {
+		b.a.TstI(ea, n-1)
+		l := b.trapLabel(TrapUnaligned)
+		b.a.Bcond(asm.NE, l)
+	}
+	if !guard {
+		// The length is at least the size here or the difference is negative,
+		// and no address is below that: compare as signed after the sum.
+		t := gr(b.alloc(tI64), tI64)
+		u := gr(b.alloc(tI64), tI64)
+		l := b.trapLabel(TrapMemory)
+		b.a.Ldr(t, asm.Ptr(asm.X28, int64(b.memsAt+int(im.mem)*imSize+imData)))
+		b.a.Ldr(t, asm.Ptr(t, bLen))
+		b.a.Subs(u, t, ea)
+		b.a.Bcond(asm.LO, l)
+		b.a.CmpI(u, int64(n))
+		b.a.Bcond(asm.LO, l)
+	}
+	base := b.memBase(uint32(im.mem))
+	if plain {
+		b.a.Add(asm.X17, base, ea)
+		return asm.Ptr(asm.X17, 0)
+	}
+	return asm.Idx(base, ea, 0)
+}
+
+func (b *baseline) load(op int, im memImm, is64 bool) {
+	t := opTab[op]
+	at := b.address(im, is64, t.size, false, false)
+	kind := uint8(t.sig & 15)
+	d := b.alloc(kind)
+	b.memSite()
+	if isFP(kind) {
+		b.a.LdrF(fr(d, kind), at)
+		b.result(kind, d)
+		return
+	}
+	r := gr(d, kind)
+	switch op {
+	case opI32LoadMem8S, opI64LoadMem8S:
+		b.a.Ldrsb(r, at)
+	case opI32LoadMem16S, opI64LoadMem16S:
+		b.a.Ldrsh(r, at)
+	case opI64LoadMem32S:
+		b.a.Ldrsw(r, at)
+	case opI32LoadMem8U, opI64LoadMem8U:
+		b.a.Ldrb(r.W(), at)
+	case opI32LoadMem16U, opI64LoadMem16U:
+		b.a.Ldrh(r.W(), at)
+	case opI64LoadMem32U:
+		b.a.Ldr(r.W(), at)
+	default:
+		b.a.Ldr(r, at)
+	}
+	b.result(kind, d)
+}
+
+func (b *baseline) store(op int, im memImm, is64 bool) {
+	t := opTab[op]
+	v := b.s[len(b.s)-1]
+	zero := v.loc == lConst && v.c == 0 && !isFP(v.kind)
+	x := regNone
+	if zero {
+		_ = b.popSlot()
+	} else {
+		x = b.popReg()
+	}
+	at := b.address(im, is64, t.size, false, false)
+	b.memSite()
+	if isFP(v.kind) {
+		b.a.StrF(fr(x, v.kind), at)
+		return
+	}
+	r := asm.WZR
+	if !zero {
+		r = gr(x, tI32)
+	}
+	switch t.size {
+	case 0:
+		b.a.Strb(r, at)
+	case 1:
+		b.a.Strh(r, at)
+	case 2:
+		b.a.Str(r, at)
+	default:
+		b.a.Str(r.X(), at)
+	}
+}
+
+func widthOf(size uint8) asm.Width { return [4]asm.Width{asm.Byte, asm.Half, asm.Word, asm.Dword}[int(size)] }
+
+// atomic compiles loads, stores and read-modify-write operations; all are
+// sequentially consistent.
+func (b *baseline) atomic(op int, im memImm, is64 bool) {
+	t := opTab[op]
+	w := widthOf(t.size)
+	kind := uint8(t.sig & 15)
+	v, want := regNone, regNone
+	if t.cls != clsAtomicLoad {
+		v = b.popReg()
+	}
+	if t.cls == clsAtomicCas {
+		want = b.popReg()
+	}
+	_ = b.address(im, is64, t.size, true, true)
+	at := asm.X17
+	of := func(r uint8) asm.Reg {
+		if t.size == 3 {
+			return gr(r, tI64)
+		}
+		return gr(r, tI32)
+	}
+	switch t.cls {
+	case clsAtomicLoad:
+		d := b.alloc(kind)
+		b.memSite()
+		b.a.Ldar(w, of(d), at)
+		b.result(kind, d)
+	case clsAtomicStore:
+		b.memSite()
+		b.a.Stlr(w, of(v), at)
+	case clsAtomicCas:
+		d := b.alloc(kind)
+		// The comparison is of as many bits as are in memory.
+		switch t.size {
+		case 0:
+			b.a.Uxtb(gr(d, tI32), gr(want, tI32))
+		case 1:
+			b.a.Uxth(gr(d, tI32), gr(want, tI32))
+		default:
+			b.a.Mov(of(d), of(want))
+		}
+		b.memSite()
+		b.a.Cas(asm.AcqRel, w, of(d), of(v), at)
+		b.result(kind, d)
+	default:
+		d := b.alloc(kind)
+		k := (op - opI32AtomicAdd) / 7
+		s := of(v)
+		if k == 1 || k == 2 {
+			// There is no subtract, and no and but one with the complement.
+			s = of(d)
+			if k == 1 {
+				b.a.Neg(s, of(v))
+			} else {
+				b.a.Mvn(s, of(v))
+			}
+		}
+		b.memSite()
+		switch k {
+		case 0, 1:
+			b.a.Ldadd(asm.AcqRel, w, s, of(d), at)
+		case 2:
+			b.a.Ldclr(asm.AcqRel, w, s, of(d), at)
+		case 3:
+			b.a.Ldset(asm.AcqRel, w, s, of(d), at)
+		case 4:
+			b.a.Ldeor(asm.AcqRel, w, s, of(d), at)
+		default:
+			b.a.Swp(asm.AcqRel, w, s, of(d), at)
+		}
+		b.result(kind, d)
+	}
+}

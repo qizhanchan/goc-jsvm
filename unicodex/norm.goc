@@ -1,0 +1,186 @@
+package unicodex
+
+// Form is a normalization form.
+type Form uint8
+
+const (
+	NFC Form = iota
+	NFKC
+	NFD
+	NFKD
+)
+
+func ccc(r rune) uint8 {
+	if r < 0x300 {
+		return 0
+	}
+	return mapDelta(cccIndex, cccBlocks, uint32(r))
+}
+
+// normalPrefix returns the length of a prefix of s that is normalized and that
+// the rest cannot change, len(s) when all of s is normalized.
+func normalPrefix[C Code](s []const C, form Form) int {
+	low := uint32(0x300) // everything below is Yes, class 0
+	switch form {
+	case NFD:
+		low = 0xc0
+	case NFKC, NFKD:
+		low = 0xa0
+	}
+	safe := 0
+	last := uint8(0)
+	for i := 0; i < len(s); {
+		if uint32(s[i]) < low {
+			safe = i
+			last = 0
+			i++
+			continue
+		}
+		r, n := decode(s, i)
+		k := ccc(r)
+		if mapDelta(qcIndex, qcBlocks, uint32(r))>>form&1 != 0 || k != 0 && k < last {
+			return safe
+		}
+		if k == 0 {
+			safe = i
+		}
+		last = k
+		i += n
+	}
+	return len(s)
+}
+
+// IsNormalized reports whether s is surely in the given form. False can also
+// mean that only normalizing tells.
+func IsNormalized[C Code](s []const C, form Form) bool {
+	return normalPrefix(s, form) == len(s)
+}
+
+const (
+	hangulS  = 0xac00
+	hangulL  = 0x1100
+	hangulV  = 0x1161
+	hangulT  = 0x11a7
+	hangulN  = 588
+	hangulSN = 11172
+)
+
+func compose(a, b rune) rune {
+	if uint32(a-hangulL) < 19 && uint32(b-hangulV) < 21 {
+		return hangulS + (a-hangulL)*hangulN + (b-hangulV)*28
+	}
+	if uint32(a-hangulS) < hangulSN && (a-hangulS)%28 == 0 && uint32(b-hangulT-1) < 27 {
+		return a + b - hangulT
+	}
+	key := uint64(a)<<32 | uint64(b)
+	lo, hi := 0, len(compKeys)
+	for lo < hi {
+		m := (lo + hi) / 2
+		if compKeys[m] < key {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	if lo < len(compKeys) && compKeys[lo] == key {
+		return rune(compVals[lo])
+	}
+	return -1
+}
+
+// push adds r to buf, moving it before marks of a higher combining class.
+func push(buf *Vec[rune], r rune) {
+	k := ccc(r)
+	*buf = append(*buf, r)
+	if k == 0 {
+		return
+	}
+	i := len(*buf) - 1
+	for i > 0 && ccc((*buf)[i-1]) > k {
+		(*buf)[i] = (*buf)[i-1]
+		i--
+	}
+	(*buf)[i] = r
+}
+
+// AppendNormalized appends String.prototype.normalize(form) of s.
+func AppendNormalized[C Code](dst *Vec[uint16], s []const C, form Form) {
+	start := normalPrefix(s, form)
+	for i := 0; i < start; i++ {
+		*dst = append(*dst, uint16(s[i]))
+	}
+	if start == len(s) {
+		return
+	}
+	buf := make(Vec[rune], 0, len(s)-start+16)
+	kompat := form == NFKC || form == NFKD
+	for i := start; i < len(s); {
+		r, n := decode(s, i)
+		i += n
+		if r < 0xa0 {
+			buf = append(buf, r)
+			continue
+		}
+		if x := r - hangulS; uint32(x) < hangulSN {
+			buf = append(buf, hangulL+x/hangulN, hangulV+x%hangulN/28)
+			if x%28 != 0 {
+				buf = append(buf, hangulT+x%28)
+			}
+			continue
+		}
+		at := 0
+		if int(r>>5) < len(decompIndex) {
+			at = int(decompBlocks[int(decompIndex[r>>5])*32+int(r&31)])
+		}
+		if at == 0 {
+			push(&buf, r)
+			continue
+		}
+		l := int(decompPool[at] & 0xff)
+		at++
+		if k := int(decompPool[at-1] >> 8); kompat && k > 0 {
+			at += l
+			l = k
+		}
+		if l == 0 {
+			push(&buf, r)
+			continue
+		}
+		d := decompPool[at : at+l]
+		for j := 0; j < l; {
+			c, m := decode(d, j)
+			push(&buf, c)
+			j += m
+		}
+	}
+	if form == NFC || form == NFKC {
+		composeAll(&buf)
+	}
+	for _, r := range buf {
+		appendRune(dst, r)
+	}
+}
+
+func composeAll(buf *Vec[rune]) {
+	b := (*buf)[:]
+	starter := -1
+	last := uint8(0) // class of the last kept character after starter
+	out := 0
+	for i := 0; i < len(b); i++ {
+		r := b[i]
+		k := ccc(r)
+		if starter >= 0 && (out == starter+1 || last != 0 && last < k) {
+			if c := compose(b[starter], r); c >= 0 {
+				b[starter] = c
+				continue
+			}
+		}
+		if k == 0 {
+			starter = out
+		}
+		last = k
+		b[out] = r
+		out++
+	}
+	buf.Truncate(out)
+}

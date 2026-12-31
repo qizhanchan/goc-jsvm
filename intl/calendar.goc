@@ -1,0 +1,746 @@
+package intl
+
+import (
+	"math"
+	"sync/atomic"
+)
+
+// The calendars. calFields computes the fields of a day; the algorithms follow
+// ICU's, so that the dates of the astronomical calendars agree with it.
+
+type calKind uint8
+
+const (
+	calGregory calKind = iota
+	calBuddhist
+	calROC
+	calJapanese
+	calCoptic
+	calEthiopic
+	calEthioaa
+	calHebrew
+	calIndian
+	calIslamicCivil
+	calIslamicTbla
+	calIslamicUmm
+	calPersian
+	calChinese
+	calDangi
+)
+
+type calFields struct {
+	era, year, ext int // ext is the year without cycles or eras
+	related        int
+	month, day     int // month from 0
+	leap           bool // a leap month
+	leapYear       bool // of the Hebrew calendar
+}
+
+func calKindOf(c string) calKind {
+	switch c {
+	case "buddhist":
+		return calBuddhist
+	case "roc":
+		return calROC
+	case "japanese":
+		return calJapanese
+	case "coptic":
+		return calCoptic
+	case "ethiopic":
+		return calEthiopic
+	case "ethioaa":
+		return calEthioaa
+	case "hebrew":
+		return calHebrew
+	case "indian":
+		return calIndian
+	case "islamic-civil":
+		return calIslamicCivil
+	case "islamic-tbla":
+		return calIslamicTbla
+	case "islamic-umalqura":
+		return calIslamicUmm
+	case "persian":
+		return calPersian
+	case "chinese":
+		return calChinese
+	case "dangi":
+		return calDangi
+	}
+	return calGregory
+}
+
+// calData is the name of a calendar in the data.
+func calData(c string) string {
+	switch c {
+	case "gregory":
+		return "gregorian"
+	case "ethioaa":
+		return "ethiopic-amete-alem"
+	case "islamic-civil", "islamic-tbla", "islamic-umalqura":
+		return "islamic"
+	}
+	return c
+}
+
+// julianOf is the Julian day number of day 0, 1 January 1970.
+const julianOf = 2440588
+
+func fieldsOf(k calKind, day int64) calFields {
+	var f calFields
+	switch k {
+	case calCoptic, calEthiopic, calEthioaa:
+		fromCE(&f, k, day)
+		return f
+	case calHebrew:
+		fromHebrew(&f, day)
+		return f
+	case calIslamicCivil, calIslamicTbla, calIslamicUmm:
+		fromIslamic(&f, k, day)
+		return f
+	case calPersian:
+		fromPersian(&f, day)
+		return f
+	}
+	y, m, d := Civil(day)
+	f.ext = int(y)
+	f.related = int(y)
+	f.month = m - 1
+	f.day = d
+	switch k {
+	case calBuddhist:
+		f.year = int(y) + 543
+	case calROC:
+		if y > 1911 {
+			f.era = 1
+			f.year = int(y) - 1911
+		} else {
+			f.year = 1912 - int(y)
+		}
+	case calJapanese:
+		fromJapanese(&f)
+	case calIndian:
+		fromIndian(&f, day)
+	case calChinese, calDangi:
+		fromChinese(&f, k == calDangi, day)
+	default:
+		if y > 0 {
+			f.era = 1
+			f.year = int(y)
+		} else {
+			f.year = 1 - int(y)
+		}
+	}
+	return f
+}
+
+// --- Coptic and Ethiopic ---
+
+func fromCE(f *calFields, k calKind, day int64) {
+	off := int64(1824665)
+	if k == calEthiopic {
+		off = 1723856
+	} else if k == calEthioaa {
+		off = -285019
+	}
+	jd := day + julianOf - off
+	c4 := floorDiv(jd, 1461)
+	r4 := int(jd - c4*1461)
+	y := int(4*c4) + r4/365 - r4/1460
+	doy := r4 % 365
+	if r4 == 1460 {
+		doy = 365
+	}
+	f.month = doy / 30
+	f.day = doy%30 + 1
+	f.ext = y
+	f.year = y
+	switch k {
+	case calCoptic:
+		f.related = y + 284
+		f.era = 1
+		if y <= 0 {
+			f.era = 0
+			f.year = 1 - y
+		}
+	case calEthiopic:
+		f.related = y + 8
+		f.era = 1
+		if y <= 0 {
+			f.era = 0
+			f.year = y + 5500
+		}
+	default:
+		f.related = y - 5492
+	}
+}
+
+// --- Hebrew ---
+
+func hebrewLeap(y int64) bool { return floorMod(y*12+17, 19) >= 12 }
+
+// hebrewStart is the first day of a year, counted from the calendar's epoch.
+func hebrewStart(y int64) int64 {
+	months := floorDiv(235*y-234, 19)
+	const dayParts = 24 * 1080
+	frac := months*(12*1080+793) + 11*1080 + 204
+	d := months*29 + frac/dayParts
+	frac = frac % dayParts
+	switch wd := d % 7; {
+	case wd == 2 || wd == 4 || wd == 6:
+		d++
+	case wd == 1 && frac > 15*1080+204 && !hebrewLeap(y):
+		d += 2
+	case wd == 0 && frac > 21*1080+589 && hebrewLeap(y-1):
+		d++
+	}
+	return d
+}
+
+func fromHebrew(f *calFields, day int64) {
+	d := day + julianOf - 347997
+	const dayParts = 24 * 1080
+	const monthParts = 29*dayParts + 12*1080 + 793
+	m := floorDiv(d*dayParts, monthParts)
+	y := floorDiv(19*m+234, 235) + 1
+	ys := hebrewStart(y)
+	for d-ys < 1 {
+		y--
+		ys = hebrewStart(y)
+	}
+	doy := int(d - ys)
+	leap := hebrewLeap(y)
+	n := int(hebrewStart(y+1) - ys)
+	if n > 380 {
+		n -= 30
+	}
+	kind := n - 353 // deficient, normal or complete
+	month := 0
+	for month < 12 {
+		l := 29 + (month+1)%2
+		switch month {
+		case 1:
+			if kind == 2 {
+				l = 30
+			}
+		case 2:
+			if kind == 0 {
+				l = 29
+			}
+		case 5: // Adar I
+			if leap {
+				l = 30
+			} else {
+				l = 0
+			}
+		case 6, 7, 8, 9, 10, 11:
+			l = 29 + month%2
+		}
+		if doy <= l {
+			break
+		}
+		doy -= l
+		month++
+	}
+	f.year = int(y)
+	f.ext = f.year
+	f.related = f.year - 3760
+	f.month = month
+	f.day = doy
+	f.leapYear = leap
+}
+
+// --- Indian ---
+
+func fromIndian(f *calFields, day int64) {
+	g := int64(f.ext)
+	y := int(g) - 78
+	yday := int(day - DaysFrom(g, 1, 1))
+	lm := 30
+	if yday < 80 {
+		y--
+		if isLeap(g - 1) {
+			lm = 31
+		}
+		yday += lm + 31*5 + 30*3 + 10
+	} else {
+		if isLeap(g) {
+			lm = 31
+		}
+		yday -= 80
+	}
+	if yday < lm {
+		f.month = 0
+		f.day = yday + 1
+	} else if m := yday - lm; m < 31*5 {
+		f.month = m/31 + 1
+		f.day = m%31 + 1
+	} else {
+		m -= 31 * 5
+		f.month = m/30 + 6
+		f.day = m%30 + 1
+	}
+	f.year = y
+	f.ext = y
+	f.related = y + 79
+}
+
+// --- Islamic ---
+
+func islamicYearStart(y int64) int64 { return 354*(y-1) + floorDiv(3+11*y, 30) }
+
+func islamicMonthStart(y int64, m int) int64 { return int64((59*m+1)/2) + islamicYearStart(y) }
+
+func umYearStart(y int64) int64 {
+	if y < umStart || y > umEnd {
+		return islamicYearStart(y)
+	}
+	i := int(y - umStart)
+	return int64(354.36720*float64(i)+460322.05+0.5) + int64(umFix[i])
+}
+
+func umMonthLen(y int64, m int) int64 {
+	if y < umStart || y >= umStart+int64(len(umMonths)) {
+		if m == 11 && floorMod(14+11*y, 30) < 11 {
+			return 30
+		}
+		return int64(29 + (m+1)%2)
+	}
+	if umMonths[int(y-umStart)]&(1<<uint(11-m)) != 0 {
+		return 30
+	}
+	return 29
+}
+
+func fromIslamic(f *calFields, k calKind, day int64) {
+	epoch := int64(1948440)
+	if k == calIslamicTbla {
+		epoch--
+	}
+	d := day + julianOf - epoch
+	if k == calIslamicUmm && d >= umYearStart(umStart) {
+		y := int64((float64(d)-(460322.05+0.5))/354.36720) + umStart - 1
+		for umYearStart(y+1) <= d {
+			y++
+		}
+		r := d - umYearStart(y)
+		m := 0
+		for m < 11 && r >= umMonthLen(y, m) {
+			r -= umMonthLen(y, m)
+			m++
+		}
+		f.year = int(y)
+		f.month = m
+		f.day = int(r) + 1
+	} else {
+		y := floorDiv(30*d+10646, 10631)
+		m := min(int(math.Ceil(float64(d-29-islamicYearStart(y))/29.5)), 11)
+		f.year = int(y)
+		f.month = m
+		f.day = int(d-islamicMonthStart(y, m)) + 1
+	}
+	f.ext = f.year
+	// The Gregorian year in which the year starts, as ICU has it.
+	y := f.year
+	shift := 0
+	if y >= 1397 {
+		c, o := (y-1397)/67, (y-1397)%67
+		shift = 2 * c
+		if o >= 33 {
+			shift++
+		}
+	} else {
+		c, o := (y-1396)/67-1, -(y-1396)%67
+		shift = 2 * c
+		if o <= 33 {
+			shift++
+		}
+	}
+	f.related = y + 579 - shift
+}
+
+// --- Persian ---
+
+var persianNoLeap = []const int16{
+	1502, 1601, 1634, 1667, 1700, 1733, 1766, 1799, 1832, 1865, 1898, 1931, 1964, 1997, 2030, 2059,
+	2063, 2096, 2129, 2158, 2162, 2191, 2195, 2224, 2228, 2257, 2261, 2290, 2294, 2323, 2327, 2356,
+	2360, 2389, 2393, 2422, 2426, 2455, 2459, 2488, 2492, 2521, 2525, 2554, 2558, 2587, 2591, 2620,
+	2624, 2653, 2657, 2686, 2690, 2719, 2723, 2748, 2752, 2756, 2781, 2785, 2789, 2818, 2822, 2847,
+	2851, 2855, 2880, 2884, 2888, 2913, 2917, 2921, 2946, 2950, 2954, 2979, 2983, 2987}
+
+func persianFixed(y int64) bool {
+	if y < 1502 || y > 2987 {
+		return false
+	}
+	for _, v := range persianNoLeap {
+		if int64(v) == y {
+			return true
+		}
+	}
+	return false
+}
+
+func fromPersian(f *calFields, day int64) {
+	d := day + julianOf - 1948320
+	y := floorDiv(33*d+3, 12053) + 1
+	first := 365*(y-1) + floorDiv(8*y+21, 33)
+	if persianFixed(y - 1) {
+		first--
+	}
+	doy := int(d - first)
+	if doy == 365 && persianFixed(y) {
+		y++
+		doy = 0
+	}
+	if doy < 216 {
+		f.month = doy / 31
+		f.day = doy%31 + 1
+		if f.month == 6 {
+			f.day = doy - 186 + 1
+		}
+	} else {
+		f.month = (doy - 6) / 30
+		f.day = doy - (f.month*30 + 6) + 1
+	}
+	f.year = int(y)
+	f.ext = f.year
+	f.related = f.year + 622
+}
+
+// --- Japanese ---
+
+const japaneseEras = 237
+
+type eraTable struct {
+	at [japaneseEras]int64 // year*512 + month*32 + day
+}
+
+var gEras atomic.Uintptr
+
+func eras() *const eraTable {
+	if p := gEras.Load(); p != 0 {
+		return unsafe(unsafe.FromAddr[eraTable](p).Raw())
+	}
+	var t eraTable
+	for i := 0; i < japaneseEras; i++ {
+		s := split(supp("je/"+string([]const byte{'0' + byte(i/100), '0' + byte(i/10%10), '0' + byte(i%10)})) ?? "0,1,1", ',')
+		t.at[i] = int64(atoi(s[0])*512 + atoi(s[1])*32 + atoi(s[2]))
+	}
+	p := unsafe.Leak(Box(t)).Addr()
+	gEras.Store(p)
+	return unsafe(unsafe.FromAddr[eraTable](p).Raw())
+}
+
+func fromJapanese(f *calFields) {
+	t := eras()
+	x := int64(f.ext)*512 + int64(f.month+1)*32 + int64(f.day)
+	i := japaneseEras - 1
+	for i > 0 && t.at[i] > x {
+		i--
+	}
+	f.era = i
+	f.year = f.ext - int(floorDiv(t.at[i], 512)) + 1
+}
+
+// --- Chinese and Dangi ---
+
+const synodicMonth = 29.530588853
+const tropicalYear = 365.242191
+const dayMs = 86400000.0
+
+func norm(v, r float64) float64 { return v - r*math.Floor(v/r) }
+
+func norm2Pi(a float64) float64 { return norm(a, 2*math.Pi) }
+
+func normPi(a float64) float64 { return norm(a+math.Pi, 2*math.Pi) - math.Pi }
+
+// sunAt is the longitude of the sun and its mean anomaly.
+func sunAt(t float64) (lon, anomaly float64) {
+	day := (t+210866760000000.0)/dayMs - 2447891.5
+	const eta = 279.403303 * math.Pi / 180
+	const omega = 282.768422 * math.Pi / 180
+	const ecc = 0.016713
+	epoch := norm2Pi(2 * math.Pi / tropicalYear * day)
+	m := norm2Pi(epoch + eta - omega)
+	e := m
+	for {
+		d := e - ecc*math.Sin(e) - m
+		e = e - d/(1-ecc*math.Cos(e))
+		if math.Abs(d) <= 1e-5 {
+			break
+		}
+	}
+	a := 2 * math.Atan(math.Tan(e/2)*math.Sqrt((1+ecc)/(1-ecc)))
+	return norm2Pi(a + omega), m
+}
+
+// moonAge is the angle between the moon and the sun.
+func moonAge(t float64) float64 {
+	const rad = math.Pi / 180
+	sun, anomaly := sunAt(t)
+	day := (t+210866760000000.0)/dayMs - 2447891.5
+	mean := norm2Pi(13.1763966*rad*day + 318.351648*rad)
+	m := norm2Pi(mean - 0.1114041*rad*day - 36.340410*rad)
+	evection := 1.2739 * rad * math.Sin(2*(mean-sun)-m)
+	annual := 0.1858 * rad * math.Sin(anomaly)
+	a3 := 0.3700 * rad * math.Sin(anomaly)
+	m += evection - annual - a3
+	center := 6.2886 * rad * math.Sin(m)
+	a4 := 0.2140 * rad * math.Sin(2*m)
+	lon := mean + evection + center - annual + a4
+	lon += 0.6583 * rad * math.Sin(2*(lon-sun))
+	node := norm2Pi(318.510107*rad - 0.0529539*rad*day)
+	node -= 0.16 * rad * math.Sin(anomaly)
+	y := math.Sin(lon - node)
+	x := math.Cos(lon - node)
+	ecl := math.Atan2(y*math.Cos(5.145366*rad), x) + node
+	return norm2Pi(ecl - sun)
+}
+
+// timeOfAngle finds when the sun, or the moon against the sun, stands at an
+// angle.
+func timeOfAngle(t float64, moon bool, want float64, next bool) float64 {
+	period := tropicalYear
+	if moon {
+		period = synodicMonth
+	}
+	at := func(t float64) float64 {
+		if moon {
+			return moonAge(t)
+		}
+		l, _ := sunAt(t)
+		return l
+	}
+	for {
+		last := at(t)
+		da := norm2Pi(want - last)
+		if !next {
+			da -= 2 * math.Pi
+		}
+		dt := da * (period * dayMs) / (2 * math.Pi)
+		lastDt := dt
+		start := t
+		t += math.Ceil(dt)
+		again := false
+		for {
+			angle := at(t)
+			factor := math.Abs(dt / normPi(angle-last))
+			dt = normPi(want-angle) * factor
+			if math.Abs(dt) > math.Abs(lastDt) {
+				d := math.Ceil(period * dayMs / 8)
+				if next {
+					t = start + d
+				} else {
+					t = start - d
+				}
+				again = true
+				break
+			}
+			lastDt = dt
+			last = angle
+			t += math.Ceil(dt)
+			if math.Abs(dt) <= 60000 {
+				break
+			}
+		}
+		if !again {
+			return t
+		}
+	}
+}
+
+// astroOffset is the offset of the zone the calendar is computed in.
+func astroOffset(dangi bool, t float64) float64 {
+	h := 8.0
+	if dangi {
+		switch {
+		case t >= (1912-1970)*365*dayMs:
+			h = 9
+		case t >= (1898-1970)*365*dayMs:
+			h = 8
+		case t >= (1897-1970)*365*dayMs:
+			h = 7
+		}
+	}
+	return h * 3600000
+}
+
+func daysToMs(dangi bool, d int64) float64 {
+	t := float64(d) * dayMs
+	return t - astroOffset(dangi, t)
+}
+
+func msToDays(dangi bool, t float64) int64 { return int64(math.Floor((t + astroOffset(dangi, t)) / dayMs)) }
+
+func newMoonNear(dangi bool, d int64, after bool) int64 {
+	return msToDays(dangi, timeOfAngle(daysToMs(dangi, d), true, 0, after))
+}
+
+// Results by year: the year and the day in one word.
+var gSolstice [512]atomic.Uint64
+var gNewYear [512]atomic.Uint64
+
+func cacheSlot(dangi bool, y int64) (int, uint64) {
+	k := uint64(y+(1<<24)) * 2
+	if dangi {
+		k++
+	}
+	return int(k % 512), k + 1
+}
+
+func winterSolstice(dangi bool, y int64) int64 {
+	i, k := cacheSlot(dangi, y)
+	var g *const atomic.Uint64 = &gSolstice[i]
+	if v := g.Load(); v>>32 == k {
+		return int64(int32(uint32(v)))
+	}
+	d := msToDays(dangi, timeOfAngle(daysToMs(dangi, DaysFrom(y, 12, 1)), false, math.Pi*3/2, true))
+	g.Store(k<<32 | uint64(uint32(int32(d))))
+	return d
+}
+
+func monthsBetween(a, b int64) int {
+	r := float64(b-a) / synodicMonth
+	if r >= 0 {
+		return int(r + 0.5)
+	}
+	return int(r - 0.5)
+}
+
+func majorTerm(dangi bool, d int64) int {
+	l, _ := sunAt(daysToMs(dangi, d))
+	t := (int(6*l/math.Pi) + 2) % 12
+	if t < 1 {
+		t += 12
+	}
+	return t
+}
+
+func noMajorTerm(dangi bool, moon int64) bool {
+	return majorTerm(dangi, moon) == majorTerm(dangi, newMoonNear(dangi, moon+25, true))
+}
+
+func leapBetween(dangi bool, a, b int64) bool {
+	for b >= a {
+		if noMajorTerm(dangi, b) {
+			return true
+		}
+		b = newMoonNear(dangi, b-25, false)
+	}
+	return false
+}
+
+func chineseNewYear(dangi bool, y int64) int64 {
+	i, k := cacheSlot(dangi, y)
+	var g *const atomic.Uint64 = &gNewYear[i]
+	if v := g.Load(); v>>32 == k {
+		return int64(int32(uint32(v)))
+	}
+	before := winterSolstice(dangi, y-1)
+	after := winterSolstice(dangi, y)
+	m1 := newMoonNear(dangi, before+1, true)
+	d := newMoonNear(dangi, m1+25, true)
+	m11 := newMoonNear(dangi, after+1, false)
+	if monthsBetween(m1, m11) == 12 && (noMajorTerm(dangi, m1) || noMajorTerm(dangi, d)) {
+		d = newMoonNear(dangi, d+25, true)
+	}
+	g.Store(k<<32 | uint64(uint32(int32(d))))
+	return d
+}
+
+// fromTable is fromChinese for the years there is a table of, which is better
+// than the computed positions of sun and moon.
+func fromTable(f *calFields, dangi bool, day int64) bool {
+	y := f.ext
+	if _, ok := lunarTable(y, dangi); !ok || y <= 1900 {
+		return false
+	}
+	x := LunarOf(y, dangi)
+	if day < x.Start {
+		y--
+		x = LunarOf(y, dangi)
+	}
+	n := int(day - x.Start)
+	m := 1
+	for n >= int(x.Len[m-1]) {
+		n -= int(x.Len[m-1])
+		m++
+	}
+	f.era = int(floorDiv(int64(y+2636), 60)) + 1
+	f.year = int(floorMod(int64(y+2636), 60)) + 1
+	f.ext = y
+	f.related = y
+	f.leap = m == x.Leap
+	f.month = m - 1
+	if x.Leap != 0 && m >= x.Leap {
+		f.month--
+	}
+	f.day = n + 1
+	return true
+}
+
+func fromChinese(f *calFields, dangi bool, day int64) {
+	if fromTable(f, dangi, day) {
+		return
+	}
+	g := int64(f.ext)
+	gm := f.month
+	before := int64(0)
+	after := winterSolstice(dangi, g)
+	if day < after {
+		before = winterSolstice(dangi, g-1)
+	} else {
+		before = after
+		after = winterSolstice(dangi, g+1)
+	}
+	first := newMoonNear(dangi, before+1, true)
+	last := newMoonNear(dangi, after+1, false)
+	this := newMoonNear(dangi, day+1, false)
+	leaps := monthsBetween(first, last) == 12
+	m := monthsBetween(first, this)
+	if leaps && leapBetween(dangi, first, this) {
+		m--
+	}
+	if m < 1 {
+		m += 12
+	}
+	f.leap = leaps && noMajorTerm(dangi, this) && !leapBetween(dangi, first, newMoonNear(dangi, this-25, false))
+	y := g - 1
+	c := g + 2636
+	if m < 11 || gm >= 6 {
+		y++
+		c++
+	}
+	f.era = int(floorDiv(c-1, 60)) + 1
+	f.year = int(floorMod(c-1, 60)) + 1
+	f.ext = int(y)
+	f.related = f.ext
+	f.month = m - 1
+	f.day = int(day-this) + 1
+}
+
+// UmmYear is the first day of a year of the Umm al-Qura calendar, and its
+// months, a bit for one of 30 days, the first month lowest; false outside of the
+// years there are tables for.
+func UmmYear(y int64) (int64, uint16, bool) {
+	if y < umStart || y > umEnd {
+		return 0, 0, false
+	}
+	m := uint16(0)
+	for i := 0; i < 12; i++ {
+		if umMonthLen(y, i) == 30 {
+			m |= 1 << uint(i)
+		}
+	}
+	return umYearStart(y) + 1948440 - julianOf, m, true
+}
+
+// PersianFix tells whether a year has a day less than the rule of 33 years says.
+func PersianFix(y int64) bool { return persianFixed(y) }
+
+// JapaneseEra finds the start of the eras from Meiji to today's: -1 is the
+// newest one, -2 the one before.
+func JapaneseEra(back int) (y, m, d int) {
+	x := eras().at[japaneseEras+back]
+	return int(x / 512), int(x / 32 % 16), int(x % 32)
+}

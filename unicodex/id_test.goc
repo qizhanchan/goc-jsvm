@@ -1,0 +1,21 @@
+package unicodex
+
+import "testing"
+
+func TestID(t *testing.T) {
+	for _, r := range []const rune{'a', 'Z', '$', '_', 0xaa, 0xe9, 0x4e2d, 0x20000, 0x2118, 0x1885} {
+		if !IsIDStart(r) || !IsIDContinue(r) {
+			t.Errorf("%x is not an identifier start", r)
+		}
+	}
+	for _, r := range []const rune{'0', 0x200c, 0x200d, 0x300, 0xb7, 0xe0100} {
+		if IsIDStart(r) || !IsIDContinue(r) {
+			t.Errorf("%x: wrong class", r)
+		}
+	}
+	for _, r := range []const rune{' ', '-', '@', '[', '`', '{', 0x7f, 0xa0, 0x2028, 0xd800, 0x10ffff, 0x110000, -1} {
+		if IsIDStart(r) || IsIDContinue(r) {
+			t.Errorf("%x is an identifier character", r)
+		}
+	}
+}

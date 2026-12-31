@@ -1,0 +1,281 @@
+package unicodex
+
+type specialCase struct {
+	from uint16
+	n    uint8
+	to   [3]uint16
+}
+
+type caseRun struct {
+	lo, hi, delta, step int32
+}
+
+// Code is a code unit of a JS string: Latin-1 or UTF-16.
+type Code interface {
+	uint8 | uint16
+}
+
+// mapDelta returns the delta index of c in a two-stage table.
+func mapDelta(index, blocks []const uint8, c uint32) uint8 {
+	if int(c>>5) >= len(index) {
+		return 0
+	}
+	return blocks[int(index[c>>5])*32+int(c&31)]
+}
+
+// SimpleFold is the simple case folding (CaseFolding.txt C and S) of r:
+// Canonicalize with u or v and i.
+func SimpleFold(r rune) rune {
+	if uint32(r) < 128 {
+		if uint32(r)-'A' < 26 {
+			return r + 32
+		}
+		return r
+	}
+	return r + foldDeltas[mapDelta(foldIndex, foldBlocks, uint32(r))]
+}
+
+// LegacyFold is Canonicalize with i but without u or v: the upper case of the
+// code unit c when that is one code unit and does not go from non-ASCII to
+// ASCII.
+func LegacyFold(c uint16) uint16 {
+	if c < 128 {
+		if uint32(c)-'a' < 26 {
+			return c - 32
+		}
+		return c
+	}
+	return uint16(int32(c) + legacyDeltas[mapDelta(legacyIndex, legacyBlocks, uint32(c))])
+}
+
+// AppendEquivalents appends the ranges of code points that are equal, ignoring
+// case, to some code point of [lo, hi] and differ from it. unicode selects
+// SimpleFold, otherwise LegacyFold decides. The ranges are in no order and may
+// overlap each other and [lo, hi].
+func AppendEquivalents(dst *Vec[Range], lo, hi rune, unicode bool) {
+	runs := legacyRuns
+	if unicode {
+		runs = foldRuns
+	}
+	// Runs are sorted by lo, and none is long: start where a run could still
+	// reach lo.
+	a, b := 0, len(runs)
+	for a < b {
+		m := (a + b) / 2
+		if runs[m].lo+maxRun < lo {
+			a = m + 1
+		} else {
+			b = m
+		}
+	}
+	for ; a < len(runs) && runs[a].lo <= hi; a++ {
+		x := runs[a]
+		if x.hi < lo {
+			continue
+		}
+		l, h := x.lo, x.hi
+		if l < lo {
+			l = lo
+			if x.step == 2 && (l-x.lo)&1 != 0 {
+				l++
+			}
+		}
+		if h > hi {
+			h = hi
+			if x.step == 2 && (h-x.lo)&1 != 0 {
+				h--
+			}
+		}
+		if l > h {
+			continue
+		}
+		if x.step == 1 {
+			*dst = append(*dst, Range{l + x.delta, h + x.delta})
+			continue
+		}
+		for c := l; c <= h; c += 2 {
+			*dst = append(*dst, Range{c + x.delta, c + x.delta})
+		}
+	}
+}
+
+func findSpecial(c uint16) *const specialCase {
+	lo, hi := 0, len(upperSpecial)-1
+	for lo < hi {
+		m := (lo + hi) / 2
+		if upperSpecial[m].from < c {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	return &upperSpecial[lo]
+}
+
+func appendRune(dst *Vec[uint16], r rune) {
+	if r >= 0x10000 {
+		*dst = append(*dst, uint16(0xd800+(r-0x10000)>>10), uint16(0xdc00+(r-0x10000)&0x3ff))
+		return
+	}
+	*dst = append(*dst, uint16(r))
+}
+
+// decode returns the code point at i and its length; a lone surrogate is
+// itself.
+func decode[C Code](s []const C, i int) (rune, int) {
+	c := rune(s[i])
+	if c&^0x3ff == 0xd800 && i+1 < len(s) {
+		d := rune(s[i+1])
+		if d&^0x3ff == 0xdc00 {
+			return (c-0xd800)<<10 + d - 0xdc00 + 0x10000, 2
+		}
+	}
+	return c, 1
+}
+
+// SimpleUpper is the upper case of r when that is one code point, else r.
+func SimpleUpper(r rune) rune {
+	if uint32(r) < 128 {
+		if uint32(r)-'a' < 26 {
+			return r - 32
+		}
+		return r
+	}
+	d := mapDelta(upperIndex, upperBlocks, uint32(r))
+	if d == 255 {
+		return r
+	}
+	return r + upperDeltas[d]
+}
+
+// SimpleLower is the lower case of r when that is one code point, else r.
+func SimpleLower(r rune) rune {
+	if uint32(r) < 128 {
+		if uint32(r)-'A' < 26 {
+			return r + 32
+		}
+		return r
+	}
+	d := mapDelta(lowerIndex, lowerBlocks, uint32(r))
+	if d == 255 {
+		return r
+	}
+	return r + lowerDeltas[d]
+}
+
+// AppendUpper appends String.prototype.toUpperCase of s.
+func AppendUpper[C Code](dst *Vec[uint16], s []const C) {
+	for i := 0; i < len(s); {
+		c := uint32(s[i])
+		if c < 128 {
+			if c-'a' < 26 {
+				c -= 32
+			}
+			*dst = append(*dst, uint16(c))
+			i++
+			continue
+		}
+		r, n := decode(s, i)
+		i += n
+		d := mapDelta(upperIndex, upperBlocks, uint32(r))
+		if d == 255 {
+			x := findSpecial(uint16(r))
+			for k := 0; k < int(x.n); k++ {
+				*dst = append(*dst, x.to[k])
+			}
+			continue
+		}
+		appendRune(dst, r+upperDeltas[d])
+	}
+}
+
+// AppendUpper8 appends the upper case of a Latin-1 string when that is Latin-1
+// too. It returns false, with dst partly written, for ÿ and µ, whose upper
+// case is not: use AppendUpper then.
+func AppendUpper8(dst *Vec[uint8], s []const uint8) bool {
+	for _, c := range s {
+		switch {
+		case c-'a' < 26 || c >= 0xe0 && c != 0xf7 && c != 0xff:
+			*dst = append(*dst, c-32)
+		case c == 0xdf:
+			*dst = append(*dst, 'S', 'S')
+		case c == 0xb5 || c == 0xff:
+			return false
+		default:
+			*dst = append(*dst, c)
+		}
+	}
+	return true
+}
+
+// Lower8 is the lower case of a Latin-1 code unit, always Latin-1.
+func Lower8(c uint8) uint8 {
+	if c-'A' < 26 || c-0xc0 < 31 && c != 0xd7 {
+		return c + 32
+	}
+	return c
+}
+
+// AppendLower appends String.prototype.toLowerCase of s. For Latin-1 strings
+// Lower8 on every unit gives the same.
+func AppendLower[C Code](dst *Vec[uint16], s []const C) {
+	for i := 0; i < len(s); {
+		c := uint32(s[i])
+		if c < 128 {
+			if c-'A' < 26 {
+				c += 32
+			}
+			*dst = append(*dst, uint16(c))
+			i++
+			continue
+		}
+		if c == 0x3a3 {
+			if finalSigma(s, i) {
+				*dst = append(*dst, 0x3c2)
+			} else {
+				*dst = append(*dst, 0x3c3)
+			}
+			i++
+			continue
+		}
+		r, n := decode(s, i)
+		i += n
+		d := mapDelta(lowerIndex, lowerBlocks, uint32(r))
+		if d == 255 { // U+0130 is the only one
+			*dst = append(*dst, 'i', 0x307)
+			continue
+		}
+		appendRune(dst, r+lowerDeltas[d])
+	}
+}
+
+// finalSigma is the Final_Sigma condition of SpecialCasing for the sigma at i:
+// a cased letter before, none after, ignoring Case_Ignorable characters.
+func finalSigma[C Code](s []const C, i int) bool {
+	before := false
+	for j := i; j > 0; {
+		j--
+		r := rune(s[j])
+		if r&^0x3ff == 0xdc00 && j > 0 && rune(s[j-1])&^0x3ff == 0xd800 {
+			j--
+			r, _ = decode(s, j)
+		}
+		if inBitmap(caseIgnorableIndex, caseIgnorableBits, r) {
+			continue
+		}
+		before = inBitmap(casedIndex, casedBits, r)
+		break
+	}
+	if !before {
+		return false
+	}
+	for j := i + 1; j < len(s); {
+		r, n := decode(s, j)
+		j += n
+		if inBitmap(caseIgnorableIndex, caseIgnorableBits, r) {
+			continue
+		}
+		return !inBitmap(casedIndex, casedBits, r)
+	}
+	return true
+}

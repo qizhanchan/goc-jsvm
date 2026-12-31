@@ -1,0 +1,2366 @@
+package vm
+
+import "github.com/qizhanchan/goc-jsvm/asm"
+
+// The machine code of the first tier (docs/design.md §7): each instruction is
+// translated by itself. Registers stay on the JS stack and frames are the
+// interpreter's, so either side can take over at any instruction.
+//
+// Machine registers:
+//
+//	X19 vm    X20 the frame    X21 its registers    X22 numTag
+//
+// A function is entered with its frame pushed and leaves with it popped and
+// the result, or Exc, in X0. X20 and X21 are the caller's again then; the
+// other callee-saved registers (X23–X28, D8–D15) belong to the second tier,
+// which saves what it uses.
+
+const (
+	xVM    = asm.X19
+	xFrame = asm.X20
+	xRegs  = asm.X21
+	xNum   = asm.X22
+)
+
+// Offsets in Frame, State and Code; jitCheck compares them with the structs.
+const (
+	ofRegs   = 0
+	ofArgs   = 8
+	ofFn     = 16
+	ofCode   = 24
+	ofPC     = 32
+	ofEnv    = 40
+	ofNT     = 48
+	ofArgc   = 64
+	ofFlags  = 72
+	ofRealm  = 80
+	osIntr   = 8
+	osProto  = 12
+	osEpoch  = 16
+	osColor  = 20
+	osShapes = 24
+	osRealm  = 40
+	osSP     = 48
+	osSPLim  = 56
+	osFrame  = 64
+	osFrEnd  = 72
+	osLow    = 80
+	osFree   = 88
+	osNoEl   = 32
+	osKeep   = 420
+	ocIns    = 0
+	ocProf   = 24
+	ocNRegs  = 36
+	ocNPar   = 40
+	ocFlags  = 44
+	ocHeat   = 52
+	ocEntry  = 56
+	ocClear  = 104
+	oiKey    = 8
+	oiNew    = 16
+	oiOff    = 20
+	oiEpoch  = 24
+	oiFlag   = 28
+	oiHolder = 32
+	oiNext   = 40
+)
+
+func jitCheck() {
+	b := Box(State{})
+	p := unsafe.Of(&b).Addr()
+	ok := unsafe.Of(&b.interrupt).Addr()-p == osIntr && unsafe.Of(&b.protoElems).Addr()-p == osProto &&
+		unsafe.Of(&b.epoch).Addr()-p == osEpoch && unsafe.Of(&b.color).Addr()-p == osColor && unsafe.Of(&b.shapeTab).Addr()-p == osShapes && unsafe.Of(&b.realm).Addr()-p == osRealm &&
+		unsafe.Of(&b.sp).Addr()-p == osSP && unsafe.Of(&b.spLimit).Addr()-p == osSPLim &&
+		unsafe.Of(&b.frame).Addr()-p == osFrame && unsafe.Of(&b.frameEnd).Addr()-p == osFrEnd &&
+		unsafe.Of(&b.stackLow).Addr()-p == osLow && unsafe.Of(&b.free).Addr()-p == osFree && unsafe.Of(&b.noElems).Addr()-p == osNoEl &&
+		unsafe.Of(&b.keepArgs).Addr()-p == osKeep
+	c := Box(Code{})
+	q := unsafe.Of(&c).Addr()
+	ok = ok && unsafe.Of(&c.ins).Addr()-q == ocIns && unsafe.Of(&c.prof).Addr()-q == ocProf &&
+		unsafe.Of(&c.nregs).Addr()-q == ocNRegs && unsafe.Of(&c.nparams).Addr()-q == ocNPar &&
+		unsafe.Of(&c.flags).Addr()-q == ocFlags && unsafe.Of(&c.heat).Addr()-q == ocHeat &&
+		unsafe.Of(&c.entry).Addr()-q == ocEntry && unsafe.Of(&c.osr).Addr()-q == ocOsr && unsafe.Of(&c.base).Addr()-q == ocBase && unsafe.Of(&c.res).Addr()-q == ocRes && unsafe.Of(&c.cleared).Addr()-q == ocClear
+	f := Box(Frame{})
+	r := unsafe.Of(&f).Addr()
+	ok = ok && unsafe.Of(&f.args).Addr()-r == ofArgs && unsafe.Of(&f.fn).Addr()-r == ofFn && unsafe.Of(&f.code).Addr()-r == ofCode &&
+		unsafe.Of(&f.pc).Addr()-r == ofPC && unsafe.Of(&f.co).Addr()-r == ofCo && unsafe.Of(&f.dst).Addr()-r == ofDst && unsafe.Of(&f.env).Addr()-r == ofEnv && unsafe.Of(&f.newTarget).Addr()-r == ofNT &&
+		unsafe.Of(&f.argc).Addr()-r == ofArgc && unsafe.Of(&f.flags).Addr()-r == ofFlags && unsafe.Of(&f.realm).Addr()-r == ofRealm
+	i := Box(IC{})
+	t := unsafe.Of(&i).Addr()
+	ok = ok && unsafe.Of(&i.flag).Addr()-t == oiFlag && unsafe.Of(&i.kind).Addr()-t == 4 && unsafe.Of(&i.key).Addr()-t == oiKey && unsafe.Of(&i.newShape).Addr()-t == oiNew &&
+		unsafe.Of(&i.off).Addr()-t == oiOff && unsafe.Of(&i.epoch).Addr()-t == oiEpoch && unsafe.Of(&i.holder).Addr()-t == oiHolder &&
+		unsafe.Of(&i.next).Addr()-t == oiNext
+	if !ok {
+		panic("goc-jsvm: the layout of a struct has changed")
+	}
+}
+
+type jitState struct {
+	optWork int // nodes that went through the second tier's compiler
+	space asm.CodeSpace
+	as    uintptr // *asm.Asm
+	mega  uintptr // State.stubCache
+	full  bool // no room for more code
+	// Entry points of the shared code.
+	enter   uintptr
+	osr     uintptr
+	call    uintptr
+	new_    uintptr
+	interp  uintptr
+	throw   uintptr
+	leave   uintptr
+	ret     uintptr
+	getIC   uintptr
+	setIC   uintptr
+	instOf  uintptr
+	truthy  uintptr
+	num     [4]uintptr // + - * / of numbers
+	cmp     [4]uintptr // < <= > >=
+	seq     uintptr
+	seqNote uintptr
+	eqNote  uintptr
+	obj     uintptr
+	push    uintptr
+	callArr [3]uintptr // f(...a), f.apply(t, a), f(x, y, ...a)
+	busy    bool // compiling with the second tier
+	add     uintptr
+	forNext uintptr
+	getKey  uintptr
+	setKey  uintptr
+	typeof  uintptr
+	eqAny   uintptr
+	eq      uintptr
+	arr     uintptr
+	val     Value // what jUnwind returns besides
+	optOut  uintptr
+	og      uintptr // *ograph
+	noIC    IC // for calls without a cache
+	gen     uintptr // see jit_gen.goc
+	genIn   uintptr
+	yield   uintptr
+	awaitOut    uintptr // see jit_await.goc
+	awaitIn     uintptr
+	call1       uintptr
+	promResolve uintptr
+	promThen    uintptr
+	promSettle  uintptr
+	collNext    [2]uintptr // see jit_coll.goc
+	genStart    uintptr
+	bg          uintptr // *bgOpt: background Tier-2 compiler
+	wasmStrs Vec[wasmStrEntry]
+}
+
+type wasmStrEntry struct {
+	which int
+	sig   uint32
+	code  uintptr
+}
+
+const jitSpace = 64 << 20
+
+func asmAt(p uintptr) *asm.Asm { return unsafe(unsafe.FromAddr[asm.Asm](p).Raw()) }
+
+func (vm VM) jitInit() {
+	if vm.x().opts.NoJIT || !asm.Available() {
+		return
+	}
+	jitCheck()
+	sp := asm.NewCodeSpace(jitSpace)
+	if sp == nil {
+		return
+	}
+	js := jitState{mega: vm.s().stubCache, space: move sp, as: unsafe.Leak(Box(asm.Asm{})).Addr()}
+	vm.x().jit = unsafe.Leak(Box(move js)).Addr()
+	vm.j().stubs(vm)
+	{
+		j := vm.j()
+		mapCode("stub", "call", j.call, j.space.SizeOf(j.call))
+		mapCode("stub", "new", j.new_, j.space.SizeOf(j.new_))
+		mapCode("stub", "getIC", j.getIC, j.space.SizeOf(j.getIC))
+		mapCode("stub", "setIC", j.setIC, j.space.SizeOf(j.setIC))
+		mapCode("stub", "instOf", j.instOf, j.space.SizeOf(j.instOf))
+		mapCode("stub", "truthy", j.truthy, j.space.SizeOf(j.truthy))
+		mapCode("stub", "seq", j.seq, j.space.SizeOf(j.seq))
+		mapCode("stub", "typeof", j.typeof, j.space.SizeOf(j.typeof))
+		mapCode("stub", "eq", j.eq, j.space.SizeOf(j.eq))
+		mapCode("stub", "push", j.push, j.space.SizeOf(j.push))
+		mapCode("stub", "forNext", j.forNext, j.space.SizeOf(j.forNext))
+		mapCode("stub", "getKey", j.getKey, j.space.SizeOf(j.getKey))
+		mapCode("stub", "obj", j.obj, j.space.SizeOf(j.obj))
+		mapCode("stub", "add", j.num[0], j.space.SizeOf(j.num[0]))
+	}
+	vm.s().jitOn = 1
+	if vm.x().opts.Eager {
+		vm.s().jitOn = 2
+	}
+}
+
+func (vm VM) j() *jitState { return unsafe(unsafe.FromAddr[jitState](vm.x().jit).Raw()) }
+
+func (vm VM) jitClose() {
+	x := vm.x()
+	if x.jit == 0 {
+		return
+	}
+	vm.bgOptClose()
+	j := unsafe(unsafe.Adopt(unsafe.FromAddr[jitState](x.jit)))
+	x.jit = 0
+	if j.og != 0 {
+		g := unsafe(unsafe.Adopt(unsafe.FromAddr[ograph](j.og)))
+		g.n.Clear()
+	}
+	a := unsafe(unsafe.Adopt(unsafe.FromAddr[asm.Asm](j.as)))
+	a.Reset()
+}
+
+// jitRun runs the current frame, from f.pc on, as machine code until it has
+// returned: the frame is popped, the result is its value or Exc.
+func (vm VM) jitRun(f *const Frame, code *Code) Value {
+	j := vm.j()
+	target := code.entry
+	at := uintptr(0)
+	if f.pc != code.ins {
+		target = j.osr
+		at = code.base + uintptr(ld32(code.osr+(f.pc-code.ins)/8*4))
+		if p := vm.resumeCode(f, code); p != 0 {
+			target = p
+		}
+	}
+	r := Value(unsafe(asm.Call4(j.enter, uint64(vm), uint64(unsafe.Of(f).Addr()), uint64(target), uint64(at))))
+	s := vm.s()
+	c := frameAt(s.frame)
+	if c.code != 0 {
+		s.sp = c.regs + uintptr(unsafe(unsafe.FromAddr[Code](c.code).Raw()).nregs)*8
+	}
+	return r
+}
+
+// jitRunBase is the same in the first tier only.
+func (vm VM) jitRunBase(f *const Frame, code *const Code) Value {
+	j := vm.j()
+	at := code.base + uintptr(ld32(code.osr+(f.pc-code.ins)/8*4))
+	return Value(unsafe(asm.Call4(j.enter, uint64(vm), uint64(unsafe.Of(f).Addr()), uint64(j.osr), uint64(at))))
+}
+
+// resumeCode is the second tier's code to go on in with a coroutine, 0 if there
+// is none: each place where it stops has its own.
+func (vm VM) resumeCode(f *const Frame, code *Code) uintptr {
+	if code.flags&(cfGenerator|cfAsync) == 0 {
+		return 0
+	}
+	at := int32((f.pc - code.ins) / 8)
+	if code.res != 0 {
+		// What setRes noted, without the search.
+		if p := ldp(code.res + uintptr(at)*8); p != 0 {
+			if p == resBase {
+				return 0
+			}
+			return p
+		}
+	}
+	n := len(code.dataRef().loops)
+	for i := 0; i < n; i++ {
+		if l := code.dataRef().loops[i]; l.pc == at {
+			return l.at
+		}
+	}
+	if code.heat -= callOpt; code.heat > 0 || n > 60 {
+		return 0
+	}
+	if op := iop(ld64(f.pc - 8)); op != opYield && op != opAwait && op != opGenStart && (op != opJSEq || iop(ld64(f.pc-40)) != opYield) {
+		return 0
+	}
+	return jTierOpt(vm, uint64(at))
+}
+
+// tierUp compiles a function that has proved to be used.
+func (vm VM) tierUp(code *Code) {
+	if vm.x().jit != 0 {
+		if j := vm.j(); j.bg != 0 && bgAt(j.bg).readyFlag.Load() != 0 {
+			vm.drainOpt()
+		}
+	}
+	if code.entry != 0 {
+		return // by a call made from the loop the interpreter is still in; the counter is the first tier's now
+	}
+	if vm.s().jitOn <= 0 || code.jitState != 0 || !vm.jitCompile(code) {
+		code.heat = 1 << 30
+		return
+	}
+	code.heat = heatOpt
+	if vm.x().opts.EagerOpt {
+		code.heat = 16
+	}
+}
+
+const (
+	heatOpt   = 4000 // rounds of loops, calls count callOpt
+	callOpt   = 4
+	maxDeopts = 8 // of one piece of code before it is made anew
+	maxTries  = 8
+	maxRelearn = 24 // times code is made anew for what was learned, before that counts as a try too
+)
+
+// Bits of Code.jitState.
+const (
+	jsNoOpt uint32 = 1 << iota
+	jsNoLoops // the same for entering at loops
+	jsNoStart // nor at the start, though a loop had code
+	jsLater   // see VM.later
+	jsTry     // the number of times it was made anew, from here on
+)
+
+const (
+	optFree  = 40000 // so many nodes are compiled before anything has to wait
+	optStep  = 3000  // each time so many more, the wait gets longer by heatOpt
+	optWaits = 32    // up to this
+)
+
+// later tells whether a function that seems worth it should prove so for longer:
+// compiling takes time from the program. In a large one, with many functions
+// that are used a little, more is asked of those that come late.
+func (vm VM) later(c *Code) bool {
+	n := vm.j().optWork
+	if n < optFree || c.jitState&jsLater != 0 || vm.x().opts.EagerOpt {
+		return false
+	}
+	c.jitState |= jsLater
+	c.heat = int32(heatOpt * min(optWaits, 1+(n-optFree)/optStep))
+	return true
+}
+
+// jTierOpt is called when the counter of a function runs out in the first
+// tier, at its start or at a loop (at: the index of the opLoop). It returns
+// the second tier's code to go on in, or 0.
+func jTierOpt(vm VM, at uint64) uintptr {
+	if j := vm.j(); j.bg != 0 && bgAt(j.bg).readyFlag.Load() != 0 {
+		vm.drainOpt()
+	}
+	c := curCode(vm)
+	c.heat = heatOpt
+	if vm.x().opts.NoOpt || c.jitState&jsNoOpt != 0 || vm.s().jitOn < 0 {
+		c.heat = 1 << 30
+		return 0
+	}
+	if at == 0 && ld64(c.ins)&0xffff != opLoop {
+		if c.entry == c.base {
+			if c.jitState&jsNoStart != 0 || vm.later(c) {
+				return 0
+			}
+			if vm.bgOptEnabled() {
+				return vm.queueOpt(c, 0)
+			}
+			p := vm.optCompile(c, 0)
+			if p == 0 {
+				c.jitState |= jsNoOpt
+				return 0
+			}
+			c.entry = p
+		}
+		return c.entry
+	}
+	for i := 0; i < len(c.dataRef().loops); i++ {
+		if l := c.dataRef().loops[i]; l.pc == int32(at) {
+			c.heat = 200
+			// The loop is not what makes it hot, or the counter would have run out
+			// at the start: calls should begin in the second tier.
+			if at := l.at; c.entry == c.base && ld64(c.ins)&0xffff != opLoop && c.jitState&jsNoStart == 0 {
+				if vm.later(c) {
+					return at
+				}
+				if vm.bgOptEnabled() {
+					_ = vm.queueOpt(c, 0)
+					return at
+				}
+				p := vm.optCompile(c, 0)
+				if p != 0 {
+					c.entry = p
+				} else {
+					c.jitState |= jsNoStart
+				}
+				return at
+			}
+			return l.at
+		}
+	}
+	if vm.later(c) {
+		return 0
+	}
+	if vm.bgOptEnabled() {
+		return vm.queueOpt(c, int32(at))
+	}
+	p := vm.optCompile(c, int32(at))
+	d := c.dataRef()
+	d.loops = append(d.loops, loopCode{int32(at), p})
+	c.setRes(int32(at), p)
+	return p
+}
+
+// loopCode is second tier code entered at a loop.
+type loopCode struct {
+	pc int32
+	at uintptr // 0: it could not be made
+}
+
+// noteDeopt counts how often the second tier's code of a function had to give
+// up; f is the innermost frame, at the instruction that did not go as before.
+func (vm VM) noteDeopt(c *Code, f *const Frame) {
+	op := iop(ld64(f.pc))
+	if op == opLoop && f.code == unsafe.Of(c).Addr() {
+		// What the loop was entered with is not what its code was made for: that
+		// code is of no use any more, the next time it is made anew.
+		at := int32((f.pc - c.ins) / 8)
+		l := &c.dataRef().loops
+		for i := 0; i < len(l); i++ {
+			if l[i].pc == at && l[i].at != 0 {
+				l[i] = l[len(l)-1]
+				l.Truncate(len(l) - 1)
+				if c.res != 0 {
+					stp(c.res+uintptr(at)*8, 0)
+				}
+				c.deopts++
+				break
+			}
+		}
+		if c.deopts < maxDeopts {
+			return
+		}
+		op = opNop
+	}
+	if op == opLoop || op == opThrow || op == opThrowMsg || op == opGenStart || op == opYield || op == opAwait {
+		return
+	}
+	if optTrace != "" {
+		in := unsafe(unsafe.FromAddr[Code](f.code).Raw())
+		println_("deopt", vm.goStr(Str(ldv(c.info+inName))), "in", vm.goStr(Str(ldv(in.info+inName))), (f.pc-in.ins)/8, "op", op, "profile", ld8(in.prof+(f.pc-in.ins)/8), "rB", vm.operandText(ldv(f.regs+uintptr(iB(ld64(f.pc)))*8)), "rC", iC(ld64(f.pc)))
+		if op == opGetElem || op >= opAdd && op <= opShr {
+			println_("  rC", vm.operandText(ldv(f.regs+uintptr(iC(ld64(f.pc)))*8)))
+		}
+	}
+	// How often it may still fail before it is made anew: what the first tier's
+	// caches learn of, or the profile now knows, is in the next code for sure.
+	limit := uint32(maxDeopts)
+	soon := false
+	if op != opNop {
+		if vm.learn(f, op) {
+			limit, soon = 1, true
+		} else if op == opGetProp || op == opSetProp || op == opGetLen || op == opCall || op >= opEq && op <= opSNe || op >= opJEq && op <= opJSNe {
+			limit, soon = 2, true
+		}
+		c.deopts++
+	}
+	if c.deopts < limit {
+		return
+	}
+	// Forget it and learn again.
+	c.deopts = 0
+	c.heat = heatOpt / 2
+	if d := c.dataRef(); soon && d.relearn < maxRelearn {
+		// Not a sign that guessing is in vain here.
+		d.relearn++
+		c.heat = heatOpt / 4
+	} else {
+		c.jitState += jsTry
+	}
+	if c.jitState/jsTry >= maxTries {
+		c.jitState |= jsNoOpt
+	}
+	c.jitState &^= jsLater
+	if c.entry != c.base {
+		c.entry = c.base // the code may still be running: it stays
+	}
+	c.dataRef().bgGen++
+	c.dataRef().loops.Clear()
+	c.clearRes()
+}
+
+// learn notes what the first tier would not, and tells whether that is news: its fast paths say nothing of a plain
+// array where typed ones were seen, nor of the property of a number.
+func (vm VM) learn(f *const Frame, op int) bool {
+	c := unsafe(unsafe.FromAddr[Code](f.code).Raw())
+	w := ld64(f.pc)
+	at := c.prof + (f.pc-c.ins)/8
+	// What still fails at the same place after the code was made anew is not
+	// learned in any other way: pfOther makes the second tier guess nothing there.
+	again := false
+	d := c.dataRef()
+	if pc := int32((f.pc - c.ins) / 8); d.lastDeopt == pc {
+		d.sameDeopt++
+		again = d.sameDeopt >= maxDeopts+2
+	} else {
+		d.lastDeopt, d.sameDeopt = pc, 0
+	}
+	r := iB(w)
+	switch op {
+	case opGetElem, opGetProp, opGetLen:
+	case opSetElem, opSetProp:
+		r = iA(w)
+	case opSloppyThis:
+		return setOther(at) // this is no object
+	case opCall, opGetGlobal:
+		if op == opCall && iB(w) == 1 && ld8(at)&pfHole == 0 {
+			// charCodeAt and codePointAt of a place that is not in the string: see bld.charCode.
+			base := f.regs + uintptr(iA(w))*8
+			if g, t := ldv(base), ldv(base+8); g.isKind(KFunc) && t.isStr() {
+				if n := ldp(Obj(g).info() + inNative); n == rawFn(strCharCodeAt) || n == rawFn(strCodePointAt) {
+					if i := ldv(base + 16); i.isInt() && uint(uint32(i.int())) >= uint(Str(t).len()) {
+						st8(at, ld8(at)|pfHole)
+						return true
+					}
+				}
+			}
+		}
+		return again && setOther(at)
+	default:
+		return false
+	}
+	v := ldv(f.regs + uintptr(r)*8)
+	bad := !v.isCell() || again
+	if op == opGetElem || op == opSetElem {
+		p := ld8(at)
+		if p&15 == pfTyped && !bad && v.isKind(KArray) {
+			// Now and then a plain array, see bld.mixProf: so it will be where else this register is looked into.
+			for i := uintptr(0); i < uintptr(c.nins); i++ {
+				x := ld64(c.ins + i*8)
+				if q := ld8(c.prof + i); q == p && (iop(x) == opGetElem && iB(x) == r || iop(x) == opSetElem && iA(x) == r) {
+					st8(c.prof+i, p|pfMiss)
+				}
+			}
+			return true
+		}
+		bad = bad || p&pfTyped != 0 && !(p&15 == pfTyped && v.isKind(KTyped) && uint8(Obj(v).f(tyKind).int()+1) == p>>4)
+	}
+	if op == opGetLen && v.isCell() {
+		k := kindOf(uintptr(v))
+		bad = bad || k != KStr && k != KArray && !(k == KTyped && Obj(v).f(tyFixed) != Undefined)
+	}
+	return bad && setOther(at)
+}
+
+// setOther sets pfOther in a profile byte and tells whether it was not set.
+func setOther(at uintptr) bool {
+	p := ld8(at)
+	st8(at, p|pfOther)
+	return p&pfOther == 0
+}
+
+func (vm VM) operandText(v Value) string {
+	switch {
+	case v.isInt():
+		return itoa(int(v.int()))
+	case v.isNum():
+		return "double"
+	case !v.isCell():
+		return "special " + itoa(int(v))
+	}
+	return "kind " + itoa(int(kindOf(uintptr(v)))) + " flags " + itoa(int(flagsOf(uintptr(v)))) + " shape " + itoa(int(ld32(uintptr(v))))
+}
+
+func (vm VM) dropMachine(c *const Code) {
+	if c.base != 0 {
+		j := vm.j()
+		if c.entry != c.base && c.entry != 0 {
+			j.space.Free(c.entry)
+		}
+		l := &c.dataRef().loops
+		for i := 0; i < len(l); i++ {
+			if l[i].at != 0 {
+				j.space.Free(l[i].at)
+			}
+		}
+		j.space.Free(c.base)
+		unsafe(cFree(c.osr))
+	}
+	if c.res != 0 {
+		unsafe(cFree(c.res))
+	}
+}
+
+// --- what machine code calls ---
+
+func curCode(vm VM) *Code { return unsafe(unsafe.FromAddr[Code](frameAt(vm.s().frame).code).Raw()) }
+
+func b2v(b bool) uint64 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// jSlow runs the instruction at pc and returns where to go on, 0 if it threw.
+func jSlow(vm VM, pc uintptr) uintptr {
+	f := frameAt(vm.s().frame)
+	code := unsafe(unsafe.FromAddr[Code](f.code).Raw())
+	at := pc + 8
+	if !vm.slowOp(f, code, ld64(pc), &at) {
+		return 0
+	}
+	return code.base + uintptr(ld32(code.osr+(at-code.ins)/8*4))
+}
+
+// jUnwind looks for the handler of the pending exception in the current frame:
+// it returns where to go on, or 0 with the frame popped and the result in
+// jitState.val.
+func jUnwind(vm VM) uintptr {
+	s := vm.s()
+	f := frameAt(s.frame)
+	code := unsafe(unsafe.FromAddr[Code](f.code).Raw())
+	if vm.findHandler(f, code) {
+		return code.base + uintptr(ld32(code.osr+(f.pc-code.ins)/8*4))
+	}
+	vm.j().val = vm.unwound(f, code)
+	return 0
+}
+
+// unwound pops a frame that does not catch the pending exception. It returns
+// what its caller gets: Exc, or what an async function returns all the same.
+func (vm VM) unwound(f *Frame, code *const Code) Value {
+	r := Exc
+	if code.flags&cfAsync != 0 && vm.s().interrupt&intTerminate == 0 {
+		r = vm.asyncThrow(f, code)
+	}
+	if r == Exc && f.co != Empty {
+		vm.genDone(f)
+	}
+	vm.pop(f)
+	return r
+}
+
+// jRet is the return of a frame that needs more than being popped. NotFound
+// means that it threw instead.
+func jRet(vm VM, ret Value) Value {
+	f := frameAt(vm.s().frame)
+	code := unsafe(unsafe.FromAddr[Code](f.code).Raw())
+	if f.flags&frNew != 0 && !ret.isObj() && code.flags&cfDerived == 0 {
+		ret = ldv(f.args - 8)
+	}
+	if code.flags&cfAsync != 0 {
+		ret = vm.asyncReturn(f, code, ret)
+		if ret == Exc {
+			return NotFound
+		}
+	} else if f.co != Empty {
+		vm.genDone(f)
+	}
+	vm.pop(f)
+	return ret
+}
+
+// jSuspend runs opGenStart, opYield or opAwait at pc: the frame is popped, or
+// the result NotFound if it threw.
+func jSuspend(vm VM, pc uintptr) Value {
+	f := frameAt(vm.s().frame)
+	code := unsafe(unsafe.FromAddr[Code](f.code).Raw())
+	w := ld64(pc)
+	f.pc = pc + 8
+	r := Undefined
+	op := iop(w)
+	if op == opBreak {
+		op = vm.realOp(pc, w)
+	}
+	switch op {
+	case opGenStart:
+		r = vm.genStart(f, code, w>>48 != 0)
+	case opYield:
+		r = ldv(f.regs + uintptr(iA(w))*8)
+		vm.suspend(f, code, iC(w))
+		vm.pop(f)
+		return r
+	default:
+		r = vm.awaitOp(f, code, ldv(f.regs+uintptr(iA(w))*8))
+	}
+	if r == Exc {
+		return NotFound
+	}
+	vm.pop(f)
+	return r
+}
+
+func jGet(vm VM, v Value, p uintptr) Value { return vm.getIC(v, p, curCode(vm).info) }
+
+func jSet(vm VM, o Value, p uintptr, v Value) uint64 {
+	c := curCode(vm)
+	return b2v(vm.setIC(o, v, p, c.info, c.flags&cfStrict != 0))
+}
+
+func jDefField(vm VM, o Value, p uintptr, v Value) uint64 {
+	vm.defIC(Obj(o), v, p)
+	return 1
+}
+
+func jGetElem(vm VM, a, k Value) Value {
+	c := curCode(vm)
+	at := c.prof + (frameAt(vm.s().frame).pc-c.ins)/8 - 1
+	vm.noteElem(at, a, k, true)
+	return vm.getElem(a, k)
+}
+
+// plainArray: an array like a literal makes, with dense elements.
+func (vm VM) plainArray(a Value) bool {
+	return a.isKind(KArray) && Obj(a).shapeID() == Shape(vm.in(rArrayShape)).id() && !Obj(a).has(OFExotic|OFSparse)
+}
+
+// noteElem adds to the profile (at) an access that is not simply to an element
+// there is: to a typed array, its element type then goes with it, to the place
+// after the last element, or anything else.
+func (vm VM) noteElem(at uintptr, a, k Value, get bool) {
+	old := ld8(at)
+	t := pfOther
+	if k.isInt() {
+		if a.isKind(KTyped) {
+			t = pfTyped | uint8(Obj(a).f(tyKind).int()+1)<<4
+			if old>>4 != 0 && old>>4 != t>>4 {
+				t = pfOther
+			}
+		} else if old&pfTyped != 0 && a.isKind(KArray) && uint(k.int()) < uint(ld32(ldp(uintptr(a)+objElems)+8)) && !Obj(a).has(OFExotic|OFSparse) {
+			t = pfMiss // see bld.mixProf
+		} else if get {
+			if vm.plainArray(a) && k.int() >= 0 && vm.s().protoElems == 0 && old>>4 == 0 {
+				t = pfMiss
+			}
+		} else if a.isKind(KArray) && k.int() >= 0 && old>>4 == 0 && (Obj(a).arrLen() == uint32(k.int()) || vm.denseWrite(Obj(a)) && uint32(k.int()) < Obj(a).arrLen()) {
+			t = pfAppend
+		}
+	}
+	st8(at, old|t)
+}
+
+func jSetElem(vm VM, a, k, v Value) uint64 {
+	c := curCode(vm)
+	at := c.prof + (frameAt(vm.s().frame).pc-c.ins)/8 - 1
+	vm.noteElem(at, a, k, false)
+	return b2v(vm.setElem(a, k, v, c.flags&cfStrict != 0))
+}
+
+// jPutElem stores where cg.putElem has no room or place for it; 0: not so simple.
+func jPutElem(vm VM, a Value, i uint32, v Value) uint64 {
+	o := Obj(a)
+	if int32(i) < 0 || !vm.denseWrite(o) || !vm.staysDense(o.elems(), i) {
+		return 0
+	}
+	vm.setElemRaw(o, i, v)
+	if i >= o.arrLen() {
+		o.setArrLen(i + 1)
+	}
+	return 1
+}
+
+func jGetGlobal(vm VM, p uintptr) Value {
+	c := curCode(vm)
+	return vm.getGlobal(p, c.info, false)
+}
+
+func jTypeofGlobal(vm VM, p uintptr) Value {
+	c := curCode(vm)
+	v := vm.getGlobal(p, c.info, true)
+	if v == Exc {
+		return v
+	}
+	return vm.typeOf(v)
+}
+
+func jSetGlobal(vm VM, p uintptr, v Value) uint64 {
+	return b2v(vm.setGlobal(p, v, curCode(vm).flags&cfStrict != 0))
+}
+
+func jTruthy(vm VM, v Value) uint64 { return b2v(vm.truthy(v)) }
+func jTypeof(vm VM, v Value) Value  { return vm.typeOf(v) }
+
+func jNewEnv(vm VM, parent Value, n uint64) uintptr { return vm.newEnv(parent, int(n)) }
+func jNewRef(vm VM) uintptr                         { return vm.newRef(Empty) }
+func jBarrier(vm VM, c uintptr)                     { vm.barrierSlow(c) }
+func jSloppyThis(vm VM, v Value) Value              { return vm.sloppyThis(v) }
+
+// jArith is an arithmetic instruction whose operands are not both int32, or
+// whose result is not one. pc is behind it.
+// bitProf is what a bit operation notes of operands that are not both numbers.
+func bitProf(a, b Value) uint8 {
+	if (a.isNum() || a.isNullish() || a.isBool()) && (b.isNum() || b.isNullish() || b.isBool()) {
+		return pfOdd
+	}
+	return pfOther
+}
+
+func jArith(vm VM, a, b Value, pc uintptr) Value {
+	return vm.jitArith(a, b, pc)
+}
+
+// jArithOpt is jArith for optimized code, which was made after the profile.
+func jArithOpt(vm VM, a, b Value, pc uintptr) Value {
+	if a.isBig() && b.isBig() {
+		if op := iop(ld64(pc - 8)); op >= opAdd && op <= opShr {
+			return vm.bigArith(op, a, b)
+		}
+	}
+	return vm.jitArith(a, b, pc)
+}
+
+func (vm VM) jitArith(a, b Value, pc uintptr) Value {
+	c := curCode(vm)
+	op := iop(ld64(pc - 8))
+	t := pfOther
+	if a.isNum() && b.isNum() {
+		t = pfDouble
+	} else if op == opBitNot || op >= opAnd && op <= opShr || op >= opAndI && op <= opShrI {
+		t = bitProf(a, b)
+	}
+	at := c.prof + (pc-c.ins)/8 - 1
+	st8(at, ld8(at)|t)
+	if op >= opAdd && op <= opShr && a.isBig() && b.isBig() {
+		return vm.bigArith(op, a, b)
+	}
+	switch op {
+	case opAdd, opAddI:
+		if t == pfDouble {
+			return numV(a.num() + b.num())
+		}
+		return vm.opAdd(a, b)
+	case opSubI:
+		op = opSub
+	case opInc:
+		return vm.incDec(a, 1)
+	case opDec:
+		return vm.incDec(a, -1)
+	case opNeg:
+		return vm.neg(a)
+	case opBitNot:
+		return vm.bitNot(a)
+	case opPlus:
+		return vm.toNumber(a)
+	case opToNumeric:
+		return vm.toNumeric(a)
+	case opAndI, opOrI, opShlI, opSarI, opShrI:
+		op = immToReg(op)
+	default:
+	}
+	return vm.arith(op, a, b)
+}
+
+// jCompare: 0, 1, or 2 if it threw. k is 0 <, 1 <=, 2 >, 3 >=.
+func jCompare(vm VM, a, b Value, pc uintptr, k uint64) uint64 {
+	c := curCode(vm)
+	t := pfOther
+	if a.isNum() && b.isNum() {
+		t = pfDouble
+	}
+	at := c.prof + (pc-c.ins)/8 - 1
+	st8(at, ld8(at)|t)
+	r := vm.compareOp(int(k), a, b)
+	if r < 0 {
+		return 2
+	}
+	return uint64(r)
+}
+
+func jStrictEq(vm VM, a, b Value) uint64 { return b2v(vm.strictEq(a, b)) }
+
+func jLooseEq(vm VM, a, b Value) uint64 {
+	r, ok := vm.looseEq(a, b)
+	if !ok {
+		return 2
+	}
+	return b2v(r)
+}
+
+// sameClass tells whether a == b is what a === b is, as far as oCkEqv can see.
+func sameClass(a, b Value) bool {
+	if a == b || a.isNum() && b.isNum() || a.isBool() && (b.isBool() || b.isNullish()) || b.isBool() && a.isNullish() {
+		return true
+	}
+	if a.isNullish() {
+		a, b = b, a
+	}
+	if b.isNullish() {
+		if !a.isCell() {
+			return a.isNum()
+		}
+		k := kindOf(uintptr(a))
+		return k != KFunc && k != KHost && k != KHostFunc
+	}
+	if !a.isCell() || !b.isCell() {
+		return false
+	}
+	p, q := kindOf(uintptr(a)), kindOf(uintptr(b))
+	return p == q || p >= KObject && q >= KObject
+}
+
+func jLooseEqNote(vm VM, a, b Value) uint64 {
+	if !sameClass(a, b) {
+		c := curCode(vm)
+		at := c.prof + (frameAt(vm.s().frame).pc-c.ins)/8 - 1
+		st8(at, ld8(at)|pfOther)
+	}
+	return jLooseEq(vm, a, b)
+}
+
+func jToStr(vm VM, v Value, prim uint64) Value {
+	if v.isStr() {
+		return v
+	}
+	if prim != 0 {
+		v = vm.toPrim(v, hintDefault)
+		if v == Exc {
+			return Exc
+		}
+	}
+	return vm.toStr(v)
+}
+
+func jConcat(vm VM, base uintptr, n uint64) Value { return vm.concatN(base, int(n)) }
+
+// jLoop is what a loop head does when an interrupt is waiting. 0: it threw,
+// 2: go on in the interpreter, for a debugger was attached.
+func jLoop(vm VM) uint64 {
+	if !vm.checkInterrupt() {
+		return 0
+	}
+	if vm.s().jitOn < 0 {
+		return 2
+	}
+	return 1
+}
+
+// jCall calls what the fast path of a call does not know; ic is the call's
+// cache.
+func jCall(vm VM, base uintptr, argc uint64, ic uintptr) Value {
+	fv := ldv(base)
+	if ic != 0 {
+		icAt(ic).seen = 1
+	}
+	if !isCallable(fv) {
+		return vm.throwCallee(fv, false)
+	}
+	if ic != 0 && kindOf(uintptr(fv)) == KFunc && ic != unsafe.Of(&vm.j().noIC).Addr() {
+		info := Obj(fv).info()
+		if icAt(ic).holder != info {
+			vm.callFeedback(icAt(ic), info, curCode(vm).info)
+		}
+	}
+	return vm.invoke(base, int(argc), Undefined)
+}
+
+// jumpTo tells newStub what to do: with go 1 jump to x, else return x.
+type jumpTo struct {
+	x  uint64
+	go_ uint64
+}
+
+func jEnterNew(vm VM, base uintptr, argc uint64, ic uintptr) jumpTo {
+	fv := ldv(base)
+	icAt(ic).seen = 1
+	if !isCtor(fv) {
+		return jumpTo{uint64(vm.throwCallee(fv, true)), 0}
+	}
+	if kindOf(uintptr(fv)) == KFunc {
+		info := Obj(fv).info()
+		if icAt(ic).key != fv {
+			vm.newFeedback(icAt(ic), fv, curCode(vm).info)
+		}
+		if ldp(info+inNative) == 0 {
+			if vm.stackLowNow() {
+				return jumpTo{uint64(vm.throwOverflow()), 0}
+			}
+			if !vm.push_(base, int(argc&0xffffffff), fv, 0, 0) {
+				return jumpTo{uint64(Exc), 0}
+			}
+			c := curCode(vm)
+			if vm.callTier(c) {
+				return jumpTo{uint64(c.entry), 1}
+			}
+			return jumpTo{uint64(vm.j().interp), 1}
+		}
+	}
+	return jumpTo{uint64(vm.invoke(base, int(argc&0xffffffff), fv)), 0}
+}
+
+func jRun(vm VM) Value { return vm.run() }
+
+// --- shared code ---
+
+// callGo calls such a function with the VM and n more arguments from X1 on.
+func callGo(a *asm.Asm, f uintptr, n int) {
+	for i := n; i > 0; i-- {
+		a.Mov(asm.XReg(i+1), asm.XReg(i))
+	}
+	a.Mov(asm.X1, xVM)
+	a.CallAbs(f)
+}
+
+func (j *jitState) install() uintptr {
+	p := j.space.Install(asmAt(j.as))
+	asmAt(j.as).Reset()
+	if p == 0 {
+		panic("goc-jsvm: no room for the shared machine code")
+	}
+	return p
+}
+
+func (j *jitState) stubs(vm VM) {
+	a := asmAt(j.as)
+	// enter(vm, frame, target, X9)
+	fr := a.Prologue(asm.Frame{GP: 10, FP: 8})
+	a.Mov(xVM, asm.X0)
+	a.Mov(xFrame, asm.X1)
+	a.Ldr(xRegs, asm.Ptr(xFrame, ofRegs))
+	a.LoadConst(xNum, uint64(numTag))
+	a.Mov(asm.X9, asm.X3)
+	a.Blr(asm.X2)
+	a.Epilogue(fr)
+	j.enter = j.install()
+
+	a.Stp(asm.FP, asm.LR, asm.PreIdx(asm.SP, -16))
+	a.Mov(asm.FP, asm.SP)
+	a.Br(asm.X9)
+	j.osr = j.install()
+
+	// leave: the frame is popped already; X0 has the result.
+	a.SubI(xFrame, xFrame, frameSize)
+	a.Ldr(xRegs, asm.Ptr(xFrame, ofRegs))
+	a.Ldp(asm.FP, asm.LR, asm.PostIdx(asm.SP, 16))
+	a.Ret()
+	j.leave = j.install()
+
+	// optOut: X9 is where the first tier goes on, 0 if the frame is gone.
+	gone := a.NewLabel()
+	a.Cbz(asm.X9, gone)
+	a.JumpCode(j.osr)
+	a.Bind(gone)
+	a.LoadConst(asm.X9, uint64(unsafe.Of(&j.val).Addr()))
+	a.Ldr(asm.X0, asm.Ptr(asm.X9, 0))
+	a.SubI(xFrame, xFrame, frameSize)
+	a.Ldr(xRegs, asm.Ptr(xFrame, ofRegs))
+	a.Ret()
+	j.optOut = j.install()
+
+	// throw: an exception is pending.
+	out := a.NewLabel()
+	callGo(a, rawFn(jUnwind), 0)
+	a.Cbz(asm.X0, out)
+	a.Br(asm.X0)
+	a.Bind(out)
+	a.LoadConst(asm.X9, uint64(unsafe.Of(&j.val).Addr()))
+	a.Ldr(asm.X0, asm.Ptr(asm.X9, 0))
+	a.JumpCode(j.leave)
+	j.throw = j.install()
+
+	// ret: return X0 the long way. Fast paths for:
+	// 1. non-derived base constructors in the same realm (frNew only);
+	// 2. same-realm async functions (both synchronous f.co == Empty and
+	//    post-await f.co != Empty returning a non-cell value).
+	bad, slowRet, useThis, popRet := a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel()
+	tryAsync, asyncCo, makeProm, asyncCheckNoThen := a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel()
+	a.Ldr(asm.W9, asm.Ptr(xFrame, ofFlags))
+	a.CmpI(asm.W9, int64(frNew))
+	a.Bcond(asm.NE, tryAsync)
+	a.Ldr(asm.X10, asm.Ptr(xFrame, ofCode))
+	a.Ldr(asm.W11, asm.Ptr(asm.X10, ocFlags))
+	a.TstI(asm.W11, uint64(cfDerived|cfAsync|cfGenerator))
+	a.Bcond(asm.NE, slowRet)
+	cell(a, asm.X0, useThis)
+	a.Ldrb(asm.W9, asm.Ptr(asm.X0, 4))
+	a.CmpI(asm.W9, int64(KObject))
+	a.Bcond(asm.HS, popRet)
+	a.Bind(useThis)
+	a.Ldr(asm.X9, asm.Ptr(xFrame, ofArgs))
+	a.Ldr(asm.X0, asm.Ptr(asm.X9, -8))
+	a.Bind(popRet)
+	a.SubI(xFrame, xFrame, frameSize)
+	a.Str(xFrame, asm.Ptr(xVM, osFrame))
+	a.Ldr(xRegs, asm.Ptr(xFrame, ofRegs))
+	a.Ldp(asm.FP, asm.LR, asm.PostIdx(asm.SP, 16))
+	a.Ret()
+
+	// Fast path for same-realm async function return.
+	a.Bind(tryAsync)
+	a.TstI(asm.W9, uint64(frNew|frRealm))
+	a.Bcond(asm.NE, slowRet)
+	a.Ldr(asm.X10, asm.Ptr(xFrame, ofCode))
+	a.Ldr(asm.W11, asm.Ptr(asm.X10, ocFlags))
+	a.AndI(asm.W11, asm.W11, uint64(cfAsync|cfGenerator))
+	a.CmpI(asm.W11, int64(cfAsync))
+	a.Bcond(asm.NE, slowRet)
+	a.Ldr(asm.X12, asm.Ptr(xFrame, ofCo))
+	a.Cbnz(asm.X12, asyncCo)
+	// Synchronous async return (f.co == Empty): wrap non-thenable return in a fulfilled KPromise.
+	a.TstI(asm.X0, cellMask)
+	a.Bcond(asm.NE, makeProm)
+	a.Cbz(asm.X0, slowRet)
+	a.Ldrb(asm.W11, asm.Ptr(asm.X0, 4))
+	a.CmpI(asm.W11, int64(KObject))
+	a.Bcond(asm.LO, makeProm)
+	a.CmpI(asm.W11, int64(KObject))
+	a.Bcond(asm.NE, slowRet)
+	a.Bind(asyncCheckNoThen)
+	x := vm.x()
+	a.LoadConst(asm.X14, uint64(unsafe.Of(&x.extra.thenShape).Addr()))
+	a.Ldr(asm.W11, asm.Ptr(asm.X14, 0))
+	a.Cbz(asm.W11, slowRet)
+	a.Ldr(asm.W15, asm.Ptr(asm.X0, 0))
+	a.Cmp(asm.W11, asm.W15)
+	a.Bcond(asm.NE, slowRet)
+	a.LoadConst(asm.X14, uint64(unsafe.Of(&x.extra.thenRealm).Addr()))
+	a.Ldr(asm.X11, asm.Ptr(asm.X14, 0))
+	a.Ldr(asm.X15, asm.Ptr(xVM, osRealm))
+	a.Cmp(asm.X11, asm.X15)
+	a.Bcond(asm.NE, slowRet)
+	a.LoadConst(asm.X14, uint64(unsafe.Of(&x.extra.thenEpoch).Addr()))
+	a.Ldr(asm.W11, asm.Ptr(asm.X14, 0))
+	a.Ldr(asm.W15, asm.Ptr(xVM, osEpoch))
+	a.Cmp(asm.W11, asm.W15)
+	a.Bcond(asm.NE, slowRet)
+	a.LoadConst(asm.X14, uint64(unsafe.Of(&x.extra.thenNone).Addr()))
+	a.Ldrb(asm.W11, asm.Ptr(asm.X14, 0))
+	a.Cbz(asm.W11, slowRet)
+	a.Bind(makeProm)
+	prCl := int64(osFree) + int64(vm.h().classOf[(objFields+prCount*8+15)>>4])*8
+	a.Ldr(asm.X13, asm.Ptr(xVM, prCl))
+	a.Cbz(asm.X13, slowRet)
+	a.Ldr(asm.X14, asm.Ptr(asm.X13, 8))
+	a.Str(asm.X14, asm.Ptr(xVM, prCl))
+	a.Ldr(asm.X14, asm.Ptr(xVM, osRealm))
+	a.Ldr(asm.X14, asm.Ptr(asm.X14, int64(valsHdr+rPromiseShape*8)))
+	a.Ldr(asm.W14, asm.Ptr(asm.X14, 0))
+	a.LoadConst(asm.X15, header(0, KPromise, 0, uint8(prCount)))
+	a.Orr(asm.X14, asm.X14, asm.X15)
+	a.Stp(asm.X14, asm.XZR, asm.Ptr(asm.X13, 0))
+	a.Ldr(asm.X14, asm.Ptr(xVM, osNoEl))
+	a.LoadConst(asm.X15, uint64(intV(1)))
+	a.Stp(asm.X14, asm.X15, asm.Ptr(asm.X13, objElems))
+	a.MovImm(asm.X15, uint64(Undefined))
+	a.Stp(asm.X0, asm.X15, asm.Ptr(asm.X13, objFields+prResult*8))
+	a.LoadConst(asm.X14, uint64(False))
+	a.Stp(asm.X14, asm.X15, asm.Ptr(asm.X13, objFields+prHandled*8))
+	a.Mov(asm.X0, asm.X13)
+	a.B(popRet)
+
+	// Post-await async return (f.co != Empty) with a non-cell value: settle coPromise and finish coroutine.
+	a.Bind(asyncCo)
+	a.TstI(asm.X0, cellMask)
+	a.Bcond(asm.EQ, slowRet) // cell (string/object/etc.): let asyncReturn handle barriers/thenables
+	a.Ldr(asm.X13, asm.Ptr(asm.X12, objFields+coPromise*8))
+	cell(a, asm.X13, slowRet)
+	a.Ldr(asm.X14, asm.Ptr(asm.X13, objFields+prState*8))
+	a.LoadConst(asm.X15, uint64(intV(0)))
+	a.Cmp(asm.X14, asm.X15)
+	a.Bcond(asm.NE, slowRet)
+	noReact, isCellReact, enqReact := a.NewLabel(), a.NewLabel(), a.NewLabel()
+	a.Ldr(asm.X15, asm.Ptr(asm.X13, objFields+prReactions*8))
+	a.CmpI(asm.X15, int64(Undefined))
+	a.Bcond(asm.EQ, noReact)
+	a.Ldrb(asm.W17, asm.Ptr(asm.X15, 4))
+	a.CmpI(asm.W17, int64(KObject))
+	a.Bcond(asm.LO, isCellReact)
+	a.MovImm(asm.W16, uint64(jbAwait))
+	a.CmpI(asm.W17, int64(KPromise))
+	a.Bcond(asm.NE, enqReact)
+	a.MovImm(asm.W16, uint64(jbReaction))
+	a.B(enqReact)
+	a.Bind(isCellReact)
+	a.Ldr(asm.X17, asm.Ptr(asm.X15, 8)) // next in reaction list
+	a.CmpI(asm.X17, int64(Undefined))
+	a.Bcond(asm.NE, slowRet)
+	a.MovImm(asm.W16, uint64(jbReaction))
+	a.Bind(enqReact)
+	a.LoadConst(asm.X9, uint64(unsafe.Of(&x.jobs.buf).Addr()))
+	a.Ldp(asm.X10, asm.X11, asm.Ptr(asm.X9, 0))  // buf, room
+	a.Ldp(asm.X17, asm.X14, asm.Ptr(asm.X9, 16)) // head, n
+	a.Cmp(asm.X14, asm.X11)
+	a.Bcond(asm.HS, slowRet)
+	a.Add(asm.X17, asm.X17, asm.X14)
+	a.SubI(asm.X11, asm.X11, 1)
+	a.And(asm.X17, asm.X17, asm.X11)
+	a.AddSh(asm.X17, asm.X17, asm.X17, asm.LSL, 2)
+	a.AddSh(asm.X10, asm.X10, asm.X17, asm.LSL, 3)
+	a.Orr(asm.X16, asm.X16, xNum)
+	a.Stp(asm.X16, asm.X15, asm.Ptr(asm.X10, 0))
+	a.LoadConst(asm.X11, uint64(True))
+	a.Stp(asm.X0, asm.X11, asm.Ptr(asm.X10, 16))
+	a.Ldr(asm.X11, asm.Ptr(xVM, osRealm))
+	a.Str(asm.X11, asm.Ptr(asm.X10, 32))
+	a.AddI(asm.X14, asm.X14, 1)
+	a.Str(asm.X14, asm.Ptr(asm.X9, 24))
+	a.Bind(noReact)
+	a.LoadConst(asm.X14, uint64(intV(csDone)))
+	a.MovImm(asm.X16, uint64(Undefined))
+	a.Str(asm.X14, asm.Ptr(asm.X12, objFields+coState*8))
+	a.Str(asm.X16, asm.Ptr(asm.X12, objFields+coRegs*8))
+	a.LoadConst(asm.X14, uint64(intV(1)))
+	a.Stp(asm.X14, asm.X0, asm.Ptr(asm.X13, objFields+prState*8))
+	a.Str(asm.X16, asm.Ptr(asm.X13, objFields+prReactions*8))
+	a.Mov(asm.X0, asm.X16)
+	a.B(popRet)
+
+	a.Bind(slowRet)
+	a.Mov(asm.X1, asm.X0)
+	callGo(a, rawFn(jRet), 1)
+	a.CmpI(asm.X0, int64(NotFound))
+	a.Bcond(asm.EQ, bad)
+	a.JumpCode(j.leave)
+	a.Bind(bad)
+	a.JumpCode(j.throw)
+	j.ret = j.install()
+
+	j.callStub(vm)
+	j.newStub(vm)
+	j.getStub()
+	j.setStub(vm)
+	j.instStub(vm)
+	j.truthyStub()
+	for k := 0; k < 4; k++ {
+		j.numStub(k)
+		j.cmpStub(k)
+	}
+	j.seqStub()
+	j.objStub(vm)
+	j.typeofStub(vm)
+	j.eqStub(true)
+	j.eqStub(false)
+	j.moreStubs(vm)
+	j.callArrStub(0)
+	j.callArrStub(1)
+	j.callArrStub(2)
+}
+
+// tail calls a goc function from a leaf stub and returns its result.
+func (j *jitState) tail(f uintptr, n int) {
+	a := asmAt(j.as)
+	a.Stp(asm.FP, asm.LR, asm.PreIdx(asm.SP, -16))
+	a.Mov(asm.FP, asm.SP)
+	callGo(a, f, n)
+	a.Ldp(asm.FP, asm.LR, asm.PostIdx(asm.SP, 16))
+	a.Ret()
+}
+
+// callStub: X0 base, W1 argc, X2 the call's cache.
+func (j *jitState) callStub(vm VM) {
+	a := asmAt(j.as)
+	slow := a.NewLabel()
+	again := a.Here()
+	a.Ldr(asm.X9, asm.Ptr(asm.X0, 0))
+	a.TstI(asm.X9, cellMask)
+	a.Bcond(asm.NE, slow)
+	a.Cbz(asm.X9, slow)
+	a.Ldrb(asm.W10, asm.Ptr(asm.X9, 4))
+	a.CmpI(asm.W10, int64(KFunc))
+	a.Bcond(asm.NE, slow)
+	a.Ldr(asm.X11, asm.Ptr(asm.X9, objFields+fnInfo*8))
+	unseen := a.NewLabel()
+	a.Cbz(asm.X2, unseen) // no cache to note the callee in
+	a.Ldr(asm.X12, asm.Ptr(asm.X2, oiHolder))
+	a.Cmp(asm.X11, asm.X12)
+	a.Bcond(asm.EQ, unseen)
+	a.Ldrb(asm.W12, asm.Ptr(asm.X2, oiFlag))
+	a.Cbz(asm.W12, slow) // notes it
+	a.Bind(unseen)
+	a.Ldr(asm.X12, asm.Ptr(asm.X11, inCode))
+	native := a.NewLabel()
+	a.Cbz(asm.X12, native)
+	a.Ldr(asm.X13, asm.Ptr(asm.X12, ocEntry))
+	a.Cbz(asm.X13, slow)
+	a.Ldr(asm.W14, asm.Ptr(asm.X12, ocFlags))
+	a.TstI(asm.W14, uint64(cfClassCtor))
+	a.Bcond(asm.NE, slow)
+	a.Ldr(asm.X10, asm.Ptr(asm.X11, inRealm))
+	a.Ldr(asm.X15, asm.Ptr(xVM, osRealm))
+	a.Cmp(asm.X10, asm.X15)
+	a.Bcond(asm.NE, slow)
+	a.Ldp(asm.W14, asm.W15, asm.Ptr(asm.X12, ocNRegs)) // and the parameters
+	a.AddI(asm.X10, asm.X0, 16)
+	a.Mov(asm.X3, asm.X10) // the arguments
+	plain, extras := a.NewLabel(), a.NewLabel()
+	a.Ldr(asm.W4, asm.Ptr(asm.X12, ocFlags))
+	a.TstI(asm.W4, uint64(cfExtras))
+	a.Bcond(asm.NE, extras)
+	a.Cmp(asm.W1, asm.W15)
+	a.Bcond(asm.LS, plain)
+	a.Ldr(asm.W4, asm.Ptr(xVM, osKeep)) // for f.arguments
+	a.Cbz(asm.W4, plain)
+	a.Bind(extras)
+	a.AddSh(asm.X10, asm.X10, asm.X1, asm.LSL, 3)
+	a.Bind(plain)
+	a.AddSh(asm.X14, asm.X10, asm.X14, asm.LSL, 3)
+	a.Ldr(asm.X17, asm.Ptr(xVM, osSPLim))
+	a.Cmp(asm.X14, asm.X17)
+	a.Bcond(asm.HI, slow)
+	a.Ldr(asm.X17, asm.Ptr(xVM, osFrEnd))
+	a.Cmp(xFrame, asm.X17)
+	a.Bcond(asm.HS, slow)
+	a.Mov(asm.X17, asm.SP)
+	a.Ldr(asm.X11, asm.Ptr(xVM, osLow))
+	a.Cmp(asm.X17, asm.X11)
+	a.Bcond(asm.LO, slow)
+	// Parameters that were not passed.
+	filled := a.NewLabel()
+	a.LoadConst(asm.X11, uint64(Undefined))
+	a.Mov(asm.W17, asm.W1)
+	top := a.NewLabel()
+	a.Cmp(asm.X10, asm.X3)
+	a.Bcond(asm.EQ, top)
+	// Those that were go where the registers are.
+	a.MovImm(asm.X17, 0)
+	most := a.NewLabel()
+	a.Bind(most)
+	a.Cmp(asm.W17, asm.W1)
+	a.Bcond(asm.HS, top)
+	a.Cmp(asm.W17, asm.W15)
+	a.Bcond(asm.HS, top)
+	a.Ldr(asm.X4, asm.Idx(asm.X3, asm.X17, 3))
+	a.Str(asm.X4, asm.Idx(asm.X10, asm.X17, 3))
+	a.AddI(asm.W17, asm.W17, 1)
+	a.B(most)
+	a.Bind(top)
+	a.Cmp(asm.W17, asm.W15)
+	a.Bcond(asm.HS, filled)
+	a.Str(asm.X11, asm.Idx(asm.X10, asm.X17, 3))
+	a.AddI(asm.W17, asm.W17, 1)
+	a.B(top)
+	a.Bind(filled)
+	a.AddI(xFrame, xFrame, frameSize)
+	a.Stp(asm.X10, asm.X3, asm.Ptr(xFrame, ofRegs))
+	a.Stp(asm.X9, asm.X12, asm.Ptr(xFrame, ofFn))
+	a.Ldr(asm.X17, asm.Ptr(asm.X12, ocIns))
+	a.Ldr(asm.X9, asm.Ptr(asm.X9, objFields+fnEnv*8))
+	a.Stp(asm.X17, asm.X9, asm.Ptr(xFrame, ofPC))
+	a.Stp(asm.X11, asm.XZR, asm.Ptr(xFrame, ofNT))
+	a.Str(asm.W1, asm.Ptr(xFrame, ofArgc))
+	a.Str(asm.WZR, asm.Ptr(xFrame, ofFlags))
+	a.Str(asm.X14, asm.Ptr(xVM, osSP))
+	a.Str(xFrame, asm.Ptr(xVM, osFrame))
+	a.Mov(xRegs, asm.X10)
+	a.Br(asm.X13)
+	a.Bind(native)
+	a.Ldr(asm.X13, asm.Ptr(asm.X11, inNative))
+	a.Cbz(asm.X13, slow)
+	// f.call(t, x): everything moves down by one, as in fnCall.
+	other := a.NewLabel()
+	a.LoadConst(asm.X10, uint64(rawFn(fnCall)))
+	a.Cmp(asm.X13, asm.X10)
+	a.Bcond(asm.NE, other)
+	a.Cbz(asm.W1, slow)
+	a.Ldr(asm.X9, asm.Ptr(asm.X0, 8))
+	cell(a, asm.X9, slow)
+	a.Ldrb(asm.W10, asm.Ptr(asm.X9, 4))
+	a.CmpI(asm.W10, int64(KFunc))
+	a.Bcond(asm.NE, slow)
+	a.AddI(asm.X0, asm.X0, 8)
+	a.SubI(asm.W1, asm.W1, 1)
+	a.MovImm(asm.X2, 0)
+	a.B(again)
+	a.Bind(other)
+	other = a.NewLabel()
+	a.LoadConst(asm.X10, uint64(rawFn(resolveFn)))
+	a.Cmp(asm.X13, asm.X10)
+	a.Bcond(asm.NE, other)
+	j.resolveCall(vm, other)
+	a.Bind(other)
+	a.Ldr(asm.X10, asm.Ptr(asm.X11, inRealm))
+	a.Ldr(asm.X15, asm.Ptr(xVM, osRealm))
+	a.Cmp(asm.X10, asm.X15)
+	a.Bcond(asm.NE, slow)
+	a.AddI(asm.X10, asm.X0, 16)
+	a.AddSh(asm.X14, asm.X10, asm.X1, asm.LSL, 3)
+	a.AddI(asm.X15, asm.X14, 16*8)
+	a.Ldr(asm.X17, asm.Ptr(xVM, osSPLim))
+	a.Cmp(asm.X15, asm.X17)
+	a.Bcond(asm.HI, slow)
+	a.Ldr(asm.X17, asm.Ptr(xVM, osFrEnd))
+	a.Cmp(xFrame, asm.X17)
+	a.Bcond(asm.HS, slow)
+	a.AddI(asm.X2, xFrame, frameSize)
+	a.Ldr(asm.X15, asm.Ptr(xVM, osRealm))
+	a.Stp(asm.X10, asm.X10, asm.Ptr(asm.X2, ofRegs))
+	a.Stp(asm.X9, asm.XZR, asm.Ptr(asm.X2, ofFn))
+	a.MovImm(asm.X11, uint64(Undefined))
+	a.Stp(asm.XZR, asm.X11, asm.Ptr(asm.X2, ofPC))
+	a.Stp(asm.X11, asm.XZR, asm.Ptr(asm.X2, ofNT))
+	a.Str(asm.W1, asm.Ptr(asm.X2, ofArgc))
+	a.MovImm(asm.W11, uint64(frNative))
+	a.Str(asm.W11, asm.Ptr(asm.X2, ofFlags))
+	a.Str(asm.X15, asm.Ptr(asm.X2, ofRealm))
+	a.Str(asm.X14, asm.Ptr(xVM, osSP))
+	a.Str(asm.X2, asm.Ptr(xVM, osFrame))
+	a.MovImm(asm.X0, 0)
+	a.Mov(asm.X1, xVM)
+	a.Stp(asm.FP, asm.LR, asm.PreIdx(asm.SP, -16))
+	a.Mov(asm.FP, asm.SP)
+	a.Blr(asm.X13)
+	a.Str(xFrame, asm.Ptr(xVM, osFrame))
+	a.Ldr(asm.X9, asm.Ptr(xFrame, frameSize+ofRealm)) // some make another current
+	a.Str(asm.X9, asm.Ptr(xVM, osRealm))
+	a.Ldp(asm.FP, asm.LR, asm.PostIdx(asm.SP, 16))
+	a.Ret()
+	a.Bind(slow)
+	a.Mov(asm.X3, asm.X2)
+	a.Mov(asm.W2, asm.W1)
+	a.Mov(asm.X1, asm.X0)
+	j.tail(rawFn(jCall), 3)
+	j.call = j.install()
+}
+
+// newStub: X0 base, W1 argc, X2 the cache. Base constructors with a cached
+// fnShape matching their own prototype allocate this and enter machine code
+// directly; everything else goes to jEnterNew.
+func (j *jitState) newStub(vm VM) {
+	a := asmAt(j.as)
+	slow, bad := a.NewLabel(), a.NewLabel()
+	a.Ldr(asm.X9, asm.Ptr(asm.X0, 0))
+	cell(a, asm.X9, slow)
+	a.Ldrh(asm.W10, asm.Ptr(asm.X9, 4)) // kind, flags
+	a.AndI(asm.W10, asm.W10, 0xff|uint64(OFCtor)<<8)
+	a.CmpI(asm.W10, int64(KFunc)|int64(OFCtor)<<8)
+	a.Bcond(asm.NE, slow)
+	a.Ldr(asm.X11, asm.Ptr(asm.X9, objFields+fnInfo*8))
+	icOK := a.NewLabel()
+	a.Cbz(asm.X2, icOK)
+	a.Ldr(asm.X12, asm.Ptr(asm.X2, oiKey))
+	a.Cmp(asm.X12, asm.X9)
+	a.Bcond(asm.EQ, icOK)
+	a.CmpI(asm.X12, int64(Null))
+	a.Bcond(asm.NE, slow)
+	a.Bind(icOK)
+	a.Ldr(asm.X12, asm.Ptr(asm.X11, inCode))
+	a.Cbz(asm.X12, slow)
+	a.Ldr(asm.X13, asm.Ptr(asm.X12, ocEntry))
+	a.Cbz(asm.X13, slow)
+	a.Ldr(asm.W14, asm.Ptr(asm.X12, ocFlags))
+	a.TstI(asm.W14, uint64(cfCtorBase))
+	a.Bcond(asm.EQ, slow)
+	a.Ldr(asm.X10, asm.Ptr(asm.X11, inRealm))
+	a.Ldr(asm.X15, asm.Ptr(xVM, osRealm))
+	a.Cmp(asm.X10, asm.X15)
+	a.Bcond(asm.NE, slow)
+	// Cached this shape must be a non-exotic KShape whose proto matches fv.prototype.
+	a.Ldr(asm.X5, asm.Ptr(asm.X9, objFields+fnShape*8))
+	cell(a, asm.X5, slow)
+	a.Ldrh(asm.W14, asm.Ptr(asm.X5, 4))
+	a.AndI(asm.W14, asm.W14, 0xff|uint64(SExotic)<<8)
+	a.CmpI(asm.W14, int64(KShape))
+	a.Bcond(asm.NE, slow)
+	a.Ldr(asm.W14, asm.Ptr(asm.X9, 0))
+	a.Ldr(asm.X10, asm.Ptr(xVM, osShapes))
+	a.Ldr(asm.X10, asm.Idx(asm.X10, asm.X14, 3))
+	a.Ldrb(asm.W14, asm.Ptr(asm.X10, 5))
+	a.TstI(asm.W14, uint64(SLazy))
+	a.Bcond(asm.NE, slow)
+	a.Ldrb(asm.W14, asm.Ptr(asm.X10, 7)) // inlineCap must be 0 for KFunc
+	a.Cbnz(asm.W14, slow)
+	a.Ldr(asm.W14, asm.Ptr(asm.X10, shCount))
+	a.CmpI(asm.W14, 2)
+	a.Bcond(asm.LS, slow)
+	a.Ldr(asm.X14, asm.Ptr(asm.X10, shProps))
+	a.Ldr(asm.X16, asm.Ptr(asm.X14, prEntries+2*16))
+	a.LoadConst(asm.X17, uint64(vm.nm(nPrototype)))
+	a.Cmp(asm.X16, asm.X17)
+	a.Bcond(asm.NE, slow)
+	a.Ldp(asm.W16, asm.W17, asm.Ptr(asm.X14, prEntries+2*16+8)) // slot, attrs
+	a.TstI(asm.W17, uint64(AA))
+	a.Bcond(asm.NE, slow)
+	a.Ldr(asm.X10, asm.Ptr(asm.X9, objSlots))
+	a.AddI(asm.X10, asm.X10, valsHdr)
+	a.Ldr(asm.X10, asm.Idx(asm.X10, asm.X16, 3))
+	a.Ldr(asm.X17, asm.Ptr(asm.X5, shProto))
+	a.Cmp(asm.X10, asm.X17)
+	a.Bcond(asm.NE, slow)
+	// Stack and frame checks before allocating this.
+	a.Ldp(asm.W14, asm.W15, asm.Ptr(asm.X12, ocNRegs)) // nregs, nparams
+	a.AddI(asm.X10, asm.X0, 16)
+	a.Mov(asm.X3, asm.X10) // args
+	plain, extras := a.NewLabel(), a.NewLabel()
+	a.Ldr(asm.W4, asm.Ptr(asm.X12, ocFlags))
+	a.TstI(asm.W4, uint64(cfExtras))
+	a.Bcond(asm.NE, extras)
+	a.Cmp(asm.W1, asm.W15)
+	a.Bcond(asm.LS, plain)
+	a.Ldr(asm.W4, asm.Ptr(xVM, osKeep))
+	a.Cbz(asm.W4, plain)
+	a.Bind(extras)
+	a.AddSh(asm.X10, asm.X10, asm.X1, asm.LSL, 3)
+	a.Bind(plain)
+	a.AddSh(asm.X14, asm.X10, asm.X14, asm.LSL, 3)
+	a.Ldr(asm.X17, asm.Ptr(xVM, osSPLim))
+	a.Cmp(asm.X14, asm.X17)
+	a.Bcond(asm.HI, slow)
+	a.Ldr(asm.X17, asm.Ptr(xVM, osFrEnd))
+	a.Cmp(xFrame, asm.X17)
+	a.Bcond(asm.HS, slow)
+	a.Mov(asm.X17, asm.SP)
+	a.Ldr(asm.X11, asm.Ptr(xVM, osLow))
+	a.Cmp(asm.X17, asm.X11)
+	a.Bcond(asm.LO, slow)
+	// Allocate this from the free list for inlineCap <= 29 (<= 256 bytes).
+	a.Ldrb(asm.W6, asm.Ptr(asm.X5, 7)) // inlineCap
+	a.CmpI(asm.W6, 29)
+	a.Bcond(asm.HI, slow)
+	a.AddI(asm.W7, asm.W6, 2)
+	a.LsrI(asm.W7, asm.W7, 1)
+	a.AddI(asm.X17, xVM, osFree)
+	a.Ldr(asm.X4, asm.Idx(asm.X17, asm.X7, 3))
+	a.Cbz(asm.X4, slow)
+	a.Ldr(asm.X16, asm.Ptr(asm.X4, 8))
+	a.Str(asm.X16, asm.Idx(asm.X17, asm.X7, 3))
+	a.Ldr(asm.W16, asm.Ptr(asm.X5, 0)) // shape id
+	a.Movk(asm.X16, uint32(KObject), 32)
+	a.OrrSh(asm.X16, asm.X16, asm.X6, asm.LSL, 56) // aux = inlineCap, flags = 0, gc = 0
+	a.Stp(asm.X16, asm.XZR, asm.Ptr(asm.X4, 0))
+	a.Ldr(asm.X16, asm.Ptr(xVM, osNoEl))
+	a.Str(asm.X16, asm.Ptr(asm.X4, objElems))
+	a.LoadConst(asm.X11, uint64(Undefined))
+	initDone := a.NewLabel()
+	a.Cbz(asm.W6, initDone)
+	a.AddI(asm.X16, asm.X4, objFields)
+	initLoop := a.Here()
+	a.Str(asm.X11, asm.PostIdx(asm.X16, 8))
+	a.SubsI(asm.W6, asm.W6, 1)
+	a.Bcond(asm.NE, initLoop)
+	a.Bind(initDone)
+	a.Str(asm.X4, asm.Ptr(asm.X0, 8)) // base+8 = this
+	// Parameters that were not passed.
+	filled := a.NewLabel()
+	a.Mov(asm.W17, asm.W1)
+	top := a.NewLabel()
+	a.Cmp(asm.X10, asm.X3)
+	a.Bcond(asm.EQ, top)
+	a.MovImm(asm.X17, 0)
+	most := a.NewLabel()
+	a.Bind(most)
+	a.Cmp(asm.W17, asm.W1)
+	a.Bcond(asm.HS, top)
+	a.Cmp(asm.W17, asm.W15)
+	a.Bcond(asm.HS, top)
+	a.Ldr(asm.X4, asm.Idx(asm.X3, asm.X17, 3))
+	a.Str(asm.X4, asm.Idx(asm.X10, asm.X17, 3))
+	a.AddI(asm.W17, asm.W17, 1)
+	a.B(most)
+	a.Bind(top)
+	a.Cmp(asm.W17, asm.W15)
+	a.Bcond(asm.HS, filled)
+	a.Str(asm.X11, asm.Idx(asm.X10, asm.X17, 3))
+	a.AddI(asm.W17, asm.W17, 1)
+	a.B(top)
+	a.Bind(filled)
+	a.AddI(xFrame, xFrame, frameSize)
+	a.Stp(asm.X10, asm.X3, asm.Ptr(xFrame, ofRegs))
+	a.Stp(asm.X9, asm.X12, asm.Ptr(xFrame, ofFn))
+	a.Ldr(asm.X17, asm.Ptr(asm.X12, ocIns))
+	a.Ldr(asm.X16, asm.Ptr(asm.X9, objFields+fnEnv*8))
+	a.Stp(asm.X17, asm.X16, asm.Ptr(xFrame, ofPC))
+	a.Stp(asm.X9, asm.XZR, asm.Ptr(xFrame, ofNT))
+	a.Str(asm.W1, asm.Ptr(xFrame, ofArgc))
+	a.MovImm(asm.W16, uint64(frNew))
+	a.Str(asm.W16, asm.Ptr(xFrame, ofFlags))
+	a.Str(asm.X14, asm.Ptr(xVM, osSP))
+	a.Str(xFrame, asm.Ptr(xVM, osFrame))
+	a.Mov(xRegs, asm.X10)
+	a.Br(asm.X13)
+	a.Bind(slow)
+	slow = a.NewLabel()
+	j.promNew(vm, slow)
+	a.Bind(slow)
+	a.Stp(asm.FP, asm.LR, asm.PreIdx(asm.SP, -16))
+	a.Mov(asm.FP, asm.SP)
+	a.Mov(asm.X3, asm.X2)
+	a.Mov(asm.W2, asm.W1)
+	a.Mov(asm.X1, asm.X0)
+	callGo(a, rawFn(jEnterNew), 3)
+	a.Ldp(asm.FP, asm.LR, asm.PostIdx(asm.SP, 16))
+	a.TstI(asm.X1, 1)
+	a.Bcond(asm.EQ, bad)
+	a.Ldr(xFrame, asm.Ptr(xVM, osFrame))
+	a.Ldr(xRegs, asm.Ptr(xFrame, ofRegs))
+	a.Br(asm.X0)
+	a.Bind(bad)
+	a.Ret() // the result, or Exc
+	j.new_ = j.install()
+
+	// interp: run the frame that was pushed in the interpreter.
+	a = asmAt(j.as)
+	a.Stp(asm.FP, asm.LR, asm.PreIdx(asm.SP, -16))
+	a.Mov(asm.FP, asm.SP)
+	callGo(a, rawFn(jRun), 0)
+	a.JumpCode(j.leave)
+	j.interp = j.install()
+}
+
+// setPC notes where the code is, for errors and handlers; X9 has the place.
+func (j *jitState) setPC(r asm.Reg) { asmAt(j.as).Str(r, asm.Ptr(xFrame, ofPC)) }
+
+// cell branches to no unless r is a cell.
+func cell(a *asm.Asm, r asm.Reg, no asm.Label) {
+	a.TstI(r, cellMask)
+	a.CcmpI(r, 0, 4, asm.EQ) // EQ now if it is not a cell, or 0
+	a.Bcond(asm.EQ, no)
+}
+
+// getStub: X0 value, X1 cache, X2 pc. It walks the entries of the cache.
+// probe looks in the cache all megamorphic sites share, for the shape W9 and the
+// cache X1: X10 is then the entry, X11 its first word. X10 is X1 before.
+func (j *jitState) probe(set int64, found, slow asm.Label) {
+	a := asmAt(j.as)
+	a.Cmp(asm.X10, asm.X1)
+	a.Bcond(asm.NE, slow) // it was here
+	a.Ldrb(asm.W11, asm.Ptr(asm.X1, 4))
+	a.CmpI(asm.W11, int64(icMega))
+	a.Bcond(asm.NE, slow)
+	a.Ldr(asm.X12, asm.Ptr(asm.X1, oiKey))
+	// stubSlot
+	a.LsrI(asm.X10, asm.X12, 4)
+	a.LoadConst(asm.X11, 0x9E3779B97F4A7C15)
+	a.Mul(asm.X10, asm.X10, asm.X11)
+	a.LsrI(asm.X10, asm.X10, 32)
+	a.MovImm(asm.W11, 0x9E3779B1)
+	a.Mul(asm.W11, asm.W9, asm.W11)
+	a.Eor(asm.W10, asm.W10, asm.W11)
+	if set != 0 {
+		a.EorI(asm.W10, asm.W10, 1<<storeBit)
+	}
+	a.Ubfx(asm.X10, asm.X10, 4, 12)
+	a.LoadConst(asm.X11, uint64(j.mega))
+	a.AddSh(asm.X10, asm.X10, asm.X10, asm.LSL, 1)
+	a.AddSh(asm.X10, asm.X11, asm.X10, asm.LSL, 4) // · 48
+	a.Ldp(asm.X11, asm.X13, asm.Ptr(asm.X10, 0))
+	a.Cmp(asm.X13, asm.X12)
+	a.Bcond(asm.NE, slow)
+	a.Cmp(asm.W9, asm.W11)
+	a.Bcond(asm.EQ, found)
+	a.B(slow)
+}
+
+func (j *jitState) getStub() {
+	a := asmAt(j.as)
+	slow := a.NewLabel()
+	next := a.NewLabel()
+	slots := a.NewLabel()
+	proto := a.NewLabel()
+	missing := a.NewLabel()
+	mega := a.NewLabel()
+	calls := a.NewLabel()
+	found := a.NewLabel()
+	other, shaped := a.NewLabel(), a.NewLabel()
+	cell(a, asm.X0, other)
+	a.Ldr(asm.W9, asm.Ptr(asm.X0, 0))
+	a.Bind(shaped)
+	a.Mov(asm.X10, asm.X1)
+	top := a.Here()
+	a.Ldr(asm.X11, asm.Ptr(asm.X10, 0))
+	a.Cmp(asm.W9, asm.W11)
+	a.Bcond(asm.NE, next)
+	a.Bind(found)
+	a.LsrI(asm.X11, asm.X11, 32)
+	a.Ldrsw(asm.X13, asm.Ptr(asm.X10, oiOff))
+	a.CmpI(asm.W11, int64(icSlots))
+	a.Bcond(asm.EQ, slots)
+	a.Bcond(asm.HI, proto)
+	a.CmpI(asm.W11, int64(icInline))
+	a.Bcond(asm.NE, slow)
+	a.Ldr(asm.X0, asm.Idx(asm.X0, asm.X13, 0))
+	a.Ret()
+	a.Bind(slots)
+	a.Ldr(asm.X0, asm.Ptr(asm.X0, objSlots))
+	a.Ldr(asm.X0, asm.Idx(asm.X0, asm.X13, 0))
+	a.Ret()
+	a.Bind(proto)
+	a.CmpI(asm.W11, int64(icMissing))
+	a.Bcond(asm.HI, calls)
+	a.Ldr(asm.W14, asm.Ptr(asm.X10, oiEpoch))
+	a.Ldr(asm.W15, asm.Ptr(xVM, osEpoch))
+	a.Cmp(asm.W14, asm.W15)
+	a.Bcond(asm.NE, slow)
+	a.CmpI(asm.W11, int64(icMissing))
+	a.Bcond(asm.EQ, missing)
+	a.Ldr(asm.X9, asm.Ptr(asm.X10, oiHolder))
+	a.CmpI(asm.W11, int64(icProtoInline))
+	inl := a.NewLabel()
+	a.Bcond(asm.EQ, inl)
+	a.Ldr(asm.X9, asm.Ptr(asm.X9, objSlots))
+	a.Bind(inl)
+	a.Ldr(asm.X0, asm.Idx(asm.X9, asm.X13, 0))
+	a.Ret()
+	a.Bind(missing)
+	a.MovImm(asm.X0, uint64(Undefined))
+	a.Ret()
+	a.Bind(next)
+	a.Ldr(asm.X10, asm.Ptr(asm.X10, oiNext))
+	a.Cbnz(asm.X10, top)
+	a.Mov(asm.X10, asm.X1)
+	a.Bind(mega)
+	j.probe(0, found, slow)
+	// Of a number the caches know as well what its prototype has.
+	a.Bind(other)
+	a.Tst(asm.X0, xNum)
+	a.Bcond(asm.EQ, slow)
+	a.MovImm(asm.W9, uint64(shpNum))
+	a.B(shaped)
+	// A getter is called from here, on top of the frame.
+	a.Bind(calls)
+	own, call, fits := a.NewLabel(), a.NewLabel(), a.NewLabel()
+	a.Ldrb(asm.W12, asm.Ptr(asm.X10, oiFlag))
+	a.CmpI(asm.W11, int64(icOwnGet))
+	a.Bcond(asm.EQ, own)
+	a.CmpI(asm.W11, int64(icGetter))
+	a.Bcond(asm.NE, mega)
+	a.Cbz(asm.W12, fits)
+	a.Ldr(asm.W14, asm.Ptr(asm.X10, oiEpoch))
+	a.Ldr(asm.W15, asm.Ptr(xVM, osEpoch))
+	a.Cmp(asm.W14, asm.W15)
+	a.Bcond(asm.NE, slow)
+	a.Bind(fits)
+	a.Ldr(asm.X9, asm.Ptr(asm.X10, oiHolder))
+	a.B(call)
+	a.Bind(own)
+	a.Mov(asm.X9, asm.X0)
+	at := a.NewLabel()
+	a.Cbz(asm.W12, at)
+	a.Ldr(asm.X9, asm.Ptr(asm.X0, objSlots))
+	a.Bind(at)
+	a.Ldr(asm.X9, asm.Idx(asm.X9, asm.X13, 0))
+	cell(a, asm.X9, slow)
+	a.Ldrb(asm.W12, asm.Ptr(asm.X9, 4))
+	a.CmpI(asm.W12, int64(KAccessor))
+	a.Bcond(asm.NE, slow)
+	a.Ldr(asm.X9, asm.Ptr(asm.X9, 8))
+	a.CmpI(asm.X9, int64(Undefined))
+	a.Bcond(asm.EQ, slow)
+	a.Bind(call)
+	a.Ldr(asm.X12, asm.Ptr(xVM, osSP))
+	a.Ldr(asm.X13, asm.Ptr(xVM, osSPLim))
+	a.AddI(asm.X14, asm.X12, 16)
+	a.Cmp(asm.X14, asm.X13)
+	a.Bcond(asm.HI, slow)
+	j.setPC(asm.X2)
+	a.Stp(asm.X9, asm.X0, asm.Ptr(asm.X12, 0))
+	a.Stp(asm.FP, asm.LR, asm.PreIdx(asm.SP, -32))
+	a.Mov(asm.FP, asm.SP)
+	a.Str(asm.X12, asm.Ptr(asm.SP, 16))
+	a.Mov(asm.X0, asm.X12)
+	a.MovImm(asm.W1, 0)
+	a.MovImm(asm.X2, 0)
+	_ = a.CallCode(j.call)
+	a.Ldr(asm.X12, asm.Ptr(asm.SP, 16))
+	a.Str(asm.X12, asm.Ptr(xVM, osSP))
+	a.Ldp(asm.FP, asm.LR, asm.PostIdx(asm.SP, 32))
+	a.Ret()
+	a.Bind(slow)
+	j.setPC(asm.X2)
+	a.Mov(asm.X2, asm.X1)
+	a.Mov(asm.X1, asm.X0)
+	j.tail(rawFn(jGet), 2)
+	j.getIC = j.install()
+}
+
+// setStub: X0 object, X1 cache, X2 pc, X3 value; X0 is 0 if it threw.
+func (j *jitState) setStub(vm VM) {
+	a := asmAt(j.as)
+	slow := a.NewLabel()
+	next := a.NewLabel()
+	mega := a.NewLabel()
+	found := a.NewLabel()
+	const isSet = 1 << 8 // the byte behind the kind
+	cell(a, asm.X0, slow)
+	a.Ldr(asm.W9, asm.Ptr(asm.X0, 0))
+	a.Mov(asm.X10, asm.X1)
+	top := a.Here()
+	a.Ldr(asm.X11, asm.Ptr(asm.X10, 0))
+	a.Cmp(asm.W9, asm.W11)
+	a.Bcond(asm.NE, next)
+	a.Bind(found)
+	a.LsrI(asm.X11, asm.X11, 32)
+	a.Ldrsw(asm.X13, asm.Ptr(asm.X10, oiOff))
+	add := a.NewLabel()
+	a.CmpI(asm.W11, int64(icSlots)|isSet)
+	a.Bcond(asm.HI, add)
+	in := a.NewLabel()
+	a.Bcond(asm.NE, in)
+	a.Ldr(asm.X0, asm.Ptr(asm.X0, objSlots))
+	a.Bind(in)
+	a.Str(asm.X3, asm.Idx(asm.X0, asm.X13, 0))
+	j.barrierRet(asm.X0, asm.X3)
+	a.Bind(add)
+	addSlots := a.NewLabel()
+	a.CmpI(asm.W11, int64(icAddSlots)|isSet)
+	a.Bcond(asm.EQ, addSlots)
+	setter := a.NewLabel()
+	a.CmpI(asm.W11, int64(icAddInline)|isSet)
+	a.Bcond(asm.NE, setter)
+	a.Ldr(asm.W14, asm.Ptr(asm.X10, oiEpoch))
+	a.Ldr(asm.W15, asm.Ptr(xVM, osEpoch))
+	a.Cmp(asm.W14, asm.W15)
+	a.Bcond(asm.NE, slow)
+	a.Ldr(asm.W14, asm.Ptr(asm.X10, oiNew))
+	a.Str(asm.X3, asm.Idx(asm.X0, asm.X13, 0))
+	a.Str(asm.W14, asm.Ptr(asm.X0, 0))
+	j.barrierRet(asm.X0, asm.X0) // the shape is new too
+	a.Bind(addSlots)
+	a.Ldr(asm.W14, asm.Ptr(asm.X10, oiEpoch))
+	a.Ldr(asm.W15, asm.Ptr(xVM, osEpoch))
+	a.Cmp(asm.W14, asm.W15)
+	a.Bcond(asm.NE, slow)
+	first := a.NewLabel()
+	a.Ldr(asm.X12, asm.Ptr(asm.X0, objSlots))
+	a.Cbz(asm.X12, first)
+	a.Ldr(asm.W14, asm.Ptr(asm.X12, 8))
+	a.LslI(asm.X14, asm.X14, 3)
+	a.AddI(asm.X14, asm.X14, valsHdr)
+	a.Cmp(asm.X14, asm.X13)
+	a.Bcond(asm.LS, slow)
+	a.Ldrb(asm.W14, asm.Ptr(asm.X12, 6))
+	a.CmpI(asm.W14, 2)
+	a.Bcond(asm.HS, slow) // needs two barriers
+	a.Ldr(asm.W14, asm.Ptr(asm.X10, oiNew))
+	a.Str(asm.X3, asm.Idx(asm.X12, asm.X13, 0))
+	a.Str(asm.W14, asm.Ptr(asm.X0, 0))
+	j.barrierRet(asm.X0, asm.X0)
+	// The first one outside of the object: room for four, as ensureSlot makes.
+	a.Bind(first)
+	cl := int64(osFree) + int64(vm.h().classOf[(valsHdr+4*8+15)>>4])*8
+	a.CmpI(asm.X13, valsHdr)
+	a.Bcond(asm.NE, slow)
+	a.Ldr(asm.X12, asm.Ptr(xVM, cl))
+	a.Cbz(asm.X12, slow)
+	a.Ldr(asm.X14, asm.Ptr(asm.X12, 8))
+	a.Str(asm.X14, asm.Ptr(xVM, cl))
+	a.LoadConst(asm.X14, header(0, KVals, 0, 0))
+	a.LoadConst(asm.X15, 4|4<<32)
+	a.Stp(asm.X14, asm.X15, asm.Ptr(asm.X12, 0))
+	a.MovImm(asm.X14, uint64(Undefined))
+	a.Stp(asm.X3, asm.X14, asm.Ptr(asm.X12, valsHdr))
+	a.Stp(asm.X14, asm.X14, asm.Ptr(asm.X12, valsHdr+16))
+	a.Ldr(asm.W14, asm.Ptr(asm.X10, oiNew))
+	a.Str(asm.X12, asm.Ptr(asm.X0, objSlots))
+	a.Str(asm.W14, asm.Ptr(asm.X0, 0))
+	j.barrierRet(asm.X0, asm.X0)
+	// A setter is called on top of the frame, as getStub does a getter.
+	a.Bind(setter)
+	a.CmpI(asm.W11, int64(icSetter)|isSet)
+	a.Bcond(asm.NE, mega)
+	fits := a.NewLabel()
+	a.Ldrb(asm.W12, asm.Ptr(asm.X10, oiFlag))
+	a.Cbz(asm.W12, fits)
+	a.Ldr(asm.W14, asm.Ptr(asm.X10, oiEpoch))
+	a.Ldr(asm.W15, asm.Ptr(xVM, osEpoch))
+	a.Cmp(asm.W14, asm.W15)
+	a.Bcond(asm.NE, slow)
+	a.Bind(fits)
+	a.Ldr(asm.X9, asm.Ptr(asm.X10, oiHolder))
+	a.Ldr(asm.X12, asm.Ptr(xVM, osSP))
+	a.Ldr(asm.X13, asm.Ptr(xVM, osSPLim))
+	a.AddI(asm.X14, asm.X12, 24)
+	a.Cmp(asm.X14, asm.X13)
+	a.Bcond(asm.HI, slow)
+	j.setPC(asm.X2)
+	a.Stp(asm.X9, asm.X0, asm.Ptr(asm.X12, 0))
+	a.Str(asm.X3, asm.Ptr(asm.X12, 16))
+	a.Stp(asm.FP, asm.LR, asm.PreIdx(asm.SP, -32))
+	a.Mov(asm.FP, asm.SP)
+	a.Str(asm.X12, asm.Ptr(asm.SP, 16))
+	a.Mov(asm.X0, asm.X12)
+	a.MovImm(asm.W1, 1)
+	a.MovImm(asm.X2, 0)
+	_ = a.CallCode(j.call)
+	a.Ldr(asm.X12, asm.Ptr(asm.SP, 16))
+	a.Str(asm.X12, asm.Ptr(xVM, osSP))
+	a.Ldp(asm.FP, asm.LR, asm.PostIdx(asm.SP, 32))
+	a.CmpI(asm.X0, int64(Exc))
+	a.Cset(asm.X0, asm.NE)
+	a.Ret()
+	a.Bind(next)
+	a.Ldr(asm.X10, asm.Ptr(asm.X10, oiNext))
+	a.Cbnz(asm.X10, top)
+	a.Mov(asm.X10, asm.X1)
+	a.Bind(mega)
+	j.probe(1, found, slow)
+	a.Bind(slow)
+	j.setPC(asm.X2)
+	a.Mov(asm.X2, asm.X1)
+	a.Mov(asm.X1, asm.X0)
+	j.tail(rawFn(jSet), 3)
+	j.setIC = j.install()
+}
+
+// barrierRet ends a stub that stored v in the cell c (X0): it returns 1.
+func (j *jitState) barrierRet(c, v asm.Reg) {
+	a := asmAt(j.as)
+	done := a.NewLabel()
+	a.Ldrb(asm.W9, asm.Ptr(c, 6))
+	a.CmpI(asm.W9, 2)
+	a.Bcond(asm.LO, done)
+	cell(a, v, done)
+	a.Mov(asm.X1, c)
+	a.Stp(asm.FP, asm.LR, asm.PreIdx(asm.SP, -16))
+	a.Mov(asm.FP, asm.SP)
+	callGo(a, rawFn(jBarrier), 1)
+	a.Ldp(asm.FP, asm.LR, asm.PostIdx(asm.SP, 16))
+	a.Bind(done)
+	a.MovImm(asm.X0, 1)
+	a.Ret()
+}
+
+// truthyStub: W0 = whether X0 is true.
+func (j *jitState) truthyStub() {
+	a := asmAt(j.as)
+	slow := a.NewLabel()
+	small := a.NewLabel()
+	num := a.NewLabel()
+	a.Cmp(asm.X0, xNum)
+	a.Bcond(asm.HS, num)
+	a.CmpI(asm.X0, 0x20)
+	a.Bcond(asm.LO, small)
+	a.Tst(asm.X0, xNum)
+	a.Bcond(asm.NE, slow) // a double
+	a.Ldrb(asm.W9, asm.Ptr(asm.X0, 4))
+	str := a.NewLabel()
+	a.CmpI(asm.W9, int64(KStr))
+	a.Bcond(asm.EQ, str)
+	a.SubI(asm.W9, asm.W9, int64(KObject)) // a plain object or an array; a function may be like document.all
+	a.CmpI(asm.W9, int64(KArray-KObject))
+	a.Bcond(asm.HI, slow)
+	a.MovImm(asm.X0, 1)
+	a.Ret()
+	a.Bind(str)
+	a.Ldr(asm.W0, asm.Ptr(asm.X0, 8))
+	a.Bind(num)
+	a.CmpI(asm.W0, 0)
+	a.Cset(asm.X0, asm.NE)
+	a.Ret()
+	a.Bind(small)
+	a.CmpI(asm.X0, int64(True))
+	a.Cset(asm.X0, asm.EQ)
+	a.Ret()
+	a.Bind(slow)
+	a.Mov(asm.X1, asm.X0)
+	j.tail(rawFn(jTruthy), 1)
+	j.truthy = j.install()
+}
+
+// toDouble puts the number in x into d, and goes to no if it is not one.
+func toDouble(a *asm.Asm, d asm.FReg, x asm.Reg, no asm.Label) {
+	isInt := a.NewLabel()
+	done := a.NewLabel()
+	a.Cmp(x, xNum)
+	a.Bcond(asm.HS, isInt)
+	a.Tst(x, xNum)
+	a.Bcond(asm.EQ, no)
+	a.Movz(asm.X9, 2, 48)
+	a.Sub(asm.X9, x, asm.X9)
+	a.FmovFromGP(d, asm.X9)
+	a.B(done)
+	a.Bind(isInt)
+	a.Scvtf(d, x.W())
+	a.Bind(done)
+}
+
+// fromDouble boxes D0 in X0: as an int32 if it is one.
+func fromDouble(a *asm.Asm) {
+	dbl := a.NewLabel()
+	end := a.NewLabel()
+	a.Fcvtzs(asm.W9, asm.D0)
+	a.Scvtf(asm.D1, asm.W9)
+	a.Fcmp(asm.D1, asm.D0)
+	a.Bcond(asm.NE, dbl)
+	a.Orr(asm.X0, asm.X9, xNum)
+	a.Cbnz(asm.W9, end)
+	a.FmovToGP(asm.X10, asm.D0)
+	a.Cbz(asm.X10, end)
+	a.Bind(dbl)
+	a.FmovToGP(asm.X10, asm.D0)
+	a.Movz(asm.X9, 2, 48)
+	a.Add(asm.X0, asm.X10, asm.X9)
+	a.Fcmp(asm.D0, asm.D0)
+	a.LoadConst(asm.X10, uint64(nanValue))
+	a.Csel(asm.X0, asm.X10, asm.X0, asm.VS)
+	a.Bind(end)
+}
+
+// profNote notes bit in the profile: the instruction before pc (X2) saw a
+// double.
+func (j *jitState) profNote(bit uint8) {
+	a := asmAt(j.as)
+	a.Ldr(asm.X10, asm.Ptr(xFrame, ofCode))
+	a.Ldr(asm.X11, asm.Ptr(asm.X10, ocIns))
+	a.Ldr(asm.X12, asm.Ptr(asm.X10, ocProf))
+	a.Sub(asm.X11, asm.X2, asm.X11)
+	a.AddSh(asm.X12, asm.X12, asm.X11, asm.LSR, 3)
+	a.Ldrb(asm.W10, asm.Ptr(asm.X12, -1))
+	a.OrrI(asm.W10, asm.W10, uint64(bit))
+	a.Strb(asm.W10, asm.Ptr(asm.X12, -1))
+}
+
+// numStub: X0 op X1 for numbers, X2 pc.
+func (j *jitState) numStub(k int) {
+	a := asmAt(j.as)
+	slow := a.NewLabel()
+	// Two int32 get here when the result is none: that is noted apart, the
+	// second tier then knows that the operands are still int32.
+	a.And(asm.X13, asm.X0, asm.X1)
+	toDouble(a, asm.D0, asm.X0, slow)
+	toDouble(a, asm.D1, asm.X1, slow)
+	switch k {
+	case 0:
+		a.Fadd(asm.D0, asm.D0, asm.D1)
+	case 1:
+		a.Fsub(asm.D0, asm.D0, asm.D1)
+	case 2:
+		a.Fmul(asm.D0, asm.D0, asm.D1)
+	default:
+		a.Fdiv(asm.D0, asm.D0, asm.D1)
+	}
+	if k < 3 {
+		ints := a.NewLabel()
+		noted := a.NewLabel()
+		a.Cmp(asm.X13, xNum)
+		a.Bcond(asm.HS, ints)
+		j.profNote(pfDouble)
+		a.B(noted)
+		a.Bind(ints)
+		j.profNote(pfOverflow)
+		a.Bind(noted)
+	} else {
+		j.profNote(pfDouble)
+	}
+	fromDouble(a)
+	a.Ret()
+	a.Bind(slow)
+	if k == 0 {
+		no := a.NewLabel()
+		j.strAdd(no, true)
+		a.Bind(no)
+	}
+	j.setPC(asm.X2)
+	a.Mov(asm.X3, asm.X2)
+	a.Mov(asm.X2, asm.X1)
+	a.Mov(asm.X1, asm.X0)
+	j.tail(rawFn(jArith), 3)
+	j.num[k] = j.install()
+}
+
+var cmpConds = [4]asm.Cond{asm.LT, asm.LE, asm.GT, asm.GE}
+var fcmpConds = [4]asm.Cond{asm.MI, asm.LS, asm.GT, asm.GE}
+
+// cmpStub: X0 = X0 < X1 as 0 or 1, 2 if it threw; X2 pc.
+func (j *jitState) cmpStub(k int) {
+	a := asmAt(j.as)
+	slow := a.NewLabel()
+	toDouble(a, asm.D0, asm.X0, slow)
+	toDouble(a, asm.D1, asm.X1, slow)
+	j.profNote(pfDouble)
+	a.Fcmp(asm.D0, asm.D1)
+	a.Cset(asm.X0, fcmpConds[k])
+	a.Ret()
+	a.Bind(slow)
+	j.setPC(asm.X2)
+	a.Mov(asm.X3, asm.X2)
+	a.Mov(asm.X2, asm.X1)
+	a.Mov(asm.X1, asm.X0)
+	a.MovImm(asm.X4, uint64(k))
+	j.tail(rawFn(jCompare), 4)
+	j.cmp[k] = j.install()
+}
+
+// seqStub: X0 = X0 === X1 as 0 or 1.
+func (j *jitState) seqStub() {
+	a := asmAt(j.as)
+	slow := a.NewLabel()
+	same := a.NewLabel()
+	no := a.NewLabel()
+	yes := a.NewLabel()
+	a.Cmp(asm.X0, asm.X1)
+	a.Bcond(asm.EQ, same)
+	// Different bits: undefined, booleans and the like equal nothing else.
+	a.CmpI(asm.X0, 0x20)
+	a.Bcond(asm.LO, no)
+	a.CmpI(asm.X1, 0x20)
+	a.Bcond(asm.LO, no)
+	a.And(asm.X9, asm.X0, asm.X1)
+	a.Cmp(asm.X9, xNum)
+	a.Bcond(asm.HS, no) // two int32
+	// Two cells, one of them an object?
+	a.Orr(asm.X9, asm.X0, asm.X1)
+	a.Tst(asm.X9, xNum)
+	a.Bcond(asm.NE, slow)
+	a.Ldrb(asm.W9, asm.Ptr(asm.X0, 4))
+	a.CmpI(asm.W9, int64(KObject))
+	a.Bcond(asm.HS, no)
+	a.CmpI(asm.W9, int64(KSym))
+	a.Bcond(asm.EQ, no)
+	a.CmpI(asm.W9, int64(KStr))
+	a.Bcond(asm.NE, slow)
+	a.Ldrb(asm.W9, asm.Ptr(asm.X1, 4))
+	a.CmpI(asm.W9, int64(KStr))
+	a.Bcond(asm.NE, no)
+	a.Ldr(asm.W9, asm.Ptr(asm.X0, 8))
+	a.Ldr(asm.W10, asm.Ptr(asm.X1, 8))
+	a.Cmp(asm.W9, asm.W10)
+	a.Bcond(asm.NE, no)
+	a.Ldrb(asm.W9, asm.Ptr(asm.X0, 5))
+	a.Ldrb(asm.W10, asm.Ptr(asm.X1, 5))
+	a.And(asm.W9, asm.W9, asm.W10)
+	a.TstI(asm.W9, uint64(SFAtom))
+	a.Bcond(asm.NE, no) // two atoms
+	a.B(slow)
+	a.Bind(same)
+	a.Cmp(asm.X0, xNum)
+	a.Bcond(asm.HS, yes)
+	a.Tst(asm.X0, xNum)
+	a.Bcond(asm.NE, slow) // a double: NaN is not NaN
+	a.Bind(yes)
+	a.MovImm(asm.X0, 1)
+	a.Ret()
+	a.Bind(no)
+	a.MovImm(asm.X0, 0)
+	a.Ret()
+	a.Bind(slow)
+	a.Mov(asm.X2, asm.X1)
+	a.Mov(asm.X1, asm.X0)
+	j.tail(rawFn(jStrictEq), 2)
+	j.seq = j.install()
+
+	// seqNote: the same, with what the operands are noted in the profile byte at X2.
+	j.noteObjs(asm.X2, pfNotX)
+	a.JumpCode(j.seq)
+	j.seqNote = j.install()
+}
+
+// noteObjs notes in the profile byte at p which of X0 and X1 is no object: bit, or the next one.
+func (j *jitState) noteObjs(p asm.Reg, bit uint8) {
+	a := asmAt(j.as)
+	for i := 0; i < 2; i++ {
+		x := asm.XReg(i)
+		other, known := a.NewLabel(), a.NewLabel()
+		if i == 0 {
+			a.MovImm(asm.W9, uint64(pfSeen))
+		}
+		a.TstI(x, cellMask)
+		a.Bcond(asm.NE, other)
+		a.Ldrb(asm.W10, asm.Ptr(x, 4))
+		a.CmpI(asm.W10, int64(KObject))
+		a.Bcond(asm.HS, known)
+		a.Bind(other)
+		a.OrrI(asm.W9, asm.W9, uint64(bit)<<uint(i))
+		a.Bind(known)
+	}
+	a.Ldrb(asm.W10, asm.Ptr(p, 0))
+	a.Orr(asm.W10, asm.W10, asm.W9)
+	a.Strb(asm.W10, asm.Ptr(p, 0))
+}
+
+// throwOp runs opThrow, opThrowMsg and opTDZ.
+func (vm VM) throwOp(f *const Frame, code *const Code, w uint64) {
+	k := ldv(code.consts + valsHdr + uintptr(w>>32)*8)
+	switch iop(w) {
+	case opThrow:
+		_ = vm.throw(ldv(f.regs + uintptr(iA(w))*8))
+	case opTDZ:
+		_ = vm.throwTDZ(k)
+	default:
+		vm.throwKind(iA(w), k)
+	}
+}
+
+// ctorRet is what a derived constructor returns.
+func (vm VM) ctorRet(f *const Frame, r, this Value) Value {
+	if r.isObj() {
+		return r
+	}
+	if r == Undefined && this != Empty {
+		return this
+	}
+	if f.flags&frRealm != 0 {
+		vm.s().realm = f.realm
+	}
+	if r != Undefined {
+		return vm.throwType("Derived constructors may only return object or undefined")
+	}
+	return vm.throwThis()
+}
+
+// callTier counts a call; true if there is machine code to run.
+func (vm VM) callTier(code *Code) bool {
+	if code.entry != 0 {
+		return true
+	}
+	code.heat -= callHeat
+	if vm.s().jitOn <= 0 {
+		if vm.s().jitOn < 0 {
+			vm.debugCall(code)
+		}
+		return false
+	}
+	if code.heat >= 0 && vm.s().jitOn < 2 {
+		return false
+	}
+	vm.tierUp(code)
+	return code.entry != 0
+}
+
+const callHeat = 20
+
+// objStub makes an empty plain object, arr an empty array.
+func (j *jitState) objStub(vm VM) {
+	for k := 0; k < 2; k++ {
+		kind, n, shape, f := KObject, defaultInline, rObjectShape, rawFn(jNewPlain)
+		if k == 1 {
+			kind, n, shape, f = KArray, 1, rArrayShape, rawFn(jNewArray)
+		}
+		a := asmAt(j.as)
+		slow := a.NewLabel()
+		cl := int64(osFree) + int64(vm.h().classOf[(objFields+n*8+15)>>4])*8
+		a.Ldr(asm.X0, asm.Ptr(xVM, cl))
+		a.Cbz(asm.X0, slow)
+		a.Ldr(asm.X9, asm.Ptr(asm.X0, 8))
+		a.Str(asm.X9, asm.Ptr(xVM, cl))
+		a.Ldr(asm.X10, asm.Ptr(xVM, osRealm))
+		a.Ldr(asm.X10, asm.Ptr(asm.X10, int64(valsHdr+shape*8)))
+		a.Ldr(asm.W10, asm.Ptr(asm.X10, 0))
+		a.LoadConst(asm.X11, header(0, kind, 0, uint8(n)))
+		a.Orr(asm.X10, asm.X10, asm.X11)
+		a.Stp(asm.X10, asm.XZR, asm.Ptr(asm.X0, 0))
+		a.Ldr(asm.X11, asm.Ptr(xVM, osNoEl))
+		first := Undefined
+		if k == 1 {
+			first = intV(0)
+		}
+		a.LoadConst(asm.X9, uint64(first))
+		a.Stp(asm.X11, asm.X9, asm.Ptr(asm.X0, objElems))
+		for i := 1; i < n; i++ {
+			a.Str(asm.X9, asm.Ptr(asm.X0, int64(objFields+i*8)))
+		}
+		a.Ret()
+		a.Bind(slow)
+		j.tail(f, 0)
+		p := j.install()
+		if k == 0 {
+			j.obj = p
+		} else {
+			j.arr = p
+		}
+	}
+}
+
+func jNewPlain(vm VM) Value { return vm.newPlain().v() }
+func jNewArray(vm VM) Value { return vm.newArray(0).v() }
+
+func (j *jitState) typeofStub(vm VM) {
+	a := asmAt(j.as)
+	slow, num, str, obj, und := a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel()
+	a.Tst(asm.X0, xNum)
+	a.Bcond(asm.NE, num)
+	a.CmpI(asm.X0, int64(Undefined))
+	a.Bcond(asm.EQ, und)
+	cell(a, asm.X0, slow)
+	a.Ldrb(asm.W9, asm.Ptr(asm.X0, 4))
+	a.CmpI(asm.W9, int64(KStr))
+	a.Bcond(asm.EQ, str)
+	a.SubI(asm.W9, asm.W9, int64(KObject))
+	a.CmpI(asm.W9, 1)
+	a.Bcond(asm.LS, obj)
+	a.Bind(slow)
+	a.Mov(asm.X1, asm.X0)
+	j.tail(rawFn(jTypeof), 1)
+	labels := [4]asm.Label{num, str, obj, und}
+	names := [4]int{nNumber, nString, nObject, nUndefined}
+	for i := 0; i < 4; i++ {
+		a.Bind(labels[i])
+		a.LoadConst(asm.X0, uint64(vm.nm(names[i])))
+		a.Ret()
+	}
+	j.typeof = j.install()
+}
+
+// eqStub: X0 = X0 == X1 as 0 or 1, 2 if it threw; X2 the pc.
+// eqStub: X0 == X1, 2 if it threw. The first tier's notes at the pc in X2 when
+// that is not what === would say.
+func (j *jitState) eqStub(note bool) {
+	a := asmAt(j.as)
+	slow, null1, null0, no, yes, bools := a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel()
+	a.AndI(asm.X9, asm.X1, ^uint64(8))
+	a.CmpI(asm.X9, int64(Null))
+	a.Bcond(asm.EQ, null1)
+	a.AndI(asm.X9, asm.X0, ^uint64(8))
+	a.CmpI(asm.X9, int64(Null))
+	a.Bcond(asm.EQ, null0)
+	cell(a, asm.X0, bools)
+	cell(a, asm.X1, slow)
+	a.Cmp(asm.X0, asm.X1)
+	a.Bcond(asm.EQ, yes)
+	a.Ldrb(asm.W9, asm.Ptr(asm.X0, 4))
+	a.Ldrb(asm.W10, asm.Ptr(asm.X1, 4))
+	str := a.NewLabel()
+	a.CmpI(asm.W9, int64(KObject))
+	a.Bcond(asm.LO, str)
+	a.CmpI(asm.W10, int64(KObject))
+	a.Bcond(asm.HS, no)
+	a.B(slow)
+	a.Bind(str)
+	a.CmpI(asm.W9, int64(KStr))
+	a.Bcond(asm.NE, slow)
+	a.CmpI(asm.W10, int64(KStr))
+	a.Bcond(asm.NE, slow)
+	a.JumpCode(j.seq)
+	a.Bind(bools)
+	a.AndI(asm.X9, asm.X0, ^uint64(1))
+	a.CmpI(asm.X9, int64(False))
+	a.Bcond(asm.NE, slow)
+	a.AndI(asm.X9, asm.X1, ^uint64(1))
+	a.CmpI(asm.X9, int64(False))
+	a.Bcond(asm.NE, slow)
+	a.Cmp(asm.X0, asm.X1)
+	a.Cset(asm.X0, asm.EQ)
+	a.Ret()
+	a.Bind(slow)
+	if note {
+		j.setPC(asm.X2)
+	}
+	a.Mov(asm.X2, asm.X1)
+	a.Mov(asm.X1, asm.X0)
+	if note {
+		j.tail(rawFn(jLooseEqNote), 2)
+	} else {
+		j.tail(rawFn(jLooseEq), 2)
+	}
+	a.Bind(null1)
+	a.AndI(asm.X9, asm.X0, ^uint64(8))
+	a.CmpI(asm.X9, int64(Null))
+	if note {
+		a.Cmp(asm.X0, asm.X1)
+		a.Bcond(asm.EQ, yes)
+		a.CmpI(asm.X9, int64(Null))
+		a.Bcond(asm.EQ, slow)
+	} else {
+		a.Bcond(asm.EQ, yes)
+	}
+	a.Mov(asm.X10, asm.X0)
+	side := a.NewLabel()
+	a.B(side)
+	a.Bind(null0)
+	a.Mov(asm.X10, asm.X1)
+	a.Bind(side)
+	// One is nullish, X10 is not.
+	other := no
+	if note {
+		other = slow
+		a.Tst(asm.X10, xNum)
+		a.Bcond(asm.NE, no)
+	}
+	cell(a, asm.X10, other)
+	a.Ldrb(asm.W9, asm.Ptr(asm.X10, 4))
+	a.CmpI(asm.W9, int64(KFunc)) // may be like document.all, as host objects
+	a.Bcond(asm.EQ, slow)
+	a.CmpI(asm.W9, int64(KHost))
+	a.Bcond(asm.EQ, slow)
+	a.CmpI(asm.W9, int64(KHostFunc))
+	a.Bcond(asm.EQ, slow)
+	a.Bind(no)
+	a.MovImm(asm.X0, 0)
+	a.Ret()
+	a.Bind(yes)
+	a.MovImm(asm.X0, 1)
+	a.Ret()
+	if note {
+		j.eq = j.install()
+		// The same with a note of the operands in the profile byte at X3.
+		j.noteObjs(asm.X3, pfLooseX)
+		_ = a.JumpCode(j.eq)
+		j.eqNote = j.install()
+	} else {
+		j.eqAny = j.install()
+	}
+}
