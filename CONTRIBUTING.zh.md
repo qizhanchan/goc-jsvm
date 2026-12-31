@@ -6,7 +6,7 @@
 
 ## 构建与测试
 
-需要 goc 0.1.5 以上（见 [README](README.zh.md#构建)）和 Python 3。脚本使用 `PATH` 里的 `goc`，没有时用 `../goc/bin/goc`；用 `GOC` 指定别的。
+需要 goc 0.1.6 以上（见 [README](README.zh.md#构建)）和 Python 3。脚本使用 `PATH` 里的 `goc`，没有时用 `../goc/bin/goc`；用 `GOC` 指定别的。
 
 ```bash
 scripts/check.sh                     # 文档、格式、vet 和全部单元测试

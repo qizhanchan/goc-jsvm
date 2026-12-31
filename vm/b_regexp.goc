@@ -156,6 +156,18 @@ func (vm VM) keepRe(key string, d uintptr) {
 	x.regexps[key] = d
 }
 
+// forgetRe lets the remembered patterns go, with the VM.
+func (vm VM) forgetRe() {
+	x := &vm.x().extra
+	for _, q := range x.regexpsOld {
+		vm.dropReData(q)
+	}
+	for _, q := range x.regexps {
+		vm.dropReData(q)
+	}
+	x.regexpsOld, x.regexps = map[string]uintptr{}, map[string]uintptr{}
+}
+
 func (vm VM) allocRegExp(proto Value) Obj {
 	s := Shape(vm.in(rRegExpShape))
 	if proto != vm.in(rRegExpProto) {

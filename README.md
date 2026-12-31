@@ -26,7 +26,7 @@ On JetStream 3 it reaches about [0.66 of V8's score](docs/performance.md) on an 
 
 ## Building
 
-Needs [goc](https://github.com/qizhanchan/goc) 0.1.5 or later. On macOS 15 or later with Apple silicon:
+Needs [goc](https://github.com/qizhanchan/goc) 0.1.6 or later. On macOS 15 or later with Apple silicon:
 
 ```bash
 brew install qizhanchan/tap/goc

@@ -4,11 +4,11 @@
 # there is none for Linux arm64, so it is built from source there, unless the
 # workflow's cache has it in $RUNNER_TEMP/goc.
 set -euo pipefail
-version=0.1.5
-commit=f94eaeee6cb45fa2db64cf34fd013142de8fc0d3
+version=0.1.6
+commit=9c05090c33e771c1137d2b4529774ca70dcdf38c
 case "$(uname -s)-$(uname -m)" in
-  Linux-x86_64) target=linux-amd64 sum=2fc72c8fb563b3dc94b43ae0c44feaf62c18d1493411165548279798aaa02e65 ;;
-  Darwin-arm64) target=darwin-arm64 sum=7e93b6c5c0ad583b4198227fba65d82b32a3d142ba18e6569e1b0751be1b81fe ;;
+  Linux-x86_64) target=linux-amd64 sum=2f776bd340534cd553f86def0318834e687dc762f2dd3a17673a2506517822bb ;;
+  Darwin-arm64) target=darwin-arm64 sum=3b76a53b7f89bb2f52393f6485962bea93d337483a457c973dc4763b4e4e50fe ;;
   Linux-aarch64) target=source sum= ;;
   *) echo "no goc for $(uname -s) $(uname -m)" >&2; exit 1 ;;
 esac

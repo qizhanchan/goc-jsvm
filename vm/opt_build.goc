@@ -1345,6 +1345,9 @@ func (b *bld) ins(u *const bcUse, t int32) {
 			b.set(A, v)
 			return
 		}
+		if o == b.empty {
+			b.empty = -1 // f(...x, ...y): x is in it when y comes
+		}
 		b.generic(u)
 	case opCallSpread:
 		if a := b.get(A + 2); a == b.tmpArr && b.tmpTail >= 0 {

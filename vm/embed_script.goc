@@ -388,7 +388,7 @@ func (vm VM) dropModules(ctx uint32) {
 
 // ModuleReq is an import of a module.
 type ModuleReq struct {
-	Specifier, Type string
+	Specifier, Type string // Type: see typeAttr
 	Line, Column    int // from 1
 }
 
@@ -402,14 +402,21 @@ func (vm VM) moduleReq(m uintptr, i int) ModuleReq {
 	return r
 }
 
-// typeAttr is the import attribute "type" of an array of names and values.
+// typeAttr is the import attribute "type" of an array of names and values, ""
+// without one. The others there may not be: "\x01" and the name of the first,
+// and "\x02" for an empty type.
 func (vm VM) typeAttr(a Obj) string {
+	out := ""
 	for i := 0; i+1 < int(a.arrLen()); i += 2 {
-		if vm.goStr(Str(valsAt(a.elems(), i))) == "type" {
-			return vm.goStr(Str(valsAt(a.elems(), i+1)))
+		if k := vm.goStr(Str(valsAt(a.elems(), i))); k != "type" {
+			return "\x01" + k
+		}
+		out = vm.goStr(Str(valsAt(a.elems(), i+1)))
+		if out == "" {
+			out = "\x02"
 		}
 	}
-	return ""
+	return out
 }
 
 // TypeAttribute is typeAttr for Host.Import.

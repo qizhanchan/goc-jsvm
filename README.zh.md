@@ -26,7 +26,7 @@
 
 ## 构建
 
-需要 [goc](https://github.com/qizhanchan/goc) 0.1.5 以上。在 macOS 15 以上、Apple 芯片的机器上：
+需要 [goc](https://github.com/qizhanchan/goc) 0.1.6 以上。在 macOS 15 以上、Apple 芯片的机器上：
 
 ```bash
 brew install qizhanchan/tap/goc
