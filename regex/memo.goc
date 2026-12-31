@@ -1,0 +1,228 @@
+package regex
+
+// memo keeps a match from taking exponential time. (x+x+)+y tries every way to
+// divide a run of x between its loops, although all that matters is where the
+// next instruction starts. Once an execution has backtracked a lot, it notes
+// each state in which it makes a choice. What was tried in a state and led to
+// no match leads to none the next time either, so the second visit fails at
+// once. The result and the captures are the same as without.
+//
+// A state is the instruction, the position, the counters of loops (as far as
+// they are compared with something) and, for each check against empty
+// iterations, whether the iteration started right here. Positions within an
+// iteration only ever move away from its start, so that is all the check can
+// ask later.
+//
+// The body of a lookaround ends in success many times during one execution.
+// Each time the states noted in it are forgotten: its number of successes is a
+// part of the state.
+//
+// Back references compare text that captures chose: a program with one goes
+// without.
+type memo struct {
+	choice Vec[bool] // by instruction: its state is noted
+	look   Vec[int32] // by instruction: the innermost lookaround, or -1
+	done   Vec[uint64] // by lookaround: successes
+	ends   Vec[int32] // by instruction: the lookaround that succeeds there, or -1
+	counts Vec[countReg]
+	starts Vec[int32] // the registers OpEmpty compares with the position
+	width  uint64     // positions
+	table  Vec[uint64]
+	used   int
+	shift  uint
+}
+
+type countReg struct {
+	reg, top int32 // a counter above top acts as top
+}
+
+const (
+	// An execution may backtrack 1000000 times, and 16 times per unit of the
+	// subject, before it is slowed down by notes.
+	memoPolls   = 1000000 / pollEvery
+	memoPerUnit = 16
+
+	memoDone  = 1 << 12 // successes of a lookaround until the table is cleared
+	memoSlots = 1 << 23 // 64 MB; a full table is cleared
+)
+
+// memoPollsFor is how often pollEvery failures may happen until notes are
+// taken.
+func memoPollsFor(n int) int { return memoPolls + n/(pollEvery/memoPerUnit) }
+
+// newMemo is nil if p has a back reference or its states do not fit in a word.
+// n is the length of the subject.
+func newMemo(p *const Prog, n int) ?Box[memo] {
+	m := Box(memo{})
+	if !m.begin(p, n) {
+		return nil
+	}
+	return move m
+}
+
+func (m *memo) count(reg, top int32) {
+	for i := range m.counts {
+		if m.counts[i].reg == reg {
+			m.counts[i].top = max(m.counts[i].top, top)
+			return
+		}
+	}
+	m.counts = append(m.counts, countReg{reg, top})
+}
+
+func (m *memo) begin(p *const Prog, n int) bool {
+	code := p.Code[:]
+	m.choice = make(Vec[bool], len(code))
+	m.look = make(Vec[int32], len(code))
+	m.ends = make(Vec[int32], len(code))
+	open := Vec[int32]{}
+	regs := Vec[int32]{} // by lookaround
+	for i := range code {
+		in := &code[i]
+		m.ends[i] = -1
+		m.look[i] = -1
+		if len(open) > 0 {
+			m.look[i] = open[len(open)-1]
+		}
+		switch in.Op {
+		case OpBackRef:
+			return false
+		case OpFork, OpForkTo, OpForkIf, OpLazy:
+			m.choice[i] = true
+		case OpLoop:
+			m.choice[i] = in.B&loopAtomic == 0
+		case OpJmpLess:
+			m.count(in.X, in.Y)
+		case OpEmpty:
+			seen := false
+			for _, r := range m.starts {
+				seen = seen || r == in.X
+			}
+			if !seen {
+				m.starts = append(m.starts, in.X)
+			}
+			if in.Y >= 0 {
+				m.count(in.Y, in.Z+1)
+			}
+		case OpLook:
+			open = append(open, int32(len(regs)))
+			regs = append(regs, in.X)
+		case OpLookEnd, OpLookNot:
+			if len(open) == 0 || regs[open[len(open)-1]] != in.X {
+				return false
+			}
+			m.ends[i] = open[len(open)-1]
+			open.Truncate(len(open) - 1)
+		default:
+		}
+	}
+	// The choice that starts a negative lookaround: it goes on where the body
+	// fails, so to fail there is no failure of the choice.
+	for i := 1; i < len(code); i++ {
+		if code[i-1].Op == OpLook && code[i].Op == OpFork && int(code[i].X) > i && code[int(code[i].X)-1].Op == OpLookNot && m.ends[int(code[i].X)-1] == m.look[i] {
+			m.choice[i] = false
+		}
+	}
+	m.done = make(Vec[uint64], len(regs))
+	m.width = uint64(n) + 1
+	states := uint64(1)
+	fits := true
+	times := func(k uint64) {
+		if states > (1<<63)/k {
+			fits = false
+			return
+		}
+		states *= k
+	}
+	times(uint64(len(code)))
+	times(m.width)
+	times(memoDone)
+	for _, c := range m.counts {
+		times(uint64(int64(c.top) + 2))
+	}
+	for range m.starts {
+		times(2)
+	}
+	if !fits {
+		return false
+	}
+	m.resize(1 << 12)
+	return true
+}
+
+func (m *memo) resize(slots int) {
+	old := make(Vec[uint64], slots)
+	old, m.table = move m.table, move old
+	m.used = 0
+	m.shift = 64
+	for s := slots; s > 1; s >>= 1 {
+		m.shift--
+	}
+	for _, k := range old {
+		if k != 0 {
+			_ = m.add(k)
+		}
+	}
+}
+
+// add reports whether k is new.
+func (m *memo) add(k uint64) bool {
+	mask := len(m.table) - 1
+	for i := int((k * 0x9E3779B97F4A7C15) >> m.shift); ; i = (i + 1) & mask {
+		if m.table[i] == k {
+			return false
+		}
+		if m.table[i] == 0 {
+			m.table[i] = k
+			m.used++
+			return true
+		}
+	}
+}
+
+func (m *memo) clear() {
+	for i := range m.table {
+		m.table[i] = 0
+	}
+	m.used = 0
+}
+
+// again reports whether the state was seen before, and notes it.
+func (m *memo) again(pc, pos int, regs []const int32) bool {
+	k := uint64(pc)*m.width + uint64(pos)
+	d := uint64(0)
+	if l := m.look[pc]; l >= 0 {
+		d = m.done[l]
+	}
+	k = k*memoDone + d
+	for _, c := range m.counts {
+		k = k*uint64(int64(c.top)+2) + uint64(int64(min(regs[c.reg], c.top))+1)
+	}
+	for _, r := range m.starts {
+		k *= 2
+		if int(regs[r]) == pos {
+			k++
+		}
+	}
+	if !m.add(k + 1) {
+		return true
+	}
+	if m.used > len(m.table)/4*3 {
+		if len(m.table) < memoSlots {
+			m.resize(2 * len(m.table))
+		} else {
+			m.clear() // forgetting costs time, nothing else
+		}
+	}
+	return false
+}
+
+// succeeded: the body of the lookaround that ends at pc matched.
+func (m *memo) succeeded(pc int) {
+	l := m.ends[pc]
+	m.done[l]++
+	if m.done[l] == memoDone {
+		m.done[l] = 0
+		m.clear()
+	}
+}

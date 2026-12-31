@@ -1,0 +1,118 @@
+package regex
+
+import (
+	"math/rand"
+	"strings"
+	"testing"
+	"time"
+)
+
+// TestExponential runs patterns that take exponential time without a memo.
+func TestExponential(t *testing.T) {
+	defer SetJIT(JITAuto)
+	x, a := strings.Repeat("x", 60), strings.Repeat("a", 60)
+	for _, mode := range []const JITMode{JITOff, JITAlways} {
+		SetJIT(mode)
+		for _, c := range []const struct {
+			src, s string
+			want   Result
+			end    int32
+		}{
+			{"(x+x+)+y", x, NoMatch, 0},
+			{"(x+x+)+y", x + "y", Match, 61},
+			{"^(x+x+)+$", x + "!", NoMatch, 0},
+			{"^(a|a)*$", a + "b", NoMatch, 0},
+			{"^(a|a?)+$", a + "b", NoMatch, 0},
+			{"^(a|aa)+$", a + "b", NoMatch, 0},
+			{"^(a*)*$", a + "b", NoMatch, 0},
+			{"^(?:a*?)*?$", a + "b", NoMatch, 0},
+			{"^(?:a?){40}a{40}$", a, Match, 60},
+			{"^(?:a?){40}a{61}$", a, NoMatch, 0},
+			{"^(?:a|a){2,55}$", a, NoMatch, 0},
+			{"^(?:(?:a|a){2,3}|a){30,}$", a, Match, 60},
+			{"^(?:(?:a|a){2,3}|a){61,}$", a, NoMatch, 0},
+			{"^(?=(x+x+)+y)", x, NoMatch, 0},
+			{"^(?!(x+x+)+y)x", x, Match, 1},
+			{"(?<!y(x+x+)+)$", x, Match, 60},
+			{"^(?:(?=a)a|(?!b)a)+$", a + "b", NoMatch, 0},
+			{"^(?:(?=(?:a|a)+$)a|a)+c", a, NoMatch, 0},
+		} {
+			p := mustCompile(t, c.src, "")
+			caps := []int32{0, 0}
+			st := Stack{}
+			from := time.Now()
+			r := p.Exec8([]const uint8(c.s), 0, false, caps, &st)
+			if d := time.Since(from); d > 5*time.Second {
+				t.Errorf("%s: %s", c.src, d.String())
+			}
+			if r != c.want || r == Match && caps[1] != c.end {
+				t.Errorf("%s (JIT %d): %d, end %d", c.src, int(mode), int(r), int(caps[1]))
+			}
+		}
+	}
+}
+
+// randomPattern makes a pattern over a and b with nested loops, choices and
+// lookarounds.
+func randomPattern(r *rand.Rand, depth int) string {
+	atom := func(r *rand.Rand) string { return []const string{"a", "b", "[ab]", "", "a", "^", "$", "\\b"}[r.Intn(8)] }
+	if depth == 0 {
+		return atom(r)
+	}
+	switch r.Intn(9) {
+	case 0:
+		return atom(r)
+	case 1, 2:
+		return randomPattern(r, depth-1) + randomPattern(r, depth-1)
+	case 3, 4:
+		return "(" + randomPattern(r, depth-1) + "|" + randomPattern(r, depth-1) + ")"
+	case 5:
+		return []const string{"(?=", "(?!", "(?<=", "(?<!"}[r.Intn(4)] + randomPattern(r, depth-1) + ")"
+	default:
+		return "(" + randomPattern(r, depth-1) + ")" + []const string{"*", "+", "?", "*?", "+?", "??", "{2}", "{1,3}", "{2,}", "{0,2}?", "{3,}?"}[r.Intn(11)]
+	}
+}
+
+// TestMemoAgrees compares executions with a memo from the start with those
+// without: result and captures.
+func TestMemoAgrees(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	ran, matched := 0, 0
+	for i := 0; i < 60000; i++ {
+		depth := 1 + r.Intn(5)
+		src := randomPattern(&r, depth)
+		p := mustCompile(t, src, "")
+		s := Vec[uint8]{}
+		for k := r.Intn(9); k > 0; k-- {
+			s = append(s, uint8('a'+r.Intn(8)/6))
+		}
+		n := 2 * (p.NumGroups() + 1)
+		want, got := make(Vec[int32], n), make(Vec[int32], n)
+		st := Stack{}
+		st.SetLimit(1 << 16)
+		on := newMemo(&p, len(s))
+		if on == nil {
+			continue
+		}
+		a := exec(&p, s[:], 0, false, want[:], &st, 0, nil)
+		b := exec(&p, s[:], 0, false, got[:], &st, 0, move on)
+		if a == TooDeep {
+			continue
+		}
+		ran++
+		if a == Match {
+			matched++
+		}
+		same := a == b
+		for k := 0; same && a == Match && k < n; k++ {
+			same = want[k] == got[k]
+		}
+		if !same {
+			t.Errorf("%s on %q: %d without, %d with a memo", src, string(s[:]), int(a), int(b))
+			return
+		}
+	}
+	if ran < 30000 || matched < 10000 {
+		t.Errorf("only %d ran, %d matched", ran, matched)
+	}
+}

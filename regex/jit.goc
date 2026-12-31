@@ -98,6 +98,7 @@ type jitCtx struct {
 	arg       uint64
 	caps      uintptr // where the captures go, if there is room for just them
 	ncaps     uint64
+	polls     int64 // of the budget, until the code gives up with "excessive"
 	stack     unsafe.Ptr[Stack]
 	subject   unsafe.Ptr[byte] // a slice of units
 	prog      unsafe.Ptr[Prog]
@@ -116,10 +117,13 @@ const (
 	ctxArg       = 88
 	ctxCaps      = 96
 	ctxNCaps     = 104
+	ctxPolls     = 112
 
 	// A result of the code besides those of Result: Match, but the captures are
 	// still in the registers.
 	matchInRegs = 4
+	// It backtracked so much that the interpreter should go on with a memo.
+	excessive = 5
 )
 
 func setFrames(c *jitCtx, st *Stack) {
@@ -256,12 +260,30 @@ func execJIT[C unicodex.Code](p *const Prog, entry uintptr, s []const C, start i
 		grow(&st.frames, st.limit)
 	}
 	c := jitCtx{s: unsafe.SliceData(s).Addr(), n: uint64(len(s)), start: uint64(start), regs: unsafe.Of(&st.regs[0]).Addr(),
-		interrupt: st.interrupt.Addr(), caps: unsafe.SliceData(caps).Addr(), ncaps: uint64(len(caps)), stack: unsafe.Of(st), subject: unsafe(unsafe.Cast[byte](unsafe.Of(&s))), prog: unsafe.Of(p)}
+		interrupt: st.interrupt.Addr(), caps: unsafe.SliceData(caps).Addr(), ncaps: uint64(len(caps)), polls: int64(memoPollsFor(len(s))), stack: unsafe.Of(st), subject: unsafe(unsafe.Cast[byte](unsafe.Of(&s))), prog: unsafe.Of(p)}
 	if sticky {
 		c.sticky = 1
 	}
 	setFrames(&c, st)
 	r := unsafe(asm.Call1(entry, uint64(unsafe.Of(&c).Addr())))
+	if r == excessive {
+		return execSlow(p, entry, s, start, sticky, caps, st, &c)
+	}
+	if r == matchInRegs {
+		giveCaptures(p, st, caps)
+		return Match
+	}
+	return Result(uint8(r))
+}
+
+// execSlow starts over, with a memo if that is possible.
+func execSlow[C unicodex.Code](p *const Prog, entry uintptr, s []const C, start int, sticky bool, caps []int32, st *Stack, c *jitCtx) Result {
+	if m := newMemo(p, len(s)); m != nil {
+		return exec(p, s, start, sticky, caps, st, 0, move m)
+	}
+	c.polls = 1 << 62
+	setFrames(c, st)
+	r := unsafe(asm.Call1(entry, uint64(unsafe.Of(c).Addr())))
 	if r == matchInRegs {
 		giveCaptures(p, st, caps)
 		return Match
@@ -282,7 +304,7 @@ func (p *const Prog) Quick8(s []const uint8, start int, sticky bool, caps []int3
 		return NotReady
 	}
 	c := jitCtx{s: unsafe.SliceData(s).Addr(), n: uint64(len(s)), start: uint64(start), regs: unsafe.Of(&st.regs[0]).Addr(), interrupt: st.interrupt.Addr(),
-		caps: unsafe.SliceData(caps).Addr(), ncaps: uint64(len(caps)), stack: unsafe.Of(st), subject: unsafe(unsafe.Cast[byte](unsafe.Of(&s))), prog: unsafe.Of(q)}
+		caps: unsafe.SliceData(caps).Addr(), ncaps: uint64(len(caps)), polls: int64(memoPollsFor(len(s))), stack: unsafe.Of(st), subject: unsafe(unsafe.Cast[byte](unsafe.Of(&s))), prog: unsafe.Of(q)}
 	if sticky {
 		c.sticky = 1
 	}

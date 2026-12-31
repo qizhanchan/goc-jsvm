@@ -349,7 +349,7 @@ func (vm VM) hostSet(o Obj, k Key, v, recv Value) (handled, done, ok bool) {
 		r := Undefined
 		switch vm.ask(h.Set, o, k, v, &r) {
 		case HostDone:
-			return true, true, true
+			return true, r != False, true // refused: strict code throws
 		case HostThrew:
 			return true, false, false
 		default:
@@ -378,7 +378,7 @@ func (vm VM) hostDefine(o Obj, k Key, d *const Desc) (done, ok bool) {
 			r := Undefined
 			switch vm.ask(h.Set, o, k, d.value, &r) {
 			case HostDone:
-				return true, true
+				return r != False, true
 			case HostThrew:
 				return false, false
 			default:

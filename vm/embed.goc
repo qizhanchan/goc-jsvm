@@ -90,6 +90,7 @@ type HostClass struct {
 	Construct   uint64
 	WithoutNew  bool // Construct also runs for X(…)
 	Iterable    bool // the prototype gets Array.prototype's iteration methods
+	IteratorOnly bool // of those, with Iterable, only Symbol.iterator
 	Undetectable bool
 	Members     Vec[HostMember]
 	Named       ?HostHandler
@@ -131,7 +132,8 @@ const (
 	AttrConfigurable uint32 = AC
 )
 
-// HostHandler intercepts property access; see hostGet for the order.
+// HostHandler intercepts property access; see hostGet for the order. Set and
+// Delete answer false to refuse: strict code throws a TypeError then.
 type HostHandler struct {
 	Get, Set, Query, Delete, Keys, Len uint64
 	Override bool // before the object's own and inherited properties
@@ -176,6 +178,7 @@ type hostClass struct {
 	up      [maxHostDepth]uint32 // the ancestor of each depth, itself included
 	ctor    uintptr // hostFn
 	iterable     bool
+	iteratorOnly bool
 	undetectable bool
 	members Vec[hostMember]
 	named, indexed       HostHandler
@@ -654,7 +657,7 @@ func newHostFn(fn uint64, class, flags uint32) uintptr {
 func (vm VM) DefineClass(move d HostClass) uint32 {
 	h := vm.hst()
 	id := uint32(len(h.classes) + 1)
-	c := hostClass{name: d.Name, tag: d.Tag, parent: d.Parent, length: d.Length, iterable: d.Iterable, undetectable: d.Undetectable}
+	c := hostClass{name: d.Name, tag: d.Tag, parent: d.Parent, length: d.Length, iterable: d.Iterable, iteratorOnly: d.IteratorOnly, undetectable: d.Undetectable}
 	if d.Parent != 0 {
 		p := &h.classes[int(d.Parent)-1]
 		if p.depth+1 == maxHostDepth {
@@ -806,7 +809,7 @@ func (vm VM) HostCtor(ctx, class uint32) Value {
 		ap := Obj(vm.in(rArrayProto))
 		vm.putA(p, vm.sy(syIterator), vm.in(rArrayValues), AWC)
 		names := [4]string{"values", "keys", "entries", "forEach"}
-		for i := 0; i < 4; i++ {
+		for i := 0; i < 4 && !c.iteratorOnly; i++ {
 			k := vm.keyOfText(names[i])
 			vm.putA(p, k, vm.plainGet(ap, k), AttrAll)
 		}

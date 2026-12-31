@@ -1659,9 +1659,13 @@ func (g *gen) emitCommon() {
 	a.B(ret)
 
 	// Look at the interrupt flag.
-	fine := a.NewLabel()
+	fine, enough := a.NewLabel(), a.NewLabel()
 	a.Bind(g.lPoll)
 	a.MovImm(rBudget, pollEvery)
+	a.Ldr(rT, asm.Ptr(rCtx, ctxPolls))
+	a.SubsI(rT, rT, 1)
+	a.Str(rT, asm.Ptr(rCtx, ctxPolls))
+	a.Bcond(asm.LE, enough)
 	a.Ldr(rT, asm.Ptr(rCtx, ctxInterrupt))
 	a.Cbz(rT, fine)
 	a.Ldar(asm.Word, rT.W(), rT)
@@ -1670,6 +1674,9 @@ func (g *gen) emitCommon() {
 	a.B(g.lExit)
 	a.Bind(fine)
 	a.Ret()
+	a.Bind(enough)
+	a.MovImm(asm.W0, excessive)
+	a.B(g.lExit)
 
 	// Grow the backtrack stack.
 	deep := a.NewLabel()

@@ -105,7 +105,7 @@ func execAny[C unicodex.Code](p *const Prog, width int, s []const C, start int, 
 			return execJIT(p, e, s, wholePair(p, s, start), sticky, caps, st)
 		}
 	}
-	r := exec(p, s, start, sticky, caps, st)
+	r := exec(p, s, start, sticky, caps, st, memoPollsFor(len(s)), nil)
 	seen := 0
 	if r == Match {
 		seen = int(st.regs[1]) - start
@@ -140,7 +140,7 @@ func giveCaptures(p *const Prog, st *const Stack, caps []int32) {
 	}
 }
 
-func exec[C unicodex.Code](p *const Prog, s []const C, start int, sticky bool, caps []int32, st *Stack) Result {
+func exec[C unicodex.Code](p *const Prog, s []const C, start int, sticky bool, caps []int32, st *Stack, polls int, move m ?Box[memo]) Result {
 	uni := p.Unicode()
 	start = wholePair(p, s, start)
 	if len(st.regs) < p.NumReg {
@@ -153,6 +153,8 @@ func exec[C unicodex.Code](p *const Prog, s []const C, start int, sticky bool, c
 		grow(&st.frames, st.limit)
 	}
 	budget := pollEvery
+	left := polls // until there is a memo, if it can be
+	memo := move m
 	for pos := start; ; {
 		if !sticky {
 			pos = findStart(&p.Scan, s, pos)
@@ -167,7 +169,7 @@ func exec[C unicodex.Code](p *const Prog, s []const C, start int, sticky bool, c
 		} else if pos+int(p.Scan.MinLen) > len(s) || p.Scan.Kind == ScanStart && pos > 0 {
 			return NoMatch
 		}
-		r := run(p, s, pos, st, &budget)
+		r := run(p, s, pos, st, &budget, &left, &memo)
 		if r == Match {
 			st.regs[0] = int32(pos)
 			giveCaptures(p, st, caps)
@@ -462,7 +464,7 @@ const pollEvery = 10000
 
 // run makes one attempt at start. The registers are -1 before it, and again
 // after it unless the result is Match.
-func run[C unicodex.Code](p *const Prog, s []const C, start int, st *Stack, budget *int) Result {
+func run[C unicodex.Code](p *const Prog, s []const C, start int, st *Stack, budget *int, polls *int, m *?Box[memo]) Result {
 	code := p.Code[:]
 	regs := st.regs[:]
 	frames := st.frames[:]
@@ -481,7 +483,11 @@ func run[C unicodex.Code](p *const Prog, s []const C, start int, st *Stack, budg
 		}
 		in := &code[pc]
 		ok := false
-		switch in.Op {
+		op := in.Op
+		if x := m; *x != nil && x.choice[pc] && x.again(pc, pos, regs) {
+			op = OpFail
+		}
+		switch op {
 		case OpNoMatch:
 			return NoMatch
 		case OpMatch:
@@ -644,6 +650,10 @@ func run[C unicodex.Code](p *const Prog, s []const C, start int, st *Stack, budg
 			*budget--
 			if *budget <= 0 {
 				*budget = pollEvery
+				*polls--
+				if *polls == 0 {
+					*m = newMemo(p, n)
+				}
 				if interrupted(st.interrupt) {
 					return Interrupted
 				}
@@ -678,6 +688,9 @@ func run[C unicodex.Code](p *const Prog, s []const C, start int, st *Stack, budg
 			regs[in.X+1] = int32(pos)
 			ok = true
 		case OpLookEnd:
+			if x := m; *x != nil {
+				x.succeeded(pc)
+			}
 			pos = int(regs[in.X+1])
 			top := sp
 			sp = int(regs[in.X])
@@ -689,6 +702,9 @@ func run[C unicodex.Code](p *const Prog, s []const C, start int, st *Stack, budg
 			}
 			ok = true
 		case OpLookNot:
+			if x := m; *x != nil {
+				x.succeeded(pc)
+			}
 			for h := int(regs[in.X]); sp > h; {
 				sp--
 				if f := frames[sp]; f.A < 0 && f.A != noteFrame {
@@ -819,6 +835,10 @@ func run[C unicodex.Code](p *const Prog, s []const C, start int, st *Stack, budg
 		*budget--
 		if *budget <= 0 {
 			*budget = pollEvery
+			*polls--
+			if *polls == 0 {
+				*m = newMemo(p, n)
+			}
 			if interrupted(st.interrupt) {
 				return Interrupted
 			}
