@@ -151,12 +151,6 @@ func (a *Asm) Fjcvtzs(d Reg, n FReg) {
 func (a *Asm) FmovFromGP(d FReg, n Reg) { ckFmov(d, n); a.fromGP(0x1e270000, d, n) }
 func (a *Asm) FmovToGP(d Reg, n FReg)   { ckFmov(n, d); a.toGP(0x1e260000, d, n) }
 
-func ckFmov(f FReg, r Reg) {
-	if f.Size() != 1 && (f.Size() == 3) != r.Is64() {
-		badReg()
-	}
-}
-
 // FmovHiFromGP and FmovHiToGP move the upper 64 bits of a vector register,
 // leaving the lower half alone.
 func (a *Asm) FmovHiFromGP(d FReg, n Reg) { ckX(n); a.Emit(0x9eaf0000 | d.Num() | n.Num()<<5) }

@@ -1,0 +1,1233 @@
+package asm
+
+// Vector instructions, for the operands see neon_arm64.goc. Those of 64 bits work on
+// the whole register and clear the upper half afterwards.
+
+const (
+	vCmpEqB  uint32 = 0x74 | m0F | p66
+	vPAnd    uint32 = 0xdb | m0F | p66
+	vPAndN   uint32 = 0xdf | m0F | p66
+	vPOr     uint32 = 0xeb | m0F | p66
+	vShufB   uint32 = 0x00 | m38 | p66
+	vShufD   uint32 = 0x70 | m0F | p66
+	vPackUSW uint32 = 0x67 | m0F | p66
+	vPackUSD uint32 = 0x2b | m38 | p66
+	vPackSSW uint32 = 0x63 | m0F | p66
+	vPackSSD uint32 = 0x6b | m0F | p66
+	vUnpckLQ uint32 = 0x6c | m0F | p66
+	vUnpckHQ uint32 = 0x6d | m0F | p66
+	vAddB    uint32 = 0xfc | m0F | p66
+	vAddW    uint32 = 0xfd | m0F | p66
+	vAddD    uint32 = 0xfe | m0F | p66
+	vAddQ    uint32 = 0xd4 | m0F | p66
+	vSubB    uint32 = 0xf8 | m0F | p66
+	vByteSR  uint32 = 0x73 | m0F | p66 // with 3
+	vAlignR  uint32 = 0x0f | m3A | p66
+	vMinUB   uint32 = 0xda | m0F | p66
+	vAddUSB  uint32 = 0xdc | m0F | p66
+)
+
+func (t Arr) whole() bool { return t&1 != 0 }
+
+// done stores the result p of an instruction of arrangement t in d.
+func (a *Asm) done(t Arr, d FReg, p uint8) {
+	if !t.whole() {
+		a.vx(vMovQ, p, 0, rg(p))
+	}
+	a.putF(d, p)
+}
+
+func (a *Asm) loadV(p uint8, n FReg) {
+	h := homeF(n)
+	if h.kind == okReg {
+		a.copyF(p, h.base)
+	} else {
+		a.vx(vMovUps, p, 0, h)
+	}
+}
+
+// v3 is for what x86 has too. If back is set the operands change places.
+func (a *Asm) v3(o uint32, t Arr, d, n, m FReg, back bool) {
+	if back {
+		n, m = m, n
+	}
+	x := a.inF(n, xU)
+	p := outF(d, xV)
+	a.vx(o, p, x, homeF(m))
+	a.done(t, d, p)
+}
+
+// by picks the opcode for the lanes of t; 0 is none.
+func by(t Arr, o [4]uint32) uint32 {
+	x := o[int(t.size())]
+	if x == 0 {
+		bad("the instruction has no such arrangement")
+	}
+	return x | p66
+}
+
+func (a *Asm) VAdd(t Arr, d, n, m FReg) { a.v3(by(t, [4]uint32{0xfc | m0F, 0xfd | m0F, 0xfe | m0F, 0xd4 | m0F}), t, d, n, m, false) }
+func (a *Asm) VSub(t Arr, d, n, m FReg) { a.v3(by(t, [4]uint32{0xf8 | m0F, 0xf9 | m0F, 0xfa | m0F, 0xfb | m0F}), t, d, n, m, false) }
+func (a *Asm) VMul(t Arr, d, n, m FReg) { a.v3(by(t, [4]uint32{0, 0xd5 | m0F, 0x40 | m38, 0}), t, d, n, m, false) }
+
+func (a *Asm) VSqadd(t Arr, d, n, m FReg)  { a.v3(by(t, [4]uint32{0xec | m0F, 0xed | m0F, 0, 0}), t, d, n, m, false) }
+func (a *Asm) VUqadd(t Arr, d, n, m FReg)  { a.v3(by(t, [4]uint32{0xdc | m0F, 0xdd | m0F, 0, 0}), t, d, n, m, false) }
+func (a *Asm) VSqsub(t Arr, d, n, m FReg)  { a.v3(by(t, [4]uint32{0xe8 | m0F, 0xe9 | m0F, 0, 0}), t, d, n, m, false) }
+func (a *Asm) VUqsub(t Arr, d, n, m FReg)  { a.v3(by(t, [4]uint32{0xd8 | m0F, 0xd9 | m0F, 0, 0}), t, d, n, m, false) }
+func (a *Asm) VUrhadd(t Arr, d, n, m FReg) { a.v3(by(t, [4]uint32{0xe0 | m0F, 0xe3 | m0F, 0, 0}), t, d, n, m, false) }
+
+func (a *Asm) VSmax(t Arr, d, n, m FReg) { a.v3(by(t, [4]uint32{0x3c | m38, 0xee | m0F, 0x3d | m38, 0}), t, d, n, m, false) }
+func (a *Asm) VUmax(t Arr, d, n, m FReg) { a.v3(by(t, [4]uint32{0xde | m0F, 0x3e | m38, 0x3f | m38, 0}), t, d, n, m, false) }
+func (a *Asm) VSmin(t Arr, d, n, m FReg) { a.v3(by(t, [4]uint32{0x38 | m38, 0xea | m0F, 0x39 | m38, 0}), t, d, n, m, false) }
+func (a *Asm) VUmin(t Arr, d, n, m FReg) { a.v3(by(t, [4]uint32{0xda | m0F, 0x3a | m38, 0x3b | m38, 0}), t, d, n, m, false) }
+
+// VSqrdmulh saturates for the product of the two least numbers only.
+func (a *Asm) VSqrdmulh(t Arr, d, n, m FReg) {
+	ckArr(t, 1<<T4H|1<<T8H)
+	x := a.inF(n, xU)
+	a.vx(0x0b|m38|p66, xV, x, homeF(m))
+	h1 := a.twice(0x8000800080008000)
+	a.vx(0x75|m0F|p66, xU, xV, h1)
+	a.vx(vXor, xV, xV, rg(xU))
+	a.done(t, d, xV)
+}
+
+func eqOp(t Arr) uint32 { return by(t, [4]uint32{0x74 | m0F, 0x75 | m0F, 0x76 | m0F, 0x29 | m38}) }
+func gtOp(t Arr) uint32 { return by(t, [4]uint32{0x64 | m0F, 0x65 | m0F, 0x66 | m0F, 0x37 | m38}) }
+
+// invert flips all bits of p, using xT.
+func (a *Asm) invert(p uint8) {
+	a.vx(vCmpEqB, xT, xT, rg(xT))
+	a.vx(vXor, p, p, rg(xT))
+}
+
+func (a *Asm) VCmeq(t Arr, d, n, m FReg) { a.v3(eqOp(t), t, d, n, m, false) }
+func (a *Asm) VCmgt(t Arr, d, n, m FReg) { a.v3(gtOp(t), t, d, n, m, false) }
+
+func (a *Asm) VCmge(t Arr, d, n, m FReg) {
+	x := a.inF(m, xU)
+	a.vx(gtOp(t), xV, x, homeF(n))
+	a.invert(xV)
+	a.done(t, d, xV)
+}
+
+// unsignedGreater leaves n > m in xV.
+func (a *Asm) unsignedGreater(t Arr, n, m FReg) {
+	if t.size() == 3 {
+		s := a.twice(1 << 63)
+		h1 := a.inF(n, xV)
+		a.vx(vXor, xV, h1, s)
+		h2 := a.inF(m, xU)
+		a.vx(vXor, xU, h2, s)
+		a.vx(gtOp(t), xV, xV, rg(xU))
+		return
+	}
+	a.unsignedAtMost(t, n, m)
+	a.invert(xV)
+}
+
+// unsignedAtMost leaves n <= m in xV.
+func (a *Asm) unsignedAtMost(t Arr, n, m FReg) {
+	if t.size() == 3 {
+		a.unsignedGreater(t, n, m)
+		a.invert(xV)
+		return
+	}
+	x := a.inF(n, xU)
+	a.vx(by(t, [4]uint32{0xda | m0F, 0x3a | m38, 0x3b | m38, 0}), xV, x, homeF(m))
+	a.vx(eqOp(t), xV, xV, rg(x))
+}
+
+func (a *Asm) VCmhi(t Arr, d, n, m FReg) { a.unsignedGreater(t, n, m); a.done(t, d, xV) }
+func (a *Asm) VCmhs(t Arr, d, n, m FReg) { a.unsignedAtMost(t, m, n); a.done(t, d, xV) }
+
+func (a *Asm) VCmtst(t Arr, d, n, m FReg) {
+	x := a.inF(n, xU)
+	a.vx(vPAnd, xV, x, homeF(m))
+	a.vx(vXor, xU, xU, rg(xU))
+	a.vx(eqOp(t), xV, xV, rg(xU))
+	a.invert(xV)
+	a.done(t, d, xV)
+}
+
+func (a *Asm) VCmeq0(t Arr, d, n FReg) {
+	a.vx(vXor, xU, xU, rg(xU))
+	a.vx(eqOp(t), xV, xU, homeF(n))
+	a.done(t, d, xV)
+}
+
+func (a *Asm) VCmlt0(t Arr, d, n FReg) {
+	a.vx(vXor, xU, xU, rg(xU))
+	a.vx(gtOp(t), xV, xU, homeF(n))
+	a.done(t, d, xV)
+}
+
+// Bitwise.
+
+func (a *Asm) VAnd(t Arr, d, n, m FReg) { ckArr(t, arrBytes); a.v3(vPAnd, t, d, n, m, false) }
+func (a *Asm) VBic(t Arr, d, n, m FReg) { ckArr(t, arrBytes); a.v3(vPAndN, t, d, n, m, true) }
+func (a *Asm) VOrr(t Arr, d, n, m FReg) { ckArr(t, arrBytes); a.v3(vPOr, t, d, n, m, false) }
+func (a *Asm) VEor(t Arr, d, n, m FReg) { ckArr(t, arrBytes); a.v3(vXor, t, d, n, m, false) }
+
+// choose is d = mask ? n : m, bit by bit; mask is a register.
+func (a *Asm) choose(t Arr, d FReg, mask uint8, n, m FReg) {
+	ckArr(t, arrBytes)
+	a.vx(vPAnd, xU, mask, homeF(n))
+	a.vx(vPAndN, xV, mask, homeF(m))
+	a.vx(vPOr, xV, xV, rg(xU))
+	a.done(t, d, xV)
+}
+
+func (a *Asm) VBsl(t Arr, d, n, m FReg) {
+	h1 := a.inF(d, xT)
+	a.choose(t, d, h1, n, m)
+}
+func (a *Asm) VBit(t Arr, d, n, m FReg) {
+	h1 := a.inF(m, xT)
+	a.choose(t, d, h1, n, d)
+}
+
+func (a *Asm) VMov(d, n FReg) { a.Fmov(d.D(), n.D()) }
+
+func (a *Asm) VNot(t Arr, d, n FReg) {
+	ckArr(t, arrBytes)
+	a.loadV(xV, n)
+	a.invert(xV)
+	a.done(t, d, xV)
+}
+
+// Floating-point lanes.
+
+func (a *Asm) vf(o uint32, t Arr, d, n, m FReg, back bool) {
+	ckArr(t, arrF)
+	a.v3(o|m0F|pd(t == T2D), t, d, n, m, back)
+}
+
+func (a *Asm) VFadd(t Arr, d, n, m FReg) { a.vf(0x58, t, d, n, m, false) }
+func (a *Asm) VFsub(t Arr, d, n, m FReg) { a.vf(0x5c, t, d, n, m, false) }
+func (a *Asm) VFmul(t Arr, d, n, m FReg) { a.vf(0x59, t, d, n, m, false) }
+
+// VFdiv: the upper half of a 64-bit one may divide by zero, which nobody sees.
+func (a *Asm) VFdiv(t Arr, d, n, m FReg) { a.vf(0x5e, t, d, n, m, false) }
+
+func (a *Asm) VFmax(t Arr, d, n, m FReg) { ckArr(t, arrF); a.minmax(true, t == T2D, d, n, m); a.half(t, d) }
+func (a *Asm) VFmin(t Arr, d, n, m FReg) { ckArr(t, arrF); a.minmax(false, t == T2D, d, n, m); a.half(t, d) }
+
+// half clears the upper half of d after an instruction of 64 bits.
+func (a *Asm) half(t Arr, d FReg) {
+	if !t.whole() {
+		a.loadV(xV, d)
+		a.done(t, d, xV)
+	}
+}
+
+func (a *Asm) vfused(o uint32, t Arr, d, n, m FReg) {
+	ckArr(t, arrF)
+	w := uint32(0)
+	if t == T2D {
+		w = oW
+	}
+	x := a.inF(n, xU)
+	a.loadV(xV, d)
+	a.vx(o|m38|p66|w, xV, x, homeF(m))
+	a.done(t, d, xV)
+}
+
+func (a *Asm) VFmla(t Arr, d, n, m FReg) { a.vfused(0xb8, t, d, n, m) }
+func (a *Asm) VFmls(t Arr, d, n, m FReg) { a.vfused(0xbc, t, d, n, m) }
+
+func (a *Asm) vfcmp(t Arr, d, n, m FReg, how uint8) {
+	ckArr(t, arrF)
+	x := a.inF(n, xU)
+	p := outF(d, xV)
+	a.vxI(0xc2|m0F|pd(t == T2D), p, x, homeF(m), how)
+	a.done(t, d, p)
+}
+
+func (a *Asm) VFcmeq(t Arr, d, n, m FReg) { a.vfcmp(t, d, n, m, 0) }
+func (a *Asm) VFcmgt(t Arr, d, n, m FReg) { a.vfcmp(t, d, m, n, 1) }
+func (a *Asm) VFcmge(t Arr, d, n, m FReg) { a.vfcmp(t, d, m, n, 2) }
+
+func (a *Asm) vsigns(o uint32, t Arr, d, n FReg, mask uint64) {
+	ckArr(t, arrF)
+	if t != T2D {
+		mask = mask >> 32 | mask&^0xffffffff
+	}
+	x := a.inF(n, xV)
+	p := outF(d, xV)
+	h1 := a.twice(mask)
+	a.vx(o|m0F, p, x, h1)
+	a.done(t, d, p)
+}
+
+func (a *Asm) VFabs(t Arr, d, n FReg) { a.vsigns(0x54, t, d, n, 1<<63-1) }
+func (a *Asm) VFneg(t Arr, d, n FReg) { a.vsigns(0x57, t, d, n, 1<<63) }
+
+func (a *Asm) VFsqrt(t Arr, d, n FReg) {
+	ckArr(t, arrF)
+	p := outF(d, xV)
+	a.vx(0x51|m0F|pd(t == T2D), p, 0, homeF(n))
+	a.done(t, d, p)
+}
+
+func (a *Asm) vround(t Arr, d, n FReg, mode uint8) {
+	ckArr(t, arrF)
+	o := uint32(0x08 | m3A | p66)
+	if t == T2D {
+		o++
+	}
+	p := outF(d, xV)
+	a.vxI(o, p, 0, homeF(n), 8|mode)
+	a.done(t, d, p)
+}
+
+func (a *Asm) VFrintn(t Arr, d, n FReg) { a.vround(t, d, n, 0) }
+func (a *Asm) VFrintm(t Arr, d, n FReg) { a.vround(t, d, n, 1) }
+func (a *Asm) VFrintp(t Arr, d, n FReg) { a.vround(t, d, n, 2) }
+func (a *Asm) VFrintz(t Arr, d, n FReg) { a.vround(t, d, n, 3) }
+
+func (a *Asm) VScvtf(t Arr, d, n FReg) {
+	ckArr(t, arrF)
+	if t != T2D {
+		p := outF(d, xV)
+		a.vx(0x5b|m0F, p, 0, homeF(n))
+		a.done(t, d, p)
+		return
+	}
+	// The halves go into the last bits of 2^84 (+2^63 for the sign) and 2^52.
+	a.wide64(d, n, 0x4530000080000000, 0x4530000080100000)
+}
+
+func (a *Asm) wide64(d, n FReg, high, off uint64) {
+	x := a.inF(n, xT)
+	a.vxI(0x73|m0F|p66, 2, xU, rg(x), 32)
+	h1 := a.twice(high)
+	a.vx(vXor, xU, xU, h1)
+	h2 := a.twice(off)
+	a.vx(0x5c|m0F|p66, xU, xU, h2)
+	h3 := a.twice(0x4330000000000000)
+	a.vxI(0x0e|m3A|p66, xV, x, h3, 0xcc) // the upper halves
+	a.vx(0x58|m0F|p66, xV, xV, rg(xU))
+	a.putF(d, xV)
+}
+
+func (a *Asm) VUcvtf(t Arr, d, n FReg) {
+	ckArr(t, arrF)
+	if t == T2D {
+		a.wide64(d, n, 0x4530000000000000, 0x4530000000100000)
+		return
+	}
+	// The halves of each lane are exact; their sum is rounded once.
+	x := a.inF(n, xT)
+	a.vxI(0x72|m0F|p66, 2, xU, rg(x), 16)
+	a.vx(0x5b|m0F, xU, 0, rg(xU))
+	h1 := a.twice(0x4780000047800000)
+	a.vx(0x59|m0F, xU, xU, h1) // 65536
+	h2 := a.twice(0x0000ffff0000ffff)
+	a.vx(vPAnd, xV, x, h2)
+	a.vx(0x5b|m0F, xV, 0, rg(xV))
+	a.vx(0x58|m0F, xV, xV, rg(xU))
+	a.done(t, d, xV)
+}
+
+func (a *Asm) VFcvtzs(t Arr, d, n FReg) {
+	ckArr(t, arrF)
+	if t == T2D {
+		a.each64(d, n, true)
+		return
+	}
+	x := a.inF(n, xT)
+	a.vxI(0xc2|m0F, xU, x, rg(x), 0) // not NaN
+	a.vx(vPAnd, xU, xU, rg(x))
+	h1 := a.twice(0x4f0000004f000000)
+	a.vxI(0xc2|m0F, xV, xU, h1, 13) // too large
+	a.vx(0x5b|m0F|pF3, xU, 0, rg(xU))
+	a.vx(vXor, xV, xV, rg(xU))
+	a.done(t, d, xV)
+}
+
+func (a *Asm) VFcvtzu(t Arr, d, n FReg) {
+	ckArr(t, arrF)
+	if t == T2D {
+		a.each64(d, n, false)
+		return
+	}
+	limit := a.twice(0x4f0000004f000000) // 2^31
+	x := a.inF(n, xT)
+	a.vx(vXor, xV, xV, rg(xV))
+	a.vx(0x5f|m0F, xT, x, rg(xV)) // 0 for NaN and what is below
+	a.vx(0x5c|m0F, xU, xT, limit)
+	a.vxI(0xc2|m0F, xV, xU, limit, 13) // too large
+	a.vx(0x5b|m0F|pF3, xU, 0, rg(xU))
+	a.vx(vXor, xU, xU, rg(xV))
+	a.vx(vXor, xV, xV, rg(xV))
+	a.vx(0x3d|m38|p66, xU, xU, rg(xV)) // what is above 2^31
+	a.vx(0x5b|m0F|pF3, xT, 0, rg(xT))
+	a.vx(vAddD, xV, xT, rg(xU))
+	a.done(t, d, xV)
+}
+
+// each64 converts two doubles to 64-bit integers one after the other: there is no
+// instruction for it before AVX-512.
+func (a *Asm) each64(d, n FReg, signed bool) {
+	for i := range 2 {
+		a.loadV(xU, n)
+		if i == 1 {
+			a.vx(vUnpckHQ, xU, xU, rg(xU))
+		}
+		if signed {
+			a.toInt(0x2c, xU, true, oW)
+		} else {
+			a.toUnsigned(xU, true, oW)
+		}
+		if i == 0 {
+			a.vx(vMovD|oW, xT, 0, rg(rax))
+		} else {
+			a.vxI(0x22|m3A|p66|oW, xT, xT, rg(rax), 1)
+		}
+	}
+	a.putF(d, xT)
+}
+
+func (a *Asm) VFcvtl(t Arr, d, n FReg) {
+	ckArr(t, 1<<T2S|1<<T4S)
+	a.loadV(xV, n)
+	if t.whole() {
+		a.vx(vUnpckHQ, xV, xV, rg(xV))
+	}
+	a.vx(0x5a|m0F, xV, 0, rg(xV))
+	a.putF(d, xV)
+}
+
+func (a *Asm) VFcvtn(t Arr, d, n FReg) {
+	ckArr(t, 1<<T2S|1<<T4S)
+	a.vx(0x5a|m0F|p66, xV, 0, homeF(n))
+	a.narrowed(t, d)
+}
+
+// narrowed stores the lower half of xV: as d, or as its upper half.
+func (a *Asm) narrowed(t Arr, d FReg) {
+	if !t.whole() {
+		a.done(t, d, xV)
+		return
+	}
+	x := a.inF(d, xU)
+	a.vx(vUnpckLQ, xV, x, rg(xV))
+	a.putF(d, xV)
+}
+
+// One operand.
+
+func (a *Asm) VRev64(t Arr, d, n FReg) {
+	ckArr(t, arrBHS)
+	mask := [3]uint64{0x0001020304050607, 0x0100030205040706, 0x0302010007060504}[int(t.size())]
+	a.loadV(xV, n)
+	h1 := a.lit16(mask, mask|0x0808080808080808)
+	a.vx(vShufB, xV, xV, h1)
+	a.done(t, d, xV)
+}
+
+func (a *Asm) VCnt(t Arr, d, n FReg) {
+	ckArr(t, arrBytes)
+	low := a.twice(0x0f0f0f0f0f0f0f0f)
+	table := a.lit16(0x0302020102010100, 0x0403030203020201)
+	x := a.inF(n, xT)
+	a.vxI(0x71|m0F|p66, 2, xU, rg(x), 4)
+	a.vx(vPAnd, xU, xU, low)
+	a.vx(vPAnd, xV, x, low)
+	a.vx(vMovUps, xT, 0, table)
+	a.vx(vShufB, xU, xT, rg(xU))
+	a.vx(vShufB, xV, xT, rg(xV))
+	a.vx(vAddB, xV, xV, rg(xU))
+	a.done(t, d, xV)
+}
+
+func (a *Asm) VAbs(t Arr, d, n FReg) {
+	if t == T2D {
+		x := a.inF(n, xT)
+		a.vx(vXor, xU, xU, rg(xU))
+		a.vx(gtOp(t), xU, xU, rg(x))
+		a.vx(vXor, xV, x, rg(xU))
+		a.vx(0xfb|m0F|p66, xV, xV, rg(xU))
+		a.putF(d, xV)
+		return
+	}
+	p := outF(d, xV)
+	a.vx(by(t, [4]uint32{0x1c | m38, 0x1d | m38, 0x1e | m38, 0}), p, 0, homeF(n))
+	a.done(t, d, p)
+}
+
+func (a *Asm) VNeg(t Arr, d, n FReg) {
+	a.vx(vXor, xU, xU, rg(xU))
+	a.vx(by(t, [4]uint32{0xf8 | m0F, 0xf9 | m0F, 0xfa | m0F, 0xfb | m0F}), xV, xU, homeF(n))
+	a.done(t, d, xV)
+}
+
+// Sums of adjacent pairs into lanes twice as wide.
+
+func (a *Asm) VUaddlp(t Arr, d, n FReg) {
+	ckArr(t, arrBHS)
+	x := a.inF(n, xT)
+	switch t.size() {
+	case 0:
+		h1 := a.twice(0x0101010101010101)
+		a.vx(0x04|m38|p66, xV, x, h1)
+	case 1:
+		a.vxI(0x72|m0F|p66, 2, xU, rg(x), 16)
+		h2 := a.twice(0x0000ffff0000ffff)
+		a.vx(vPAnd, xV, x, h2)
+		a.vx(vAddD, xV, xV, rg(xU))
+	default:
+		a.vxI(0x73|m0F|p66, 2, xU, rg(x), 32)
+		h3 := a.twice(0x00000000ffffffff)
+		a.vx(vPAnd, xV, x, h3)
+		a.vx(vAddQ, xV, xV, rg(xU))
+	}
+	a.done(t, d, xV)
+}
+
+func (a *Asm) VSaddlp(t Arr, d, n FReg) {
+	ckArr(t, 1<<T8B|1<<T16B|1<<T4H|1<<T8H)
+	if t.size() == 0 {
+		h1 := a.twice(0x0101010101010101)
+		a.vx(vMovUps, xV, 0, h1)
+		a.vx(0x04|m38|p66, xV, xV, homeF(n))
+	} else {
+		h2 := a.twice(0x0001000100010001)
+		a.vx(vMovUps, xV, 0, h2)
+		a.vx(0xf5|m0F|p66, xV, xV, homeF(n))
+	}
+	a.done(t, d, xV)
+}
+
+// Narrowing.
+
+func (a *Asm) narrow3(t Arr, d, n FReg, pack [3]uint32) {
+	x := a.inF(n, xV)
+	a.vx(pack[int(t.size())], xV, x, rg(x))
+	a.narrowed(t, d)
+}
+
+func (a *Asm) VXtn(t Arr, d, n FReg) {
+	ckArr(t, arrBHS)
+	a.loadV(xV, n)
+	a.truncate(t)
+	a.narrowed(t, d)
+}
+
+// truncate packs the low halves of the lanes of xV.
+func (a *Asm) truncate(t Arr) {
+	switch t.size() {
+	case 0:
+		h1 := a.lit16(0x0e0c0a0806040200, 0)
+		a.vx(vShufB, xV, xV, h1)
+	case 1:
+		h2 := a.lit16(0x0d0c090805040100, 0)
+		a.vx(vShufB, xV, xV, h2)
+	default:
+		a.vxI(vShufD, xV, 0, rg(xV), 0x08)
+	}
+}
+
+func (a *Asm) VSqxtn(t Arr, d, n FReg) {
+	ckArr(t, arrBHS)
+	if t.size() == 2 {
+		a.saturate(t, d, n, true)
+		return
+	}
+	a.narrow3(t, d, n, [3]uint32{vPackSSW, vPackSSD, 0})
+}
+
+func (a *Asm) VSqxtun(t Arr, d, n FReg) {
+	ckArr(t, 1<<T8B|1<<T16B|1<<T4H|1<<T8H)
+	a.narrow3(t, d, n, [3]uint32{vPackUSW, vPackUSD, 0})
+}
+
+func (a *Asm) VUqxtn(t Arr, d, n FReg) {
+	ckArr(t, arrBHS)
+	x := a.inF(n, xV)
+	switch t.size() {
+	case 0:
+		h1 := a.twice(0x00ff00ff00ff00ff)
+		a.vx(0x3a|m38|p66, xV, x, h1)
+		a.vx(vPackUSW, xV, xV, rg(xV))
+	case 1:
+		h2 := a.twice(0x0000ffff0000ffff)
+		a.vx(0x3b|m38|p66, xV, x, h2)
+		a.vx(vPackUSD, xV, xV, rg(xV))
+	default:
+		a.saturate(t, d, n, false)
+		return
+	}
+	a.narrowed(t, d)
+}
+
+// saturate narrows 64-bit lanes.
+func (a *Asm) saturate(t Arr, d, n FReg, signed bool) {
+	if !signed {
+		// All ones where the upper half is not 0.
+		a.loadV(xU, n)
+		a.vxI(0x73|m0F|p66, 2, xV, rg(xU), 32)
+		a.vx(vXor, xT, xT, rg(xT))
+		a.vx(0x29|m38|p66, xV, xV, rg(xT))
+		a.vx(vCmpEqB, xT, xT, rg(xT))
+		a.vx(vXor, xV, xV, rg(xT))
+		a.vx(vPOr, xV, xV, rg(xU))
+		a.truncate(t)
+		a.narrowed(t, d)
+		return
+	}
+	h1 := a.twice(0xffffffff80000000)
+	most, least := a.twice(0x7fffffff), h1
+	a.loadV(xV, n)
+	a.vx(0x37|m38|p66, xU, xV, most)
+	a.vx(vMovUps, xT, 0, most)
+	a.vxI(0x4b|m3A|p66, xV, xV, rg(xT), xU<<4) // blendv
+	a.vx(vMovUps, xT, 0, least)
+	a.vx(0x37|m38|p66, xU, xT, rg(xV))
+	a.vxI(0x4b|m3A|p66, xV, xV, rg(xT), xU<<4)
+	a.truncate(t)
+	a.narrowed(t, d)
+}
+
+// Widening.
+
+// low leaves the half of n that a widening instruction works on in the lower half of p.
+func (a *Asm) lowHalf(t Arr, p uint8, n FReg) {
+	a.loadV(p, n)
+	if t.whole() {
+		a.vx(vUnpckHQ, p, p, rg(p))
+	}
+}
+
+func extendOp(t Arr, signed bool) uint32 {
+	o := [3]uint32{0x30, 0x33, 0x35}[int(t.size())]
+	if signed {
+		o -= 0x10
+	}
+	return o | m38 | p66
+}
+
+func (a *Asm) extend(t Arr, d, n FReg, signed bool) {
+	ckArr(t, arrBHS)
+	a.lowHalf(t, xV, n)
+	a.vx(extendOp(t, signed), xV, 0, rg(xV))
+	a.putF(d, xV)
+}
+
+func (a *Asm) VSxtl(t Arr, d, n FReg) { a.extend(t, d, n, true) }
+func (a *Asm) VUxtl(t Arr, d, n FReg) { a.extend(t, d, n, false) }
+
+// long leaves the products of halves of n and m in xV.
+func (a *Asm) long(t Arr, n, m FReg, signed bool) {
+	ckArr(t, arrBHS)
+	if t.size() == 1 {
+		// The lower halves of the products, the upper ones, and both together.
+		x, y := a.inF(n, xU), homeF(m)
+		hi := uint32(0xe4) | m0F | p66
+		if signed {
+			hi = 0xe5 | m0F | p66
+		}
+		a.vx(0xd5|m0F|p66, xV, x, y)
+		a.vx(hi, xT, x, y)
+		o := uint32(0x61) | m0F | p66
+		if t.whole() {
+			o = 0x69 | m0F | p66
+		}
+		a.vx(o, xV, xV, rg(xT))
+		return
+	}
+	a.lowHalf(t, xV, n)
+	a.lowHalf(t, xU, m)
+	o := extendOp(t, signed)
+	a.vx(o, xV, 0, rg(xV))
+	a.vx(o, xU, 0, rg(xU))
+	switch t.size() {
+	case 0:
+		a.vx(0xd5|m0F|p66, xV, xV, rg(xU))
+	default:
+		o = 0xf4 | m0F | p66
+		if signed {
+			o = 0x28 | m38 | p66
+		}
+		a.vx(o, xV, xV, rg(xU))
+	}
+}
+
+func (a *Asm) VSmull(t Arr, d, n, m FReg) { a.long(t, n, m, true); a.putF(d, xV) }
+func (a *Asm) VUmull(t Arr, d, n, m FReg) { a.long(t, n, m, false); a.putF(d, xV) }
+
+func (a *Asm) VUmlal(t Arr, d, n, m FReg) {
+	a.long(t, n, m, false)
+	a.vx([3]uint32{vAddW, vAddD, vAddQ}[int(t.size())], xV, xV, homeF(d))
+	a.putF(d, xV)
+}
+
+// Pairs of lanes: those of n, then those of m.
+
+// pairs leaves the operands of an instruction on pairs in xT and xU: for one of
+// 64 bits both halves in each.
+func (a *Asm) pairs(t Arr, n, m FReg) {
+	a.loadV(xT, n)
+	a.loadV(xU, m)
+	if !t.whole() {
+		a.vx(vUnpckLQ, xT, xT, rg(xU))
+		a.copyF(xU, xT)
+	}
+}
+
+func (a *Asm) VAddp(t Arr, d, n, m FReg) {
+	ckArr(t, arrBHSD)
+	a.pairs(t, n, m)
+	switch t.size() {
+	case 0:
+		a.vxI(0x71|m0F|p66, 2, xV, rg(xT), 8)
+		a.vx(vAddB, xT, xT, rg(xV))
+		a.vxI(0x71|m0F|p66, 2, xV, rg(xU), 8)
+		a.vx(vAddB, xU, xU, rg(xV))
+		low := a.twice(0x00ff00ff00ff00ff)
+		a.vx(vPAnd, xT, xT, low)
+		a.vx(vPAnd, xU, xU, low)
+		a.vx(vPackUSW, xV, xT, rg(xU))
+	case 1:
+		a.vx(0x01|m38|p66, xV, xT, rg(xU))
+	case 2:
+		a.vx(0x02|m38|p66, xV, xT, rg(xU))
+	default:
+		a.vx(vUnpckLQ, xV, xT, rg(xU))
+		a.vx(vUnpckHQ, xT, xT, rg(xU))
+		a.vx(vAddQ, xV, xV, rg(xT))
+	}
+	a.done(t, d, xV)
+}
+
+func (a *Asm) VUmaxp(t Arr, d, n, m FReg) {
+	ckArr(t, 1<<T8B|1<<T16B|1<<T2S|1<<T4S)
+	a.pairs(t, n, m)
+	if t.size() == 0 {
+		a.vxI(0x71|m0F|p66, 2, xV, rg(xT), 8)
+		a.vx(0xde|m0F|p66, xT, xT, rg(xV))
+		a.vxI(0x71|m0F|p66, 2, xV, rg(xU), 8)
+		a.vx(0xde|m0F|p66, xU, xU, rg(xV))
+		low := a.twice(0x00ff00ff00ff00ff)
+		a.vx(vPAnd, xT, xT, low)
+		a.vx(vPAnd, xU, xU, low)
+		a.vx(vPackUSW, xV, xT, rg(xU))
+	} else {
+		a.vxI(0xc6|m0F, xV, xT, rg(xU), 0x88)
+		a.vxI(0xc6|m0F, xT, xT, rg(xU), 0xdd)
+		a.vx(0x3f|m38|p66, xV, xV, rg(xT))
+	}
+	a.done(t, d, xV)
+}
+
+// Across all lanes.
+
+// scalarOf keeps the lowest lane of xV and stores it.
+func (a *Asm) scalarOf(t Arr, d FReg) {
+	h1 := a.lit16([3]uint64{0xff, 0xffff, 0xffffffff}[int(t.size())], 0)
+	a.vx(vPAnd, xV, xV, h1)
+	a.putF(d, xV)
+}
+
+const arrAcross = arrBytes | 1<<T4H | 1<<T8H | 1<<T4S
+
+func (a *Asm) VAddv(t Arr, d, n FReg) {
+	ckArr(t, arrAcross)
+	if t.whole() {
+		a.loadV(xV, n)
+	} else {
+		a.vx(vMovQ, xV, 0, homeF(n))
+	}
+	switch t.size() {
+	case 0:
+		a.vx(vXor, xU, xU, rg(xU))
+		a.vx(0xf6|m0F|p66, xV, xV, rg(xU)) // psadbw
+		if t.whole() {
+			a.vx(vUnpckHQ, xU, xV, rg(xV))
+			a.vx(vAddD, xV, xV, rg(xU))
+		}
+	case 1:
+		h1 := a.twice(0x0001000100010001)
+		a.vx(0xf5|m0F|p66, xV, xV, h1)
+		fallthrough
+	default:
+		a.vxI(vShufD, xU, 0, rg(xV), 0x4e)
+		a.vx(vAddD, xV, xV, rg(xU))
+		a.vxI(vShufD, xU, 0, rg(xV), 0xb1)
+		a.vx(vAddD, xV, xV, rg(xU))
+	}
+	a.scalarOf(t, d)
+}
+
+func (a *Asm) VUminv(t Arr, d, n FReg) {
+	ckArr(t, arrAcross)
+	a.loadV(xV, n)
+	if !t.whole() {
+		a.vx(vUnpckLQ, xV, xV, rg(xV))
+	}
+	switch t.size() {
+	case 0:
+		a.vxI(0x71|m0F|p66, 2, xU, rg(xV), 8)
+		a.vx(vMinUB, xV, xV, rg(xU))
+		a.vx(0x41|m38|p66, xV, 0, rg(xV)) // phminposuw
+	case 1:
+		a.vx(0x41|m38|p66, xV, 0, rg(xV))
+	default:
+		a.vxI(vShufD, xU, 0, rg(xV), 0x4e)
+		a.vx(0x3b|m38|p66, xV, xV, rg(xU))
+		a.vxI(vShufD, xU, 0, rg(xV), 0xb1)
+		a.vx(0x3b|m38|p66, xV, xV, rg(xU))
+	}
+	a.scalarOf(t, d)
+}
+
+// Shuffles.
+
+func (a *Asm) VUzp1(t Arr, d, n, m FReg) {
+	ckArr(t, arrBHSD)
+	a.pairs(t, n, m)
+	switch t.size() {
+	case 0:
+		low := a.twice(0x00ff00ff00ff00ff)
+		a.vx(vPAnd, xT, xT, low)
+		a.vx(vPAnd, xU, xU, low)
+		a.vx(vPackUSW, xV, xT, rg(xU))
+	case 1:
+		low := a.twice(0x0000ffff0000ffff)
+		a.vx(vPAnd, xT, xT, low)
+		a.vx(vPAnd, xU, xU, low)
+		a.vx(vPackUSD, xV, xT, rg(xU))
+	case 2:
+		a.vxI(0xc6|m0F, xV, xT, rg(xU), 0x88)
+	default:
+		a.vx(vUnpckLQ, xV, xT, rg(xU))
+	}
+	a.done(t, d, xV)
+}
+
+func (a *Asm) VZip1(t Arr, d, n, m FReg) {
+	a.v3(by(t, [4]uint32{0x60 | m0F, 0x61 | m0F, 0x62 | m0F, 0x6c | m0F}), t, d, n, m, false)
+}
+
+// VExt takes the bytes of the pair m:n from byte i of n up.
+func (a *Asm) VExt(t Arr, d, n, m FReg, i uint) {
+	ckArr(t, arrBytes)
+	if i >= 8<<(t&1) {
+		bad("byte index out of range")
+	}
+	a.loadV(xU, n)
+	if t.whole() {
+		x := a.inF(m, xV)
+		a.vxI(vAlignR, xV, x, rg(xU), uint8(i))
+	} else {
+		a.vx(vUnpckLQ, xV, xU, homeF(m))
+		a.vxI(vByteSR, 3, xV, rg(xV), uint8(i))
+	}
+	a.done(t, d, xV)
+}
+
+// VTbl looks up each byte of m in the table of count registers from n on; an index
+// past the end gives 0.
+func (a *Asm) VDot16(d, n, m, t FReg) {
+	x := a.inF(n, xU)
+	a.vx(0xf5|m0F|p66, xV, x, homeF(m))
+	a.putF(d, xV)
+}
+
+// VShuffle takes 16 bytes of n and, from 16 on, m by the constant indices in lo and
+// hi, which are less than 32.
+func (a *Asm) VShuffle(d, n, m FReg, lo, hi uint64) {
+	var k [16]uint8
+	one, two := true, true // all of n, of m
+	for i := range 16 {
+		k[i] = uint8([2]uint64{lo, hi}[i>>3] >> (8 * uint(i&7)))
+		one = one && k[i] < 16
+		two = two && k[i] >= 16
+	}
+	if one || two {
+		if two {
+			n = m
+		}
+		imm, words := uint8(0), true
+		for i := range 4 {
+			b := k[4*i] & 15
+			words = words && b&3 == 0
+			for q := range 4 {
+				words = words && k[4*i+q]&15 == b+uint8(q)
+			}
+			imm |= b >> 2 << uint(2*i)
+		}
+		if words {
+			a.vxI(vShufD, xV, 0, homeF(n), imm)
+		} else {
+			x := a.inF(n, xU)
+			l := a.lit16(lo&0x0f0f0f0f0f0f0f0f, hi&0x0f0f0f0f0f0f0f0f)
+			a.vx(vShufB, xV, x, l)
+		}
+		a.putF(d, xV)
+		return
+	}
+	// Lanes of both in turn, from the lower or the upper halves.
+	for size := range 4 {
+		w := 1 << uint(size)
+		for form := range 4 {
+			ok := true
+			for i := range 16 {
+				from := i/w/2*w + i%w + form&1*8
+				if i/w&1^form>>1 != 0 {
+					from += 16
+				}
+				ok = ok && int(k[i]) == from
+			}
+			if ok {
+				x, y := n, m
+				if form&2 != 0 {
+					x, y = m, n
+				}
+				o := [4]uint32{0x60, 0x61, 0x62, 0x6c}[size]
+				if form&1 != 0 {
+					o = [4]uint32{0x68, 0x69, 0x6a, 0x6d}[size]
+				}
+				r := a.inF(x, xU)
+				a.vx(o|m0F|p66, xV, r, homeF(y))
+				a.putF(d, xV)
+				return
+			}
+		}
+	}
+	var u [2][2]uint64
+	for i := range 16 {
+		s := 8 * uint(i&7)
+		for q := range 2 {
+			b := uint64(0x80)
+			if int(k[i]>>4) == q {
+				b = uint64(k[i] & 15)
+			}
+			u[q][i>>3] |= b << s
+		}
+	}
+	x := a.inF(n, xV)
+	h1 := a.lit16(u[0][0], u[0][1])
+	a.vx(vShufB, xT, x, h1)
+	y := a.inF(m, xU)
+	h2 := a.lit16(u[1][0], u[1][1])
+	a.vx(vShufB, xV, y, h2)
+	a.vx(vPOr, xV, xV, rg(xT))
+	a.putF(d, xV)
+}
+
+func (a *Asm) VTbl(t Arr, d, n FReg, count uint, m FReg) {
+	ckArr(t, arrBytes)
+	if count < 1 || count > 4 {
+		bad("table size out of range")
+	}
+	// x86 gives 0 for an index with the highest bit set only.
+	more := a.twice(0x7070707070707070)
+	a.loadV(xU, m)
+	for i := range count {
+		x := homeF(FReg((n.Num()+uint32(i))&31) | 128)
+		a.vx(vAddUSB, xT, xU, more)
+		if i == 0 {
+			a.vx(vMovUps, xV, 0, x)
+			a.vx(vShufB, xV, xV, rg(xT))
+		} else {
+			// One register is missing: the index goes to memory.
+			a.vx(vMovUpsTo, xU, 0, word(fileTemp+16))
+			a.vx(vMovUps, xU, 0, x)
+			a.vx(vShufB, xT, xU, rg(xT))
+			a.vx(vPOr, xV, xV, rg(xT))
+			a.vx(vMovUps, xU, 0, word(fileTemp+16))
+		}
+		if i+1 < count {
+			h1 := a.twice(0x1010101010101010)
+			a.vx(vSubB, xU, xU, h1)
+		}
+	}
+	a.done(t, d, xV)
+}
+
+// Lanes.
+
+func ckIndex(w Width, i uint) {
+	if i >= 16>>w {
+		bad("lane index out of range")
+	}
+}
+
+// spread copies the lowest lane of p to all.
+func (a *Asm) spread(t Arr, p uint8, m opd) {
+	a.vx(by(t, [4]uint32{0x78 | m38, 0x79 | m38, 0x58 | m38, 0x59 | m38}), p, 0, m)
+}
+
+func (a *Asm) VDup(t Arr, d, n FReg, i uint) {
+	ckArr(t, arrBHSD)
+	w := t.width()
+	ckIndex(w, i)
+	x := a.inF(n, xV)
+	if i > 0 {
+		a.vxI(vByteSR, 3, xV, rg(x), uint8(i<<w))
+		x = xV
+	}
+	a.spread(t, xV, rg(x))
+	a.done(t, d, xV)
+}
+
+func (a *Asm) VDupGP(t Arr, d FReg, n Reg) {
+	ckArr(t, arrBHSD)
+	ckLane(t.width(), n)
+	h1 := a.src(n, rax)
+	a.vx(vMovD|wide(n), xV, 0, h1)
+	a.spread(t, xV, rg(xV))
+	a.done(t, d, xV)
+}
+
+func (a *Asm) VDupScalar(d, n FReg, i uint) {
+	s := d.Size()
+	if s > 3 {
+		badReg()
+	}
+	ckIndex(Width(s), i)
+	a.loadV(xV, n)
+	if i > 0 {
+		a.vxI(vByteSR, 3, xV, rg(xV), uint8(i<<s))
+	}
+	if s == 3 {
+		a.vx(vMovQ, xV, 0, rg(xV))
+		a.putF(d, xV)
+		return
+	}
+	a.scalarOf(Arr(s*2), d)
+}
+
+func insertOp(w Width) uint32 {
+	return [4]uint32{0x20 | m3A | p66, 0xc4 | m0F | p66, 0x22 | m3A | p66, 0x22 | m3A | p66 | oW}[int(w)]
+}
+
+func (a *Asm) VIns(w Width, d FReg, i uint, n Reg) {
+	ckLane(w, n)
+	ckIndex(w, i)
+	x := a.inF(d, xV)
+	p := outF(d, xV)
+	h1 := a.src(n, rax)
+	a.vxI(insertOp(w), p, x, h1, uint8(i))
+	a.putF(d, p)
+}
+
+// extractTo leaves lane i of n in a register, zero-extended.
+func (a *Asm) extractTo(w Width, p uint8, n FReg, i uint) {
+	x := a.inF(n, xU)
+	o := [4]uint32{0x14 | m3A | p66, 0x15 | m3A | p66, 0x16 | m3A | p66, 0x16 | m3A | p66 | oW}[int(w)]
+	a.vxI(o, x, 0, rg(p), uint8(i))
+}
+
+func (a *Asm) VInsV(w Width, d FReg, i uint, n FReg, j uint) {
+	ckIndex(w, i)
+	ckIndex(w, j)
+	if w == Word {
+		x := a.inF(n, xU)
+		y := a.inF(d, xV)
+		p := outF(d, xV)
+		a.vxI(0x21|m3A|p66, p, y, rg(x), uint8(j<<6|i<<4))
+		a.putF(d, p)
+		return
+	}
+	a.extractTo(w, rax, n, j)
+	x := a.inF(d, xV)
+	p := outF(d, xV)
+	a.vxI(insertOp(w), p, x, rg(rax), uint8(i))
+	a.putF(d, p)
+}
+
+func (a *Asm) VUmov(w Width, d Reg, n FReg, i uint) {
+	ckLane(w, d)
+	ckIndex(w, i)
+	p := out(d, rax)
+	a.extractTo(w, p, n, i)
+	a.put(d, p)
+}
+
+func (a *Asm) VSmov(w Width, d Reg, n FReg, i uint) {
+	ck1(d)
+	if w == Dword || w == Word && !d.Is64() {
+		badReg()
+	}
+	ckIndex(w, i)
+	p := out(d, rax)
+	a.extractTo(w, rax, n, i)
+	switch w {
+	case Byte:
+		a.op(0xbe|m0F|oRmB|wide(d), p, rg(rax))
+	case Half:
+		a.op(0xbf|m0F|wide(d), p, rg(rax))
+	default:
+		a.op(0x63|oW, p, rg(rax))
+	}
+	a.put(d, p)
+}
+
+// Shifts.
+
+func each(w Width, v uint64) uint64 {
+	switch w {
+	case Byte:
+		return v & 0xff * 0x0101010101010101
+	case Half:
+		return v & 0xffff * 0x0001000100010001
+	case Word:
+		return v & 0xffffffff * 0x0000000100000001
+	}
+	return v
+}
+
+// shiftOp returns the opcode and its digit for lanes of 16 bits or more.
+func (a *Asm) laneShift(w Width, digit uint8, d uint8, n opd, s uint) {
+	a.vxI([4]uint32{0x71 | m0F | p66, 0x71 | m0F | p66, 0x72 | m0F | p66, 0x73 | m0F | p66}[int(w)], digit, d, n, uint8(s))
+}
+
+func (a *Asm) VShlI(t Arr, d, n FReg, s uint) {
+	ckArr(t, arrBHSD)
+	w := t.width()
+	if s >= 8<<w {
+		bad("shift out of range")
+	}
+	x := a.inF(n, xV)
+	a.laneShift(w, 6, xV, rg(x), s)
+	if w == Byte {
+		h1 := a.twice(each(w, 0xff<<s))
+		a.vx(vPAnd, xV, xV, h1)
+	}
+	a.done(t, d, xV)
+}
+
+// right leaves n shifted right in xV, by 1 to the lane size.
+func (a *Asm) right(t Arr, n FReg, s uint, signed bool) {
+	ckArr(t, arrBHSD)
+	w := t.width()
+	bits := uint(8) << w
+	if s == 0 || s > bits {
+		bad("shift out of range")
+	}
+	x := a.inF(n, xV)
+	if signed {
+		s = min(s, bits-1)
+		if w == Half || w == Word {
+			a.laneShift(w, 4, xV, rg(x), s)
+			return
+		}
+	}
+	a.laneShift(w, 2, xV, rg(x), s)
+	if w == Byte {
+		h1 := a.twice(each(w, 0xff>>s))
+		a.vx(vPAnd, xV, xV, h1)
+	}
+	if signed {
+		// Extend the sign from where it is now.
+		m := a.twice(each(w, uint64(1)<<(bits-1-s)))
+		a.vx(vXor, xV, xV, m)
+		a.vx([4]uint32{vSubB, 0, 0, 0xfb | m0F | p66}[int(w)], xV, xV, m)
+	}
+}
+
+func (a *Asm) VSshrI(t Arr, d, n FReg, s uint) { a.right(t, n, s, true); a.done(t, d, xV) }
+func (a *Asm) VUshrI(t Arr, d, n FReg, s uint) { a.right(t, n, s, false); a.done(t, d, xV) }
+
+func (a *Asm) VShrnI(t Arr, d, n FReg, s uint) {
+	ckArr(t, arrBHS)
+	x := a.inF(n, xV)
+	a.laneShift(t.width()+1, 2, xV, rg(x), s)
+	a.truncate(t)
+	a.narrowed(t, d)
+}
+
+// VShiftBy shifts every lane by the same amount, which is less than the lane's
+// size: left for LSL, right for LSR and ASR. It overwrites V31 and amount.
+func (a *Asm) VShiftBy(t Arr, d, n FReg, s Shift, amount Reg) {
+	ckArr(t, arrBHSD)
+	w := t.width()
+	h1 := a.src(amount.W(), rax)
+	a.vx(vMovD, xU, 0, h1)
+	a.loadV(xV, n)
+	group := int(w)
+	left := [4]uint32{0xf1, 0xf1, 0xf2, 0xf3}[group] | m0F | p66
+	rightU := [4]uint32{0xd1, 0xd1, 0xd2, 0xd3}[group] | m0F | p66
+	switch {
+	case s == LSL:
+		a.vx(left, xV, xV, rg(xU))
+		if w == Byte {
+			a.vx(vCmpEqB, xT, xT, rg(xT))
+			a.vx(left, xT, xT, rg(xU))
+			a.spread(T16B, xT, rg(xT))
+			a.vx(vPAnd, xV, xV, rg(xT))
+		}
+	case s == ASR && (w == Half || w == Word):
+		a.vx([4]uint32{0, 0xe1, 0xe2, 0}[group]|m0F|p66, xV, xV, rg(xU))
+	default:
+		a.vx(rightU, xV, xV, rg(xU))
+		if w == Byte {
+			h2 := a.twice(0x00ff00ff00ff00ff)
+			a.vx(vMovUps, xT, 0, h2)
+			a.vx(rightU, xT, xT, rg(xU))
+			a.spread(T16B, xT, rg(xT))
+			a.vx(vPAnd, xV, xV, rg(xT))
+		}
+		if s == ASR {
+			sign := uint64(0x0080008000800080)
+			if w == Dword {
+				sign = 1 << 63
+			}
+			h3 := a.twice(sign)
+			a.vx(vMovUps, xT, 0, h3)
+			a.vx(rightU, xT, xT, rg(xU))
+			sub := uint32(0xfb | m0F | p66)
+			if w == Byte {
+				a.spread(T16B, xT, rg(xT))
+				sub = vSubB
+			}
+			a.vx(vXor, xV, xV, rg(xT))
+			a.vx(sub, xV, xV, rg(xT))
+		}
+	}
+	a.done(t, d, xV)
+}
+
+// Constants.
+
+// VMovi fills the lanes with v<<shift.
+func (a *Asm) VMovi(t Arr, d FReg, v uint32, shift uint) {
+	ckArr(t, arrBHS)
+	x := each(t.width(), uint64(v)<<shift)
+	if t.whole() {
+		a.LoadVec(d, x, x)
+	} else {
+		a.LoadVec(d, x, 0)
+	}
+}
+
+// VMoviBytes fills both 64-bit halves with v.
+func (a *Asm) VMoviBytes(d FReg, v uint64) { a.LoadVec(d, v, v) }
+
+// Loads and stores of lanes, on the plain address [n].
+
+func (a *Asm) VLd1r(t Arr, d FReg, n Reg) {
+	x := a.atomBase(n, r11)
+	a.spread(t, xV, x)
+	a.done(t, d, xV)
+}
+
+func (a *Asm) VLd1Lane(w Width, d FReg, i uint, n Reg) {
+	ckIndex(w, i)
+	x := a.atomBase(n, r11)
+	y := a.inF(d, xV)
+	p := outF(d, xV)
+	a.vxI(insertOp(w), p, y, x, uint8(i))
+	a.putF(d, p)
+}
+
+func (a *Asm) VSt1Lane(w Width, d FReg, i uint, n Reg) {
+	ckIndex(w, i)
+	x := a.atomBase(n, r11)
+	y := a.inF(d, xV)
+	o := [4]uint32{0x14 | m3A | p66, 0x15 | m3A | p66, 0x16 | m3A | p66, 0x16 | m3A | p66 | oW}[int(w)]
+	a.vxI(o, y, 0, x, uint8(i))
+}

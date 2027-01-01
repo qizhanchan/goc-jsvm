@@ -520,6 +520,9 @@ func (g *gen) resetRegs() {
 func (g *gen) start(pl *const scanPlan) {
 	g.a.Push(asm.X29, asm.X30)
 	g.a.Mov(asm.X29, asm.SP)
+	if rCtx != asm.X0 {
+		g.a.Mov(rCtx, asm.X0)
+	}
 	g.a.Ldp(rS, rN, asm.Ptr(rCtx, ctxS))
 	g.a.Ldp(rP, rRegs, asm.Ptr(rCtx, ctxStart))
 	g.a.Ldr(rSticky.X(), asm.Ptr(rCtx, ctxSticky))

@@ -7,7 +7,7 @@ import "github.com/qizhanchan/goc-jsvm/asm"
 // a constant, in a register, in its slot of the frame, or in a register with a
 // copy in the slot.
 //
-// Registers. x28 is the instance, x27 the base of memory 0. x16 and x17 are
+// Registers. RegInst is the instance, rBase the base of memory 0. x16 and x17 are
 // scratch (the assembler's macros use x16), x18 the platform's. Everything
 // else holds values, and v30 and v31 are scratch. A call preserves nothing.
 //
@@ -17,11 +17,11 @@ import "github.com/qizhanchan/goc-jsvm/asm"
 //	x29-8  the instance
 //	sp ..  slots: locals, then operands, 8 bytes each, 16 for a v128
 //
-// Calling convention between wasm functions: x28 is the callee's instance.
+// Calling convention between wasm functions: RegInst is the callee's instance.
 // Arguments go to x0-x7 and v0-v7 by kind; those that find no register go to
 // 8-byte words (two for a v128) from the caller's sp up. Results are returned
 // the same way, in the same words: the caller makes room for the longer of
-// the two. No register survives a call, x27 and x28 only in calls that stay
+// the two. No register survives a call, rBase and RegInst only in calls that stay
 // in the instance.
 
 const (
@@ -32,7 +32,6 @@ const (
 
 // Registers are numbered 0-31 general, 32-63 vector.
 const (
-	gpMask   uint64 = 0x07f8ffff &^ (1 << 27) // x0-x15, x19-x26
 	fpMask   uint64 = 0x3fffffff << 32
 	regNone  uint8  = 255
 	rScratch uint8  = 17
@@ -132,7 +131,6 @@ type baseline struct {
 	index    int
 	dead     bool
 	incoming int32   // bytes of stack that the caller made room for
-	jumps    uintptr // jump table
 	counts   Vec[int32] // uses of locals in a loop; -1: kept in a register
 	polls    Vec[vslot]
 }
@@ -239,6 +237,9 @@ func (b *baseline) allocIn(mask uint64) uint8 {
 		return r
 	}
 	r := lowBit(c)
+	if x := c & asm.Real; x != 0 {
+		r = lowBit(x)
+	}
 	b.pin(r)
 	return r
 }
@@ -432,14 +433,13 @@ func (b *baseline) into(kind uint8, x uint8) uint8 {
 
 // callSite notes the return address of the call just emitted.
 func (b *baseline) callSite() {
-	b.sites = append(b.sites, site{off: uint32(b.a.Pos() * 4), pos: uint32(b.pos), try: b.try, inl: b.inl})
+	b.sites = append(b.sites, site{off: siteAt(b.a.RetPos(), false), pos: uint32(b.pos), try: b.try, inl: b.inl})
 }
 
-// memSite notes that the next instruction may fault. The low bit keeps it
-// apart from a return address at the same place.
+// memSite notes that the next instruction may fault.
 func (b *baseline) memSite() {
 	b.a.Contig(2)
-	b.sites = append(b.sites, site{off: uint32(b.a.Pos()*4) | 1, pos: uint32(b.pos), try: b.try, inl: b.inl})
+	b.sites = append(b.sites, site{off: siteAt(b.a.Size(), true), pos: uint32(b.pos), try: b.try, inl: b.inl})
 }
 
 func (b *const baseline) regsInUse() uint64 { return (gpMask | fpMask) &^ b.free }

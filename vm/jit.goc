@@ -983,7 +983,7 @@ func callGo(a *asm.Asm, f uintptr, n int) {
 		a.Mov(asm.XReg(i+1), asm.XReg(i))
 	}
 	a.Mov(asm.X1, xVM)
-	a.CallAbs(f)
+	a.CallGo(f)
 }
 
 func (j *jitState) install() uintptr {
@@ -998,6 +998,7 @@ func (j *jitState) install() uintptr {
 func (j *jitState) stubs(vm VM) {
 	a := asmAt(j.as)
 	// enter(vm, frame, target, X9)
+	a.EntryGo()
 	fr := a.Prologue(asm.Frame{GP: 10, FP: 8})
 	a.Mov(xVM, asm.X0)
 	a.Mov(xFrame, asm.X1)
@@ -1014,6 +1015,7 @@ func (j *jitState) stubs(vm VM) {
 	j.osr = j.install()
 
 	// leave: the frame is popped already; X0 has the result.
+	a.Inside()
 	a.SubI(xFrame, xFrame, frameSize)
 	a.Ldr(xRegs, asm.Ptr(xFrame, ofRegs))
 	a.Ldp(asm.FP, asm.LR, asm.PostIdx(asm.SP, 16))
@@ -1023,7 +1025,7 @@ func (j *jitState) stubs(vm VM) {
 	// optOut: X9 is where the first tier goes on, 0 if the frame is gone.
 	gone := a.NewLabel()
 	a.Cbz(asm.X9, gone)
-	a.JumpCode(j.osr)
+	a.TailCode(j.osr)
 	a.Bind(gone)
 	a.LoadConst(asm.X9, uint64(unsafe.Of(&j.val).Addr()))
 	a.Ldr(asm.X0, asm.Ptr(asm.X9, 0))
@@ -1033,6 +1035,7 @@ func (j *jitState) stubs(vm VM) {
 	j.optOut = j.install()
 
 	// throw: an exception is pending.
+	a.Inside()
 	out := a.NewLabel()
 	callGo(a, rawFn(jUnwind), 0)
 	a.Cbz(asm.X0, out)
@@ -1047,6 +1050,7 @@ func (j *jitState) stubs(vm VM) {
 	// 1. non-derived base constructors in the same realm (frNew only);
 	// 2. same-realm async functions (both synchronous f.co == Empty and
 	//    post-await f.co != Empty returning a non-cell value).
+	a.Inside()
 	bad, slowRet, useThis, popRet := a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel()
 	tryAsync, asyncCo, makeProm, asyncCheckNoThen := a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel()
 	a.Ldr(asm.W9, asm.Ptr(xFrame, ofFlags))
@@ -1246,29 +1250,29 @@ func (j *jitState) callStub(vm VM) {
 	a.Ldr(asm.X11, asm.Ptr(asm.X9, objFields+fnInfo*8))
 	unseen := a.NewLabel()
 	a.Cbz(asm.X2, unseen) // no cache to note the callee in
-	a.Ldr(asm.X12, asm.Ptr(asm.X2, oiHolder))
-	a.Cmp(asm.X11, asm.X12)
+	a.Ldr(asm.X5, asm.Ptr(asm.X2, oiHolder))
+	a.Cmp(asm.X11, asm.X5)
 	a.Bcond(asm.EQ, unseen)
-	a.Ldrb(asm.W12, asm.Ptr(asm.X2, oiFlag))
-	a.Cbz(asm.W12, slow) // notes it
+	a.Ldrb(asm.W5, asm.Ptr(asm.X2, oiFlag))
+	a.Cbz(asm.W5, slow) // notes it
 	a.Bind(unseen)
-	a.Ldr(asm.X12, asm.Ptr(asm.X11, inCode))
+	a.Ldr(asm.X5, asm.Ptr(asm.X11, inCode))
 	native := a.NewLabel()
-	a.Cbz(asm.X12, native)
-	a.Ldr(asm.X13, asm.Ptr(asm.X12, ocEntry))
+	a.Cbz(asm.X5, native)
+	a.Ldr(asm.X13, asm.Ptr(asm.X5, ocEntry))
 	a.Cbz(asm.X13, slow)
-	a.Ldr(asm.W14, asm.Ptr(asm.X12, ocFlags))
+	a.Ldr(asm.W14, asm.Ptr(asm.X5, ocFlags))
 	a.TstI(asm.W14, uint64(cfClassCtor))
 	a.Bcond(asm.NE, slow)
 	a.Ldr(asm.X10, asm.Ptr(asm.X11, inRealm))
 	a.Ldr(asm.X15, asm.Ptr(xVM, osRealm))
 	a.Cmp(asm.X10, asm.X15)
 	a.Bcond(asm.NE, slow)
-	a.Ldp(asm.W14, asm.W15, asm.Ptr(asm.X12, ocNRegs)) // and the parameters
+	a.Ldp(asm.W14, asm.W15, asm.Ptr(asm.X5, ocNRegs)) // and the parameters
 	a.AddI(asm.X10, asm.X0, 16)
 	a.Mov(asm.X3, asm.X10) // the arguments
 	plain, extras := a.NewLabel(), a.NewLabel()
-	a.Ldr(asm.W4, asm.Ptr(asm.X12, ocFlags))
+	a.Ldr(asm.W4, asm.Ptr(asm.X5, ocFlags))
 	a.TstI(asm.W4, uint64(cfExtras))
 	a.Bcond(asm.NE, extras)
 	a.Cmp(asm.W1, asm.W15)
@@ -1279,15 +1283,12 @@ func (j *jitState) callStub(vm VM) {
 	a.AddSh(asm.X10, asm.X10, asm.X1, asm.LSL, 3)
 	a.Bind(plain)
 	a.AddSh(asm.X14, asm.X10, asm.X14, asm.LSL, 3)
-	a.Ldr(asm.X17, asm.Ptr(xVM, osSPLim))
-	a.Cmp(asm.X14, asm.X17)
+	a.CmpMem(asm.X14, asm.Ptr(xVM, osSPLim), asm.X17)
 	a.Bcond(asm.HI, slow)
-	a.Ldr(asm.X17, asm.Ptr(xVM, osFrEnd))
-	a.Cmp(xFrame, asm.X17)
+	a.CmpMem(xFrame, asm.Ptr(xVM, osFrEnd), asm.X17)
 	a.Bcond(asm.HS, slow)
-	a.Mov(asm.X17, asm.SP)
-	a.Ldr(asm.X11, asm.Ptr(xVM, osLow))
-	a.Cmp(asm.X17, asm.X11)
+	a.Mov(asm.X11, asm.SP)
+	a.CmpMem(asm.X11, asm.Ptr(xVM, osLow), asm.X17)
 	a.Bcond(asm.LO, slow)
 	// Parameters that were not passed.
 	filled := a.NewLabel()
@@ -1317,8 +1318,8 @@ func (j *jitState) callStub(vm VM) {
 	a.Bind(filled)
 	a.AddI(xFrame, xFrame, frameSize)
 	a.Stp(asm.X10, asm.X3, asm.Ptr(xFrame, ofRegs))
-	a.Stp(asm.X9, asm.X12, asm.Ptr(xFrame, ofFn))
-	a.Ldr(asm.X17, asm.Ptr(asm.X12, ocIns))
+	a.Stp(asm.X9, asm.X5, asm.Ptr(xFrame, ofFn))
+	a.Ldr(asm.X17, asm.Ptr(asm.X5, ocIns))
 	a.Ldr(asm.X9, asm.Ptr(asm.X9, objFields+fnEnv*8))
 	a.Stp(asm.X17, asm.X9, asm.Ptr(xFrame, ofPC))
 	a.Stp(asm.X11, asm.XZR, asm.Ptr(xFrame, ofNT))
@@ -1327,7 +1328,7 @@ func (j *jitState) callStub(vm VM) {
 	a.Str(asm.X14, asm.Ptr(xVM, osSP))
 	a.Str(xFrame, asm.Ptr(xVM, osFrame))
 	a.Mov(xRegs, asm.X10)
-	a.Br(asm.X13)
+	a.TailReg(asm.X13)
 	a.Bind(native)
 	a.Ldr(asm.X13, asm.Ptr(asm.X11, inNative))
 	a.Cbz(asm.X13, slow)
@@ -1383,7 +1384,7 @@ func (j *jitState) callStub(vm VM) {
 	a.Mov(asm.X1, xVM)
 	a.Stp(asm.FP, asm.LR, asm.PreIdx(asm.SP, -16))
 	a.Mov(asm.FP, asm.SP)
-	a.Blr(asm.X13)
+	a.BlrGo(asm.X13)
 	a.Str(xFrame, asm.Ptr(xVM, osFrame))
 	a.Ldr(asm.X9, asm.Ptr(xFrame, frameSize+ofRealm)) // some make another current
 	a.Str(asm.X9, asm.Ptr(xVM, osRealm))
@@ -1551,7 +1552,7 @@ func (j *jitState) newStub(vm VM) {
 	a.Str(asm.X14, asm.Ptr(xVM, osSP))
 	a.Str(xFrame, asm.Ptr(xVM, osFrame))
 	a.Mov(xRegs, asm.X10)
-	a.Br(asm.X13)
+	a.TailReg(asm.X13)
 	a.Bind(slow)
 	slow = a.NewLabel()
 	j.promNew(vm, slow)
@@ -1567,7 +1568,7 @@ func (j *jitState) newStub(vm VM) {
 	a.Bcond(asm.EQ, bad)
 	a.Ldr(xFrame, asm.Ptr(xVM, osFrame))
 	a.Ldr(xRegs, asm.Ptr(xFrame, ofRegs))
-	a.Br(asm.X0)
+	a.TailReg(asm.X0)
 	a.Bind(bad)
 	a.Ret() // the result, or Exc
 	j.new_ = j.install()
@@ -1587,6 +1588,11 @@ func (j *jitState) setPC(r asm.Reg) { asmAt(j.as).Str(r, asm.Ptr(xFrame, ofPC)) 
 // cell branches to no unless r is a cell.
 func cell(a *asm.Asm, r asm.Reg, no asm.Label) {
 	a.TstI(r, cellMask)
+	if !asm.FastCcmp {
+		a.Bcond(asm.NE, no)
+		a.Cbz(r, no)
+		return
+	}
 	a.CcmpI(r, 0, 4, asm.EQ) // EQ now if it is not a cell, or 0
 	a.Bcond(asm.EQ, no)
 }
@@ -1952,7 +1958,7 @@ func toDouble(a *asm.Asm, d asm.FReg, x asm.Reg, no asm.Label) {
 func fromDouble(a *asm.Asm) {
 	dbl := a.NewLabel()
 	end := a.NewLabel()
-	a.Fcvtzs(asm.W9, asm.D0)
+	a.FcvtzsAny(asm.W9, asm.D0)
 	a.Scvtf(asm.D1, asm.W9)
 	a.Fcmp(asm.D1, asm.D0)
 	a.Bcond(asm.NE, dbl)
@@ -2115,7 +2121,7 @@ func (j *jitState) seqStub() {
 
 	// seqNote: the same, with what the operands are noted in the profile byte at X2.
 	j.noteObjs(asm.X2, pfNotX)
-	a.JumpCode(j.seq)
+	a.TailCode(j.seq)
 	j.seqNote = j.install()
 }
 
@@ -2294,7 +2300,7 @@ func (j *jitState) eqStub(note bool) {
 	a.Bcond(asm.NE, slow)
 	a.CmpI(asm.W10, int64(KStr))
 	a.Bcond(asm.NE, slow)
-	a.JumpCode(j.seq)
+	a.TailCode(j.seq)
 	a.Bind(bools)
 	a.AndI(asm.X9, asm.X0, ^uint64(1))
 	a.CmpI(asm.X9, int64(False))
@@ -2358,7 +2364,7 @@ func (j *jitState) eqStub(note bool) {
 		j.eq = j.install()
 		// The same with a note of the operands in the profile byte at X3.
 		j.noteObjs(asm.X3, pfLooseX)
-		_ = a.JumpCode(j.eq)
+		a.TailCode(j.eq)
 		j.eqNote = j.install()
 	} else {
 		j.eqAny = j.install()

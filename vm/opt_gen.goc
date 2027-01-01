@@ -13,13 +13,9 @@ import (
 // one node. The native frame: FP and LR, the saved registers, spill slots; SP
 // stays where it is but for calls out of line.
 
+// The scratch registers of a node: xA to xD for operands and a result without a
+// place, see optregs_*.goc.
 const (
-	xA = asm.X12
-	xB = asm.X13
-	xC = asm.X14
-	xD = asm.X15
-	xT = asm.X11
-	xU = asm.X17
 	fA = asm.D30
 	fB = asm.D31
 	fD = asm.D29
@@ -32,6 +28,7 @@ type later struct {
 	kind uint8
 	reg  asm.Reg // lkBarrier: the cell
 	val  int8    // lkBarrier: register holding the stored value to check isCell, or -1
+	lent asm.Loans
 }
 
 const (
@@ -81,7 +78,7 @@ func (o og) generate(vm VM, code *Code) uintptr {
 	return p
 }
 
-// assemble emits ARM64 machine code into the assembler at as without touching
+// assemble emits machine code into the assembler at as without touching
 // jitState.space, so it can run safely on a background worker thread.
 func (o og) assemble(vm VM, code *Code, as uintptr) bool {
 	g := o.g()
@@ -89,6 +86,7 @@ func (o og) assemble(vm VM, code *Code, as uintptr) bool {
 	c.as = as
 	a := asmAt(c.as)
 	a.Reset()
+	a.TrackSlots()
 	_ = a.NewLabel() // 0 means none
 	for i := 0; i < len(g.order); i++ {
 		g.b[int(g.order[i])].lab = a.NewLabel()
@@ -174,6 +172,7 @@ func (o og) assemble(vm VM, code *Code, as uintptr) bool {
 				a.Brk(1)
 				continue
 			}
+			a.SetLoans(asm.Loans{})
 			c.phis(k, t)
 			if t = c.thread(t); t != next {
 				a.B(g.b[int(t)].lab)
@@ -190,10 +189,12 @@ func (o og) assemble(vm VM, code *Code, as uintptr) bool {
 		c.pos = o.at(l.id).pos
 		c.mark(l.id, 1)
 		a.Bind(l.at)
+		a.SetLoans(l.lent)
 		c.slow(&l)
 		a.B(l.back)
 	}
 	c.mark(-1, 2)
+	a.SetLoans(asm.Loans{})
 	for i := 0; i < len(c.throws); i++ {
 		l := c.throws[i]
 		a.Bind(l.at)
@@ -219,7 +220,7 @@ func (o og) assemble(vm VM, code *Code, as uintptr) bool {
 	if optTrace == "3" {
 		println_(asm.Disasm(a.Code(), 0))
 	}
-	if perfAsm {
+	if perfAsm && asm.ListsWords {
 		list := strings.Split(asm.Disasm(a.Code(), 0), "\n")
 		p := c.j.space.Install(a)
 		c.list(p, list[:])
@@ -230,7 +231,7 @@ func (o og) assemble(vm VM, code *Code, as uintptr) bool {
 
 func (c *cg) mark(id, kind int32) {
 	if perfAsm {
-		c.marks = append(c.marks, mark{int32(asmAt(c.as).Pos()), id, kind})
+		c.marks = append(c.marks, mark{int32(asmAt(c.as).Size() / 4), id, kind})
 	}
 }
 
@@ -317,7 +318,24 @@ func (c *const cg) resetSP() {
 
 // --- places ---
 
-func (c *const cg) spillAt(l int32) asm.Mem { return asm.Ptr(asm.FP, c.spill+int64(l-locSpill)*8) }
+func (c *const cg) spillAt(l int32) asm.Mem { return asm.Ptr(asm.FP, c.spillOff(l)) }
+func (c *const cg) spillOff(l int32) int64  { return c.spill + int64(l-locSpill)*8 }
+
+// begin prepares for the code of node id: where xD is no register, what goes there
+// goes to the node's place on the stack at once.
+func (c *const cg) begin(id int32) {
+	a := asmAt(c.as)
+	a.SetLoans(asm.Loans{})
+	if c.direct1(id) {
+		_ = a.LendTo(xD, c.spillOff(c.o.at(id).loc))
+	}
+}
+
+// direct1 tells whether begin does that for a node.
+func (c *const cg) direct1(id int32) bool {
+	n := c.o.at(id)
+	return asm.Real>>xD.Num()&1 == 0 && n.loc >= locSpill && n.rep != repDbl && !simple(n.op)
+}
 
 func (c *const cg) konst(d asm.Reg, n *const onode) {
 	if n.op == oInt {
@@ -335,7 +353,9 @@ func (c *const cg) use(id int32, t asm.Reg) asm.Reg {
 		c.konst(t, n)
 		return t
 	case n.loc >= locSpill:
-		asmAt(c.as).Ldr(t, c.spillAt(n.loc))
+		if !asmAt(c.as).Lend(t, c.spillOff(n.loc)) {
+			asmAt(c.as).Ldr(t, c.spillAt(n.loc))
+		}
 		return t
 	case n.loc < 0:
 		c.o.fail("operand without a place: " + itoa(int(n.op)))
@@ -366,6 +386,9 @@ func (c *const cg) dst(id int32) asm.Reg {
 	if l := c.o.at(id).loc; l >= 0 && l < 32 {
 		return asm.XReg(int(l))
 	}
+	if simple(c.o.at(id).op) {
+		return xA // the operand is not needed any more, and the flags stay
+	}
 	return xD
 }
 
@@ -380,8 +403,8 @@ func (c *const cg) done(id int32) {
 	if l := c.o.at(id).loc; l >= locSpill {
 		if c.o.at(id).rep == repDbl {
 			asmAt(c.as).StrF(fD, c.spillAt(l))
-		} else {
-			asmAt(c.as).Str(xD, c.spillAt(l))
+		} else if !c.direct1(id) {
+			asmAt(c.as).Str(c.dst(id), c.spillAt(l))
 		}
 	}
 }
@@ -432,7 +455,7 @@ func (c *cg) moves(m *Vec[mov]) {
 		}
 		// A cycle: put one operand aside. xU and fB hold it until its turn.
 		f := m[0].from
-		aside := int32(17)
+		aside := int32(xU.Num())
 		if f >= 32 && f < 64 {
 			aside = 63
 			a.Fmov(fB, asm.DReg(int(f-32)))
@@ -577,10 +600,12 @@ func (c *const cg) boxed(id int32, t asm.Reg) asm.Reg {
 }
 
 // boxF is numV; it uses xU and fB.
+const numBias int64 = 2 << 48 // between a double and its Value
+
 func (c *const cg) boxF(d asm.Reg, f asm.FReg) {
 	a := asmAt(c.as)
 	dbl, end := a.NewLabel(), a.NewLabel()
-	a.Fcvtzs(xU.W(), f)
+	a.FcvtzsAny(xU.W(), f)
 	a.Scvtf(fB, xU.W())
 	a.Fcmp(fB, f)
 	a.Bcond(asm.NE, dbl)
@@ -590,8 +615,7 @@ func (c *const cg) boxF(d asm.Reg, f asm.FReg) {
 	a.Cbz(xU, end)
 	a.Bind(dbl)
 	a.FmovToGP(xU, f)
-	a.Movz(xT, 2, 48)
-	a.Add(d, xU, xT)
+	a.AddK(d, xU, numBias, xT)
 	a.Fcmp(f, f)
 	a.Bcond(asm.VC, end)
 	a.LoadConst(d, uint64(nanValue))
@@ -748,10 +772,10 @@ func (c *const cg) toStack(f int32) {
 		l := g.inl[int(s.inl)]
 		if l.parent >= 0 {
 			// The callee and this are below the arguments.
-			x := c.boxed(l.fn, xA)
+			x := c.boxed(l.fn, xT)
 			a.Str(x, asm.Ptr(xRegs, int64(l.base-l.below-2)*8))
 			if !isVirtual(c.o.at(c.o.real(l.this)).op) {
-				x = c.boxed(l.this, xA)
+				x = c.boxed(l.this, xT)
 				a.Str(x, asm.Ptr(xRegs, int64(l.base-l.below-1)*8))
 			}
 		}
@@ -760,7 +784,7 @@ func (c *const cg) toStack(f int32) {
 			if isVirtual(c.o.at(v).op) {
 				continue
 			}
-			x := c.boxed(v, xA)
+			x := c.boxed(v, xT)
 			a.Str(x, asm.Ptr(xRegs, int64(l.base+r)*8))
 		}
 		f = l.parentFs
@@ -776,7 +800,7 @@ func (c *const cg) leaveDepth(depth int64, mode uint64) {
 	callGo(a, rawFn(jLeave), 3)
 	a.Mov(asm.X9, asm.X0)
 	c.unframe()
-	_ = a.JumpCode(c.j.optOut)
+	a.TailCode(c.j.optOut)
 }
 
 // jLeave goes on where the second tier's code left: with the frames inlined
@@ -829,6 +853,7 @@ func (c *cg) branch(id, next int32) {
 	n := c.o.at(id)
 	// The blocks behind a branch have one edge in each, so no phis.
 	m := c.o.at(n.a)
+	c.begin(n.a)
 	ly, ln := g.b[int(yes)].lab, g.b[int(no)].lab
 	if m.loc == locConst {
 		if m.x != 0 {
@@ -871,10 +896,15 @@ func (c *cg) branch(id, next int32) {
 	}
 }
 
+// fusible conditions take no more than flags.
+func fusible(op uint8) bool {
+	return op == oCmpI || op == oCmpD || op == oSame || op == oHasShape || op == oI2B || op == oNot || op == oNullish
+}
+
 // fused tells whether a condition is only needed as flags by its branch.
 func (c *const cg) fused(id int32) bool {
 	n := c.o.at(id)
-	if n.op != oCmpI && n.op != oCmpD && n.op != oSame && n.op != oHasShape && n.op != oTruthy && n.op != oSEq || n.uses != 1 {
+	if !fusible(n.op) && n.op != oTruthy && n.op != oSEq || n.uses != 1 {
 		return false
 	}
 	l := &c.o.g().b[int(c.block)].n
@@ -980,6 +1010,16 @@ func (c *cg) compareFlags(id int32) asm.Cond {
 	switch n.op {
 	case oSame:
 		c.cmpSame(n)
+	case oI2B:
+		a.CmpI(c.use(n.a, xA).W(), 0)
+		return asm.NE
+	case oNot:
+		a.CmpI(c.use(n.a, xA).W(), 0)
+		return asm.EQ
+	case oNullish:
+		a.AndI(xU, c.use(n.a, xA), ^uint64(8))
+		a.CmpI(xU, int64(Null))
+		return asm.EQ
 	case oHasShape:
 		x := c.use(n.a, xA)
 		if n.x < 4096 {
@@ -1019,7 +1059,7 @@ func (c *const cg) cmpSame(n *const onode) {
 
 func (c *cg) slowly(id int32, kind uint8) later {
 	a := asmAt(c.as)
-	l := later{id: id, at: a.NewLabel(), back: a.NewLabel(), kind: kind, val: -1}
+	l := later{id: id, at: a.NewLabel(), back: a.NewLabel(), kind: kind, val: -1, lent: a.Loans()}
 	c.late = append(c.late, l)
 	return l
 }
@@ -1232,8 +1272,7 @@ func (c *cg) slow(l *const later) {
 		callGo(a, rawFn(jSloppyThis), 1)
 	case oTruncT:
 		x(n.a, asm.X1)
-		a.Movz(xT, 2, 48)
-		a.Sub(asm.X1, asm.X1, xT)
+		a.AddK(asm.X1, asm.X1, -numBias, xT)
 		callGo(a, rawFn(jTrunc), 1)
 	case oTrunc:
 		if f := c.useF(n.a, asm.D0); f != asm.D0 {
@@ -1284,9 +1323,8 @@ func (c *cg) barrier(id int32, cellReg, v asm.Reg, known int32) {
 	l := c.slowly(id, lkBarrier)
 	c.late[len(c.late)-1].reg = cellReg
 	c.late[len(c.late)-1].val = int8(v.Num())
-	a.Ldrb(xU.W(), asm.Ptr(cellReg, 6))
-	a.TstI(xU.W(), 0xfe)
-	a.Bcond(asm.NE, l.at)
+	a.CmpMemI(asm.Byte, asm.Ptr(cellReg, 6), 2, xU, xT) // the bits of 0xfe
+	a.Bcond(asm.HS, l.at)
 	a.Bind(l.back)
 }
 
@@ -1302,6 +1340,7 @@ func (c *cg) node(id int32) {
 	if c.fused(id) {
 		return
 	}
+	c.begin(id)
 	switch n.op {
 	case oInt, oDbl, oVal:
 		if n.rep == repDbl {
@@ -1430,7 +1469,7 @@ func (c *cg) node(id int32) {
 		c.done(id)
 	case oD2I:
 		f := c.useF(n.a, fA)
-		a.Fcvtzs(xU.W(), f)
+		a.FcvtzsAny(xU.W(), f)
 		a.Scvtf(fB, xU.W())
 		a.Fcmp(fB, f)
 		a.Bcond(asm.NE, c.exit(id))
@@ -1444,7 +1483,7 @@ func (c *cg) node(id int32) {
 	case oTrunc:
 		f := c.useF(n.a, fA)
 		l := c.slowly(id, lkNode)
-		a.Fcvtzs(xU, f)
+		a.FcvtzsAny(xU, f)
 		a.AsrI(xT, xU, 62)
 		a.AddI(xT, xT, 1)
 		a.CmpI(xT, 1)
@@ -1556,8 +1595,7 @@ func (c *cg) node(id int32) {
 		a.Bcond(asm.HS, l.at)
 		a.Tst(x, xNum)
 		a.Bcond(asm.EQ, c.exit(id))
-		a.Movz(xT, 2, 48)
-		a.Sub(xU, x, xT)
+		a.AddK(xU, x, -numBias, xT)
 		a.FmovFromGP(d, xU)
 		a.Bind(l.back)
 		c.done(id)
@@ -1814,9 +1852,7 @@ func (c *cg) node(id int32) {
 		if v, ok := c.isInt(n.b); ok && v >= 0 && v < 4000 {
 			a.Ldr(d, asm.Ptr(e, valsHdr+v*8))
 		} else {
-			i := c.use(n.b, xB)
-			a.AddI(xT, e, valsHdr)
-			a.Ldr(d, asm.IdxExt(xT, i.W(), asm.UXTW, 3))
+			a.LdrElem(d, e, valsHdr, c.use(n.b, xB), xT)
 		}
 		if check {
 			a.Cbz(d, c.exit(id))
@@ -1844,16 +1880,14 @@ func (c *cg) node(id int32) {
 		}
 		l := c.slowly(id, lkBarrier)
 		c.late[len(c.late)-1].reg = o
-		a.Ldrb(xU.W(), asm.Ptr(o, 6))
-		a.TstI(xU.W(), 0xfe)
-		a.Bcond(asm.NE, l.at)
+		a.CmpMemI(asm.Byte, asm.Ptr(o, 6), 2, xU, xT)
+		a.Bcond(asm.HS, l.at)
 		a.Bind(l.back)
 	case oStElem:
 		e := c.use(n.a, xA)
 		i := c.use(n.b, xB)
 		v := c.use(n.c, xC)
-		a.AddI(xT, e, valsHdr)
-		a.Str(v, asm.IdxExt(xT, i.W(), asm.UXTW, 3))
+		a.StrElem(v, e, valsHdr, i, xT)
 		c.barrier(id, e, v, n.c)
 	case oNewObj, oNewArr, oNewEnv, oClosure:
 		c.newCell(id)
@@ -1901,16 +1935,16 @@ func (c *cg) node(id int32) {
 		if r := c.use(n.a, asm.X0); r != asm.X0 {
 			a.Mov(asm.X0, r)
 		}
-		c.unframe()
 		long := a.NewLabel()
-		a.Ldr(xU.W(), asm.Ptr(xFrame, ofFlags))
-		a.TstI(xU.W(), uint64(frNew|frRealm))
+		a.TstMem(asm.Ptr(xFrame, ofFlags), uint64(frNew|frRealm), xT)
 		a.Bcond(asm.NE, long)
 		a.SubI(xFrame, xFrame, frameSize)
 		a.Str(xFrame, asm.Ptr(xVM, osFrame))
 		a.Ldr(xRegs, asm.Ptr(xFrame, ofRegs))
+		c.unframe()
 		a.Ret()
 		a.Bind(long)
+		c.unframe()
 		c.retLong()
 	case oSuspend:
 		c.toStack(n.fs)
@@ -1935,9 +1969,9 @@ func (c *cg) node(id int32) {
 		a.CmpI(asm.X0, int64(NotFound))
 		a.Bcond(asm.EQ, bad)
 		a.Bind(good)
-		c.unframe()
 		a.SubI(xFrame, xFrame, frameSize)
 		a.Ldr(xRegs, asm.Ptr(xFrame, ofRegs))
+		c.unframe()
 		a.Ret()
 		a.Bind(bad)
 		c.leaveDepth(0, 1)
@@ -1973,6 +2007,18 @@ func (c *cg) intOp(id int32) {
 		k, isK = c.isInt(n.b)
 	}
 	y := asm.WZR
+	if isK && (n.op == oIand || n.op == oIor || n.op == oIxor) {
+		switch n.op {
+		case oIand:
+			a.AndK(d, x, uint32(int32(k)), xB)
+		case oIor:
+			a.OrrK(d, x, uint32(int32(k)), xB)
+		default:
+			a.EorK(d, x, uint32(int32(k)), xB)
+		}
+		c.done(id)
+		return
+	}
 	if n.b >= 0 && !(isK && (n.op == oIadd || n.op == oIsub || n.op == oIshl || n.op == oIsar || n.op == oIshr || n.op == oWadd || n.op == oWsub)) {
 		y = c.use(n.b, xB).W()
 	}
@@ -2017,13 +2063,17 @@ func (c *cg) intOp(id int32) {
 				a.Mov(r, d)
 			}
 		} else {
-			if isK {
-				y = xB.W()
-				a.MovImm(y, uint64(uint32(int32(k))))
+			if n.op == oIsub {
+				k = -k
 			}
-			if n.op == oIadd {
+			switch {
+			case isK && k >= 0:
+				a.AddI(d, x, k)
+			case isK:
+				a.SubI(d, x, -k)
+			case n.op == oIadd:
 				a.Add(d, x, y)
-			} else {
+			default:
 				a.Sub(d, x, y)
 			}
 		}
@@ -2032,9 +2082,7 @@ func (c *cg) intOp(id int32) {
 			a.Mul(d, x, y)
 			break
 		}
-		a.Smull(xU, x, y)
-		a.CmpExt(xU, xU.W(), asm.SXTW, 0)
-		a.Bcond(asm.NE, c.exit(id))
+		a.MulOv(xU.W(), x, y, xU, c.exit(id))
 		ok := a.NewLabel()
 		a.Cbnz(xU.W(), ok)
 		a.Orr(xT.W(), x, y)
@@ -2444,8 +2492,7 @@ func (c *cg) elemMix(id int32) {
 		a.Bind(dbl)
 		a.Tst(xU, xNum)
 		a.Bcond(asm.EQ, out)
-		a.Movz(xT, 2, 48)
-		a.Sub(xU, xU, xT)
+		a.AddK(xU, xU, -numBias, xT)
 		a.FmovFromGP(d, xU)
 		a.B(end)
 		a.Bind(typed)
@@ -2469,10 +2516,9 @@ func (c *cg) elemMix(id int32) {
 		a.Bind(dbl)
 		a.Tst(xU, xNum)
 		a.Bcond(asm.EQ, out)
-		a.Movz(xT, 2, 48)
-		a.Sub(xU, xU, xT)
+		a.AddK(xU, xU, -numBias, xT)
 		a.FmovFromGP(fA, xU)
-		a.Fcvtzs(xU, fA)
+		a.FcvtzsAny(xU, fA)
 		a.Scvtf(fB, xU)
 		a.Fcmp(fB, fA)
 		a.Bcond(asm.NE, out)
@@ -2689,13 +2735,7 @@ func (c *cg) check(id int32) {
 		if n.fl&nfCell == 0 {
 			c.cell(x, n.a, out)
 		}
-		a.Ldr(xU.W(), asm.Ptr(x, 0))
-		if n.x < 4096 {
-			a.CmpI(xU.W(), int64(n.x))
-		} else {
-			a.MovImm(xT.W(), n.x)
-			a.Cmp(xU.W(), xT.W())
-		}
+		a.CmpMemI(asm.Word, asm.Ptr(x, 0), n.x, xU, xT)
 		a.Bcond(asm.NE, out)
 	case oCkShapes:
 		x := c.use(n.a, xA)
@@ -2722,24 +2762,20 @@ func (c *cg) check(id int32) {
 	case oCkFunc:
 		x := c.use(n.a, xA)
 		c.cell(x, n.a, out)
-		a.Ldrb(xU.W(), asm.Ptr(x, 4))
-		a.CmpI(xU.W(), int64(KFunc))
+		a.CmpMemI(asm.Byte, asm.Ptr(x, 4), uint64(KFunc), xU, xT)
 		a.Bcond(asm.NE, out)
-		a.Ldr(xU, asm.Ptr(x, objFields+fnInfo*8))
 		a.LoadConst(xT, n.x)
-		a.Cmp(xU, xT)
+		a.CmpMem(xT, asm.Ptr(x, objFields+fnInfo*8), xU)
 		a.Bcond(asm.NE, out)
 	case oCkFn:
 		x := c.use(n.a, xA)
 		c.cell(x, n.a, out)
-		a.Ldrb(xU.W(), asm.Ptr(x, 4))
-		a.CmpI(xU.W(), int64(KFunc))
+		a.CmpMemI(asm.Byte, asm.Ptr(x, 4), uint64(KFunc), xU, xT)
 		a.Bcond(asm.NE, out)
 	case oCkObj:
 		x := c.use(n.a, xA)
 		c.cell(x, n.a, out)
-		a.Ldrb(xU.W(), asm.Ptr(x, 4))
-		a.CmpI(xU.W(), int64(KObject))
+		a.CmpMemI(asm.Byte, asm.Ptr(x, 4), uint64(KObject), xU, xT)
 		a.Bcond(asm.LO, out)
 	case oCkArr:
 		x := c.use(n.a, xA)
@@ -2756,20 +2792,17 @@ func (c *cg) check(id int32) {
 		if n.fl&nfCell == 0 {
 			c.cell(x, n.a, out)
 		}
-		a.Ldrb(xT.W(), asm.Ptr(x, 4))
+		kind := KTyped
 		if n.x == dvKind {
-			a.CmpI(xT.W(), int64(KDataView))
-		} else {
-			a.CmpI(xT.W(), int64(KTyped))
+			kind = KDataView
 		}
+		a.CmpMemI(asm.Byte, asm.Ptr(x, 4), uint64(kind), xT, xU)
 		a.Bcond(asm.NE, out)
 		if n.x != anyKind && n.x != dvKind {
-			a.Ldr(xT.W(), asm.Ptr(x, objFields+tyKind*8))
-			a.CmpI(xT.W(), int64(n.x))
+			a.CmpMemI(asm.Word, asm.Ptr(x, objFields+tyKind*8), n.x, xT, xU)
 			a.Bcond(asm.NE, out)
 		}
-		a.Ldr(xT, asm.Ptr(x, objFields+tyFixed*8))
-		a.CmpI(xT, int64(Undefined))
+		a.CmpMemI(asm.Dword, asm.Ptr(x, objFields+tyFixed*8), uint64(Undefined), xT, xU)
 		a.Bcond(asm.EQ, out)
 	case oCkVal:
 		a.LoadConst(xT, n.x)
@@ -2855,9 +2888,7 @@ func (c *cg) check(id int32) {
 	case oCkEmpty:
 		a.Cbnz(c.use(n.a, xA), out)
 	case oCkEpoch:
-		a.Ldr(xU.W(), asm.Ptr(xVM, osEpoch))
-		a.MovImm(xT.W(), n.x)
-		a.Cmp(xU.W(), xT.W())
+		a.CmpMemI(asm.Word, asm.Ptr(xVM, osEpoch), n.x, xU, xT)
 		a.Bcond(asm.NE, out)
 	case oCkIdx:
 		y := c.use(n.b, xB)
@@ -2877,8 +2908,7 @@ func (c *cg) check(id int32) {
 		a.Ldrb(xU.W(), asm.Ptr(c.use(n.a, xA), 5))
 		a.Tbnz(xU.W(), 4, out)
 	case oLoop:
-		a.Ldr(xU.W(), asm.Ptr(xVM, osIntr))
-		a.Cbnz(xU.W(), out)
+		a.CbnzMem(asm.Ptr(xVM, osIntr), xU, out)
 	default:
 		a.B(out)
 	}
@@ -3790,9 +3820,9 @@ func (c *cg) direct(n *const onode) (high bool) {
 		a.Cmp(asm.X11, asm.X12)
 		a.Bcond(asm.NE, slow)
 	}
-	a.LoadConst(asm.X12, uint64(at))
-	a.Ldr(asm.X13, asm.Ptr(asm.X12, ocEntry))
-	a.Cbz(asm.X13, slow)
+	a.LoadConst(asm.X5, uint64(at))
+	a.Ldr(asm.X0, asm.Ptr(asm.X5, ocEntry))
+	a.Cbz(asm.X0, slow)
 	if argc > params && !extras {
 		a.Ldr(asm.W10, asm.Ptr(xVM, osKeep)) // for f.arguments
 		a.Cbnz(asm.W10, slow)
@@ -3803,15 +3833,13 @@ func (c *cg) direct(n *const onode) (high bool) {
 		regs = asm.X10
 		a.AddI(regs, asm.X3, argc*8)
 	}
-	a.AddI(asm.X14, regs, int64(code.nregs)*8)
-	a.Ldr(asm.X11, asm.Ptr(xVM, osSPLim))
-	a.Ldp(asm.X15, asm.X17, asm.Ptr(xVM, osFrEnd)) // and osLow
-	a.Cmp(asm.X14, asm.X11)
+	a.AddI(asm.X2, regs, int64(code.nregs)*8)
+	a.CmpMem(asm.X2, asm.Ptr(xVM, osSPLim), asm.X11)
 	a.Bcond(asm.HI, slow)
-	a.Cmp(xFrame, asm.X15)
+	a.CmpMem(xFrame, asm.Ptr(xVM, osFrEnd), asm.X11)
 	a.Bcond(asm.HS, slow)
 	a.Mov(asm.X11, asm.SP)
-	a.Cmp(asm.X11, asm.X17)
+	a.CmpMem(asm.X11, asm.Ptr(xVM, osLow), asm.X4)
 	a.Bcond(asm.LO, slow)
 	if regs != asm.X3 {
 		for i := int64(0); i < min(argc, params); i++ {
@@ -3825,21 +3853,21 @@ func (c *cg) direct(n *const onode) (high bool) {
 	}
 	a.AddI(xFrame, xFrame, frameSize)
 	a.Stp(regs, asm.X3, asm.Ptr(xFrame, ofRegs))
-	a.Stp(asm.X9, asm.X12, asm.Ptr(xFrame, ofFn))
+	a.Stp(asm.X9, asm.X5, asm.Ptr(xFrame, ofFn))
 	if fn != 0 {
 		a.LoadConst(asm.X9, uint64(Obj(fn).f(fnEnv)))
 	} else {
 		a.Ldr(asm.X9, asm.Ptr(asm.X9, objFields+fnEnv*8))
 	}
-	a.LoadConst(asm.X17, uint64(code.ins))
-	a.Stp(asm.X17, asm.X9, asm.Ptr(xFrame, ofPC))
+	a.LoadConst(asm.X5, uint64(code.ins))
+	a.Stp(asm.X5, asm.X9, asm.Ptr(xFrame, ofPC))
 	a.Stp(asm.X11, asm.XZR, asm.Ptr(xFrame, ofNT))
 	a.MovImm(asm.W1, uint64(argc))
 	a.Stp(asm.X1, asm.XZR, asm.Ptr(xFrame, ofArgc)) // dst and flags too
-	a.Str(asm.X14, asm.Ptr(xVM, osSP))
+	a.Str(asm.X2, asm.Ptr(xVM, osSP))
 	a.Str(xFrame, asm.Ptr(xVM, osFrame))
 	a.Mov(xRegs, regs)
-	a.Blr(asm.X13)
+	a.Blr(asm.X0)
 	a.B(end)
 	a.Bind(slow)
 	a.AddI(asm.X0, xRegs, base)

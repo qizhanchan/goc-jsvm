@@ -1,0 +1,34 @@
+package asm
+
+import "sync/atomic"
+
+// Write copies code to p and makes it ready to run. It must stay inside one
+// object that no thread is running.
+func (s *const CodeSpace) Write(p uintptr, code []const byte) {
+	if len(code) == 0 {
+		return
+	}
+	s.check(p, len(code))
+	s.writing(p, len(code), func() {
+		dst := unsafe.FromAddr[byte](p + s.alias)
+		for i, b := range code {
+			unsafe(dst.Add(i).Store(b))
+		}
+	})
+}
+
+// PatchBranch sends the branch in the BranchSlot at p to target. Other threads may
+// run it meanwhile: they see the old or the new one. It is false, and nothing
+// changes, if target is out of reach.
+func (s *const CodeSpace) PatchBranch(p, target uintptr, link bool) bool {
+	if p&7 != 0 || link {
+		bad("not a branch slot")
+	}
+	s.check(p, 8)
+	d := int64(target - p - 5)
+	if !fits32(d) {
+		return false
+	}
+	s.Patch64(p, 0x001f0f<<40|uint64(uint32(d))<<8|0xe9)
+	return true
+}

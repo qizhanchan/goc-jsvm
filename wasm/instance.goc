@@ -618,7 +618,7 @@ func (f Func) SetHost(ctx uintptr, id uint64) {
 }
 
 // SetEntry gives a function of the embedder machine code of its own, which
-// compiled code calls instead of the callback: x28 is f, the rest is the calling
+// compiled code calls instead of the callback: RegInst is f, the rest is the calling
 // convention in base.goc. See HostStub for what it has to do. SetIndex sets what
 // Index returns.
 func (f Func) SetEntry(code uintptr) { stp(uintptr(f)+fEntry, code) }
@@ -665,8 +665,8 @@ func (f Func) Call(args, results uintptr) Status {
 
 // EntryPoint is for code that calls a function without Func.Call. enter is a C
 // function (ctx, code, args, results) uint32 for the signature, args and
-// results as for Call; it returns the Status. A caller that has x28 and the
-// frames of this package may call code directly with x28 = ctx, by the calling
+// results as for Call; it returns the Status. A caller that has RegInst and the
+// frames of this package may call code directly with RegInst = ctx, by the calling
 // convention in base.goc; it must be below an entry stub, as traps return from
 // the innermost of these. All three are 0 if functions are interpreted. They stay
 // valid as long as the function; a function not compiled yet is when called.

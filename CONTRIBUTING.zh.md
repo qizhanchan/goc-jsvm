@@ -29,6 +29,7 @@ scripts/linux.sh                     # 用 podman 在 Linux 上跑单元测试�
 | 分配、回收、缓存 | 再用 `GOCJS_STRESS=1` 和 `3` 各跑一遍，都带 `GOCJS_VERIFY=1` |
 | 标记、清扫 | 在上一条的基础上加 `GOCJS_MARK=wait` 和 `GOCJS_SWEEP=wait` |
 | JIT、调用、协程 | 加上 `GOCJS_JIT=opt scripts/test262.sh -check`，再用 `bg` 跑一遍 |
+| `asm`、代码生成器 | 以上各项在 arm64 与 x86-64 上各跑一遍 |
 
 `shell/testdata/tiers` 里的脚本在每一级的输出必须相同，`goc test ./shell` 会用所有模式跑它们。修 JIT 的错误时，在这里加一个脚本。
 
@@ -100,6 +101,7 @@ python3 tools/bench/score.py -n 3 -j 2 v8 bin/gocd8
 | `crmath/tables.goc` | `tools/gencrmath/gen.py` | 计算得到 |
 | `vm/pow10_gen.goc` | `tools/genpow10/gen.py` | 计算得到 |
 | `asm/testdata/arm64.txt` | `asm/gen_table.sh` | LLVM 的汇编器 |
+| `asm/testdata/semantics.txt` | 在 arm64 上执行 `GOCJS_ASM_RECORD=1 goc test ./asm` | 处理器的实际结果；x86-64 必须相同 |
 | `regex/testdata/golden.txt`、`unicodex/testdata/v8.txt` | `regex/testdata/gen.js`、`tools/genunicode/golden.js` | V8，用 `d8` |
 
 ## Pull request

@@ -1,0 +1,3614 @@
+package asm
+
+import "testing"
+
+func semInt(t *testing.T, s *const CodeSpace, g *sem) {
+	g.b = ""
+	g.op(t, s, "AddX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Add(d, n, m)
+	})
+	g.op(t, s, "AddW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Add(d.W(), n.W(), m.W())
+	})
+	g.op(t, s, "SubX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Sub(d, n, m)
+	})
+	g.op(t, s, "SubW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Sub(d.W(), n.W(), m.W())
+	})
+	g.op(t, s, "AndX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.And(d, n, m)
+	})
+	g.op(t, s, "AndW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.And(d.W(), n.W(), m.W())
+	})
+	g.op(t, s, "OrrX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Orr(d, n, m)
+	})
+	g.op(t, s, "OrrW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Orr(d.W(), n.W(), m.W())
+	})
+	g.op(t, s, "EorX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Eor(d, n, m)
+	})
+	g.op(t, s, "EorW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Eor(d.W(), n.W(), m.W())
+	})
+	g.op(t, s, "BicX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Bic(d, n, m)
+	})
+	g.op(t, s, "BicW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Bic(d.W(), n.W(), m.W())
+	})
+	g.op(t, s, "OrnX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Orn(d, n, m)
+	})
+	g.op(t, s, "OrnW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Orn(d.W(), n.W(), m.W())
+	})
+	g.op(t, s, "MulX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Mul(d, n, m)
+	})
+	g.op(t, s, "MulW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Mul(d.W(), n.W(), m.W())
+	})
+	g.op(t, s, "SdivX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Sdiv(d, n, m)
+	})
+	g.op(t, s, "SdivW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Sdiv(d.W(), n.W(), m.W())
+	})
+	g.op(t, s, "UdivX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Udiv(d, n, m)
+	})
+	g.op(t, s, "UdivW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Udiv(d.W(), n.W(), m.W())
+	})
+	g.op(t, s, "LslX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Lsl(d, n, m)
+	})
+	g.op(t, s, "LslW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Lsl(d.W(), n.W(), m.W())
+	})
+	g.op(t, s, "LsrX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Lsr(d, n, m)
+	})
+	g.op(t, s, "LsrW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Lsr(d.W(), n.W(), m.W())
+	})
+	g.op(t, s, "AsrX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Asr(d, n, m)
+	})
+	g.op(t, s, "AsrW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Asr(d.W(), n.W(), m.W())
+	})
+	g.op(t, s, "RorX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Ror(d, n, m)
+	})
+	g.op(t, s, "RorW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Ror(d.W(), n.W(), m.W())
+	})
+	g.op(t, s, "DivSmallX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		g.has[int(m.Num())] = true
+		g.set[int(m.Num())] = [4]uint64{0, ^uint64(0), 7, 1}[g.rnd(4)]
+		a.Sdiv(d, n, m)
+	})
+	g.op(t, s, "DivSmallW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		g.has[int(m.Num())] = true
+		g.set[int(m.Num())] = [4]uint64{0, ^uint64(0), 7, 1}[g.rnd(4)]
+		a.Sdiv(d.W(), n.W(), m.W())
+	})
+	g.op(t, s, "AddsX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Adds(d, n, m)
+		g.conds = addConds
+	})
+	g.op(t, s, "AddsW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Adds(d.W(), n.W(), m.W())
+		g.conds = addConds
+	})
+	g.op(t, s, "SubsX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Subs(d, n, m)
+		g.conds = allConds
+	})
+	g.op(t, s, "SubsW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Subs(d.W(), n.W(), m.W())
+		g.conds = allConds
+	})
+	g.op(t, s, "AndsX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Ands(d, n, m)
+		g.conds = bitConds
+	})
+	g.op(t, s, "AndsW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Ands(d.W(), n.W(), m.W())
+		g.conds = bitConds
+	})
+	g.op(t, s, "CmpX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		_ = d
+		a.Cmp(n, m)
+		g.conds = allConds
+	})
+	g.op(t, s, "CmpW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		_ = d
+		a.Cmp(n.W(), m.W())
+		g.conds = allConds
+	})
+	g.op(t, s, "CmnX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		_ = d
+		a.Cmn(n, m)
+		g.conds = addConds
+	})
+	g.op(t, s, "CmnW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		_ = d
+		a.Cmn(n.W(), m.W())
+		g.conds = addConds
+	})
+	g.op(t, s, "TstX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		_ = d
+		a.Tst(n, m)
+		g.conds = bitConds
+	})
+	g.op(t, s, "TstW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		_ = d
+		a.Tst(n.W(), m.W())
+		g.conds = bitConds
+	})
+	g.op(t, s, "AddShX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.AddSh(d, n, m, Shift(g.rnd(3)), uint(g.rnd(64)))
+	})
+	g.op(t, s, "AddShW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.AddSh(d.W(), n.W(), m.W(), Shift(g.rnd(3)), uint(g.rnd(32)))
+	})
+	g.op(t, s, "SubShX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.SubSh(d, n, m, Shift(g.rnd(3)), uint(g.rnd(64)))
+	})
+	g.op(t, s, "SubShW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.SubSh(d.W(), n.W(), m.W(), Shift(g.rnd(3)), uint(g.rnd(32)))
+	})
+	g.op(t, s, "AndShX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.AndSh(d, n, m, Shift(g.rnd(3)), uint(g.rnd(64)))
+	})
+	g.op(t, s, "AndShW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.AndSh(d.W(), n.W(), m.W(), Shift(g.rnd(3)), uint(g.rnd(32)))
+	})
+	g.op(t, s, "OrrShX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.OrrSh(d, n, m, Shift(g.rnd(3)), uint(g.rnd(64)))
+	})
+	g.op(t, s, "OrrShW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.OrrSh(d.W(), n.W(), m.W(), Shift(g.rnd(3)), uint(g.rnd(32)))
+	})
+	g.op(t, s, "EorShX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.EorSh(d, n, m, Shift(g.rnd(3)), uint(g.rnd(64)))
+	})
+	g.op(t, s, "EorShW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.EorSh(d.W(), n.W(), m.W(), Shift(g.rnd(3)), uint(g.rnd(32)))
+	})
+	g.op(t, s, "AddShLowX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.AddSh(d, n, m, LSL, uint(g.rnd(4)))
+	})
+	g.op(t, s, "AddShLowW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.AddSh(d.W(), n.W(), m.W(), LSL, uint(g.rnd(4)))
+	})
+	g.op(t, s, "CmpShX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		_ = d
+		a.CmpSh(n, m, Shift(g.rnd(3)), uint(g.rnd(64)))
+		g.conds = allConds
+	})
+	g.op(t, s, "CmpShW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		_ = d
+		a.CmpSh(n.W(), m.W(), Shift(g.rnd(3)), uint(g.rnd(32)))
+		g.conds = allConds
+	})
+	g.op(t, s, "AddExtX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.AddExt(d, g.x(), m.W(), [6]Extend{UXTB, UXTH, UXTW, SXTB, SXTH, SXTW}[g.rnd(6)], uint(g.rnd(5)))
+		_ = n
+	})
+	g.op(t, s, "AddExtW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.AddExt(d.W(), g.x().W(), m.W(), [6]Extend{UXTB, UXTH, UXTW, SXTB, SXTH, SXTW}[g.rnd(6)], uint(g.rnd(5)))
+		_ = n
+	})
+	g.op(t, s, "SubExtX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.SubExt(d, g.x(), m.W(), [6]Extend{UXTB, UXTH, UXTW, SXTB, SXTH, SXTW}[g.rnd(6)], uint(g.rnd(5)))
+		_ = n
+	})
+	g.op(t, s, "SubExtW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.SubExt(d.W(), g.x().W(), m.W(), [6]Extend{UXTB, UXTH, UXTW, SXTB, SXTH, SXTW}[g.rnd(6)], uint(g.rnd(5)))
+		_ = n
+	})
+	g.op(t, s, "CmpExtX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.CmpExt(g.x(), m.W(), [6]Extend{UXTB, UXTH, UXTW, SXTB, SXTH, SXTW}[g.rnd(6)], uint(g.rnd(5)))
+		_, _ = d, n
+		g.conds = allConds
+	})
+	g.op(t, s, "CmpExtW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.CmpExt(g.x().W(), m.W(), [6]Extend{UXTB, UXTH, UXTW, SXTB, SXTH, SXTW}[g.rnd(6)], uint(g.rnd(5)))
+		_, _ = d, n
+		g.conds = allConds
+	})
+	g.op(t, s, "AddIX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		v := g.value()
+		if g.rnd(2) == 0 {
+			v = uint64(g.rnd(4096))
+		}
+		a.AddI(d, g.x(), int64(v))
+		_, _ = n, m
+	})
+	g.op(t, s, "AddIW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		v := g.value()
+		if g.rnd(2) == 0 {
+			v = uint64(g.rnd(4096))
+		}
+		a.AddI(d.W(), g.x().W(), int64(v))
+		_, _ = n, m
+	})
+	g.op(t, s, "SubIX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		v := g.value()
+		if g.rnd(2) == 0 {
+			v = uint64(g.rnd(4096))
+		}
+		a.SubI(d, g.x(), int64(v))
+		_, _ = n, m
+	})
+	g.op(t, s, "SubIW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		v := g.value()
+		if g.rnd(2) == 0 {
+			v = uint64(g.rnd(4096))
+		}
+		a.SubI(d.W(), g.x().W(), int64(v))
+		_, _ = n, m
+	})
+	g.op(t, s, "AddsIX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		v := g.value()
+		if g.rnd(2) == 0 {
+			v = uint64(g.rnd(4096))
+		}
+		a.AddsI(d, g.x(), int64(v))
+		_, _ = n, m
+		g.conds = addConds
+	})
+	g.op(t, s, "AddsIW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		v := g.value()
+		if g.rnd(2) == 0 {
+			v = uint64(g.rnd(4096))
+		}
+		a.AddsI(d.W(), g.x().W(), int64(v))
+		_, _ = n, m
+		g.conds = addConds
+	})
+	g.op(t, s, "SubsIX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		v := g.value()
+		if g.rnd(2) == 0 {
+			v = uint64(g.rnd(4096))
+		}
+		a.SubsI(d, g.x(), int64(v))
+		_, _ = n, m
+		g.conds = allConds
+	})
+	g.op(t, s, "SubsIW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		v := g.value()
+		if g.rnd(2) == 0 {
+			v = uint64(g.rnd(4096))
+		}
+		a.SubsI(d.W(), g.x().W(), int64(v))
+		_, _ = n, m
+		g.conds = allConds
+	})
+	g.op(t, s, "CmpIX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		v := uint64(g.rnd(4096))
+		if g.rnd(3) == 0 {
+			v = g.value()
+		}
+		a.CmpI(g.x(), int64(v))
+		_, _, _ = d, n, m
+		g.conds = allConds
+	})
+	g.op(t, s, "CmpIW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		v := uint64(g.rnd(4096))
+		if g.rnd(3) == 0 {
+			v = g.value()
+		}
+		a.CmpI(g.x().W(), int64(v))
+		_, _, _ = d, n, m
+		g.conds = allConds
+	})
+	g.op(t, s, "CmnIX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		v := uint64(g.rnd(4096))
+		if g.rnd(3) == 0 {
+			v = g.value()
+		}
+		a.CmnI(g.x(), int64(v))
+		_, _, _ = d, n, m
+		g.conds = addConds
+	})
+	g.op(t, s, "CmnIW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		v := uint64(g.rnd(4096))
+		if g.rnd(3) == 0 {
+			v = g.value()
+		}
+		a.CmnI(g.x().W(), int64(v))
+		_, _, _ = d, n, m
+		g.conds = addConds
+	})
+	g.op(t, s, "AndIX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		v := [9]uint64{0xff, 0xffff, 0xffffffff, 1 << uint(g.rnd(64)), ^(uint64(1) << uint(g.rnd(64))), uint64(g.rnd(4096)), 0xffff<<48 | 3, 0xfffe << 48, g.value()}[g.rnd(9)]
+		a.AndI(d, g.x(), v)
+		_, _ = n, m
+	})
+	g.op(t, s, "AndIW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		v := [9]uint64{0xff, 0xffff, 0xffffffff, 1 << uint(g.rnd(64)), ^(uint64(1) << uint(g.rnd(64))), uint64(g.rnd(4096)), 0xffff<<48 | 3, 0xfffe << 48, g.value()}[g.rnd(9)]
+		a.AndI(d.W(), g.x().W(), v)
+		_, _ = n, m
+	})
+	g.op(t, s, "OrrIX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		v := [9]uint64{0xff, 0xffff, 0xffffffff, 1 << uint(g.rnd(64)), ^(uint64(1) << uint(g.rnd(64))), uint64(g.rnd(4096)), 0xffff<<48 | 3, 0xfffe << 48, g.value()}[g.rnd(9)]
+		a.OrrI(d, g.x(), v)
+		_, _ = n, m
+	})
+	g.op(t, s, "OrrIW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		v := [9]uint64{0xff, 0xffff, 0xffffffff, 1 << uint(g.rnd(64)), ^(uint64(1) << uint(g.rnd(64))), uint64(g.rnd(4096)), 0xffff<<48 | 3, 0xfffe << 48, g.value()}[g.rnd(9)]
+		a.OrrI(d.W(), g.x().W(), v)
+		_, _ = n, m
+	})
+	g.op(t, s, "EorIX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		v := [9]uint64{0xff, 0xffff, 0xffffffff, 1 << uint(g.rnd(64)), ^(uint64(1) << uint(g.rnd(64))), uint64(g.rnd(4096)), 0xffff<<48 | 3, 0xfffe << 48, g.value()}[g.rnd(9)]
+		a.EorI(d, g.x(), v)
+		_, _ = n, m
+	})
+	g.op(t, s, "EorIW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		v := [9]uint64{0xff, 0xffff, 0xffffffff, 1 << uint(g.rnd(64)), ^(uint64(1) << uint(g.rnd(64))), uint64(g.rnd(4096)), 0xffff<<48 | 3, 0xfffe << 48, g.value()}[g.rnd(9)]
+		a.EorI(d.W(), g.x().W(), v)
+		_, _ = n, m
+	})
+	g.op(t, s, "TstIX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		v := [9]uint64{0xff, 0xffff, 0xffffffff, 1 << uint(g.rnd(64)), ^(uint64(1) << uint(g.rnd(64))), uint64(g.rnd(4096)), 0xffff<<48 | 3, 0xfffe << 48, g.value()}[g.rnd(9)]
+		a.TstI(g.x(), v)
+		_, _, _ = d, n, m
+		g.conds = bitConds
+	})
+	g.op(t, s, "TstIW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		v := [9]uint64{0xff, 0xffff, 0xffffffff, 1 << uint(g.rnd(64)), ^(uint64(1) << uint(g.rnd(64))), uint64(g.rnd(4096)), 0xffff<<48 | 3, 0xfffe << 48, g.value()}[g.rnd(9)]
+		a.TstI(g.x().W(), v)
+		_, _, _ = d, n, m
+		g.conds = bitConds
+	})
+	g.op(t, s, "MovImmX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		v := g.value()
+		a.MovImm(d, v)
+		_, _ = n, m
+	})
+	g.op(t, s, "MovImmW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		v := g.value()
+		a.MovImm(d.W(), v)
+		_, _ = n, m
+	})
+	g.op(t, s, "MovX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Mov(d, n)
+		_ = m
+	})
+	g.op(t, s, "MovW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Mov(d.W(), n.W())
+		_ = m
+	})
+	g.op(t, s, "MvnX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Mvn(d, n)
+		_ = m
+	})
+	g.op(t, s, "MvnW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Mvn(d.W(), n.W())
+		_ = m
+	})
+	g.op(t, s, "NegX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Neg(d, n)
+		_ = m
+	})
+	g.op(t, s, "NegW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Neg(d.W(), n.W())
+		_ = m
+	})
+	g.op(t, s, "MovkX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Movk(d, uint32(g.rnd(1<<16)), uint(g.rnd(64/16)*16))
+		_, _ = n, m
+	})
+	g.op(t, s, "MovkW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Movk(d.W(), uint32(g.rnd(1<<16)), uint(g.rnd(32/16)*16))
+		_, _ = n, m
+	})
+	g.op(t, s, "MovzX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Movz(d, uint32(g.rnd(1<<16)), uint(g.rnd(64/16)*16))
+		_, _ = n, m
+	})
+	g.op(t, s, "MovzW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Movz(d.W(), uint32(g.rnd(1<<16)), uint(g.rnd(32/16)*16))
+		_, _ = n, m
+	})
+	g.op(t, s, "MaddX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Madd(d, n, m, g.xz())
+	})
+	g.op(t, s, "MaddW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Madd(d.W(), n.W(), m.W(), g.xz().W())
+	})
+	g.op(t, s, "MsubX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Msub(d, n, m, g.xz())
+	})
+	g.op(t, s, "MsubW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Msub(d.W(), n.W(), m.W(), g.xz().W())
+	})
+	g.op(t, s, "Smull", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Smull(d, n.W(), m.W())
+	})
+	g.op(t, s, "Umull", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Umull(d, n.W(), m.W())
+	})
+	g.op(t, s, "Smulh", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Smulh(d, n, m)
+	})
+	g.op(t, s, "Umulh", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Umulh(d, n, m)
+	})
+	g.op(t, s, "LslIX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.LslI(d, n, uint(g.rnd(64)))
+		_ = m
+	})
+	g.op(t, s, "LslIW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.LslI(d.W(), n.W(), uint(g.rnd(32)))
+		_ = m
+	})
+	g.op(t, s, "LsrIX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.LsrI(d, n, uint(g.rnd(64)))
+		_ = m
+	})
+	g.op(t, s, "LsrIW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.LsrI(d.W(), n.W(), uint(g.rnd(32)))
+		_ = m
+	})
+	g.op(t, s, "AsrIX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.AsrI(d, n, uint(g.rnd(64)))
+		_ = m
+	})
+	g.op(t, s, "AsrIW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.AsrI(d.W(), n.W(), uint(g.rnd(32)))
+		_ = m
+	})
+	g.op(t, s, "RorIX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.RorI(d, n, uint(g.rnd(64)))
+		_ = m
+	})
+	g.op(t, s, "RorIW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.RorI(d.W(), n.W(), uint(g.rnd(32)))
+		_ = m
+	})
+	g.op(t, s, "UbfxX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		lsb := uint(g.rnd(64))
+		w := 1 + uint(g.rnd(64-int(lsb)))
+		a.Ubfx(d, n, lsb, w)
+		_ = m
+	})
+	g.op(t, s, "UbfxW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		lsb := uint(g.rnd(32))
+		w := 1 + uint(g.rnd(32-int(lsb)))
+		a.Ubfx(d.W(), n.W(), lsb, w)
+		_ = m
+	})
+	g.op(t, s, "SbfxX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		lsb := uint(g.rnd(64))
+		w := 1 + uint(g.rnd(64-int(lsb)))
+		a.Sbfx(d, n, lsb, w)
+		_ = m
+	})
+	g.op(t, s, "SbfxW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		lsb := uint(g.rnd(32))
+		w := 1 + uint(g.rnd(32-int(lsb)))
+		a.Sbfx(d.W(), n.W(), lsb, w)
+		_ = m
+	})
+	g.op(t, s, "BfxilX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		lsb := uint(g.rnd(64))
+		w := 1 + uint(g.rnd(64-int(lsb)))
+		a.Bfxil(d, n, lsb, w)
+		_ = m
+	})
+	g.op(t, s, "BfxilW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		lsb := uint(g.rnd(32))
+		w := 1 + uint(g.rnd(32-int(lsb)))
+		a.Bfxil(d.W(), n.W(), lsb, w)
+		_ = m
+	})
+	g.op(t, s, "UbfizX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		lsb := uint(g.rnd(64))
+		w := 1 + uint(g.rnd(64-int(lsb)))
+		a.Ubfiz(d, n, lsb, w)
+		_ = m
+	})
+	g.op(t, s, "UbfizW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		lsb := uint(g.rnd(32))
+		w := 1 + uint(g.rnd(32-int(lsb)))
+		a.Ubfiz(d.W(), n.W(), lsb, w)
+		_ = m
+	})
+	g.op(t, s, "UbfxByteX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Ubfx(d, n, uint(g.rnd(3)*8), 8)
+		_ = m
+	})
+	g.op(t, s, "UbfxByteW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Ubfx(d.W(), n.W(), uint(g.rnd(3)*8), 8)
+		_ = m
+	})
+	g.op(t, s, "Uxtb", func(g *sem, a *Asm) {
+		d, n, _ := g.r3()
+		a.Uxtb(d.W(), n.W())
+	})
+	g.op(t, s, "Uxth", func(g *sem, a *Asm) {
+		d, n, _ := g.r3()
+		a.Uxth(d.W(), n.W())
+	})
+	g.op(t, s, "Uxtw", func(g *sem, a *Asm) {
+		d, n, _ := g.r3()
+		a.Uxtw(d.W(), n.W())
+	})
+	g.op(t, s, "SxtbX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Sxtb(d, n.W())
+		_ = m
+	})
+	g.op(t, s, "SxtbW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Sxtb(d.W(), n.W())
+		_ = m
+	})
+	g.op(t, s, "SxthX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Sxth(d, n.W())
+		_ = m
+	})
+	g.op(t, s, "SxthW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Sxth(d.W(), n.W())
+		_ = m
+	})
+	g.op(t, s, "Sxtw", func(g *sem, a *Asm) {
+		d, n, _ := g.r3()
+		a.Sxtw(d, n.W())
+	})
+	g.op(t, s, "RevX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Rev(d, n)
+		_ = m
+	})
+	g.op(t, s, "RevW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Rev(d.W(), n.W())
+		_ = m
+	})
+	g.op(t, s, "RbitX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Rbit(d, n)
+		_ = m
+	})
+	g.op(t, s, "RbitW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Rbit(d.W(), n.W())
+		_ = m
+	})
+	g.op(t, s, "ClzX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Clz(d, n)
+		_ = m
+	})
+	g.op(t, s, "ClzW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Clz(d.W(), n.W())
+		_ = m
+	})
+	g.op(t, s, "Rev16", func(g *sem, a *Asm) {
+		d, n, _ := g.r3()
+		a.Rev16(d.W(), n.W())
+	})
+	g.op(t, s, "CtzX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Rbit(d, n)
+		a.Clz(d, d)
+		_ = m
+	})
+	g.op(t, s, "CtzW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Rbit(d.W(), n.W())
+		a.Clz(d.W(), d.W())
+		_ = m
+	})
+	g.op(t, s, "CselX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Cmp(g.x(), g.xz())
+		a.Csel(d, n, m, allConds[g.rnd(14)])
+	})
+	g.op(t, s, "CselW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Cmp(g.x(), g.xz())
+		a.Csel(d.W(), n.W(), m.W(), allConds[g.rnd(14)])
+	})
+	g.op(t, s, "CselFX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		g.float = true
+		a.Fcmp(g.v(), g.v())
+		a.Csel(d, n, m, allConds[g.rnd(14)])
+	})
+	g.op(t, s, "CselFW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		g.float = true
+		a.Fcmp(g.v(), g.v())
+		a.Csel(d.W(), n.W(), m.W(), allConds[g.rnd(14)])
+	})
+	g.op(t, s, "CsincX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Cmp(g.x(), g.xz())
+		a.Csinc(d, n, m, allConds[g.rnd(14)])
+	})
+	g.op(t, s, "CsincW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Cmp(g.x(), g.xz())
+		a.Csinc(d.W(), n.W(), m.W(), allConds[g.rnd(14)])
+	})
+	g.op(t, s, "CsincFX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		g.float = true
+		a.Fcmp(g.v(), g.v())
+		a.Csinc(d, n, m, allConds[g.rnd(14)])
+	})
+	g.op(t, s, "CsincFW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		g.float = true
+		a.Fcmp(g.v(), g.v())
+		a.Csinc(d.W(), n.W(), m.W(), allConds[g.rnd(14)])
+	})
+	g.op(t, s, "CsinvX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Cmp(g.x(), g.xz())
+		a.Csinv(d, n, m, allConds[g.rnd(14)])
+	})
+	g.op(t, s, "CsinvW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Cmp(g.x(), g.xz())
+		a.Csinv(d.W(), n.W(), m.W(), allConds[g.rnd(14)])
+	})
+	g.op(t, s, "CsinvFX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		g.float = true
+		a.Fcmp(g.v(), g.v())
+		a.Csinv(d, n, m, allConds[g.rnd(14)])
+	})
+	g.op(t, s, "CsinvFW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		g.float = true
+		a.Fcmp(g.v(), g.v())
+		a.Csinv(d.W(), n.W(), m.W(), allConds[g.rnd(14)])
+	})
+	g.op(t, s, "CsnegX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Cmp(g.x(), g.xz())
+		a.Csneg(d, n, m, allConds[g.rnd(14)])
+	})
+	g.op(t, s, "CsnegW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Cmp(g.x(), g.xz())
+		a.Csneg(d.W(), n.W(), m.W(), allConds[g.rnd(14)])
+	})
+	g.op(t, s, "CsnegFX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		g.float = true
+		a.Fcmp(g.v(), g.v())
+		a.Csneg(d, n, m, allConds[g.rnd(14)])
+	})
+	g.op(t, s, "CsnegFW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		g.float = true
+		a.Fcmp(g.v(), g.v())
+		a.Csneg(d.W(), n.W(), m.W(), allConds[g.rnd(14)])
+	})
+	g.op(t, s, "CnegX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Cmp(g.x(), g.xz())
+		a.Cneg(d, n, allConds[g.rnd(14)])
+		_ = m
+	})
+	g.op(t, s, "CnegW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Cmp(g.x(), g.xz())
+		a.Cneg(d.W(), n.W(), allConds[g.rnd(14)])
+		_ = m
+	})
+	g.op(t, s, "CsetX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Cmp(g.x(), g.xz())
+		a.Cset(d, allConds[g.rnd(14)])
+		_, _ = n, m
+	})
+	g.op(t, s, "CsetW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Cmp(g.x(), g.xz())
+		a.Cset(d.W(), allConds[g.rnd(14)])
+		_, _ = n, m
+	})
+	g.op(t, s, "CsetFX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		g.float = true
+		a.Fcmp(g.v(), g.v())
+		a.Cset(d, allConds[g.rnd(14)])
+		_, _ = n, m
+	})
+	g.op(t, s, "CsetFW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		g.float = true
+		a.Fcmp(g.v(), g.v())
+		a.Cset(d.W(), allConds[g.rnd(14)])
+		_, _ = n, m
+	})
+	g.op(t, s, "CsetFLateX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		g.float = true
+		a.Fcmp(g.v(), g.v())
+		a.AddI(d, g.x(), 5)
+		a.SubSh(d, d, g.x(), LSR, 3)
+		a.Cset(d, allConds[g.rnd(14)])
+		_, _ = n, m
+	})
+	g.op(t, s, "CsetFLateW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		g.float = true
+		a.Fcmp(g.v(), g.v())
+		a.AddI(d.W(), g.x().W(), 5)
+		a.SubSh(d.W(), d.W(), g.x().W(), LSR, 3)
+		a.Cset(d.W(), allConds[g.rnd(14)])
+		_, _ = n, m
+	})
+	g.op(t, s, "CcmpX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Cmp(g.x(), g.xz())
+		a.Ccmp(n, m, uint32(g.rnd(16)), allConds[g.rnd(14)])
+		_ = d
+		g.conds = allConds
+	})
+	g.op(t, s, "CcmpW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Cmp(g.x(), g.xz())
+		a.Ccmp(n.W(), m.W(), uint32(g.rnd(16)), allConds[g.rnd(14)])
+		_ = d
+		g.conds = allConds
+	})
+	g.op(t, s, "CcmpIX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Cmp(g.x(), g.xz())
+		a.CcmpI(n, uint32(g.rnd(32)), uint32(g.rnd(16)), allConds[g.rnd(14)])
+		_, _ = d, m
+		g.conds = allConds
+	})
+	g.op(t, s, "CcmpIW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		a.Cmp(g.x(), g.xz())
+		a.CcmpI(n.W(), uint32(g.rnd(32)), uint32(g.rnd(16)), allConds[g.rnd(14)])
+		_, _ = d, m
+		g.conds = allConds
+	})
+	g.op(t, s, "CbzX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		l := a.NewLabel()
+		a.Cbz(n, l)
+		a.MovImm(d, 77)
+		a.Bind(l)
+		_ = m
+	})
+	g.op(t, s, "CbzW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		l := a.NewLabel()
+		a.Cbz(n.W(), l)
+		a.MovImm(d, 77)
+		a.Bind(l)
+		_ = m
+	})
+	g.op(t, s, "CbnzX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		l := a.NewLabel()
+		a.Cbnz(n, l)
+		a.MovImm(d, 77)
+		a.Bind(l)
+		_ = m
+	})
+	g.op(t, s, "CbnzW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		l := a.NewLabel()
+		a.Cbnz(n.W(), l)
+		a.MovImm(d, 77)
+		a.Bind(l)
+		_ = m
+	})
+	g.op(t, s, "TbzX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		l := a.NewLabel()
+		a.Tbz(n, uint(g.rnd(64)), l)
+		a.MovImm(d, 77)
+		a.Bind(l)
+		_ = m
+	})
+	g.op(t, s, "TbzW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		l := a.NewLabel()
+		a.Tbz(n.W(), uint(g.rnd(32)), l)
+		a.MovImm(d, 77)
+		a.Bind(l)
+		_ = m
+	})
+	g.op(t, s, "TbnzX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		l := a.NewLabel()
+		a.Tbnz(n, uint(g.rnd(64)), l)
+		a.MovImm(d, 77)
+		a.Bind(l)
+		_ = m
+	})
+	g.op(t, s, "TbnzW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		l := a.NewLabel()
+		a.Tbnz(n.W(), uint(g.rnd(32)), l)
+		a.MovImm(d, 77)
+		a.Bind(l)
+		_ = m
+	})
+	g.op(t, s, "BcondX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		l := a.NewLabel()
+		a.Cmp(g.x(), g.xz())
+		a.Bcond(allConds[g.rnd(14)], l)
+		_ = n
+		a.MovImm(d, 77)
+		a.Bind(l)
+		_ = m
+	})
+	g.op(t, s, "BcondW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		l := a.NewLabel()
+		a.Cmp(g.x(), g.xz())
+		a.Bcond(allConds[g.rnd(14)], l)
+		_ = n
+		a.MovImm(d, 77)
+		a.Bind(l)
+		_ = m
+	})
+	g.op(t, s, "BcondFX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		l := a.NewLabel()
+		g.float = true
+		a.Fcmp(g.v(), g.v())
+		a.Bcond(allConds[g.rnd(14)], l)
+		_ = n
+		a.MovImm(d, 77)
+		a.Bind(l)
+		_ = m
+	})
+	g.op(t, s, "BcondFW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		l := a.NewLabel()
+		g.float = true
+		a.Fcmp(g.v(), g.v())
+		a.Bcond(allConds[g.rnd(14)], l)
+		_ = n
+		a.MovImm(d, 77)
+		a.Bind(l)
+		_ = m
+	})
+	g.op(t, s, "BcondFsX", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		l := a.NewLabel()
+		g.float = true
+		g.kind = kS
+		a.Fcmp(g.v().S(), g.v().S())
+		a.Bcond(allConds[g.rnd(14)], l)
+		_ = n
+		a.MovImm(d, 77)
+		a.Bind(l)
+		_ = m
+	})
+	g.op(t, s, "BcondFsW", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		l := a.NewLabel()
+		g.float = true
+		g.kind = kS
+		a.Fcmp(g.v().S(), g.v().S())
+		a.Bcond(allConds[g.rnd(14)], l)
+		_ = n
+		a.MovImm(d, 77)
+		a.Bind(l)
+		_ = m
+	})
+	g.op(t, s, "BcondF0X", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		l := a.NewLabel()
+		g.float = true
+		a.Fcmp0(g.v())
+		a.Bcond(allConds[g.rnd(14)], l)
+		_ = n
+		a.MovImm(d, 77)
+		a.Bind(l)
+		_ = m
+	})
+	g.op(t, s, "BcondF0W", func(g *sem, a *Asm) {
+		d, n, m := g.r3()
+		l := a.NewLabel()
+		g.float = true
+		a.Fcmp0(g.v())
+		a.Bcond(allConds[g.rnd(14)], l)
+		_ = n
+		a.MovImm(d, 77)
+		a.Bind(l)
+		_ = m
+	})
+	g.op(t, s, "Switch", func(g *sem, a *Asm) {
+		d := g.x()
+		n := g.x()
+		for n == d {
+			n = g.x()
+		}
+		e := g.x()
+		for e == n {
+			e = g.x()
+		}
+		x, y, z := a.NewLabel(), a.NewLabel(), a.NewLabel()
+		g.has[int(n.Num())] = true
+		g.set[int(n.Num())] = uint64(g.rnd(3)) | 5<<40
+		a.Switch(n.W(), e, []const Label{x, y, z})
+		a.Bind(x)
+		a.MovImm(e, 1)
+		a.Bind(y)
+		a.MovImm(e, 2)
+		a.Bind(z)
+		a.MovImm(d, 9)
+		a.MovImm(e, 3)
+	})
+}
+
+func semMemory(t *testing.T, s *const CodeSpace, g *sem) {
+	g.b = "mem"
+	g.op(t, s, "LdrXOff", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Ldr(r, Ptr(b, int64(g.rnd(60)-30)*8+int64(g.rnd(2))))
+	})
+	g.op(t, s, "LdrXIdx", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		i := g.x()
+		for i == b {
+			i = g.x()
+		}
+		g.has[int(i.Num())] = false
+		k := uint(g.rnd(2)) * 3
+		x := uint64(g.rnd(24))
+		off := int64(0)
+		_ = off
+		switch g.rnd(3) {
+		case 0:
+			a.MovImm(i, x)
+			a.Ldr(r, Idx(b, i, k))
+		case 1:
+			a.MovImm(i, x|7<<40)
+			a.Ldr(r, IdxExt(b, i.W(), UXTW, k))
+		default:
+			a.MovImm(i, -x&0xffffffff)
+			a.Ldr(r, IdxExt(b, i.W(), SXTW, k))
+		}
+	})
+	g.op(t, s, "LdrXPre", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Ldr(r, PreIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "LdrXPost", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Ldr(r, PostIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "LdrWOff", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Ldr(r.W(), Ptr(b, int64(g.rnd(60)-30)*8+int64(g.rnd(2))))
+	})
+	g.op(t, s, "LdrWIdx", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		i := g.x()
+		for i == b {
+			i = g.x()
+		}
+		g.has[int(i.Num())] = false
+		k := uint(g.rnd(2)) * 2
+		x := uint64(g.rnd(24))
+		off := int64(0)
+		_ = off
+		switch g.rnd(3) {
+		case 0:
+			a.MovImm(i, x)
+			a.Ldr(r.W(), Idx(b, i, k))
+		case 1:
+			a.MovImm(i, x|7<<40)
+			a.Ldr(r.W(), IdxExt(b, i.W(), UXTW, k))
+		default:
+			a.MovImm(i, -x&0xffffffff)
+			a.Ldr(r.W(), IdxExt(b, i.W(), SXTW, k))
+		}
+	})
+	g.op(t, s, "LdrWPre", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Ldr(r.W(), PreIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "LdrWPost", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Ldr(r.W(), PostIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "LdrbWOff", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Ldrb(r.W(), Ptr(b, int64(g.rnd(60)-30)*8+int64(g.rnd(2))))
+	})
+	g.op(t, s, "LdrbWIdx", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		i := g.x()
+		for i == b {
+			i = g.x()
+		}
+		g.has[int(i.Num())] = false
+		k := uint(g.rnd(2)) * 0
+		x := uint64(g.rnd(24))
+		off := int64(0)
+		_ = off
+		switch g.rnd(3) {
+		case 0:
+			a.MovImm(i, x)
+			a.Ldrb(r.W(), Idx(b, i, k))
+		case 1:
+			a.MovImm(i, x|7<<40)
+			a.Ldrb(r.W(), IdxExt(b, i.W(), UXTW, k))
+		default:
+			a.MovImm(i, -x&0xffffffff)
+			a.Ldrb(r.W(), IdxExt(b, i.W(), SXTW, k))
+		}
+	})
+	g.op(t, s, "LdrbWPre", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Ldrb(r.W(), PreIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "LdrbWPost", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Ldrb(r.W(), PostIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "LdrhWOff", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Ldrh(r.W(), Ptr(b, int64(g.rnd(60)-30)*8+int64(g.rnd(2))))
+	})
+	g.op(t, s, "LdrhWIdx", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		i := g.x()
+		for i == b {
+			i = g.x()
+		}
+		g.has[int(i.Num())] = false
+		k := uint(g.rnd(2)) * 1
+		x := uint64(g.rnd(24))
+		off := int64(0)
+		_ = off
+		switch g.rnd(3) {
+		case 0:
+			a.MovImm(i, x)
+			a.Ldrh(r.W(), Idx(b, i, k))
+		case 1:
+			a.MovImm(i, x|7<<40)
+			a.Ldrh(r.W(), IdxExt(b, i.W(), UXTW, k))
+		default:
+			a.MovImm(i, -x&0xffffffff)
+			a.Ldrh(r.W(), IdxExt(b, i.W(), SXTW, k))
+		}
+	})
+	g.op(t, s, "LdrhWPre", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Ldrh(r.W(), PreIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "LdrhWPost", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Ldrh(r.W(), PostIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "LdrsbXOff", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Ldrsb(r, Ptr(b, int64(g.rnd(60)-30)*8+int64(g.rnd(2))))
+	})
+	g.op(t, s, "LdrsbXIdx", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		i := g.x()
+		for i == b {
+			i = g.x()
+		}
+		g.has[int(i.Num())] = false
+		k := uint(g.rnd(2)) * 0
+		x := uint64(g.rnd(24))
+		off := int64(0)
+		_ = off
+		switch g.rnd(3) {
+		case 0:
+			a.MovImm(i, x)
+			a.Ldrsb(r, Idx(b, i, k))
+		case 1:
+			a.MovImm(i, x|7<<40)
+			a.Ldrsb(r, IdxExt(b, i.W(), UXTW, k))
+		default:
+			a.MovImm(i, -x&0xffffffff)
+			a.Ldrsb(r, IdxExt(b, i.W(), SXTW, k))
+		}
+	})
+	g.op(t, s, "LdrsbXPre", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Ldrsb(r, PreIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "LdrsbXPost", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Ldrsb(r, PostIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "LdrsbWOff", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Ldrsb(r.W(), Ptr(b, int64(g.rnd(60)-30)*8+int64(g.rnd(2))))
+	})
+	g.op(t, s, "LdrsbWIdx", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		i := g.x()
+		for i == b {
+			i = g.x()
+		}
+		g.has[int(i.Num())] = false
+		k := uint(g.rnd(2)) * 0
+		x := uint64(g.rnd(24))
+		off := int64(0)
+		_ = off
+		switch g.rnd(3) {
+		case 0:
+			a.MovImm(i, x)
+			a.Ldrsb(r.W(), Idx(b, i, k))
+		case 1:
+			a.MovImm(i, x|7<<40)
+			a.Ldrsb(r.W(), IdxExt(b, i.W(), UXTW, k))
+		default:
+			a.MovImm(i, -x&0xffffffff)
+			a.Ldrsb(r.W(), IdxExt(b, i.W(), SXTW, k))
+		}
+	})
+	g.op(t, s, "LdrsbWPre", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Ldrsb(r.W(), PreIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "LdrsbWPost", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Ldrsb(r.W(), PostIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "LdrshXOff", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Ldrsh(r, Ptr(b, int64(g.rnd(60)-30)*8+int64(g.rnd(2))))
+	})
+	g.op(t, s, "LdrshXIdx", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		i := g.x()
+		for i == b {
+			i = g.x()
+		}
+		g.has[int(i.Num())] = false
+		k := uint(g.rnd(2)) * 1
+		x := uint64(g.rnd(24))
+		off := int64(0)
+		_ = off
+		switch g.rnd(3) {
+		case 0:
+			a.MovImm(i, x)
+			a.Ldrsh(r, Idx(b, i, k))
+		case 1:
+			a.MovImm(i, x|7<<40)
+			a.Ldrsh(r, IdxExt(b, i.W(), UXTW, k))
+		default:
+			a.MovImm(i, -x&0xffffffff)
+			a.Ldrsh(r, IdxExt(b, i.W(), SXTW, k))
+		}
+	})
+	g.op(t, s, "LdrshXPre", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Ldrsh(r, PreIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "LdrshXPost", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Ldrsh(r, PostIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "LdrshWOff", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Ldrsh(r.W(), Ptr(b, int64(g.rnd(60)-30)*8+int64(g.rnd(2))))
+	})
+	g.op(t, s, "LdrshWIdx", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		i := g.x()
+		for i == b {
+			i = g.x()
+		}
+		g.has[int(i.Num())] = false
+		k := uint(g.rnd(2)) * 1
+		x := uint64(g.rnd(24))
+		off := int64(0)
+		_ = off
+		switch g.rnd(3) {
+		case 0:
+			a.MovImm(i, x)
+			a.Ldrsh(r.W(), Idx(b, i, k))
+		case 1:
+			a.MovImm(i, x|7<<40)
+			a.Ldrsh(r.W(), IdxExt(b, i.W(), UXTW, k))
+		default:
+			a.MovImm(i, -x&0xffffffff)
+			a.Ldrsh(r.W(), IdxExt(b, i.W(), SXTW, k))
+		}
+	})
+	g.op(t, s, "LdrshWPre", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Ldrsh(r.W(), PreIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "LdrshWPost", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Ldrsh(r.W(), PostIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "LdrswXOff", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Ldrsw(r, Ptr(b, int64(g.rnd(60)-30)*8+int64(g.rnd(2))))
+	})
+	g.op(t, s, "LdrswXIdx", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		i := g.x()
+		for i == b {
+			i = g.x()
+		}
+		g.has[int(i.Num())] = false
+		k := uint(g.rnd(2)) * 2
+		x := uint64(g.rnd(24))
+		off := int64(0)
+		_ = off
+		switch g.rnd(3) {
+		case 0:
+			a.MovImm(i, x)
+			a.Ldrsw(r, Idx(b, i, k))
+		case 1:
+			a.MovImm(i, x|7<<40)
+			a.Ldrsw(r, IdxExt(b, i.W(), UXTW, k))
+		default:
+			a.MovImm(i, -x&0xffffffff)
+			a.Ldrsw(r, IdxExt(b, i.W(), SXTW, k))
+		}
+	})
+	g.op(t, s, "LdrswXPre", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Ldrsw(r, PreIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "LdrswXPost", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Ldrsw(r, PostIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "StrXOff", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Str(r, Ptr(b, int64(g.rnd(60)-30)*8+int64(g.rnd(2))))
+	})
+	g.op(t, s, "StrXIdx", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		i := g.x()
+		for i == b {
+			i = g.x()
+		}
+		g.has[int(i.Num())] = false
+		k := uint(g.rnd(2)) * 3
+		x := uint64(g.rnd(24))
+		off := int64(0)
+		_ = off
+		switch g.rnd(3) {
+		case 0:
+			a.MovImm(i, x)
+			a.Str(r, Idx(b, i, k))
+		case 1:
+			a.MovImm(i, x|7<<40)
+			a.Str(r, IdxExt(b, i.W(), UXTW, k))
+		default:
+			a.MovImm(i, -x&0xffffffff)
+			a.Str(r, IdxExt(b, i.W(), SXTW, k))
+		}
+	})
+	g.op(t, s, "StrXPre", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Str(r, PreIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "StrXPost", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Str(r, PostIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "StrWOff", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Str(r.W(), Ptr(b, int64(g.rnd(60)-30)*8+int64(g.rnd(2))))
+	})
+	g.op(t, s, "StrWIdx", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		i := g.x()
+		for i == b {
+			i = g.x()
+		}
+		g.has[int(i.Num())] = false
+		k := uint(g.rnd(2)) * 2
+		x := uint64(g.rnd(24))
+		off := int64(0)
+		_ = off
+		switch g.rnd(3) {
+		case 0:
+			a.MovImm(i, x)
+			a.Str(r.W(), Idx(b, i, k))
+		case 1:
+			a.MovImm(i, x|7<<40)
+			a.Str(r.W(), IdxExt(b, i.W(), UXTW, k))
+		default:
+			a.MovImm(i, -x&0xffffffff)
+			a.Str(r.W(), IdxExt(b, i.W(), SXTW, k))
+		}
+	})
+	g.op(t, s, "StrWPre", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Str(r.W(), PreIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "StrWPost", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Str(r.W(), PostIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "StrbWOff", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Strb(r.W(), Ptr(b, int64(g.rnd(60)-30)*8+int64(g.rnd(2))))
+	})
+	g.op(t, s, "StrbWIdx", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		i := g.x()
+		for i == b {
+			i = g.x()
+		}
+		g.has[int(i.Num())] = false
+		k := uint(g.rnd(2)) * 0
+		x := uint64(g.rnd(24))
+		off := int64(0)
+		_ = off
+		switch g.rnd(3) {
+		case 0:
+			a.MovImm(i, x)
+			a.Strb(r.W(), Idx(b, i, k))
+		case 1:
+			a.MovImm(i, x|7<<40)
+			a.Strb(r.W(), IdxExt(b, i.W(), UXTW, k))
+		default:
+			a.MovImm(i, -x&0xffffffff)
+			a.Strb(r.W(), IdxExt(b, i.W(), SXTW, k))
+		}
+	})
+	g.op(t, s, "StrbWPre", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Strb(r.W(), PreIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "StrbWPost", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Strb(r.W(), PostIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "StrhWOff", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Strh(r.W(), Ptr(b, int64(g.rnd(60)-30)*8+int64(g.rnd(2))))
+	})
+	g.op(t, s, "StrhWIdx", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		i := g.x()
+		for i == b {
+			i = g.x()
+		}
+		g.has[int(i.Num())] = false
+		k := uint(g.rnd(2)) * 1
+		x := uint64(g.rnd(24))
+		off := int64(0)
+		_ = off
+		switch g.rnd(3) {
+		case 0:
+			a.MovImm(i, x)
+			a.Strh(r.W(), Idx(b, i, k))
+		case 1:
+			a.MovImm(i, x|7<<40)
+			a.Strh(r.W(), IdxExt(b, i.W(), UXTW, k))
+		default:
+			a.MovImm(i, -x&0xffffffff)
+			a.Strh(r.W(), IdxExt(b, i.W(), SXTW, k))
+		}
+	})
+	g.op(t, s, "StrhWPre", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Strh(r.W(), PreIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "StrhWPost", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.xz()
+		for r == b {
+			r = g.x()
+		}
+		a.Strh(r.W(), PostIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "LdrFBOff", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		a.LdrF(f.B(), Ptr(b, int64(g.rnd(60)-30)*8+int64(g.rnd(2))))
+	})
+	g.op(t, s, "LdrFBIdx", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		i := g.x()
+		for i == b {
+			i = g.x()
+		}
+		g.has[int(i.Num())] = false
+		k := uint(g.rnd(2)) * 0
+		x := uint64(g.rnd(24))
+		off := int64(0)
+		_ = off
+		switch g.rnd(3) {
+		case 0:
+			a.MovImm(i, x)
+			a.LdrF(f.B(), Idx(b, i, k))
+		case 1:
+			a.MovImm(i, x|7<<40)
+			a.LdrF(f.B(), IdxExt(b, i.W(), UXTW, k))
+		default:
+			a.MovImm(i, -x&0xffffffff)
+			a.LdrF(f.B(), IdxExt(b, i.W(), SXTW, k))
+		}
+	})
+	g.op(t, s, "LdrFBPre", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		a.LdrF(f.B(), PreIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "LdrFBPost", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		a.LdrF(f.B(), PostIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "LdrFHOff", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		a.LdrF(f.H(), Ptr(b, int64(g.rnd(60)-30)*8+int64(g.rnd(2))))
+	})
+	g.op(t, s, "LdrFHIdx", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		i := g.x()
+		for i == b {
+			i = g.x()
+		}
+		g.has[int(i.Num())] = false
+		k := uint(g.rnd(2)) * 1
+		x := uint64(g.rnd(24))
+		off := int64(0)
+		_ = off
+		switch g.rnd(3) {
+		case 0:
+			a.MovImm(i, x)
+			a.LdrF(f.H(), Idx(b, i, k))
+		case 1:
+			a.MovImm(i, x|7<<40)
+			a.LdrF(f.H(), IdxExt(b, i.W(), UXTW, k))
+		default:
+			a.MovImm(i, -x&0xffffffff)
+			a.LdrF(f.H(), IdxExt(b, i.W(), SXTW, k))
+		}
+	})
+	g.op(t, s, "LdrFHPre", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		a.LdrF(f.H(), PreIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "LdrFHPost", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		a.LdrF(f.H(), PostIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "LdrFSOff", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		a.LdrF(f.S(), Ptr(b, int64(g.rnd(60)-30)*8+int64(g.rnd(2))))
+	})
+	g.op(t, s, "LdrFSIdx", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		i := g.x()
+		for i == b {
+			i = g.x()
+		}
+		g.has[int(i.Num())] = false
+		k := uint(g.rnd(2)) * 2
+		x := uint64(g.rnd(24))
+		off := int64(0)
+		_ = off
+		switch g.rnd(3) {
+		case 0:
+			a.MovImm(i, x)
+			a.LdrF(f.S(), Idx(b, i, k))
+		case 1:
+			a.MovImm(i, x|7<<40)
+			a.LdrF(f.S(), IdxExt(b, i.W(), UXTW, k))
+		default:
+			a.MovImm(i, -x&0xffffffff)
+			a.LdrF(f.S(), IdxExt(b, i.W(), SXTW, k))
+		}
+	})
+	g.op(t, s, "LdrFSPre", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		a.LdrF(f.S(), PreIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "LdrFSPost", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		a.LdrF(f.S(), PostIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "LdrFDOff", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		a.LdrF(f.D(), Ptr(b, int64(g.rnd(60)-30)*8+int64(g.rnd(2))))
+	})
+	g.op(t, s, "LdrFDIdx", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		i := g.x()
+		for i == b {
+			i = g.x()
+		}
+		g.has[int(i.Num())] = false
+		k := uint(g.rnd(2)) * 3
+		x := uint64(g.rnd(24))
+		off := int64(0)
+		_ = off
+		switch g.rnd(3) {
+		case 0:
+			a.MovImm(i, x)
+			a.LdrF(f.D(), Idx(b, i, k))
+		case 1:
+			a.MovImm(i, x|7<<40)
+			a.LdrF(f.D(), IdxExt(b, i.W(), UXTW, k))
+		default:
+			a.MovImm(i, -x&0xffffffff)
+			a.LdrF(f.D(), IdxExt(b, i.W(), SXTW, k))
+		}
+	})
+	g.op(t, s, "LdrFDPre", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		a.LdrF(f.D(), PreIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "LdrFDPost", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		a.LdrF(f.D(), PostIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "LdrFQOff", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		a.LdrF(f.Q(), Ptr(b, int64(g.rnd(60)-30)*8+int64(g.rnd(2))))
+	})
+	g.op(t, s, "LdrFQIdx", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		i := g.x()
+		for i == b {
+			i = g.x()
+		}
+		g.has[int(i.Num())] = false
+		k := uint(g.rnd(2)) * 0
+		x := uint64(g.rnd(24))
+		off := int64(0)
+		_ = off
+		switch g.rnd(3) {
+		case 0:
+			a.MovImm(i, x)
+			a.LdrF(f.Q(), Idx(b, i, k))
+		case 1:
+			a.MovImm(i, x|7<<40)
+			a.LdrF(f.Q(), IdxExt(b, i.W(), UXTW, k))
+		default:
+			a.MovImm(i, -x&0xffffffff)
+			a.LdrF(f.Q(), IdxExt(b, i.W(), SXTW, k))
+		}
+	})
+	g.op(t, s, "LdrFQPre", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		a.LdrF(f.Q(), PreIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "LdrFQPost", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		a.LdrF(f.Q(), PostIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "StrFBOff", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		a.StrF(f.B(), Ptr(b, int64(g.rnd(60)-30)*8+int64(g.rnd(2))))
+	})
+	g.op(t, s, "StrFBIdx", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		i := g.x()
+		for i == b {
+			i = g.x()
+		}
+		g.has[int(i.Num())] = false
+		k := uint(g.rnd(2)) * 0
+		x := uint64(g.rnd(24))
+		off := int64(0)
+		_ = off
+		switch g.rnd(3) {
+		case 0:
+			a.MovImm(i, x)
+			a.StrF(f.B(), Idx(b, i, k))
+		case 1:
+			a.MovImm(i, x|7<<40)
+			a.StrF(f.B(), IdxExt(b, i.W(), UXTW, k))
+		default:
+			a.MovImm(i, -x&0xffffffff)
+			a.StrF(f.B(), IdxExt(b, i.W(), SXTW, k))
+		}
+	})
+	g.op(t, s, "StrFBPre", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		a.StrF(f.B(), PreIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "StrFBPost", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		a.StrF(f.B(), PostIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "StrFHOff", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		a.StrF(f.H(), Ptr(b, int64(g.rnd(60)-30)*8+int64(g.rnd(2))))
+	})
+	g.op(t, s, "StrFHIdx", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		i := g.x()
+		for i == b {
+			i = g.x()
+		}
+		g.has[int(i.Num())] = false
+		k := uint(g.rnd(2)) * 1
+		x := uint64(g.rnd(24))
+		off := int64(0)
+		_ = off
+		switch g.rnd(3) {
+		case 0:
+			a.MovImm(i, x)
+			a.StrF(f.H(), Idx(b, i, k))
+		case 1:
+			a.MovImm(i, x|7<<40)
+			a.StrF(f.H(), IdxExt(b, i.W(), UXTW, k))
+		default:
+			a.MovImm(i, -x&0xffffffff)
+			a.StrF(f.H(), IdxExt(b, i.W(), SXTW, k))
+		}
+	})
+	g.op(t, s, "StrFHPre", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		a.StrF(f.H(), PreIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "StrFHPost", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		a.StrF(f.H(), PostIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "StrFSOff", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		a.StrF(f.S(), Ptr(b, int64(g.rnd(60)-30)*8+int64(g.rnd(2))))
+	})
+	g.op(t, s, "StrFSIdx", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		i := g.x()
+		for i == b {
+			i = g.x()
+		}
+		g.has[int(i.Num())] = false
+		k := uint(g.rnd(2)) * 2
+		x := uint64(g.rnd(24))
+		off := int64(0)
+		_ = off
+		switch g.rnd(3) {
+		case 0:
+			a.MovImm(i, x)
+			a.StrF(f.S(), Idx(b, i, k))
+		case 1:
+			a.MovImm(i, x|7<<40)
+			a.StrF(f.S(), IdxExt(b, i.W(), UXTW, k))
+		default:
+			a.MovImm(i, -x&0xffffffff)
+			a.StrF(f.S(), IdxExt(b, i.W(), SXTW, k))
+		}
+	})
+	g.op(t, s, "StrFSPre", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		a.StrF(f.S(), PreIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "StrFSPost", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		a.StrF(f.S(), PostIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "StrFDOff", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		a.StrF(f.D(), Ptr(b, int64(g.rnd(60)-30)*8+int64(g.rnd(2))))
+	})
+	g.op(t, s, "StrFDIdx", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		i := g.x()
+		for i == b {
+			i = g.x()
+		}
+		g.has[int(i.Num())] = false
+		k := uint(g.rnd(2)) * 3
+		x := uint64(g.rnd(24))
+		off := int64(0)
+		_ = off
+		switch g.rnd(3) {
+		case 0:
+			a.MovImm(i, x)
+			a.StrF(f.D(), Idx(b, i, k))
+		case 1:
+			a.MovImm(i, x|7<<40)
+			a.StrF(f.D(), IdxExt(b, i.W(), UXTW, k))
+		default:
+			a.MovImm(i, -x&0xffffffff)
+			a.StrF(f.D(), IdxExt(b, i.W(), SXTW, k))
+		}
+	})
+	g.op(t, s, "StrFDPre", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		a.StrF(f.D(), PreIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "StrFDPost", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		a.StrF(f.D(), PostIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "StrFQOff", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		a.StrF(f.Q(), Ptr(b, int64(g.rnd(60)-30)*8+int64(g.rnd(2))))
+	})
+	g.op(t, s, "StrFQIdx", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		i := g.x()
+		for i == b {
+			i = g.x()
+		}
+		g.has[int(i.Num())] = false
+		k := uint(g.rnd(2)) * 0
+		x := uint64(g.rnd(24))
+		off := int64(0)
+		_ = off
+		switch g.rnd(3) {
+		case 0:
+			a.MovImm(i, x)
+			a.StrF(f.Q(), Idx(b, i, k))
+		case 1:
+			a.MovImm(i, x|7<<40)
+			a.StrF(f.Q(), IdxExt(b, i.W(), UXTW, k))
+		default:
+			a.MovImm(i, -x&0xffffffff)
+			a.StrF(f.Q(), IdxExt(b, i.W(), SXTW, k))
+		}
+	})
+	g.op(t, s, "StrFQPre", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		a.StrF(f.Q(), PreIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "StrFQPost", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f := g.v()
+		a.StrF(f.Q(), PostIdx(b, int64(g.rnd(200)-100)))
+	})
+	g.op(t, s, "LdpXOff", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r, q := g.x(), g.x()
+		for r == q {
+			r, q = g.x(), g.x()
+		}
+		a.Ldp(r, q, Ptr(b, int64(g.rnd(40)-20)*8))
+	})
+	g.op(t, s, "LdpXPre", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r, q := g.x(), g.x()
+		for r == b || q == b || r == q {
+			r, q = g.x(), g.x()
+		}
+		a.Ldp(r, q, PreIdx(b, int64(g.rnd(20)-10)*8))
+	})
+	g.op(t, s, "LdpXPost", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r, q := g.x(), g.x()
+		for r == b || q == b || r == q {
+			r, q = g.x(), g.x()
+		}
+		a.Ldp(r, q, PostIdx(b, int64(g.rnd(20)-10)*8))
+	})
+	g.op(t, s, "LdpWOff", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r, q := g.x(), g.x()
+		for r == q {
+			r, q = g.x(), g.x()
+		}
+		a.Ldp(r.W(), q.W(), Ptr(b, int64(g.rnd(40)-20)*4))
+	})
+	g.op(t, s, "LdpWPre", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r, q := g.x(), g.x()
+		for r == b || q == b || r == q {
+			r, q = g.x(), g.x()
+		}
+		a.Ldp(r.W(), q.W(), PreIdx(b, int64(g.rnd(20)-10)*4))
+	})
+	g.op(t, s, "LdpWPost", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r, q := g.x(), g.x()
+		for r == b || q == b || r == q {
+			r, q = g.x(), g.x()
+		}
+		a.Ldp(r.W(), q.W(), PostIdx(b, int64(g.rnd(20)-10)*4))
+	})
+	g.op(t, s, "StpXOff", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r, q := g.x(), g.x()
+		for r == q || r == b || q == b {
+			r, q = g.x(), g.x()
+		}
+		a.Stp(r, q, Ptr(b, int64(g.rnd(40)-20)*8))
+	})
+	g.op(t, s, "StpXPre", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r, q := g.x(), g.x()
+		for r == b || q == b || r == q {
+			r, q = g.x(), g.x()
+		}
+		a.Stp(r, q, PreIdx(b, int64(g.rnd(20)-10)*8))
+	})
+	g.op(t, s, "StpXPost", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r, q := g.x(), g.x()
+		for r == b || q == b || r == q {
+			r, q = g.x(), g.x()
+		}
+		a.Stp(r, q, PostIdx(b, int64(g.rnd(20)-10)*8))
+	})
+	g.op(t, s, "StpWOff", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r, q := g.x(), g.x()
+		for r == q || r == b || q == b {
+			r, q = g.x(), g.x()
+		}
+		a.Stp(r.W(), q.W(), Ptr(b, int64(g.rnd(40)-20)*4))
+	})
+	g.op(t, s, "StpWPre", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r, q := g.x(), g.x()
+		for r == b || q == b || r == q {
+			r, q = g.x(), g.x()
+		}
+		a.Stp(r.W(), q.W(), PreIdx(b, int64(g.rnd(20)-10)*4))
+	})
+	g.op(t, s, "StpWPost", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r, q := g.x(), g.x()
+		for r == b || q == b || r == q {
+			r, q = g.x(), g.x()
+		}
+		a.Stp(r.W(), q.W(), PostIdx(b, int64(g.rnd(20)-10)*4))
+	})
+	g.op(t, s, "StpZero", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		a.Stp(XZR, XZR, Ptr(b, 16))
+		a.Stp(WZR, WZR, Ptr(b, 48))
+	})
+	g.op(t, s, "PushPop", func(g *sem, a *Asm) {
+		r, q := g.x(), g.x()
+		for r == q {
+			r, q = g.x(), g.x()
+		}
+		a.Push(r, q)
+		a.MovImm(r, 1)
+		a.MovImm(q, 2)
+		a.Pop(q, r)
+	})
+	g.op(t, s, "LdpFS", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f, h := g.v(), g.v()
+		for f == h {
+			h = g.v()
+		}
+		a.LdpF(f.S(), h.S(), Ptr(b, int64(g.rnd(20)-10)*4))
+	})
+	g.op(t, s, "LdpFD", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f, h := g.v(), g.v()
+		for f == h {
+			h = g.v()
+		}
+		a.LdpF(f.D(), h.D(), Ptr(b, int64(g.rnd(20)-10)*8))
+	})
+	g.op(t, s, "LdpFQ", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f, h := g.v(), g.v()
+		for f == h {
+			h = g.v()
+		}
+		a.LdpF(f.Q(), h.Q(), Ptr(b, int64(g.rnd(20)-10)*16))
+	})
+	g.op(t, s, "StpFS", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f, h := g.v(), g.v()
+		for f == h {
+			h = g.v()
+		}
+		a.StpF(f.S(), h.S(), Ptr(b, int64(g.rnd(20)-10)*4))
+	})
+	g.op(t, s, "StpFD", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f, h := g.v(), g.v()
+		for f == h {
+			h = g.v()
+		}
+		a.StpF(f.D(), h.D(), Ptr(b, int64(g.rnd(20)-10)*8))
+	})
+	g.op(t, s, "StpFQ", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		f, h := g.v(), g.v()
+		for f == h {
+			h = g.v()
+		}
+		a.StpF(f.Q(), h.Q(), Ptr(b, int64(g.rnd(20)-10)*16))
+	})
+	g.op(t, s, "Ldadd", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r, q := g.x(), g.x()
+		for r == b || q == b {
+			r, q = g.x(), g.x()
+		}
+		a.Ldadd(AcqRel, Width(g.rnd(4)), r, q, b)
+	})
+	g.op(t, s, "Ldclr", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r, q := g.x(), g.x()
+		for r == b || q == b {
+			r, q = g.x(), g.x()
+		}
+		a.Ldclr(AcqRel, Width(g.rnd(4)), r, q, b)
+	})
+	g.op(t, s, "Ldeor", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r, q := g.x(), g.x()
+		for r == b || q == b {
+			r, q = g.x(), g.x()
+		}
+		a.Ldeor(AcqRel, Width(g.rnd(4)), r, q, b)
+	})
+	g.op(t, s, "Ldset", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r, q := g.x(), g.x()
+		for r == b || q == b {
+			r, q = g.x(), g.x()
+		}
+		a.Ldset(AcqRel, Width(g.rnd(4)), r, q, b)
+	})
+	g.op(t, s, "Swp", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r, q := g.x(), g.x()
+		for r == b || q == b {
+			r, q = g.x(), g.x()
+		}
+		a.Swp(AcqRel, Width(g.rnd(4)), r, q, b)
+	})
+	g.op(t, s, "Cas", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r, q := g.x(), g.x()
+		for r == b || q == b || r == q {
+			r, q = g.x(), g.x()
+		}
+		w := Width(g.rnd(4))
+		if g.rnd(2) == 0 {
+			a.Ldar(w, r, b)
+		}
+		a.Cas(AcqRel, w, r, q, b)
+	})
+	g.op(t, s, "Ldar", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		a.Ldar(Width(g.rnd(4)), g.x(), b)
+	})
+	g.op(t, s, "Stlr", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		r := g.x()
+		for r == b {
+			r = g.x()
+		}
+		a.Stlr(Width(g.rnd(4)), r, b)
+	})
+	g.op(t, s, "VLd1Lane", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		w := g.rnd(4)
+		a.VLd1Lane(Width(w), g.v(), uint(g.rnd(16>>uint(w))), b)
+	})
+	g.op(t, s, "VSt1Lane", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		w := g.rnd(4)
+		a.VSt1Lane(Width(w), g.v(), uint(g.rnd(16>>uint(w))), b)
+	})
+	g.op(t, s, "VLd1r", func(g *sem, a *Asm) {
+		b := g.x()
+		g.has[int(b.Num())] = true
+		g.set[int(b.Num())] = 512
+		a.VLd1r([7]Arr{T8B, T16B, T4H, T8H, T2S, T4S, T2D}[g.rnd(7)], g.v(), b)
+	})
+}
+
+func semFloat(t *testing.T, s *const CodeSpace, g *sem) {
+	g.b = ""
+	g.op(t, s, "FaddD", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, kD
+		a.Fadd(d, n, m)
+	})
+	g.op(t, s, "FaddS", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, kS
+		a.Fadd(d.S(), n.S(), m.S())
+	})
+	g.op(t, s, "FsubD", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, kD
+		a.Fsub(d, n, m)
+	})
+	g.op(t, s, "FsubS", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, kS
+		a.Fsub(d.S(), n.S(), m.S())
+	})
+	g.op(t, s, "FmulD", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, kD
+		a.Fmul(d, n, m)
+	})
+	g.op(t, s, "FmulS", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, kS
+		a.Fmul(d.S(), n.S(), m.S())
+	})
+	g.op(t, s, "FdivD", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, kD
+		a.Fdiv(d, n, m)
+	})
+	g.op(t, s, "FdivS", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, kS
+		a.Fdiv(d.S(), n.S(), m.S())
+	})
+	g.op(t, s, "FminD", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, kD
+		a.Fmin(d, n, m)
+	})
+	g.op(t, s, "FminS", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, kS
+		a.Fmin(d.S(), n.S(), m.S())
+	})
+	g.op(t, s, "FmaxD", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, kD
+		a.Fmax(d, n, m)
+	})
+	g.op(t, s, "FmaxS", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, kS
+		a.Fmax(d.S(), n.S(), m.S())
+	})
+	g.op(t, s, "FmaddD", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, kD
+		a.Fmadd(d, n, m, g.v())
+	})
+	g.op(t, s, "FmaddS", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, kS
+		a.Fmadd(d.S(), n.S(), m.S(), g.v().S())
+	})
+	g.op(t, s, "FmsubD", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, kD
+		a.Fmsub(d, n, m, g.v())
+	})
+	g.op(t, s, "FmsubS", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, kS
+		a.Fmsub(d.S(), n.S(), m.S(), g.v().S())
+	})
+	g.op(t, s, "FmovD", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, kD
+		a.Fmov(d, n)
+	})
+	g.op(t, s, "FmovS", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, kS
+		a.Fmov(d.S(), n.S())
+	})
+	g.op(t, s, "FabsD", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, kD
+		a.Fabs(d, n)
+	})
+	g.op(t, s, "FabsS", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, kS
+		a.Fabs(d.S(), n.S())
+	})
+	g.op(t, s, "FnegD", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, kD
+		a.Fneg(d, n)
+	})
+	g.op(t, s, "FnegS", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, kS
+		a.Fneg(d.S(), n.S())
+	})
+	g.op(t, s, "FsqrtD", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, kD
+		a.Fsqrt(d, n)
+	})
+	g.op(t, s, "FsqrtS", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, kS
+		a.Fsqrt(d.S(), n.S())
+	})
+	g.op(t, s, "FrintnD", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, kD
+		a.Frintn(d, n)
+	})
+	g.op(t, s, "FrintnS", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, kS
+		a.Frintn(d.S(), n.S())
+	})
+	g.op(t, s, "FrintpD", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, kD
+		a.Frintp(d, n)
+	})
+	g.op(t, s, "FrintpS", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, kS
+		a.Frintp(d.S(), n.S())
+	})
+	g.op(t, s, "FrintmD", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, kD
+		a.Frintm(d, n)
+	})
+	g.op(t, s, "FrintmS", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, kS
+		a.Frintm(d.S(), n.S())
+	})
+	g.op(t, s, "FrintzD", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, kD
+		a.Frintz(d, n)
+	})
+	g.op(t, s, "FrintzS", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, kS
+		a.Frintz(d.S(), n.S())
+	})
+	g.op(t, s, "FcvtDS", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, kS
+		a.Fcvt(d, n.S())
+		g.kind = kD
+		if g.rnd(2) == 0 {
+			g.kind = kD
+		}
+	})
+	g.op(t, s, "FcvtSD", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, kD
+		a.Fcvt(d.S(), n)
+		a.Fcvt(d, d.S())
+	})
+	g.op(t, s, "FcvtzsXD", func(g *sem, a *Asm) {
+		g.float = true
+		g.kind = kD
+		a.Fcvtzs(g.x(), g.v().D())
+	})
+	g.op(t, s, "FcvtzsXS", func(g *sem, a *Asm) {
+		g.float = true
+		g.kind = kS
+		a.Fcvtzs(g.x(), g.v().S())
+	})
+	g.op(t, s, "FcvtzsWD", func(g *sem, a *Asm) {
+		g.float = true
+		g.kind = kD
+		a.Fcvtzs(g.x().W(), g.v().D())
+	})
+	g.op(t, s, "FcvtzsWS", func(g *sem, a *Asm) {
+		g.float = true
+		g.kind = kS
+		a.Fcvtzs(g.x().W(), g.v().S())
+	})
+	g.op(t, s, "FcvtzuXD", func(g *sem, a *Asm) {
+		g.float = true
+		g.kind = kD
+		a.Fcvtzu(g.x(), g.v().D())
+	})
+	g.op(t, s, "FcvtzuXS", func(g *sem, a *Asm) {
+		g.float = true
+		g.kind = kS
+		a.Fcvtzu(g.x(), g.v().S())
+	})
+	g.op(t, s, "FcvtzuWD", func(g *sem, a *Asm) {
+		g.float = true
+		g.kind = kD
+		a.Fcvtzu(g.x().W(), g.v().D())
+	})
+	g.op(t, s, "FcvtzuWS", func(g *sem, a *Asm) {
+		g.float = true
+		g.kind = kS
+		a.Fcvtzu(g.x().W(), g.v().S())
+	})
+	g.op(t, s, "FcvtnsXD", func(g *sem, a *Asm) {
+		g.float = true
+		g.kind = kD
+		a.Fcvtns(g.x(), g.v().D())
+	})
+	g.op(t, s, "FcvtnsXS", func(g *sem, a *Asm) {
+		g.float = true
+		g.kind = kS
+		a.Fcvtns(g.x(), g.v().S())
+	})
+	g.op(t, s, "FcvtnsWD", func(g *sem, a *Asm) {
+		g.float = true
+		g.kind = kD
+		a.Fcvtns(g.x().W(), g.v().D())
+	})
+	g.op(t, s, "FcvtnsWS", func(g *sem, a *Asm) {
+		g.float = true
+		g.kind = kS
+		a.Fcvtns(g.x().W(), g.v().S())
+	})
+	g.op(t, s, "ScvtfDX", func(g *sem, a *Asm) {
+		d := g.v()
+		g.dst, g.kind = int(d.Num()), kD
+		a.Scvtf(d.D(), g.xz())
+	})
+	g.op(t, s, "ScvtfSX", func(g *sem, a *Asm) {
+		d := g.v()
+		g.dst, g.kind = int(d.Num()), kS
+		a.Scvtf(d.S(), g.xz())
+	})
+	g.op(t, s, "ScvtfDW", func(g *sem, a *Asm) {
+		d := g.v()
+		g.dst, g.kind = int(d.Num()), kD
+		a.Scvtf(d.D(), g.xz().W())
+	})
+	g.op(t, s, "ScvtfSW", func(g *sem, a *Asm) {
+		d := g.v()
+		g.dst, g.kind = int(d.Num()), kS
+		a.Scvtf(d.S(), g.xz().W())
+	})
+	g.op(t, s, "UcvtfDX", func(g *sem, a *Asm) {
+		d := g.v()
+		g.dst, g.kind = int(d.Num()), kD
+		a.Ucvtf(d.D(), g.xz())
+	})
+	g.op(t, s, "UcvtfSX", func(g *sem, a *Asm) {
+		d := g.v()
+		g.dst, g.kind = int(d.Num()), kS
+		a.Ucvtf(d.S(), g.xz())
+	})
+	g.op(t, s, "UcvtfDW", func(g *sem, a *Asm) {
+		d := g.v()
+		g.dst, g.kind = int(d.Num()), kD
+		a.Ucvtf(d.D(), g.xz().W())
+	})
+	g.op(t, s, "UcvtfSW", func(g *sem, a *Asm) {
+		d := g.v()
+		g.dst, g.kind = int(d.Num()), kS
+		a.Ucvtf(d.S(), g.xz().W())
+	})
+	g.op(t, s, "Fcsel", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, kD
+		a.Fcmp(g.v(), g.v())
+		a.Fcsel(d, n, m, allConds[g.rnd(14)])
+	})
+	g.op(t, s, "FcselInt", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, kS
+		a.Cmp(g.x(), g.xz())
+		a.Fcsel(d.S(), n.S(), m.S(), allConds[g.rnd(14)])
+	})
+	g.op(t, s, "FmovFromX", func(g *sem, a *Asm) {
+		a.FmovFromGP(g.v(), g.xz())
+	})
+	g.op(t, s, "FmovFromW", func(g *sem, a *Asm) {
+		a.FmovFromGP(g.v().S(), g.xz().W())
+	})
+	g.op(t, s, "FmovToX", func(g *sem, a *Asm) {
+		a.FmovToGP(g.x(), g.v())
+	})
+	g.op(t, s, "FmovToW", func(g *sem, a *Asm) {
+		a.FmovToGP(g.x().W(), g.v().S())
+	})
+	g.op(t, s, "LoadFloat", func(g *sem, a *Asm) {
+		d := g.v()
+		a.LoadFloat(d, g.f64())
+		a.LoadFloat(g.v().S(), 1.5)
+	})
+	g.op(t, s, "LoadVec", func(g *sem, a *Asm) {
+		a.LoadVec(g.v(), g.value(), g.value())
+		a.LoadVec(g.v(), 0, 0)
+		a.LoadVec(g.v(), ^uint64(0), ^uint64(0))
+	})
+}
+
+func semVector(t *testing.T, s *const CodeSpace, g *sem) {
+	g.b = ""
+	g.op(t, s, "VAdd", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VAdd([7]Arr{T8B, T16B, T4H, T8H, T2S, T4S, T2D}[g.rnd(7)], d, n, m)
+	})
+	g.op(t, s, "VSub", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VSub([7]Arr{T8B, T16B, T4H, T8H, T2S, T4S, T2D}[g.rnd(7)], d, n, m)
+	})
+	g.op(t, s, "VCmeq", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VCmeq([7]Arr{T8B, T16B, T4H, T8H, T2S, T4S, T2D}[g.rnd(7)], d, n, m)
+	})
+	g.op(t, s, "VCmgt", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VCmgt([7]Arr{T8B, T16B, T4H, T8H, T2S, T4S, T2D}[g.rnd(7)], d, n, m)
+	})
+	g.op(t, s, "VCmge", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VCmge([7]Arr{T8B, T16B, T4H, T8H, T2S, T4S, T2D}[g.rnd(7)], d, n, m)
+	})
+	g.op(t, s, "VCmhi", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VCmhi([7]Arr{T8B, T16B, T4H, T8H, T2S, T4S, T2D}[g.rnd(7)], d, n, m)
+	})
+	g.op(t, s, "VCmhs", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VCmhs([7]Arr{T8B, T16B, T4H, T8H, T2S, T4S, T2D}[g.rnd(7)], d, n, m)
+	})
+	g.op(t, s, "VCmtst", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VCmtst([7]Arr{T8B, T16B, T4H, T8H, T2S, T4S, T2D}[g.rnd(7)], d, n, m)
+	})
+	g.op(t, s, "VUzp1", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VUzp1([7]Arr{T8B, T16B, T4H, T8H, T2S, T4S, T2D}[g.rnd(7)], d, n, m)
+	})
+	g.op(t, s, "VZip1", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VZip1([7]Arr{T8B, T16B, T4H, T8H, T2S, T4S, T2D}[g.rnd(7)], d, n, m)
+	})
+	g.op(t, s, "VAddp", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VAddp([7]Arr{T8B, T16B, T4H, T8H, T2S, T4S, T2D}[g.rnd(7)], d, n, m)
+	})
+	g.op(t, s, "VMul", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VMul([4]Arr{T4H, T8H, T2S, T4S}[g.rnd(4)], d, n, m)
+	})
+	g.op(t, s, "VSqadd", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VSqadd([4]Arr{T8B, T16B, T4H, T8H}[g.rnd(4)], d, n, m)
+	})
+	g.op(t, s, "VUqadd", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VUqadd([4]Arr{T8B, T16B, T4H, T8H}[g.rnd(4)], d, n, m)
+	})
+	g.op(t, s, "VSqsub", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VSqsub([4]Arr{T8B, T16B, T4H, T8H}[g.rnd(4)], d, n, m)
+	})
+	g.op(t, s, "VUqsub", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VUqsub([4]Arr{T8B, T16B, T4H, T8H}[g.rnd(4)], d, n, m)
+	})
+	g.op(t, s, "VUrhadd", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VUrhadd([4]Arr{T8B, T16B, T4H, T8H}[g.rnd(4)], d, n, m)
+	})
+	g.op(t, s, "VSmax", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VSmax([6]Arr{T8B, T16B, T4H, T8H, T2S, T4S}[g.rnd(6)], d, n, m)
+	})
+	g.op(t, s, "VUmax", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VUmax([6]Arr{T8B, T16B, T4H, T8H, T2S, T4S}[g.rnd(6)], d, n, m)
+	})
+	g.op(t, s, "VSmin", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VSmin([6]Arr{T8B, T16B, T4H, T8H, T2S, T4S}[g.rnd(6)], d, n, m)
+	})
+	g.op(t, s, "VUmin", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VUmin([6]Arr{T8B, T16B, T4H, T8H, T2S, T4S}[g.rnd(6)], d, n, m)
+	})
+	g.op(t, s, "VSqrdmulh", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VSqrdmulh([2]Arr{T4H, T8H}[g.rnd(2)], d, n, m)
+	})
+	g.op(t, s, "VAnd", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VAnd([2]Arr{T8B, T16B}[g.rnd(2)], d, n, m)
+	})
+	g.op(t, s, "VOrr", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VOrr([2]Arr{T8B, T16B}[g.rnd(2)], d, n, m)
+	})
+	g.op(t, s, "VEor", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VEor([2]Arr{T8B, T16B}[g.rnd(2)], d, n, m)
+	})
+	g.op(t, s, "VBic", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VBic([2]Arr{T8B, T16B}[g.rnd(2)], d, n, m)
+	})
+	g.op(t, s, "VBsl", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VBsl([2]Arr{T8B, T16B}[g.rnd(2)], d, n, m)
+	})
+	g.op(t, s, "VBit", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VBit([2]Arr{T8B, T16B}[g.rnd(2)], d, n, m)
+	})
+	g.op(t, s, "VUmaxp", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VUmaxp([4]Arr{T8B, T16B, T2S, T4S}[g.rnd(4)], d, n, m)
+	})
+	g.op(t, s, "VCmeq0", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		a.VCmeq0([7]Arr{T8B, T16B, T4H, T8H, T2S, T4S, T2D}[g.rnd(7)], d, n)
+	})
+	g.op(t, s, "VCmlt0", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		a.VCmlt0([7]Arr{T8B, T16B, T4H, T8H, T2S, T4S, T2D}[g.rnd(7)], d, n)
+	})
+	g.op(t, s, "VAbs", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		a.VAbs([7]Arr{T8B, T16B, T4H, T8H, T2S, T4S, T2D}[g.rnd(7)], d, n)
+	})
+	g.op(t, s, "VNeg", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		a.VNeg([7]Arr{T8B, T16B, T4H, T8H, T2S, T4S, T2D}[g.rnd(7)], d, n)
+	})
+	g.op(t, s, "VNot", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		a.VNot([2]Arr{T8B, T16B}[g.rnd(2)], d, n)
+	})
+	g.op(t, s, "VCnt", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		a.VCnt([2]Arr{T8B, T16B}[g.rnd(2)], d, n)
+	})
+	g.op(t, s, "VRev64", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		a.VRev64([6]Arr{T8B, T16B, T4H, T8H, T2S, T4S}[g.rnd(6)], d, n)
+	})
+	g.op(t, s, "VUaddlp", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		a.VUaddlp([6]Arr{T8B, T16B, T4H, T8H, T2S, T4S}[g.rnd(6)], d, n)
+	})
+	g.op(t, s, "VSaddlp", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		a.VSaddlp([4]Arr{T8B, T16B, T4H, T8H}[g.rnd(4)], d, n)
+	})
+	g.op(t, s, "VXtn", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		a.VXtn([6]Arr{T8B, T16B, T4H, T8H, T2S, T4S}[g.rnd(6)], d, n)
+	})
+	g.op(t, s, "VSqxtn", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		a.VSqxtn([6]Arr{T8B, T16B, T4H, T8H, T2S, T4S}[g.rnd(6)], d, n)
+	})
+	g.op(t, s, "VUqxtn", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		a.VUqxtn([6]Arr{T8B, T16B, T4H, T8H, T2S, T4S}[g.rnd(6)], d, n)
+	})
+	g.op(t, s, "VSxtl", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		a.VSxtl([6]Arr{T8B, T16B, T4H, T8H, T2S, T4S}[g.rnd(6)], d, n)
+	})
+	g.op(t, s, "VUxtl", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		a.VUxtl([6]Arr{T8B, T16B, T4H, T8H, T2S, T4S}[g.rnd(6)], d, n)
+	})
+	g.op(t, s, "VSqxtun", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		a.VSqxtun([4]Arr{T8B, T16B, T4H, T8H}[g.rnd(4)], d, n)
+	})
+	g.op(t, s, "VSmull", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VSmull([6]Arr{T8B, T16B, T4H, T8H, T2S, T4S}[g.rnd(6)], d, n, m)
+	})
+	g.op(t, s, "VDot16", func(g *sem, a *Asm) {
+		n, m := g.rnd(9), g.rnd(9)
+		g.dst = 9 + g.rnd(20)
+		a.VDot16(DReg(g.dst).Q(), DReg(n).Q(), DReg(m).Q(), DReg(30).Q())
+		a.VMoviBytes(DReg(30).Q(), 0)
+	})
+	g.op(t, s, "VShuffle", func(g *sem, a *Asm) {
+		n, m := g.rnd(20), g.rnd(20)
+		g.dst = g.rnd(29)
+		var k [2]uint64
+		kind, w, x, y := g.rnd(5), 1<<uint(g.rnd(4)), g.rnd(2), g.rnd(2)
+		for i := range 16 {
+			b := g.rnd(32)
+			switch kind {
+			case 0: // in turn
+				b = i/w/2*w + i%w + x*8 + (i/w+y)%2*16
+			case 1: // of one
+				b = b&15 | x*16
+			case 2: // words of 32 bits of one
+				b = (i/4*(5+x)+y)%4*4 + i%4 + y*16
+			}
+			k[i>>3] |= uint64(b) << uint(8*(i&7))
+		}
+		a.VShuffle(DReg(g.dst).Q(), DReg(n).Q(), DReg(m).Q(), k[0], k[1])
+		a.VMoviBytes(DReg(30).Q(), 0)
+		a.VMoviBytes(DReg(31).Q(), 0)
+	})
+	g.op(t, s, "VUmull", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VUmull([6]Arr{T8B, T16B, T4H, T8H, T2S, T4S}[g.rnd(6)], d, n, m)
+	})
+	g.op(t, s, "VUmlal", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		a.VUmlal([6]Arr{T8B, T16B, T4H, T8H, T2S, T4S}[g.rnd(6)], d, n, m)
+	})
+	g.op(t, s, "VAddv", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		a.VAddv([5]Arr{T8B, T16B, T4H, T8H, T4S}[g.rnd(5)], d, n)
+	})
+	g.op(t, s, "VUminv", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		a.VUminv([5]Arr{T8B, T16B, T4H, T8H, T4S}[g.rnd(5)], d, n)
+	})
+	g.op(t, s, "VMov", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		a.VMov(d, n)
+	})
+	g.op(t, s, "VShlI", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		t := [7]Arr{T8B, T16B, T4H, T8H, T2S, T4S, T2D}[g.rnd(7)]
+		w := 8 << t.size()
+		a.VShlI(t, d, n, uint(g.rnd(int(w))))
+	})
+	g.op(t, s, "VSshrI", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		t := [7]Arr{T8B, T16B, T4H, T8H, T2S, T4S, T2D}[g.rnd(7)]
+		w := 8 << t.size()
+		a.VSshrI(t, d, n, uint(1+g.rnd(int(w))))
+	})
+	g.op(t, s, "VUshrI", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		t := [7]Arr{T8B, T16B, T4H, T8H, T2S, T4S, T2D}[g.rnd(7)]
+		w := 8 << t.size()
+		a.VUshrI(t, d, n, uint(1+g.rnd(int(w))))
+	})
+	g.op(t, s, "VShrnI", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		t := [6]Arr{T8B, T16B, T4H, T8H, T2S, T4S}[g.rnd(6)]
+		w := 8 << t.size()
+		a.VShrnI(t, d, n, uint(1+g.rnd(int(w))))
+	})
+	g.op(t, s, "VShiftBy", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		for d.Num() == 31 || n.Num() == 31 {
+			d, n, _ = g.v3()
+		}
+		t := [7]Arr{T8B, T16B, T4H, T8H, T2S, T4S, T2D}[g.rnd(7)]
+		w := 8 << t.size()
+		a.MovImm(X17, uint64(g.rnd(int(w))))
+		a.VShiftBy(t, d, n, Shift(g.rnd(3)), X17)
+		a.VMoviBytes(V31, 0)
+		a.MovImm(X17, 0)
+	})
+	g.op(t, s, "VTbl", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		c := 1 + uint(g.rnd(4))
+		g.kind = kInt
+		if g.rnd(4) != 0 {
+			a.LoadVec(m, g.rnd64()&0x1f3f1f3f1f1f1f1f, g.rnd64()&0x1f1f1f1f1f1f1f1f)
+		}
+		a.VTbl([2]Arr{T8B, T16B}[g.rnd(2)], d, n, c, m)
+	})
+	g.op(t, s, "VExt", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		t := T8B + Arr(g.rnd(2))
+		a.VExt(t, d, n, m, uint(g.rnd(8<<t)))
+	})
+	g.op(t, s, "VDup", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		t := [7]Arr{T8B, T16B, T4H, T8H, T2S, T4S, T2D}[g.rnd(7)]
+		a.VDup(t, d, n, uint(g.rnd(int(16>>t.size()))))
+	})
+	g.op(t, s, "VDupGP", func(g *sem, a *Asm) {
+		t := [7]Arr{T8B, T16B, T4H, T8H, T2S, T4S, T2D}[g.rnd(7)]
+		r := g.xz()
+		if t != T2D {
+			r = r.W()
+		}
+		a.VDupGP(t, g.v(), r)
+	})
+	g.op(t, s, "VDupScalar", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		s := g.rnd(4)
+		a.VDupScalar(FReg(int(d.Num())|s<<5), n, uint(g.rnd(16>>uint(s))))
+	})
+	g.op(t, s, "VIns", func(g *sem, a *Asm) {
+		w := g.rnd(4)
+		r := g.xz()
+		if w != 3 {
+			r = r.W()
+		}
+		a.VIns(Width(w), g.v(), uint(g.rnd(16>>uint(w))), r)
+	})
+	g.op(t, s, "VInsV", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		w := g.rnd(4)
+		a.VInsV(Width(w), d, uint(g.rnd(16>>uint(w))), n, uint(g.rnd(16>>uint(w))))
+	})
+	g.op(t, s, "VUmov", func(g *sem, a *Asm) {
+		w := g.rnd(4)
+		r := g.x()
+		if w != 3 {
+			r = r.W()
+		}
+		a.VUmov(Width(w), r, g.v(), uint(g.rnd(16>>uint(w))))
+	})
+	g.op(t, s, "VSmov", func(g *sem, a *Asm) {
+		w := g.rnd(3)
+		r := g.x()
+		if w != 2 && g.rnd(2) == 0 {
+			r = r.W()
+		}
+		a.VSmov(Width(w), r, g.v(), uint(g.rnd(16>>uint(w))))
+	})
+	g.op(t, s, "VMovi", func(g *sem, a *Asm) {
+		t := [6]Arr{T8B, T16B, T4H, T8H, T2S, T4S}[g.rnd(6)]
+		a.VMovi(t, g.v(), uint32(g.rnd(256)), uint(g.rnd(1<<t.size())*8))
+	})
+	g.op(t, s, "VFaddT2S", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFadd(T2S, d, n, m)
+	})
+	g.op(t, s, "VFaddT4S", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFadd(T4S, d, n, m)
+	})
+	g.op(t, s, "VFaddT2D", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k2D
+		a.VFadd(T2D, d, n, m)
+	})
+	g.op(t, s, "VFsubT2S", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFsub(T2S, d, n, m)
+	})
+	g.op(t, s, "VFsubT4S", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFsub(T4S, d, n, m)
+	})
+	g.op(t, s, "VFsubT2D", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k2D
+		a.VFsub(T2D, d, n, m)
+	})
+	g.op(t, s, "VFmulT2S", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFmul(T2S, d, n, m)
+	})
+	g.op(t, s, "VFmulT4S", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFmul(T4S, d, n, m)
+	})
+	g.op(t, s, "VFmulT2D", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k2D
+		a.VFmul(T2D, d, n, m)
+	})
+	g.op(t, s, "VFdivT2S", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFdiv(T2S, d, n, m)
+	})
+	g.op(t, s, "VFdivT4S", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFdiv(T4S, d, n, m)
+	})
+	g.op(t, s, "VFdivT2D", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k2D
+		a.VFdiv(T2D, d, n, m)
+	})
+	g.op(t, s, "VFminT2S", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFmin(T2S, d, n, m)
+	})
+	g.op(t, s, "VFminT4S", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFmin(T4S, d, n, m)
+	})
+	g.op(t, s, "VFminT2D", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k2D
+		a.VFmin(T2D, d, n, m)
+	})
+	g.op(t, s, "VFmaxT2S", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFmax(T2S, d, n, m)
+	})
+	g.op(t, s, "VFmaxT4S", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFmax(T4S, d, n, m)
+	})
+	g.op(t, s, "VFmaxT2D", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k2D
+		a.VFmax(T2D, d, n, m)
+	})
+	g.op(t, s, "VFmlaT2S", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFmla(T2S, d, n, m)
+	})
+	g.op(t, s, "VFmlaT4S", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFmla(T4S, d, n, m)
+	})
+	g.op(t, s, "VFmlaT2D", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k2D
+		a.VFmla(T2D, d, n, m)
+	})
+	g.op(t, s, "VFmlsT2S", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFmls(T2S, d, n, m)
+	})
+	g.op(t, s, "VFmlsT4S", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFmls(T4S, d, n, m)
+	})
+	g.op(t, s, "VFmlsT2D", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k2D
+		a.VFmls(T2D, d, n, m)
+	})
+	g.op(t, s, "VFcmeqT2S", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFcmeq(T2S, d, n, m)
+	})
+	g.op(t, s, "VFcmeqT4S", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFcmeq(T4S, d, n, m)
+	})
+	g.op(t, s, "VFcmeqT2D", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k2D
+		a.VFcmeq(T2D, d, n, m)
+	})
+	g.op(t, s, "VFcmgtT2S", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFcmgt(T2S, d, n, m)
+	})
+	g.op(t, s, "VFcmgtT4S", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFcmgt(T4S, d, n, m)
+	})
+	g.op(t, s, "VFcmgtT2D", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k2D
+		a.VFcmgt(T2D, d, n, m)
+	})
+	g.op(t, s, "VFcmgeT2S", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFcmge(T2S, d, n, m)
+	})
+	g.op(t, s, "VFcmgeT4S", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFcmge(T4S, d, n, m)
+	})
+	g.op(t, s, "VFcmgeT2D", func(g *sem, a *Asm) {
+		d, n, m := g.v3()
+		g.float, g.kind = true, k2D
+		a.VFcmge(T2D, d, n, m)
+	})
+	g.op(t, s, "VFabsT2S", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFabs(T2S, d, n)
+	})
+	g.op(t, s, "VFabsT4S", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFabs(T4S, d, n)
+	})
+	g.op(t, s, "VFabsT2D", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, k2D
+		a.VFabs(T2D, d, n)
+	})
+	g.op(t, s, "VFnegT2S", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFneg(T2S, d, n)
+	})
+	g.op(t, s, "VFnegT4S", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFneg(T4S, d, n)
+	})
+	g.op(t, s, "VFnegT2D", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, k2D
+		a.VFneg(T2D, d, n)
+	})
+	g.op(t, s, "VFsqrtT2S", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFsqrt(T2S, d, n)
+	})
+	g.op(t, s, "VFsqrtT4S", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFsqrt(T4S, d, n)
+	})
+	g.op(t, s, "VFsqrtT2D", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, k2D
+		a.VFsqrt(T2D, d, n)
+	})
+	g.op(t, s, "VFrintnT2S", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFrintn(T2S, d, n)
+	})
+	g.op(t, s, "VFrintnT4S", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFrintn(T4S, d, n)
+	})
+	g.op(t, s, "VFrintnT2D", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, k2D
+		a.VFrintn(T2D, d, n)
+	})
+	g.op(t, s, "VFrintmT2S", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFrintm(T2S, d, n)
+	})
+	g.op(t, s, "VFrintmT4S", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFrintm(T4S, d, n)
+	})
+	g.op(t, s, "VFrintmT2D", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, k2D
+		a.VFrintm(T2D, d, n)
+	})
+	g.op(t, s, "VFrintpT2S", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFrintp(T2S, d, n)
+	})
+	g.op(t, s, "VFrintpT4S", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFrintp(T4S, d, n)
+	})
+	g.op(t, s, "VFrintpT2D", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, k2D
+		a.VFrintp(T2D, d, n)
+	})
+	g.op(t, s, "VFrintzT2S", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFrintz(T2S, d, n)
+	})
+	g.op(t, s, "VFrintzT4S", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFrintz(T4S, d, n)
+	})
+	g.op(t, s, "VFrintzT2D", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, k2D
+		a.VFrintz(T2D, d, n)
+	})
+	g.op(t, s, "VFcvtzsT2S", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFcvtzs(T2S, d, n)
+		g.dst = -1
+	})
+	g.op(t, s, "VFcvtzsT4S", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFcvtzs(T4S, d, n)
+		g.dst = -1
+	})
+	g.op(t, s, "VFcvtzsT2D", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, k2D
+		a.VFcvtzs(T2D, d, n)
+		g.dst = -1
+	})
+	g.op(t, s, "VFcvtzuT2S", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFcvtzu(T2S, d, n)
+		g.dst = -1
+	})
+	g.op(t, s, "VFcvtzuT4S", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFcvtzu(T4S, d, n)
+		g.dst = -1
+	})
+	g.op(t, s, "VFcvtzuT2D", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, k2D
+		a.VFcvtzu(T2D, d, n)
+		g.dst = -1
+	})
+	g.op(t, s, "VScvtfT2S", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.kind = k4S
+		a.VScvtf(T2S, d, n)
+	})
+	g.op(t, s, "VScvtfT4S", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.kind = k4S
+		a.VScvtf(T4S, d, n)
+	})
+	g.op(t, s, "VScvtfT2D", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.kind = k2D
+		a.VScvtf(T2D, d, n)
+	})
+	g.op(t, s, "VUcvtfT2S", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.kind = k4S
+		a.VUcvtf(T2S, d, n)
+	})
+	g.op(t, s, "VUcvtfT4S", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.kind = k4S
+		a.VUcvtf(T4S, d, n)
+	})
+	g.op(t, s, "VUcvtfT2D", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.kind = k2D
+		a.VUcvtf(T2D, d, n)
+	})
+	g.op(t, s, "VFcvtl", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, k4S
+		a.VFcvtl([2]Arr{T2S, T4S}[g.rnd(2)], d, n)
+		g.dst = -1
+	})
+	g.op(t, s, "VFcvtn", func(g *sem, a *Asm) {
+		d, n, _ := g.v3()
+		g.float, g.kind = true, k2D
+		a.VFcvtn([2]Arr{T2S, T4S}[g.rnd(2)], d, n)
+		g.dst = -1
+	})
+}

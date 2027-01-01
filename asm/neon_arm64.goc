@@ -11,21 +11,6 @@ package asm
 
 func vd(d, n FReg) uint32 { return d.Num() | n.Num()<<5 }
 
-// ckArr panics unless bit t of allowed is set.
-func ckArr(t Arr, allowed uint32) {
-	if allowed>>t&1 == 0 {
-		bad("the instruction has no such arrangement")
-	}
-}
-
-const (
-	arrBytes = 0x03             // T8B, T16B
-	arrBHS   = 0x3f             // all but T1D, T2D
-	arrBHSD  = arrBHS | 1<<T2D
-	arrHS    = 0x3c             // T4H to T4S
-	arrF     = 1<<T2S | 1<<T4S | 1<<T2D
-)
-
 func (a *Asm) v3(op, allowed uint32, t Arr, d, n, m FReg) {
 	ckArr(t, allowed)
 	a.Emit(0x0e200400 | op | t.q() | t.size()<<22 | vd(d, n) | m.Num()<<16)
@@ -308,8 +293,6 @@ func lane(w Width, i uint) uint32 {
 	return (uint32(i)*2 + 1) << w << 16
 }
 
-func (t Arr) width() Width { return Width(t >> 1) }
-
 // VDup copies lane i of n, VDupGP a general register, to every lane.
 func (a *Asm) VDup(t Arr, d, n FReg, i uint) {
 	ckArr(t, arrBHSD)
@@ -320,13 +303,6 @@ func (a *Asm) VDupGP(t Arr, d FReg, n Reg) {
 	ckArr(t, arrBHSD)
 	ckLane(t.width(), n)
 	a.Emit(0x0e000c00 | t.q() | lane(t.width(), 0) | d.Num() | n.Num()<<5)
-}
-
-func ckLane(w Width, r Reg) {
-	ck1(r)
-	if (w == Dword) != r.Is64() {
-		badReg()
-	}
 }
 
 // VDupScalar copies lane i of n to the scalar d, whose view gives the size,
@@ -457,19 +433,6 @@ func (a *Asm) VMoviBytes(d FReg, v uint64) {
 		bad("vector immediate out of range")
 	}
 	a.vimm(0x2000e000, T2D, d, i)
-}
-
-func byteMask(v uint64) (uint32, bool) {
-	r := uint32(0)
-	for i := range 8 {
-		b := v >> (8 * uint(i)) & 0xff
-		if b == 0xff {
-			r |= 1 << uint(i)
-		} else if b != 0 {
-			return 0, false
-		}
-	}
-	return r, true
 }
 
 // VFmovI fills the lanes with a constant for which IsFloatImm holds.

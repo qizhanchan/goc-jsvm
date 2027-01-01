@@ -1,0 +1,64 @@
+package asm
+
+import "sync/atomic"
+
+// Write copies words to p and makes them ready to run. It must stay inside one
+// object that no thread is running.
+func (s *const CodeSpace) Write(p uintptr, words []const uint32) {
+	if len(words) == 0 {
+		return
+	}
+	if p&3 != 0 {
+		bad("code address not aligned")
+	}
+	s.check(p, len(words)*4)
+	s.writing(p, len(words)*4, func() {
+		dst := unsafe.FromAddr[uint32](p + s.alias)
+		for i, w := range words {
+			unsafe(dst.Add(i).Store(w))
+		}
+	})
+	flushCode(p, len(words)*4)
+}
+
+// PatchWord replaces one instruction atomically. The architecture lets other
+// threads run it meanwhile, seeing the old or the new one, only if both are
+// B, BL, NOP, BRK or another exception instruction; a thread sees the new one
+// at the latest after its next context synchronization (ISB, or a system
+// call). Other instructions may be changed only while nobody runs them.
+func (s *const CodeSpace) PatchWord(p uintptr, w uint32) {
+	if p&3 != 0 {
+		bad("code address not aligned")
+	}
+	s.check(p, 4)
+	s.writing(p, 4, func() {
+		unsafe(unsafe.FromAddr[atomic.Uint32](p + s.alias).Raw()).Store(w)
+	})
+	flushCode(p, 4)
+}
+
+// PatchBranch turns the instruction at p into a branch to target, a BL if link
+// is set. It is false, and nothing changes, if target is out of reach.
+func (s *const CodeSpace) PatchBranch(p, target uintptr, link bool) bool {
+	w, ok := BranchWord(p, target, link)
+	if ok {
+		s.PatchWord(p, w)
+	}
+	return ok
+}
+
+// PatchMov changes the constant of the MovPatchable at p, while nobody runs it.
+func (s *const CodeSpace) PatchMov(p uintptr, v uint64) {
+	s.check(p, 16)
+	var words [4]uint32
+	for i := range 4 {
+		words[i] = movWord(unsafe(unsafe.FromAddr[uint32](p).At(i)), i, v)
+	}
+	s.Write(p, words[:])
+}
+
+// ReadWord returns the instruction at p.
+func (s *const CodeSpace) ReadWord(p uintptr) uint32 {
+	s.check(p, 4)
+	return unsafe(unsafe.FromAddr[uint32](p).Load())
+}

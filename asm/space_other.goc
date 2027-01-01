@@ -1,4 +1,4 @@
-//goc:build !arm64 || (!darwin && !linux)
+//goc:build (!arm64 && !amd64) || (!darwin && !linux) || (darwin && amd64)
 
 package asm
 
@@ -24,3 +24,5 @@ func flushCode(p uintptr, n int) {}
 func HasLSE() bool     { return false }
 func HasJSCVT() bool   { return false }
 func HasDotProd() bool { return false }
+
+func usable() bool { return true }

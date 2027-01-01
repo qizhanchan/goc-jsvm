@@ -175,7 +175,7 @@ func (j *jitState) addStub() {
 	no := a.NewLabel()
 	j.strAdd(no, false)
 	a.Bind(no)
-	_ = a.JumpCode(j.num[0])
+	a.TailCode(j.num[0])
 	j.add = j.install()
 }
 
@@ -639,7 +639,7 @@ func (j *jitState) callArrStub(kind int) {
 	a.Bind(go_)
 	a.Add(asm.W1, asm.W1, asm.W3)
 	a.MovImm(asm.X2, 0)
-	a.JumpCode(j.call)
+	a.TailCode(j.call)
 	a.Bind(hole)
 	a.Str(asm.X9, asm.Ptr(asm.X15, 16))
 	a.Bind(slow)

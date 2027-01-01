@@ -22,7 +22,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: Linux x86-64 (interpreter)
+          - name: Linux x86-64
             os: ubuntu-24.04
           - name: Linux arm64
             os: ubuntu-24.04-arm
@@ -53,6 +53,15 @@ jobs:
           - name: x86-64, interpreter
             os: ubuntu-24.04
             jit: "0"
+          - name: x86-64, default
+            os: ubuntu-24.04
+            jit: ""
+          - name: x86-64, optimizer
+            os: ubuntu-24.04
+            jit: opt
+          - name: x86-64, optimizer in the background
+            os: ubuntu-24.04
+            jit: bg
           - name: arm64, default
             os: ubuntu-24.04-arm
             jit: ""

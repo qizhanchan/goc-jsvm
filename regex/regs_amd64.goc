@@ -1,0 +1,26 @@
+package regex
+
+import "github.com/qizhanchan/goc-jsvm/asm"
+
+// What the registers are for in compiled expressions. The context comes in X0.
+// X0 to X5 and X9 to X11 are registers of the processor, for what is used most.
+
+const (
+	rCtx    = asm.X17 // comes in X0
+	rS      = asm.X1 // the subject
+	rP      = asm.X2 // the position
+	rN      = asm.X3 // the length
+	rSP     = asm.X4 // the end of the backtrack stack
+	rLim    = asm.X8 // when rSP is above it, the stack has to grow
+	rRegs   = asm.X6
+	rBudget = asm.W7
+	rC      = asm.W5 // a unit
+	rT      = asm.X9 // rT and rU are free in every instruction, and used by the helpers
+	rA      = asm.X10
+	rB      = asm.X11
+	rHold   = asm.X12 // the position of a pending choice
+	rSticky = asm.W13
+	rStart  = asm.X14 // where the attempt started
+	rRunEnd = asm.X15 // the end of the units taken by the leading loop
+	rU      = asm.X0
+)

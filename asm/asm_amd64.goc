@@ -1,0 +1,1010 @@
+package asm
+
+// The x86-64 side of the assembler. It has the same instructions as the arm64
+// one, so that the code generators do not know the difference, and makes each of
+// them from one or a few x86-64 instructions. Only what the generators use is
+// here. It needs AVX2, BMI and FMA (x86-64-v3); see Available.
+//
+// Registers. x86-64 has 16 general registers, so the busiest of arm64's have one
+// of their own (gpHome) and the others are 8-byte words of memory that belongs to
+// the thread, addressed through fs. The same goes for vector registers (fpHome).
+// To the code around, a register in memory is only slower. rax and r11, xmm13,
+// xmm14 and xmm15 are scratch registers of the instructions here.
+//
+// A W write clears the upper half as on arm64. A scalar floating-point result
+// leaves the rest of its vector register undefined, unlike there; loads, moves
+// from general registers and vector instructions do clear it.
+//
+// Flags. Most x86-64 arithmetic changes the flags, arm64's only where the name
+// says so. The assembler knows which instruction set the flags last, since the
+// conditions depend on it, avoids instructions that change them while they may
+// still be of use, and panics if code asks for flags that are gone. A generator
+// that runs into this has to use the flags sooner.
+//
+// Calls. LR is a word of memory like others. A call pushes its return address, the
+// code it enters pops it into LR (see Inside), and a return pushes it again, so
+// that the processor's prediction of returns works. Stp(FP, LR, PreIdx(SP, -16))
+// right at an entry leaves it where it is and only pushes FP: the frame is the same
+// as on arm64. X0 to X5 are the registers of C's first arguments; results of C
+// functions are moved from rax, and rdx for CallGo, to X0 and X1.
+type Asm struct {
+	code   Vec[byte]
+	labels Vec[labelInfo]
+	fixups Vec[fixup]
+	lits   Vec[literal]
+	litUse Vec[litUse]
+	litPos Vec[int32] // by Lit: the offset, -1 before it is placed
+	rels   Vec[rel32]
+	relocs Vec[Reloc]
+
+	fk       flagKind
+	retPos   int32 // the return address of the last call
+	cmpAt    int32 // where the last Fcmp starts and ends, and its operands
+	cmpEnd   int32
+	cmpN     FReg
+	cmpM     FReg
+	bitAt    int32 // the same for the last Rbit
+	bitEnd   int32
+	bitD     Reg
+	bitN     Reg
+	held     [2]int32 // the words that rax and r11 have the values of, by displacement; 0: none
+	lower    [2]bool  // only the lower half of the word, and zeros
+	heldEnd  int32    // where that holds
+	plain    bool     // for tests: make no use of it
+	slots    bool     // keep seen, see TrackSlots
+	seen     [16]int32 // by register: the offset from FP of the word it has the value of; 0: none
+	lent     [lentCount]int32 // by register from lentFirst on, see Lend
+	lentTo   [lentCount]bool
+	atEntry  bool // the return address is on top of the stack, not in LR
+	begun    bool
+	dead     bool // behind an unconditional jump
+	finished bool
+}
+
+// flagKind is what the flags come from.
+type flagKind uint8
+
+const (
+	fkNone flagKind = iota
+	fkLost // overwritten, or not the same on all ways here
+	fkSub
+	fkAdd
+	fkLogic
+	fkFcmp // vucomis n, m
+	fkFcmpR // vucomis m, n
+	fkEq // only whether two were equal counts
+)
+
+type labelInfo struct {
+	pos  int32 // -1 if unbound
+	head int32 // its unresolved fixups, linked by next; -1 at the end
+	fk   flagKind // of the branches so far
+	seen bool
+}
+
+type fixup struct {
+	at   int32 // of a 32-bit field
+	next int32
+	abs  bool // the offset of the label, not the distance
+}
+
+type literal struct {
+	lo, hi uint64
+	size   int32
+	id     Lit
+	shared bool
+}
+
+type litUse struct {
+	at int32
+	id Lit
+}
+
+type rel32 struct {
+	at          int32
+	label, base Label
+}
+
+// Reset forgets the code and keeps the memory.
+func (a *Asm) Reset() {
+	a.code.Clear()
+	a.labels.Clear()
+	a.fixups.Clear()
+	a.lits.Clear()
+	a.litUse.Clear()
+	a.litPos.Clear()
+	a.rels.Clear()
+	a.relocs.Clear()
+	a.fk = fkNone
+	a.retPos = 0
+	a.cmpEnd = 0
+	a.bitEnd = 0
+	a.held = [2]int32{}
+	a.heldEnd = 0
+	a.slots = false
+	a.seen = [16]int32{}
+	a.lent = [lentCount]int32{}
+	a.lentTo = [lentCount]bool{}
+	a.atEntry = false
+	a.begun = false
+	a.dead = false
+	a.finished = false
+}
+
+// Code returns the bytes so far, Size how many there are.
+func (a *const Asm) Code() []const byte { return a.code[:] }
+func (a *const Asm) Size() int          { return len(a.code) }
+
+// RetPos returns the return address of the call just emitted, in bytes from the
+// start of the code.
+func (a *const Asm) RetPos() int { return int(a.retPos) }
+
+// Contig and FlushPool have no work here: constants go behind the code.
+func (a *Asm) Contig(n int) {}
+func (a *Asm) FlushPool()   {}
+
+// Entries.
+
+// settle writes what was put off: the return address goes to LR.
+func (a *Asm) settle() {
+	if a.finished {
+		bad("the code is finished")
+	}
+	if !a.begun {
+		a.begun = true
+		a.atEntry = true
+	}
+	if a.atEntry {
+		a.atEntry = false
+		a.op(0x8f, 0, a.home(LR)) // pop
+	}
+}
+
+// entry tells whether the return address is still on the stack, and forgets it.
+func (a *Asm) entry() bool {
+	if !a.begun {
+		a.begun = true
+		a.atEntry = true
+	}
+	e := a.atEntry
+	a.atEntry = false
+	return e
+}
+
+// Inside says at the start of a code object that nothing calls it: code jumps
+// there, and LR is not a new return address.
+func (a *Asm) Inside() {
+	if len(a.code) > 0 {
+		bad("Inside belongs to the start")
+	}
+	a.begun = true
+	a.atEntry = false
+}
+
+// EntryGo says at the start of a code object that goc calls it: r14 and r15 are
+// preserved around the code, which begins after it as if it were called.
+func (a *Asm) EntryGo() {
+	a.Inside()
+	a.raw(0x41, 0x56)                         // push r14
+	a.raw(0x41, 0x57)                         // push r15
+	a.raw(0x48, 0x83, 0xec, 0x08)             // sub rsp, 8
+	a.raw(0xe8, 0x09, 0x00, 0x00, 0x00)       // call over the rest
+	a.raw(0x48, 0x83, 0xc4, 0x08)             // add rsp, 8
+	a.raw(0x41, 0x5f)                         // pop r15
+	a.raw(0x41, 0x5e)                         // pop r14
+	a.raw(0xc3)                               // ret
+	a.atEntry = true
+}
+
+// BindEntry is Bind for a label that Bl goes to. Code must not run into it.
+func (a *Asm) BindEntry(l Label) {
+	if a.begun && !a.dead {
+		bad("code runs into an entry")
+	}
+	a.begun = true
+	a.atEntry = false
+	a.Bind(l)
+	a.atEntry = true
+}
+
+func (a *Asm) raw(b ...byte) {
+	for _, x := range b {
+		a.code = append(a.code, x)
+	}
+}
+
+// Operands and encoding.
+
+type okind uint8
+
+const (
+	okReg okind = iota // base is the register
+	okMem
+	okFS               // a word of the thread
+	okLit              // disp is the constant's Lit
+	okLab              // disp is the Label
+	okScaled           // index and scale only
+)
+
+// opd is the operand of an instruction that may be a register or memory.
+type opd struct {
+	disp  int32
+	base  uint8
+	index uint8 // 4: none
+	scale uint8 // log2
+	kind  okind
+}
+
+const (
+	rax uint8 = 0
+	rcx uint8 = 1
+	rdx uint8 = 2
+	rsp uint8 = 4
+	rbp uint8 = 5
+	r11 uint8 = 11
+	none uint8 = 4
+	inMem uint8 = 255
+	xT uint8 = 13
+	xU uint8 = 14
+	xV uint8 = 15
+)
+
+func rg(r uint8) opd                 { return opd{base: r, kind: okReg} }
+func at(base uint8, off int32) opd   { return opd{base: base, index: none, disp: off, kind: okMem} }
+
+// The registers of X0 to X30. X16 and up to X18, and what a call preserves but the
+// fixed registers of the generators, is in memory.
+var gpHome = [32]uint8{
+	7, 6, 2, 1, 8, 9, inMem, inMem,
+	inMem, 10, 14, 15, inMem, inMem, inMem, inMem,
+	inMem, inMem, inMem, 3, 12, 13, inMem, inMem,
+	inMem, inMem, inMem, inMem, inMem, 5, inMem, inMem,
+}
+
+var fpHome = [32]uint8{
+	0, 1, 2, 3, 4, 5, 6, 7,
+	inMem, inMem, inMem, inMem, inMem, inMem, inMem, inMem,
+	11, 12, inMem, inMem, inMem, inMem, inMem, inMem,
+	inMem, inMem, inMem, inMem, inMem, 8, 9, 10,
+}
+
+// The thread's words: 32 general registers, 32 vector registers, two more for
+// instructions that run out of registers.
+const (
+	fileFP   = 256
+	fileTemp = 768
+)
+
+var regFile int32 = regFileOffset()
+
+unsafe @extern("gocjs_asm_regfile")
+func cRegFile() int64
+
+func regFileOffset() int32 { return int32(cRegFile()) }
+
+func word(at int32) opd { return opd{disp: regFile + at, kind: okFS} }
+
+// home is where a register is: another's place while that is lent to it, see Lend.
+func (a *const Asm) home(r Reg) opd {
+	if i := r.Num() - lentFirst; i < lentCount && a.lent[int(i)] != 0 {
+		return at(rbp, a.lent[int(i)])
+	}
+	return fixedHome(r)
+}
+
+// target is home for a register that gets a new value: what was lent to it to read
+// is so no more.
+func (a *Asm) target(r Reg) opd {
+	if i := r.Num() - lentFirst; i < lentCount && !a.lentTo[int(i)] {
+		a.lent[int(i)] = 0
+	}
+	return a.home(r)
+}
+
+func fixedHome(r Reg) opd {
+	if r.Num() == 31 {
+		if r&64 == 0 {
+			bad("the zero register has no place")
+		}
+		return rg(rsp)
+	}
+	if h := gpHome[int(r.Num())]; h != inMem {
+		return rg(h)
+	}
+	return word(int32(r.Num()) * 8)
+}
+
+func homeF(r FReg) opd {
+	if h := fpHome[int(r.Num())]; h != inMem {
+		return rg(h)
+	}
+	return word(fileFP + int32(r.Num())*16)
+}
+
+func isZR(r Reg) bool { return r&95 == XZR }
+
+// An instruction is its last opcode byte and these.
+const (
+	m0F   = 1 << 8
+	m38   = 2 << 8
+	m3A   = 3 << 8
+	p66   = 1 << 12
+	pF3   = 2 << 12
+	pF2   = 3 << 12
+	oW    = 1 << 14 // 64 bits
+	oByte = 1 << 15 // the registers are bytes: needs REX for some
+	oL    = 1 << 16 // VEX: 256 bits
+	oRmB  = 1 << 17 // only the r/m operand is a byte
+)
+
+// op emits a legacy instruction, vx one with a VEX prefix and one more operand.
+func (a *Asm) op(o uint32, reg uint8, m opd)                       { a.enc(o, reg, m, 0, false, 0, 0) }
+func (a *Asm) opI(o uint32, reg uint8, m opd, n int, imm int64)    { a.enc(o, reg, m, 0, false, n, imm) }
+func (a *Asm) vx(o uint32, reg, v uint8, m opd)                    { a.enc(o, reg, m, v, true, 0, 0) }
+func (a *Asm) vxI(o uint32, reg, v uint8, m opd, imm uint8)        { a.enc(o, reg, m, v, true, 1, int64(imm)) }
+
+func (a *Asm) enc(o uint32, reg uint8, m opd, v uint8, vex bool, ni int, imm int64) {
+	if a.atEntry || !a.begun || a.finished {
+		a.settle()
+	}
+	if int(a.heldEnd) != len(a.code) {
+		a.held = [2]int32{}
+		if a.slots {
+			a.seen = [16]int32{}
+		}
+	}
+	slot := m
+	if vex {
+		m = a.instead(o, m)
+	}
+	if a.slots && !vex && m.kind == okMem && m.base == rbp && m.index == none && reads(o, reg) {
+		for k := range uint8(16) {
+			if a.seen[int(k)] == m.disp {
+				if o == 0x8b|oW && reg == k {
+					return
+				}
+				m = rg(k)
+				break
+			}
+		}
+	}
+	if !vex && !a.plain && m.kind == okFS && (m.disp == a.held[0] || m.disp == a.held[1]) && reads(o, reg) {
+		k := 0
+		if m.disp != a.held[0] {
+			k = 1
+		}
+		s := [2]uint8{rax, r11}[k]
+		if o == 0x8b|oW && reg == s && !a.lower[k] || o == 0x8b && reg == s && a.lower[k] {
+			return
+		}
+		if o&oW == 0 || !a.lower[k] {
+			m = rg(s)
+		}
+	}
+	defer a.track(o, reg, m, slot, v, vex)
+	var b [24]byte
+	n := 0
+	if m.kind == okFS {
+		b[n] = 0x64
+		n++
+	}
+	x, bb := uint8(0), uint8(0)
+	switch m.kind {
+	case okReg:
+		bb = m.base >> 3
+	case okMem:
+		bb = m.base >> 3
+		x = m.index >> 3
+	case okScaled:
+		x = m.index >> 3
+	}
+	r := reg >> 3
+	mp := uint8(o >> 8 & 3)
+	pp := uint8(o >> 12 & 3)
+	w := uint8(o >> 14 & 1)
+	if vex {
+		l := uint8(o >> 16 & 1)
+		if mp == 1 && x|bb|w == 0 {
+			b[n] = 0xc5
+			b[n+1] = (r^1)<<7 | (v^15)<<3 | l<<2 | pp
+			n += 2
+		} else {
+			b[n] = 0xc4
+			b[n+1] = (r^1)<<7 | (x^1)<<6 | (bb^1)<<5 | mp
+			b[n+2] = w<<7 | (v^15)<<3 | l<<2 | pp
+			n += 3
+		}
+	} else {
+		if pp != 0 {
+			b[n] = [4]uint8{0, 0x66, 0xf3, 0xf2}[int(pp)]
+			n++
+		}
+		rex := w<<3 | r<<2 | x<<1 | bb
+		if rex != 0 || o&oByte != 0 && reg >= 4 || o&(oByte|oRmB) != 0 && m.kind == okReg && m.base >= 4 {
+			b[n] = 0x40 | rex
+			n++
+		}
+		if mp != 0 {
+			b[n] = 0x0f
+			n++
+			if mp == 2 {
+				b[n] = 0x38
+				n++
+			} else if mp == 3 {
+				b[n] = 0x3a
+				n++
+			}
+		}
+	}
+	b[n] = uint8(o)
+	n++
+	// ModRM.
+	g := reg & 7 << 3
+	field := -1 // of a distance to be filled in
+	d := m.disp
+	dn := 0
+	switch m.kind {
+	case okReg:
+		b[n] = 0xc0 | g | m.base&7
+		n++
+	case okFS:
+		b[n] = g | 4
+		b[n+1] = 0x25
+		n += 2
+		dn = 4
+	case okScaled:
+		b[n] = g | 4
+		b[n+1] = m.scale<<6 | m.index&7<<3 | 5
+		n += 2
+		dn = 4
+	case okLit, okLab:
+		b[n] = g | 5
+		n++
+		field = n
+		d = int32(-ni)
+		dn = 4
+	default:
+		mod := uint8(0)
+		if d != 0 || m.base&7 == 5 {
+			mod, dn = 0x80, 4
+			if d >= -128 && d < 128 {
+				mod, dn = 0x40, 1
+			}
+		}
+		if m.index != none || m.base&7 == 4 {
+			b[n] = mod | g | 4
+			b[n+1] = m.scale<<6 | m.index&7<<3 | m.base&7
+			n += 2
+		} else {
+			b[n] = mod | g | m.base&7
+			n++
+		}
+	}
+	for i := range dn {
+		b[n] = uint8(uint32(d) >> (8 * uint(i)))
+		n++
+	}
+	for i := range ni {
+		b[n] = uint8(uint64(imm) >> (8 * uint(i)))
+		n++
+	}
+	start := len(a.code)
+	a.code = append(a.code, b[:n]...)
+	if field >= 0 {
+		if m.kind == okLit {
+			a.litUse = append(a.litUse, litUse{at: int32(start + field), id: Lit(m.disp)})
+		} else {
+			a.refer(Label(m.disp), start+field, false)
+		}
+	}
+}
+
+// What rax and r11 have. A register without one of its own is stored right after it
+// was computed in one of these, and most often it is needed at once: enc takes it
+// from there then. All of the following is only about the code since heldEnd, in
+// which no label is bound.
+
+// reads tells whether an instruction only reads its operand m. False is safe.
+func reads(o uint32, reg uint8) bool {
+	switch o & 0xfff {
+	case 0x8b, 0x03, 0x0b, 0x23, 0x2b, 0x33, 0x3b, 0x85, 0x63, 0xaf | m0F, 0xb6 | m0F, 0xb7 | m0F, 0xbe | m0F, 0xbf | m0F:
+		return true
+	case 0xb8 | m0F, 0xbc | m0F, 0xbd | m0F:
+		return true
+	case 0x81, 0x83:
+		return reg == 7
+	case 0xf6, 0xf7:
+		return reg == 0
+	case 0xff:
+		return reg == 2 || reg == 4 || reg == 6
+	case 0xba | m0F:
+		return reg == 4
+	}
+	return o&0xff0 == 0x40|m0F
+}
+
+// spares tells whether an instruction changes neither reg nor a register in m.
+func spares(o uint32, reg uint8, m opd) bool {
+	switch o & 0xfff {
+	case 0x3b, 0x85:
+		return true
+	case 0x81, 0x83:
+		return reg == 7
+	case 0xf6, 0xf7:
+		return reg == 0
+	case 0xff:
+		return reg == 4 || reg == 6
+	case 0xba | m0F:
+		return reg == 4
+	case 0x88, 0x89, 0xc6, 0xc7:
+		return m.kind != okReg
+	}
+	return false
+}
+
+// apart tells of an instruction on vector registers whether it only reads a general
+// register or memory, or, with store, writes memory and no general register.
+func apart(o uint32, store bool) bool {
+	if o>>8&3 != 1 {
+		return false
+	}
+	switch o & 0xff {
+	case 0x10, 0x6e, 0x2a, 0x2e, 0x51, 0x54, 0x57, 0x58, 0x59, 0x5c, 0x5e, 0xef:
+		return !store
+	case 0x7e:
+		return !store && o&pF3 == pF3
+	case 0x11, 0xd6:
+		return store
+	}
+	return false
+}
+
+// track notes what an instruction did to them; slot is the operand it was asked for.
+func (a *Asm) track(o uint32, reg uint8, m, slot opd, v uint8, vex bool) {
+	only := vex && apart(o, false)
+	if vex && (only || apart(o, true) && slot.kind == okMem && slot.base == rbp) {
+		// No general register changes.
+		a.heldEnd = int32(len(a.code))
+		if a.slots && !only {
+			a.unsee(slot)
+		}
+		return
+	}
+	for k, s := range [2]uint8{rax, r11} {
+		if a.held[k] == 0 {
+			continue
+		}
+		if m.kind == okFS && m.disp == a.held[k] && !reads(o, reg) {
+			a.held[k] = 0
+		} else if (reg == s || m.kind == okReg && m.base == s) && (vex || !spares(o, reg, m)) {
+			a.held[k] = 0
+		} else if k == 0 && !vex && ((o&0xfff == 0xf7 || o&0xfff == 0xf6) && reg >= 4 || o&0xffe == 0xb0|m0F) {
+			a.held[k] = 0 // rax without being named
+		}
+	}
+	a.heldEnd = int32(len(a.code))
+	if a.slots {
+		a.trackSlots(o, reg, m, slot, v, vex)
+	}
+	if vex || slot.kind != okFS || reg != rax && reg != r11 {
+		return
+	}
+	k := b2i(reg == r11)
+	if o == 0x89|oW || o == 0x8b|oW && m.kind == okFS {
+		a.held[k], a.lower[k] = slot.disp, false
+	} else if o == 0x8b {
+		a.held[k], a.lower[k] = slot.disp, true
+	}
+}
+
+// instead returns the register that has the value of a word of memory which an
+// instruction moves to a vector register or converts, or m.
+func (a *const Asm) instead(o uint32, m opd) opd {
+	if a.plain || o&0xfff != 0x6e|m0F && o&0xfff != 0x2a|m0F {
+		return m
+	}
+	if m.kind == okFS {
+		for k, s := range [2]uint8{rax, r11} {
+			if m.disp == a.held[k] && (o&oW == 0 || !a.lower[k]) {
+				return rg(s)
+			}
+		}
+	} else if a.slots && m.kind == okMem && m.base == rbp && m.index == none {
+		for k := range uint8(16) {
+			if a.seen[int(k)] == m.disp {
+				return rg(k)
+			}
+		}
+	}
+	return m
+}
+
+// unsee forgets who has the words that a store to slot changes, 32 bytes at most.
+func (a *Asm) unsee(slot opd) {
+	for k := range 16 {
+		if d := a.seen[k] - slot.disp; slot.index != none || d > -8 && d < 32 {
+			a.seen[k] = 0
+		}
+	}
+}
+
+// trackSlots keeps seen.
+func (a *Asm) trackSlots(o uint32, reg uint8, m, slot opd, v uint8, vex bool) {
+	if slot.kind == okMem && slot.base == rbp && (vex || !reads(o, reg)) {
+		a.unsee(slot)
+	}
+	if vex || !spares(o, reg, m) {
+		if reg == rbp || m.kind == okReg && m.base == rbp || o&0xfff == 0xff && reg == 2 {
+			a.seen = [16]int32{}
+			return
+		}
+		a.seen[int(reg)] = 0
+		if m.kind == okReg {
+			a.seen[int(m.base)] = 0
+		}
+		if vex {
+			a.seen[int(v)] = 0
+		} else if (o&0xfff == 0xf7 || o&0xfff == 0xf6) && reg >= 4 || o&0xffe == 0xb0|m0F {
+			a.seen[int(rax)] = 0
+			a.seen[int(rdx)] = 0
+		}
+	}
+	if slot.kind == okMem && slot.base == rbp && slot.index == none && (o == 0x8b|oW || o == 0x89|oW) && reg != rsp && reg != rbp {
+		a.seen[int(reg)] = slot.disp
+	}
+}
+
+// TrackSlots lets the assembler use the register that has the value of a word of the
+// native frame in place of the word. The code must write those, from FP up, through
+// FP alone.
+func (a *Asm) TrackSlots() { a.slots = true }
+
+const (
+	lentFirst = 12 // X12 to X14
+	lentCount = 3
+)
+
+// Lend makes the word at off(FP) stand for r, one of X12 to X14, as long as that gets
+// no other value, in place of loading it; the word must not change before. It returns
+// false if r is a register of the processor, which has to be loaded. LendTo is for
+// writing too: all that goes to r goes to the word, until SetLoans.
+func (a *Asm) Lend(r Reg, off int64) bool {
+	i := int(r.Num()) - lentFirst
+	if i < 0 || i >= lentCount || a.lentTo[i] || !fits32(off) || off == 0 {
+		return false
+	}
+	a.lent[i] = int32(off)
+	return true
+}
+
+func (a *Asm) LendTo(r Reg, off int64) bool {
+	i := int(r.Num()) - lentFirst
+	if i < 0 || i >= lentCount || !fits32(off) || off == 0 {
+		return false
+	}
+	a.lent[i], a.lentTo[i] = int32(off), true
+	return true
+}
+
+// Loans is what is lent, for other code to go on with.
+type Loans struct {
+	lent   [lentCount]int32
+	lentTo [lentCount]bool
+}
+
+func (a *const Asm) Loans() Loans   { return Loans{a.lent, a.lentTo} }
+func (a *Asm) SetLoans(l Loans)     { a.lent, a.lentTo = l.lent, l.lentTo }
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// still notes that the code since at, not from enc, changed none of that but r.
+func (a *Asm) still(at int, r uint8) {
+	if int(a.heldEnd) != at {
+		return
+	}
+	a.heldEnd = int32(len(a.code))
+	if r < 16 {
+		a.seen[int(r)] = 0
+	}
+	if r == rax {
+		a.held[0] = 0
+	} else if r == r11 {
+		a.held[1] = 0
+	}
+}
+
+func (a *const Asm) get32(at int) int32 {
+	return int32(uint32(a.code[at]) | uint32(a.code[at+1])<<8 | uint32(a.code[at+2])<<16 | uint32(a.code[at+3])<<24)
+}
+
+func (a *Asm) set32(at int, v int32) {
+	for i := range 4 {
+		a.code[at+i] = uint8(uint32(v) >> (8 * uint(i)))
+	}
+}
+
+func (a *Asm) put32(v int32) {
+	for i := range 4 {
+		a.code = append(a.code, uint8(uint32(v)>>(8*uint(i))))
+	}
+}
+
+// Labels.
+
+// NewLabel returns a label to be bound later.
+func (a *Asm) NewLabel() Label {
+	a.labels = append(a.labels, labelInfo{pos: -1, head: -1})
+	return Label(len(a.labels) - 1)
+}
+
+// Start returns a new label for the start of the code, from where MovOffset counts.
+func (a *Asm) Start() Label {
+	a.labels = append(a.labels, labelInfo{pos: 0, head: -1, fk: fkNone, seen: true})
+	return Label(len(a.labels) - 1)
+}
+
+// Here returns a new label bound to the current position.
+func (a *Asm) Here() Label {
+	l := a.NewLabel()
+	a.Bind(l)
+	return l
+}
+
+func meetFlags(x, y flagKind) flagKind {
+	if x == y {
+		return x
+	}
+	return fkLost
+}
+
+// Bind puts the label at the current position. A label is bound once.
+func (a *Asm) Bind(l Label) {
+	if a.atEntry || !a.begun || a.finished {
+		a.settle()
+	}
+	p := a.labels[int(l)]
+	if p.pos >= 0 {
+		bad("label bound twice")
+	}
+	pos := int32(len(a.code))
+	a.heldEnd = -1
+	i := p.head
+	for i >= 0 {
+		f := a.fixups[int(i)]
+		a.fix(int(f.at), pos, f.abs)
+		i = f.next
+	}
+	if p.seen {
+		if a.dead {
+			a.fk = p.fk
+		} else {
+			a.fk = meetFlags(a.fk, p.fk)
+		}
+	} else if a.dead {
+		a.fk = fkNone
+	}
+	a.dead = false
+	// What came before may not be rewritten now.
+	a.cmpEnd = -1
+	a.bitEnd = -1
+	a.labels[int(l)] = labelInfo{pos: pos, head: -1}
+}
+
+func (a *Asm) fix(at int, pos int32, abs bool) {
+	if !abs {
+		pos -= int32(at) + 4
+	}
+	v := a.get32(at) + pos
+	a.set32(at, v)
+}
+
+// Bound reports whether the label has a position.
+func (a *const Asm) Bound(l Label) bool { return a.labels[int(l)].pos >= 0 }
+
+// Offset returns the position of a bound label, in bytes from the start.
+func (a *const Asm) Offset(l Label) int {
+	p := a.labels[int(l)].pos
+	if p < 0 {
+		bad("the label is not bound")
+	}
+	return int(p)
+}
+
+// refer makes the 32-bit field at refer to the label. It holds what to add.
+func (a *Asm) refer(l Label, at int, abs bool) {
+	li := a.labels[int(l)]
+	if li.pos >= 0 {
+		a.fix(at, li.pos, abs)
+		return
+	}
+	a.fixups = append(a.fixups, fixup{at: int32(at), next: li.head, abs: abs})
+	a.labels[int(l)].head = int32(len(a.fixups) - 1)
+}
+
+// flow notes what the flags are on the way to a label.
+func (a *Asm) flow(l Label) {
+	p := &a.labels[int(l)]
+	if p.pos >= 0 {
+		return
+	}
+	if p.seen {
+		p.fk = meetFlags(p.fk, a.fk)
+	} else {
+		p.seen = true
+		p.fk = a.fk
+	}
+}
+
+// Constants.
+
+func (a *Asm) literal(lo, hi uint64, size int32, shared bool) Lit {
+	if shared {
+		n := len(a.lits)
+		for i := n - 1; i >= 0 && i >= n-64; i-- {
+			l := a.lits[i]
+			if l.shared && l.lo == lo && l.hi == hi && l.size == size {
+				return l.id
+			}
+		}
+	}
+	id := Lit(len(a.litPos))
+	a.litPos = append(a.litPos, -1)
+	a.lits = append(a.lits, literal{lo: lo, hi: hi, size: size, id: id, shared: shared})
+	return id
+}
+
+func litOpd(l Lit) opd { return opd{disp: int32(l), kind: okLit} }
+
+// lit8 and lit16 are constants as operands; twice repeats 64 bits.
+func (a *Asm) lit8(v uint64) opd       { return litOpd(a.literal(v, 0, 8, true)) }
+func (a *Asm) lit16(lo, hi uint64) opd { return litOpd(a.literal(lo, hi, 16, true)) }
+func (a *Asm) twice(v uint64) opd      { return a.lit16(v, v) }
+
+// LitOffset returns where a constant is, in bytes from the start of the code.
+// It is known after Finish.
+func (a *const Asm) LitOffset(l Lit) int {
+	p := a.litPos[int(l)]
+	if p < 0 {
+		bad("the constant has no place yet")
+	}
+	return int(p)
+}
+
+// Relocs returns the relocation records so far.
+func (a *const Asm) Relocs() []const Reloc { return a.relocs[:] }
+
+// Finish writes the constants and checks that every label used is bound. No code
+// can be added after it; only Link works.
+func (a *Asm) Finish() {
+	if a.finished {
+		return
+	}
+	for size := int32(16); size >= 8; size /= 2 {
+		for i := range len(a.lits) {
+			l := a.lits[i]
+			if l.size != size {
+				continue
+			}
+			for len(a.code)%int(size) != 0 {
+				a.code = append(a.code, 0xcc)
+			}
+			a.litPos[int(l.id)] = int32(len(a.code))
+			a.put32(int32(uint32(l.lo)))
+			a.put32(int32(uint32(l.lo >> 32)))
+			if size == 16 {
+				a.put32(int32(uint32(l.hi)))
+				a.put32(int32(uint32(l.hi >> 32)))
+			}
+		}
+	}
+	for i := range len(a.litUse) {
+		u := a.litUse[i]
+		a.fix(int(u.at), a.litPos[int(u.id)], false)
+	}
+	a.lits.Clear()
+	a.litUse.Clear()
+	for _, l := range a.labels {
+		if l.head >= 0 {
+			bad("a label is used but not bound")
+		}
+	}
+	for i := range len(a.rels) {
+		r := a.rels[i]
+		a.set32(int(r.at), int32(a.Offset(r.label)-a.Offset(r.base)))
+	}
+	for i := range len(a.relocs) {
+		if a.relocs[i].Kind == RelocLabel {
+			a.relocs[i].Target = uint64(a.Offset(Label(a.relocs[i].Target)))
+		}
+	}
+	a.finished = true
+}
+
+// Link finishes the code and applies the relocations for the address the code
+// will run at. It can be called again with another address.
+func (a *Asm) Link(base uintptr) {
+	a.Finish()
+	for i := range len(a.relocs) {
+		r := a.relocs[i]
+		p := int(r.At)
+		if r.Kind == RelocLabel {
+			v := uint64(base) + r.Target
+			a.set32(p, int32(uint32(v)))
+			a.set32(p+4, int32(uint32(v>>32)))
+			continue
+		}
+		end := p + int(r.Words)
+		d := int64(r.Target - uint64(base) - uint64(end))
+		near := d == int64(int32(d))
+		if r.Kind == RelocBranch {
+			if !near {
+				bad("the target of a direct branch is out of range")
+			}
+			a.set32(p+1, int32(d))
+			continue
+		}
+		// 12 bytes: mov rax, target; call rax. Or a nop and a direct call, which
+		// ends at the same place.
+		if near {
+			nop := [7]uint8{0x0f, 0x1f, 0x80, 0, 0, 0, 0}
+			for k := range 7 {
+				a.code[p+k] = nop[k]
+			}
+			a.code[p+7] = 0xe9
+			if r.Link {
+				a.code[p+7] = 0xe8
+			}
+			a.set32(p+8, int32(d))
+			continue
+		}
+		a.code[p] = 0x48
+		a.code[p+1] = 0xb8
+		a.set32(p+2, int32(uint32(r.Target)))
+		a.set32(p+6, int32(uint32(r.Target>>32)))
+		a.code[p+10] = 0xff
+		a.code[p+11] = 0xe0
+		if r.Link {
+			a.code[p+11] = 0xd0
+		}
+	}
+}
+
+// DisasmAt lists size bytes of code at an address.
+func DisasmAt(p uintptr, size int) string {
+	var v Vec[byte]
+	for i := range size {
+		v = append(v, unsafe(unsafe.FromAddr[byte](p).At(i)))
+	}
+	return Disasm(v[:], p)
+}
+
+// ListsWords says whether Disasm gives one line per 4 bytes.
+const ListsWords = false
+
+// Disasm lists the bytes of code that runs at addr, for an outside disassembler.
+func Disasm(code []const byte, addr uintptr) string {
+	const digits = "0123456789abcdef"
+	var b Vec[byte]
+	for i, c := range code {
+		if i&15 == 0 {
+			if i > 0 {
+				b = append(b, '\n')
+			}
+			p := uint64(addr) + uint64(i)
+			for s := 44; s >= 0; s -= 4 {
+				b = append(b, digits[int(p>>uint(s)&15)])
+			}
+			b = append(b, ':')
+		}
+		b = append(b, ' ')
+		b = append(b, digits[int(c>>4)])
+		b = append(b, digits[int(c&15)])
+	}
+	b = append(b, '\n')
+	return string(b[:])
+}

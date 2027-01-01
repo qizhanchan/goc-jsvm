@@ -1,0 +1,95 @@
+package asm
+
+// Stack.
+
+// Push stores a pair of X registers below SP, Pop takes it back.
+func (a *Asm) Push(r1, r2 Reg) { ckX(r1); a.Stp(r1, r2, PreIdx(SP, -16)) }
+func (a *Asm) Pop(r1, r2 Reg)  { ckX(r1); a.Ldp(r1, r2, PostIdx(SP, 16)) }
+
+// Push1 and Pop1 move one X register and still 16 bytes: SP must stay aligned.
+func (a *Asm) Push1(r Reg) { ckX(r); a.Str(r, PreIdx(SP, -16)) }
+func (a *Asm) Pop1(r Reg)  { ckX(r); a.Ldr(r, PostIdx(SP, 16)) }
+
+// PushF and PopF move a pair of D or Q registers.
+func (a *Asm) PushF(r1, r2 FReg) { a.StpF(r1, r2, PreIdx(SP, -(int64(2) << r1.Size()))) }
+func (a *Asm) PopF(r1, r2 FReg)  { a.LdpF(r1, r2, PostIdx(SP, int64(2)<<r1.Size())) }
+
+// Frame describes the stack frame Prologue makes. From high to low:
+//
+//	caller's SP
+//	saved D registers, then saved X registers (from FP+16 up)
+//	LR                 FP+8
+//	caller's FP        FP+0, linked as the platform's ABI wants
+//	Locals bytes       SP+0 up
+type Frame struct {
+	GP     int // how many of X19 to X28 are saved, from X19 on
+	FP     int // how many of D8 to D15 are saved, from D8 on
+	Locals int // bytes; rounded up to 16 by Prologue
+}
+
+func (f Frame) saveSize() int64 { return int64(16 + (f.GP+1)/2*16 + (f.FP+1)/2*16) }
+
+// Prologue makes the frame and returns it with Locals rounded up. The frame
+// pointer chain stays intact, so that native stack walkers get through.
+func (a *Asm) Prologue(f Frame) Frame {
+	if uint(f.GP) > 10 || uint(f.FP) > 8 || f.Locals < 0 {
+		bad("frame out of range")
+	}
+	f.Locals = (f.Locals + 15) &^ 15
+	if Real>>40&1 == 0 {
+		f.FP = 0 // nobody keeps anything in D8 to D15 where they are memory
+	}
+	a.Stp(FP, LR, PreIdx(SP, -f.saveSize()))
+	a.Mov(FP, SP)
+	a.saved(f, false)
+	if f.Locals > 0 {
+		a.SubI(SP, SP, int64(f.Locals))
+	}
+	return f
+}
+
+func (a *Asm) saved(f Frame, load bool) {
+	off := int64(16)
+	for i := 0; i < f.GP; i += 2 {
+		r := XReg(19 + i)
+		switch {
+		case i+1 == f.GP && load:
+			a.Ldr(r, Ptr(FP, off))
+		case i+1 == f.GP:
+			a.Str(r, Ptr(FP, off))
+		case load:
+			a.Ldp(r, XReg(20+i), Ptr(FP, off))
+		default:
+			a.Stp(r, XReg(20+i), Ptr(FP, off))
+		}
+		off += 16
+	}
+	for i := 0; i < f.FP; i += 2 {
+		r := DReg(8 + i)
+		switch {
+		case i+1 == f.FP && load:
+			a.LdrF(r, Ptr(FP, off))
+		case i+1 == f.FP:
+			a.StrF(r, Ptr(FP, off))
+		case load:
+			a.LdpF(r, DReg(9+i), Ptr(FP, off))
+		default:
+			a.StpF(r, DReg(9+i), Ptr(FP, off))
+		}
+		off += 16
+	}
+}
+
+// Leave undoes Prologue without returning, as before a tail call. SP may be
+// anywhere below the saved registers: it is restored from FP.
+func (a *Asm) Leave(f Frame) {
+	a.saved(f, true)
+	a.Mov(SP, FP)
+	a.Ldp(FP, LR, PostIdx(SP, f.saveSize()))
+}
+
+// Epilogue is Leave and RET.
+func (a *Asm) Epilogue(f Frame) {
+	a.Leave(f)
+	a.Ret()
+}

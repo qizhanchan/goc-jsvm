@@ -13,14 +13,14 @@ func constant(a *Asm, v uint64, n int) {
 	a.LoadConst(X0, v)
 	a.Ret()
 	for range n {
-		a.Udf(0)
+		a.Data32(0)
 	}
 }
 
 func TestBlocks(t *testing.T) {
 	const size = 1 << 20
 	b := newBlocks(size)
-	g := gen{seed: 11}
+	g := rng{seed: 11}
 	type obj struct{ off, size int }
 	var live Vec[obj]
 	owner := make(Vec[byte], size/Granule)
@@ -104,7 +104,7 @@ func stressSpace(t *testing.T, s *const CodeSpace, seed uint64) {
 	threads := 8
 	var calls, wrong atomic.Int64
 	thread.Parallel(threads, func(id int) {
-		g := gen{seed: seed*1000 + uint64(id) + 1}
+		g := rng{seed: seed*1000 + uint64(id) + 1}
 		var a Asm
 		type obj struct {
 			p   uintptr
@@ -120,7 +120,7 @@ func stressSpace(t *testing.T, s *const CodeSpace, seed uint64) {
 				l := a.LoadPatchable(X0, v)
 				a.Ret()
 				for range g.rnd(300) {
-					a.Udf(0)
+					a.Data32(0)
 				}
 				p := s.InstallAt(&a, Granule<<uint(g.rnd(4)))
 				if p == 0 {
@@ -175,18 +175,23 @@ func patchWhileRunning(t *testing.T, s *const CodeSpace) {
 		targets[i] = s.Install(&a)
 	}
 	a.Reset()
+	first := a.NewLabel()
+	a.BranchSlot(first)
+	a.BindEntry(first)
+	a.TailCode(targets[0])
+	at := s.InstallAt(&a, 64)
+	a.Reset()
 	f := a.Prologue(Frame{})
-	call := a.CallCode(targets[0])
+	_ = a.CallCode(at)
 	a.Epilogue(f)
 	p := s.Install(&a)
-	at := p + uintptr(call)*4
 	var stop atomic.Bool
 	var wrong, ones, twos atomic.Int64
 	const patches = 20000
 	thread.Parallel(4, func(id int) {
 		if id == 0 {
 			for i := range patches {
-				if !s.PatchBranch(at, targets[i&1], true) {
+				if !s.PatchBranch(at, targets[i&1], false) {
 					wrong.Add(1)
 				}
 			}

@@ -1,0 +1,467 @@
+package asm
+
+// Loads and stores. For the operands of the methods see mem_arm64.goc.
+
+// IsMemOffset reports whether Ptr(_, off) is direct for an access of size bytes.
+func IsMemOffset(off int64, size int) bool { return fits32(off) }
+
+// mem returns the operand for m. It uses s for a base in memory and t for an index
+// (or, if s and t are the same, one register for both). before and after are the
+// changes of the base that m asks for.
+func (a *Asm) mem(m Mem, s, t uint8) opd {
+	ckBase(m.base)
+	b := a.in(m.base, s)
+	switch m.mode {
+	case memIdx:
+		if s == t && b == s {
+			bad("too many registers in memory")
+		}
+		x := a.extended(m.index, m.ext, t)
+		if x.kind != okReg {
+			a.op(0x8b|oW, t, x)
+			x = rg(t)
+		}
+		if m.shift > 3 {
+			a.shiftTo(t, x, LSL, uint(m.shift), oW, t)
+			return idx(b, t, 0, 0)
+		}
+		return idx(b, x.base, m.shift, 0)
+	case memPre:
+		if !fits32(m.off) {
+			bad("index offset out of range")
+		}
+		a.lea(b, at(b, int32(m.off)), oW)
+		a.put(m.base, b)
+		return at(b, 0)
+	case memPost:
+		return at(b, 0)
+	}
+	if !fits32(m.off) {
+		if b == t {
+			bad("offset out of range")
+		}
+		a.mov64(t, uint64(m.off))
+		return idx(b, t, 0, 0)
+	}
+	return at(b, int32(m.off))
+}
+
+func (a *Asm) push(r uint8) {
+	if r >= 8 {
+		a.code = append(a.code, 0x41)
+	}
+	a.code = append(a.code, 0x50|r&7)
+}
+
+func (a *Asm) pop(r uint8) {
+	if r >= 8 {
+		a.code = append(a.code, 0x41)
+	}
+	a.code = append(a.code, 0x58|r&7)
+}
+
+// step changes the base after the access.
+func (a *Asm) step(m Mem) {
+	if m.mode != memPost {
+		return
+	}
+	h := a.home(m.base)
+	if h.kind == okMem {
+		bad("a base that is lent cannot change")
+	}
+	if h.kind == okReg {
+		a.lea(h.base, at(h.base, int32(m.off)), oW)
+		return
+	}
+	a.op(0x8b|oW, r11, h)
+	a.lea(r11, at(r11, int32(m.off)), oW)
+	a.op(0x89|oW, r11, h)
+}
+
+func (a *Asm) loadBy(o uint32, t Reg, m Mem) {
+	ck1(t)
+	x := a.mem(m, rax, r11)
+	p := out(t, rax)
+	a.op(o, p, x)
+	a.put(t, p)
+	a.step(m)
+}
+
+func (a *Asm) Ldr(t Reg, m Mem)  { a.loadBy(0x8b|wide(t), t, m) }
+func (a *Asm) Ldrb(t Reg, m Mem) { a.loadBy(0xb6|m0F, t, m) }
+func (a *Asm) Ldrh(t Reg, m Mem) { a.loadBy(0xb7|m0F, t, m) }
+
+func (a *Asm) Ldrsb(t Reg, m Mem) { a.loadBy(0xbe|m0F|wide(t), t, m) }
+func (a *Asm) Ldrsh(t Reg, m Mem) { a.loadBy(0xbf|m0F|wide(t), t, m) }
+func (a *Asm) Ldrsw(t Reg, m Mem) { ckX(t); a.loadBy(0x63|oW, t, m) }
+
+// storeAt stores t with width w at an operand that does not use rax.
+func (a *Asm) storeAt(t Reg, w Width, x opd) {
+	if isZR(t) {
+		switch w {
+		case Byte:
+			a.opI(0xc6, 0, x, 1, 0)
+		case Half:
+			a.opI(0xc7|p66, 0, x, 2, 0)
+		case Word:
+			a.opI(0xc7, 0, x, 4, 0)
+		default:
+			a.opI(0xc7|oW, 0, x, 4, 0)
+		}
+		return
+	}
+	r := a.in(t, rax)
+	switch w {
+	case Byte:
+		a.op(0x88|oByte, r, x)
+	case Half:
+		a.op(0x89|p66, r, x)
+	case Word:
+		a.op(0x89, r, x)
+	default:
+		a.op(0x89|oW, r, x)
+	}
+}
+
+func (a *Asm) storeBy(w Width, t Reg, m Mem) {
+	ck1(t)
+	x := opd{}
+	if m.mode == memIdx && !inPlace(m.base) {
+		// Base and index in rax and r11, then their sum in r11 if rax is needed.
+		x = a.mem(m, rax, r11)
+		if uses(x, rax) && !isZR(t) && !inPlace(t) {
+			a.lea(r11, x, oW)
+			x = at(r11, 0)
+		}
+	} else {
+		x = a.mem(m, r11, r11)
+	}
+	a.storeAt(t, w, x)
+	a.step(m)
+}
+
+// inPlace tells whether r has a register.
+func inPlace(r Reg) bool { return isZR(r) || fixedHome(r).kind == okReg }
+
+func widthOf(t Reg) Width {
+	if t.Is64() {
+		return Dword
+	}
+	return Word
+}
+
+func (a *Asm) Str(t Reg, m Mem)  { a.storeBy(widthOf(t), t, m) }
+func (a *Asm) Strb(t Reg, m Mem) { a.storeBy(Byte, t, m) }
+func (a *Asm) Strh(t Reg, m Mem) { a.storeBy(Half, t, m) }
+
+// Vector registers. A narrow load clears the rest.
+
+const (
+	vMovUps   uint32 = 0x10 | m0F
+	vMovUpsTo uint32 = 0x11 | m0F
+	vMovQ     uint32 = 0x7e | m0F | pF3 // xmm, xmm/m64
+	vMovQTo   uint32 = 0xd6 | m0F | p66
+	vMovD     uint32 = 0x6e | m0F | p66 // xmm, r/m32; with oW r/m64
+	vMovDTo   uint32 = 0x7e | m0F | p66 // r/m32, xmm
+	vXor      uint32 = 0xef | m0F | p66
+)
+
+func (a *Asm) loadF(t FReg, x opd) {
+	p := outF(t, xV)
+	switch t.Size() {
+	case 4:
+		a.vx(vMovUps, p, 0, x)
+	case 3:
+		a.vx(vMovQ, p, 0, x)
+	case 2:
+		a.vx(vMovD, p, 0, x)
+	case 1:
+		a.op(0xb7|m0F, rax, x)
+		a.vx(vMovD, p, 0, rg(rax))
+	default:
+		a.op(0xb6|m0F, rax, x)
+		a.vx(vMovD, p, 0, rg(rax))
+	}
+	a.putF(t, p)
+}
+
+func (a *Asm) storeF(t FReg, x opd) {
+	p := a.inF(t, xV)
+	switch t.Size() {
+	case 4:
+		a.vx(vMovUpsTo, p, 0, x)
+	case 3:
+		a.vx(vMovQTo, p, 0, x)
+	case 2:
+		a.vx(vMovDTo, p, 0, x)
+	case 1:
+		a.vxI(0x15|m3A|p66, p, 0, x, 0)
+	default:
+		a.vxI(0x14|m3A|p66, p, 0, x, 0)
+	}
+}
+
+func (a *Asm) LdrF(t FReg, m Mem) {
+	x := a.mem(m, rax, r11)
+	a.loadF(t, x)
+	a.step(m)
+}
+
+func (a *Asm) StrF(t FReg, m Mem) {
+	x := a.mem(m, rax, r11)
+	a.storeF(t, x)
+	a.step(m)
+}
+
+// Pairs.
+
+func plus(x opd, n int32) opd {
+	x.disp += n
+	return x
+}
+
+func isPair(m Mem) {
+	if m.mode == memIdx {
+		bad("a pair cannot be indexed")
+	}
+}
+
+func (a *Asm) Ldp(t, t2 Reg, m Mem) {
+	ck2(t, t2)
+	isPair(m)
+	if m.mode == memPost && m.off == 16 && m.base == SP && t.Is64() && !isZR(t) && !isZR(t2) {
+		if t == FP && t2 == LR {
+			// The return address stays where the return wants it.
+			if a.atEntry || !a.begun || a.finished {
+				a.settle()
+			}
+			a.pop(5)
+			a.atEntry = true
+			return
+		}
+		h1 := a.target(t)
+		a.op(0x8f, 0, h1)
+		h2 := a.target(t2)
+		a.op(0x8f, 0, h2)
+		return
+	}
+	if m.mode == memPost && m.base == SP && t == FP && t2 == LR && fits32(m.off) {
+		a.op(0x8b|oW, rax, at(rsp, 8))
+		a.op(0x8b|oW, 5, at(rsp, 0))
+		a.lea(rsp, at(rsp, int32(m.off)), oW)
+		a.push(rax)
+		a.atEntry = true
+		return
+	}
+	w := wide(t)
+	n := int32(4)
+	if w != 0 {
+		n = 8
+	}
+	x := a.mem(m, r11, r11)
+	first, second := t, t2
+	k1, k2 := int32(0), n
+	if p := out(t, rax); uses(x, p) {
+		first, second = t2, t
+		k1, k2 = n, 0
+	}
+	p := out(first, rax)
+	a.op(0x8b|w, p, plus(x, k1))
+	a.put(first, p)
+	p = out(second, rax)
+	a.op(0x8b|w, p, plus(x, k2))
+	a.put(second, p)
+	a.step(m)
+}
+
+func (a *Asm) Stp(t, t2 Reg, m Mem) {
+	ck2(t, t2)
+	isPair(m)
+	if m.mode == memPre && m.off == -16 && m.base == SP && t.Is64() && !isZR(t) && !isZR(t2) {
+		if t == FP && t2 == LR && (a.atEntry || !a.begun) {
+			_ = a.entry()
+			a.push(5)
+			return
+		}
+		a.op(0xff, 6, a.home(t2))
+		a.op(0xff, 6, a.home(t))
+		return
+	}
+	if m.mode == memPre && m.base == SP && t == FP && t2 == LR && fits32(m.off) && (a.atEntry || !a.begun) {
+		_ = a.entry()
+		a.pop(rax)
+		a.lea(rsp, at(rsp, int32(m.off)), oW)
+		a.op(0x89|oW, 5, at(rsp, 0))
+		a.op(0x89|oW, rax, at(rsp, 8))
+		return
+	}
+	w := widthOf(t)
+	n := int32(4)
+	if w == Dword {
+		n = 8
+	}
+	x := a.mem(m, r11, r11)
+	a.storeAt(t, w, x)
+	a.storeAt(t2, w, plus(x, n))
+	a.step(m)
+}
+
+func (a *Asm) LdpF(t, t2 FReg, m Mem) {
+	isPair(m)
+	x := a.mem(m, r11, r11)
+	a.loadF(t, x)
+	a.loadF(t2, plus(x, 1<<t.Size()))
+	a.step(m)
+}
+
+func (a *Asm) StpF(t, t2 FReg, m Mem) {
+	isPair(m)
+	x := a.mem(m, r11, r11)
+	a.storeF(t, x)
+	a.storeF(t2, plus(x, 1<<t.Size()))
+	a.step(m)
+}
+
+// Atomics. Every one with a lock is sequentially consistent, whatever the order
+// asked for.
+
+func (a *Asm) lock() {
+	if a.atEntry || !a.begun || a.finished {
+		a.settle()
+	}
+	a.code = append(a.code, 0xf0)
+}
+
+// sized returns an opcode for a width, given the one for bytes.
+func sized(o uint32, w Width) uint32 {
+	switch w {
+	case Byte:
+		return o | oByte
+	case Half:
+		return o + 1 | p66
+	case Word:
+		return o + 1
+	}
+	return o + 1 | oW
+}
+
+// atomBase returns the address in [n].
+func (a *Asm) atomBase(n Reg, s uint8) opd {
+	ckBase(n)
+	return at(a.in(n, s), 0)
+}
+
+// narrow clears what a narrow access leaves of a register.
+func (a *Asm) narrow(r uint8, w Width) {
+	if w == Byte {
+		a.op(0xb6|m0F|oRmB, r, rg(r))
+	} else if w == Half {
+		a.op(0xb7|m0F, r, rg(r))
+	}
+}
+
+func (a *Asm) Ldar(w Width, t, n Reg) {
+	o := [4]uint32{0xb6 | m0F, 0xb7 | m0F, 0x8b, 0x8b | oW}[int(w)]
+	x := a.atomBase(n, r11)
+	p := out(t, rax)
+	a.op(o, p, x)
+	a.put(t, p)
+}
+
+// swap is an xchg of rax, which has the value of s.
+func (a *Asm) swap(w Width, s, n Reg) {
+	x := a.atomBase(n, r11)
+	a.load(rax, s.X())
+	a.op(sized(0x86, w), rax, x)
+}
+
+func (a *Asm) Stlr(w Width, t, n Reg) { a.swap(w, t, n) }
+
+func (a *Asm) Swp(o Order, w Width, s, t, n Reg) {
+	a.swap(w, s, n)
+	a.narrow(rax, w)
+	a.put(t, rax)
+}
+
+func (a *Asm) Ldadd(o Order, w Width, s, t, n Reg) {
+	x := a.atomBase(n, r11)
+	a.load(rax, s.X())
+	a.lock()
+	a.op(sized(0xc0, w)|m0F, rax, x)
+	a.clobber()
+	a.narrow(rax, w)
+	a.put(t, rax)
+}
+
+// spare returns a register for an instruction that needs a third one, saved in a
+// word of the thread, that is none of x and the given ones; giveUp gets it back.
+func (a *Asm) spare(x opd, r, s Reg) uint8 {
+	for _, c := range [4]uint8{10, 9, 8, rsiN} {
+		if !uses(x, c) && !uses(place(r), c) && !uses(place(s), c) {
+			a.op(0x89|oW, c, word(fileTemp+8))
+			return c
+		}
+	}
+	bad("no register left")
+	return 0
+}
+
+const rsiN uint8 = 6
+
+func place(r Reg) opd {
+	if isZR(r) {
+		return opd{kind: okLit}
+	}
+	return fixedHome(r)
+}
+
+func (a *Asm) giveUp(r uint8) { a.op(0x8b|oW, r, word(fileTemp+8)) }
+
+// loop is t = [n], [n] = [n] op s, by a loop around a compare and exchange.
+func (a *Asm) loop(o uint32, not bool, w Width, s, t, n Reg) {
+	x := a.atomBase(n, r11)
+	c := a.spare(x, s, t)
+	ld := [4]uint32{0xb6 | m0F, 0xb7 | m0F, 0x8b, 0x8b | oW}[int(w)]
+	a.op(ld, rax, x)
+	top := len(a.code)
+	a.load(c, s.X())
+	if not {
+		a.op(0xf7|oW, 2, rg(c))
+	}
+	a.alu(o, c, rg(rax), oW)
+	a.lock()
+	a.op(sized(0xb0, w)|m0F, c, x)
+	a.code = append(a.code, 0x75)
+	a.code = append(a.code, uint8(top-len(a.code)-1))
+	a.giveUp(c)
+	a.clobber()
+	a.narrow(rax, w)
+	a.put(t, rax)
+}
+
+func (a *Asm) Ldclr(o Order, w Width, s, t, n Reg) { a.loop(aluAnd, true, w, s, t, n) }
+func (a *Asm) Ldeor(o Order, w Width, s, t, n Reg) { a.loop(aluXor, false, w, s, t, n) }
+func (a *Asm) Ldset(o Order, w Width, s, t, n Reg) { a.loop(aluOr, false, w, s, t, n) }
+
+// Cas stores t if memory equals s; s gets the old value either way.
+func (a *Asm) Cas(o Order, w Width, s, t, n Reg) {
+	x := a.atomBase(n, r11)
+	a.load(rax, s.X())
+	h := place(t)
+	c := uint8(0)
+	saved := h.kind != okReg
+	if saved {
+		c = a.spare(x, s, t)
+		a.load(c, t.X())
+	} else {
+		c = h.base
+	}
+	a.lock()
+	a.op(sized(0xb0, w)|m0F, c, x)
+	if saved {
+		a.giveUp(c)
+	}
+	a.clobber()
+	a.narrow(rax, w)
+	a.put(s, rax)
+}

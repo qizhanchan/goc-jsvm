@@ -271,7 +271,7 @@ unsafe func saveRegs(buf uintptr) uintptr
 func (vm VM) markRoots(full bool) {
 	s := vm.s()
 	x := vm.x()
-	var regs [20]uint64
+	var regs [22]uint64
 	sp := unsafe(saveRegs(unsafe.Of(&regs[0]).Addr()))
 	if !x.hostState.precise {
 		vm.markWords(sp, s.stackHigh)

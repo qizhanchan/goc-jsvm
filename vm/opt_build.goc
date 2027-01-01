@@ -1912,9 +1912,14 @@ func (b *bld) getProp(d, r, k int) {
 	// Count what is of use.
 	n, simple, nums := 0, true, false
 	only, getter, getters := uintptr(0), uintptr(0), 0
+	old := false
 	for q := p; q != 0; q = icAt(q).next {
 		x := icAt(q)
 		if x.kind == icNone {
+			continue
+		}
+		if b.stale(x) {
+			old = true
 			continue
 		}
 		nums = nums || x.shape == shpNum
@@ -1931,6 +1936,11 @@ func (b *bld) getProp(d, r, k int) {
 		}
 		n++
 		only = q
+	}
+	if n == 0 && old {
+		// It has not run since: nothing is known.
+		b.deopt()
+		return
 	}
 	if n == 1 {
 		x := icAt(only)
@@ -2012,6 +2022,12 @@ func (b *bld) sameField(o int32, p uintptr) (int, bool) {
 	return int(off), true
 }
 
+// stale tells whether what a cache says of a load has to hold no more, since a prototype
+// changed.
+func (b *const bld) stale(e *const IC) bool {
+	return e.kind != icInline && e.kind != icSlots && e.kind <= icGetter && (e.kind != icGetter || e.flag != 0) && e.epoch != b.vm.s().epoch
+}
+
 // poly loads from object o what one of the entries of the cache at p says: for
 // a getter, the function.
 func (b *bld) poly(o int32, p uintptr) int32 {
@@ -2019,7 +2035,7 @@ func (b *bld) poly(o int32, p uintptr) int32 {
 	g := b.o.g()
 	at := len(g.polys)
 	for q := p; q != 0; q = icAt(q).next {
-		if icAt(q).kind != icNone {
+		if icAt(q).kind != icNone && !b.stale(icAt(q)) {
 			g.polys = append(g.polys, *icAt(q))
 			if k := icAt(q).kind; k != icInline && k != icSlots && (k != icGetter || icAt(q).flag != 0) {
 				epoch = true

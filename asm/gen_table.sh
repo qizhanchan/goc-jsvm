@@ -1,5 +1,5 @@
 #!/bin/sh
-# Records testdata/arm64.txt: the texts of cases_test.goc, assembled and
+# Records testdata/arm64.txt: the texts of cases_arm64_test.goc, assembled and
 # disassembled again by LLVM. Run it after changing the cases.
 #
 #   GOC=path/to/goc LLVM_MC=path/to/llvm-mc asm/gen_table.sh

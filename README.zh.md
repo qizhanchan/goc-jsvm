@@ -8,12 +8,12 @@
 用 [goc](https://github.com/qizhanchan/goc) 从零写的 JavaScript 引擎。goc 是一种 Go 语法、没有垃圾回收的系统编程语言。引擎可以嵌入 goc 程序，不依赖第三方 C/C++ 库。
 
 - **现代 JavaScript**：通过 [test262](https://github.com/tc39/test262) 99.7% 的测试，包括模块、异步生成器、Intl 和 Temporal。
-- **即时编译**（arm64）：基线与优化两级，有内联、逃逸分析和去优化。
+- **即时编译**（arm64 与 x86-64）：基线与优化两级，有内联、逃逸分析和去优化。
 - **自己的垃圾回收**：分代，增量、多线程标记，在另一个线程上清扫。
 - **WebAssembly**：支持 SIMD、线程、GC、异常处理和尾调用，有自己的两级编译器。
 - **面向浏览器一类的宿主**：宿主对象的类、上下文、结构化克隆、调试器、堆快照与性能采样。
 
-在 Apple M5 上，JetStream 3 的分数约为 [V8 的 0.66 倍](docs/performance.zh.md)。
+在 Apple M5 上，JetStream 3 的分数约为 [V8 的 0.66 倍](docs/performance.zh.md)；在一台较旧的 Linux x86-64 机器上是 0.59 倍。
 
 > **状态：实验性。** 嵌入接口可能会变。引擎没有做过安全审计：不可信的代码只应在有沙箱的进程里运行。
 
@@ -21,8 +21,9 @@
 
 | | JavaScript | WebAssembly 与正则 |
 |---|---|---|
-| macOS arm64、Linux arm64 | 解释器与 JIT | 解释器与机器码 |
-| Linux x86-64 | 解释器 | 解释器 |
+| macOS arm64、Linux arm64、Linux x86-64 | 解释器与 JIT | 解释器与机器码 |
+
+x86-64 上的机器码要求处理器有 AVX2、BMI2 和 FMA（Intel 从 Haswell 起，AMD 从 Zen 起）。没有的话全部由解释器执行。
 
 ## 构建
 
@@ -97,7 +98,7 @@ test262 的提交 [`3af36be`](https://github.com/tc39/test262/tree/3af36bec45bd4
 - ShadowRealm、JavaScript 的尾调用、装饰器
 - 超过 64k 个寄存器的函数
 - WebAssembly 的类型反射
-- arm64 以外处理器的 JIT；在这些处理器上，WebAssembly 也没有 JavaScript Promise Integration（`WebAssembly.Suspending`）
+- arm64 与 x86-64 以外处理器的 JIT；在这些处理器上，WebAssembly 也没有 JavaScript Promise Integration（`WebAssembly.Suspending`）
 
 ## 文档
 

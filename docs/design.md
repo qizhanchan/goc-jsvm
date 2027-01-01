@@ -21,7 +21,7 @@ embedding interface (vm/embed*.goc)     cmd/gocjs   cmd/gocd8   cmd/test262
 | `syntax` | Lexer, parser, syntax tree, scope analysis | `unicodex` |
 | `unicodex` | Unicode property tables, case folding, normalization | |
 | `regex` | Regular expressions: parser, compiler, backtracking interpreter, machine code; a match that backtracks a lot goes on with a memo and takes polynomial time (`memo.goc`), unless the pattern has a back reference | `unicodex`, `asm` |
-| `asm` | arm64 assembler and disassembler, executable memory | |
+| `asm` | Assembler for arm64 and x86-64 with one interface, arm64 disassembler, executable memory | |
 | `wasm` | WebAssembly: decoding, validation, interpreter, baseline and optimizing compilers | `asm` |
 | `intl` | Data and algorithms of Intl | |
 | `temporal` | Calendars and date arithmetic of Temporal | `intl` |
@@ -116,7 +116,7 @@ Object:  header (8) | slots (8) | elems (8) | inline slots × n
 
 ## 7. Machine code
 
-On arm64 there are two tiers above the interpreter. Other processors use the interpreter.
+On arm64 and x86-64 there are two tiers above the interpreter. Other processors use the interpreter.
 
 | Tier | How | When |
 |---|---|---|

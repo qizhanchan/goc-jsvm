@@ -2,7 +2,7 @@
 
 > **Language**: English | [中文](jit.zh.md)
 
-How JavaScript becomes arm64 machine code. [design.md](design.md) describes the parts around it: values, heap, shapes, frames and bytecode. Names in parentheses are files of `vm/` or functions in them.
+How JavaScript becomes machine code. [design.md](design.md) describes the parts around it: values, heap, shapes, frames and bytecode. Names in parentheses are files of `vm/` or functions in them.
 
 ## Tiers
 
@@ -96,6 +96,18 @@ Promises avoid objects nobody can see (`promise.goc`), while the order of jobs a
 
 Common cases have direct paths: strings (`split`, `localeCompare`, `charCodeAt`, `toLowerCase`), numbers to strings (Schubfach), `JSON.stringify`, `Object.keys` and `Object.assign` on plain data objects, `sort` on up to 12 elements. Small caches such as `methodMemo` and `numStrs` are cleared by every collection.
 
+## x86-64
+
+There is one code generator. It is written in terms of arm64: 31 registers, three operands, conditions as arm64 has them. On arm64 a method of `asm.Asm` emits one instruction. On x86-64 it emits what does the same, and the tests of `asm` run random instructions and compare the results with those recorded on arm64 (`testdata/semantics.txt`).
+
+- **Registers.** Fourteen of the general registers, among them the frame and stack pointers, are registers of the processor. The rest are words of thread-local memory, which only short sequences should use. `asm.Real` says which are which. The allocators of tier 2 and WebAssembly give values only or first the real ones, and the fixed registers of each generator are chosen per processor (`vm/optregs_*.goc`, `wasm/regs_*.goc`, `regex/regs_*.goc`).
+- **Forwarding.** The assembler remembers which such word a scratch register still holds, so a value that was just written is not loaded again. In tier 2 it does the same for the slots of the native frame (`TrackSlots`), and a scratch register that is memory can stand for the slot of an operand or a result, which saves the copy (`Lend`, `LendTo`).
+- **Flags.** The assembler knows which operation set the flags and picks the condition accordingly. Using flags that an instruction in between has destroyed is a panic when the code is generated, not a wrong branch.
+- **Calls.** The return address moves from the stack to the word of the link register on entry and back before returning. Hence the generators say where code is entered (`BindEntry`, `EntryGo`) and left (`TailCode`, `TailReg`).
+- **Kept registers.** No register that is real survives a call, so tier 2 spills values that live across calls.
+
+What is a single instruction on one side only has a method of its own, for example `CmpMem`, `CmpMemI`, `LdrElem`, `MulOv`, `FcvtzsAny`, `CopyPairs`, `VShuffle` and `VDot16`. Use these in new code where they fit.
+
 ## Tried and dropped
 
 These looked promising and measured worse. Try them again only with a new idea.
@@ -105,4 +117,5 @@ These looked promising and measured worse. Try them again only with a new idea.
 | Runs of free cells with bump allocation, as in JavaScriptCore | On fragmented heaps runs are a few cells long: up to twice the time in an allocation-heavy test |
 | Leaving more inline slots in objects that grow after construction | One kind of object splits into families of shapes; deopts double, `babylon-wtb` executes 37% more instructions |
 | Treating objects such as modules as constants under the global epoch | Too many deopts; even without any checks the gain is at most 9%, mostly 0–4% |
+| On x86-64, one or two registers that survive calls, or one more for values, in place of scratch registers | Most tests get slower, delta-blue by up to 10%: the scratch registers are in every check, and functions that call a lot save and restore for little |
 | Lower thresholds for tier 2 | The JetStream score falls by 4–12% |

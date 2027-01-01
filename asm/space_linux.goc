@@ -1,3 +1,5 @@
+//goc:build arm64 || amd64
+
 package asm
 
 unsafe @extern("mmap")
@@ -23,9 +25,6 @@ func cClose(fd int32) int32
 
 unsafe @extern("getpagesize")
 func cPagesize() int32
-
-unsafe @extern("getauxval")
-func cAuxval(kind uint64) uint64
 
 unsafe @extern("__clear_cache")
 unsafe func cClearCache(from, to uintptr)
@@ -117,11 +116,3 @@ func release(s *const CodeSpace, off, n int) {
 func reuse(s *const CodeSpace, off, n int) {}
 
 func flushCode(p uintptr, n int) { unsafe(cClearCache(p, p+uintptr(n))) }
-
-func hwcap(bit uint) bool { return cAuxval(16)>>bit&1 != 0 }
-
-// HasLSE, HasJSCVT and HasDotProd report optional instructions: the atomics
-// Ldadd to Casp, Fjcvtzs, and VSdot.
-func HasLSE() bool     { return hwcap(8) }
-func HasJSCVT() bool   { return hwcap(13) }
-func HasDotProd() bool { return hwcap(20) }

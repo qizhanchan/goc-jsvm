@@ -187,6 +187,11 @@ func drive(self string, res *const sync.Mutex[results]) {
 						why = "crash " + l
 					}
 				}
+				if why != "timeout" {
+					// With where it was, which may not happen again.
+					w := os.Stderr()
+					_, _ = w.WriteString(files[at] + ": " + out + "\n")
+				}
 				f := files[at] + ": " + why
 				res.With(func(r *results) {
 					r.fails = append(r.fails, f)

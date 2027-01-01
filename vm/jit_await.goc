@@ -32,6 +32,7 @@ func (j *jitState) awaitInStub(vm VM) {
 	a := asmAt(j.as)
 	const F = objFields
 	slow, base, has, only, out := a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel()
+	a.EntryGo()
 	fr := a.Prologue(asm.Frame{GP: 10, FP: 8, Locals: 16})
 	a.Mov(xVM, asm.X0)
 	a.Mov(xFrame, asm.X1)
@@ -113,7 +114,7 @@ func (j *jitState) awaitInStub(vm VM) {
 	a.AddI(asm.X4, asm.X5, valsHdr)
 	a.AddSh(asm.X10, asm.X8, asm.X6, asm.LSL, 3)
 	// Two at a time: one too many does no harm, there is room for it (see awaitStub).
-	copyPairs(a, asm.X8, asm.X4, asm.X6, asm.X14, asm.X1, asm.X12, asm.X5)
+	a.CopyPairs(asm.X8, asm.X4, asm.X6, asm.X14, asm.X1, asm.X12, asm.X5)
 	a.Mov(asm.X8, asm.X10)
 	a.Ldr(asm.W14, asm.Ptr(asm.X13, ocNRegs))
 	a.SubSh(asm.X10, asm.X8, asm.X14, asm.LSL, 3)
@@ -218,31 +219,6 @@ func (j *jitState) awaitInStub(vm VM) {
 	a.MovImm(asm.X0, uint64(Empty))
 	a.B(out)
 	j.awaitIn = j.install()
-}
-
-// copyPairs copies n > 0 words from src to dst, and one more if n is odd; all
-// its registers are changed.
-func copyPairs(a *asm.Asm, dst, src, n, t0, t1, t2, t3 asm.Reg) {
-	four, tail, two, done := a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel()
-	a.SubsI(n, n, 4)
-	a.Bcond(asm.LT, tail)
-	a.Bind(four)
-	a.Ldp(t0, t1, asm.PostIdx(src, 16))
-	a.Ldp(t2, t3, asm.PostIdx(src, 16))
-	a.Stp(t0, t1, asm.PostIdx(dst, 16))
-	a.Stp(t2, t3, asm.PostIdx(dst, 16))
-	a.SubsI(n, n, 4)
-	a.Bcond(asm.GE, four)
-	a.Bind(tail)
-	a.AddI(n, n, 4)
-	a.CmpI(n, 0)
-	a.Bcond(asm.LE, done)
-	a.Bind(two)
-	a.Ldp(t0, t1, asm.PostIdx(src, 16))
-	a.Stp(t0, t1, asm.PostIdx(dst, 16))
-	a.SubsI(n, n, 2)
-	a.Bcond(asm.GT, two)
-	a.Bind(done)
 }
 
 // popFrame drops the current frame; X9 to X12 are changed, xFrame is not.
@@ -394,7 +370,7 @@ func (j *jitState) awaitStub(vm VM) {
 	a.AddI(asm.X14, asm.X5, valsHdr)
 	// Two at a time. When their number is odd one more is copied: a cell's size is
 	// a multiple of 16, so there is room for it after the values.
-	copyPairs(a, asm.X14, asm.X8, asm.X12, asm.X15, asm.X4, asm.X10, asm.X11)
+	a.CopyPairs(asm.X14, asm.X8, asm.X12, asm.X15, asm.X4, asm.X10, asm.X11)
 	a.Ldr(asm.X10, asm.Ptr(xFrame, ofCode))
 	a.Ldr(asm.X13, asm.Ptr(asm.X10, ocIns))
 	a.Sub(asm.X13, asm.X1, asm.X13)
@@ -428,6 +404,7 @@ func (vm VM) callFast1(f, v Value) Value {
 func (j *jitState) call1Stub() {
 	a := asmAt(j.as)
 	slow, out := a.NewLabel(), a.NewLabel()
+	a.EntryGo()
 	fr := a.Prologue(asm.Frame{GP: 10, FP: 8})
 	a.Mov(xVM, asm.X0)
 	a.Mov(xFrame, asm.X1)

@@ -1,0 +1,217 @@
+package asm
+
+import "testing"
+
+// TestForward runs random code with and without what enc knows about rax and r11.
+func TestForward(t *testing.T) {
+	if !Available() {
+		t.Log("no AVX2 here")
+		return
+	}
+	s := NewCodeSpace(1 << 20) ?? panic("no space")
+	var a Asm
+	g := rng{seed: 987654321}
+	shorter := 0
+	for round := range 6000 {
+		var st [2][96]uint64
+		var size [2]int
+		for i := range 96 {
+			v := g.rnd64() >> uint(g.rnd(64))
+			st[0][i], st[1][i] = v, v
+		}
+		seed := g.seed
+		for k := range 2 {
+			g.seed = seed
+			a.Reset()
+			a.plain = k == 1
+			forwardCode(&a, &g)
+			size[k] = a.Size()
+			p := s.Install(&a)
+			_ = unsafe(Call1(p, uint64(unsafe.Of(&st[k][0]).Addr())))
+			s.Free(p)
+		}
+		if size[0] < size[1] {
+			shorter++
+		}
+		for i := range 96 {
+			if st[0][i] != st[1][i] && i != 8 {
+				t.Fatalf("round %d: word %d is %x, want %x", round, i, st[0][i], st[1][i])
+			}
+		}
+	}
+	a.plain = false
+	if shorter < 5000 {
+		t.Errorf("only %d of 6000 are shorter", shorter)
+	}
+}
+
+// The state is words for X0 to X28 and then memory, to which X8 points.
+func forwardCode(a *Asm, g *rng) {
+	regs2 := [6]Reg{X9, X10, X11, X2, X5, X12}
+	regs := [8]Reg{X17, X12, X15, X6, X17, X12, X0, X9}
+	a.EntryGo()
+	f := a.Prologue(Frame{GP: 10, Locals: 16})
+	a.Str(X0, Ptr(SP, 0))
+	a.Mov(X8, X0)
+	// A frame as tier 2 has it: 16 words from FP + 16 on.
+	a.SubI(SP, SP, 160)
+	a.Str(FP, Ptr(SP, 0))
+	a.Mov(FP, SP)
+	for i := range 16 {
+		a.Ldr(X1, Ptr(X8, int64(256+8*i)))
+		a.Str(X1, Ptr(FP, int64(16+8*i)))
+	}
+	for i := range 4 {
+		a.Ldr(regs2[1+i], Ptr(X8, int64(128+8*i)))
+	}
+	if !a.plain {
+		a.TrackSlots()
+	}
+	for _, r := range [6]Reg{X17, X12, X15, X6, X9, X0} {
+		a.Ldr(r, Ptr(X8, int64(r.Num())*8))
+	}
+	for range 25 {
+		d, n, m := regs[g.rnd(8)], regs[g.rnd(8)], regs[g.rnd(8)]
+		if g.rnd(3) == 0 {
+			d, n, m = d.W(), n.W(), m.W()
+		}
+		at := Ptr(X8, int64(256+8*g.rnd(60)))
+		n7 := uint(g.rnd(7) + 1)
+		slot := int64(16 + 8*g.rnd(16))
+		switch g.rnd(44) {
+		case 0:
+			a.Add(d, n, m)
+		case 1:
+			a.Sub(d, n, m)
+		case 2:
+			a.And(d, n, m)
+		case 3:
+			a.Orr(d, n, m)
+		case 4:
+			a.Mul(d, n, m)
+		case 5, 6, 7:
+			a.Ldr(d, at)
+		case 8, 9:
+			a.Str(d, at)
+		case 10:
+			a.Ldrb(d.W(), at)
+		case 11:
+			a.AddI(d, n, int64(g.rnd(1000)-500))
+		case 12:
+			a.LslI(d, n, n7)
+		case 13:
+			a.AsrI(d, n, n7)
+		case 14:
+			a.AddSh(d, n, m, LSL, n7)
+		case 15:
+			a.Cmp(n, m)
+			a.Cset(d, allConds[g.rnd(14)])
+		case 16:
+			a.CmpI(n, int64(g.rnd(9)))
+			a.Csel(d, n, m, allConds[g.rnd(14)])
+		case 17:
+			a.Cmp(n, m)
+			a.CcmpEQ(m, d)
+			a.Csel(d, n, m, NE)
+		case 18:
+			a.Cmp(n, m)
+			a.CcmpI(d, uint32(g.rnd(9)), uint32(g.rnd(16)), allConds[g.rnd(14)])
+			a.Cset(d, allConds[g.rnd(14)])
+		case 19, 20:
+			l := a.NewLabel()
+			a.Cbz(n, l)
+			a.Add(d, d, m)
+			a.Mov(m, n)
+			a.Bind(l)
+			a.Eor(m, m, d)
+		case 21:
+			l := a.NewLabel()
+			a.Tbnz(n, n7, l)
+			a.Mov(d, m)
+			a.Bind(l)
+			a.Sub(m, d, n)
+		case 22:
+			a.Mov(d, n)
+		case 23:
+			a.Sxtw(d.X(), n.W())
+		case 24:
+			a.Udiv(d, n, m)
+		case 25:
+			a.Umulh(d.X(), n.X(), m.X())
+		case 26:
+			a.MovImm(d, g.rnd64()>>uint(g.rnd(64)))
+		case 27:
+			a.Lsl(d, n, m)
+		case 28:
+			a.Clz(d, n)
+		case 29:
+			a.AddExt(d.X(), n.X(), m.W(), UXTW, 3)
+		case 30:
+			a.AndI(m.X(), m.X(), 31)
+			a.Ldr(d.X(), IdxExt(X8, m.W(), UXTW, 3))
+		case 31:
+			a.Ubfx(d, n, n7, 9)
+		case 32:
+			a.Stp(d, n, Ptr(X8, int64(256+8*g.rnd(60))))
+		case 34, 35, 36:
+			a.Ldr(regs2[g.rnd(6)], Ptr(FP, slot))
+		case 37, 38:
+			a.Str(regs2[g.rnd(6)], Ptr(FP, slot))
+		case 39:
+			a.Str(regs2[g.rnd(6)].W(), Ptr(FP, slot+int64(4*g.rnd(2))))
+		case 40, 41:
+			// Used at once: the word may change later.
+			r := [2]Reg{X12, X13}[g.rnd(2)]
+			if a.plain || !a.Lend(r, slot) {
+				a.Ldr(r, Ptr(FP, slot))
+			}
+			a.Add(d.X(), n.X(), r)
+			a.Cmp(m.W(), r.W())
+			a.Cset(n, allConds[g.rnd(14)])
+			a.AddI(r, r, 3)
+			a.Eor(m.X(), m.X(), r)
+			a.SetLoans(Loans{})
+		case 42:
+			r := regs2[g.rnd(6)]
+			if a.plain || !a.LendTo(X14, slot) {
+				a.Mul(X14, r, n.X())
+				a.AddI(X14, X14, 9)
+				a.Str(X14, Ptr(FP, slot))
+			} else {
+				a.Mul(X14, r, n.X())
+				a.AddI(X14, X14, 9)
+			}
+			a.Ldr(r, Ptr(FP, slot))
+			a.SetLoans(Loans{})
+		case 43:
+			a.Mov(d.X(), n.X())
+			a.FmovFromGP(D2, d.X())
+			a.Scvtf(D3, d.W())
+			a.Fadd(D2, D2, D3)
+			a.FmovToGP(m.X(), D2)
+			a.Str(regs2[g.rnd(6)], Ptr(FP, slot))
+			a.StrF(D3, Ptr(FP, int64(16+8*g.rnd(16))))
+			a.Eor(n.X(), m.X(), d.X())
+			a.LdrF(D1, Ptr(FP, slot))
+			a.StrF(D1, Ptr(FP, int64(16+8*g.rnd(16))))
+			a.Udiv(regs2[g.rnd(6)], n.X(), m.X())
+		case 33:
+			a.Rbit(d, n)
+			a.Clz(m, d)
+		}
+	}
+	a.Ldr(X8, Ptr(SP, 160))
+	for i := range 4 {
+		a.Str(regs2[1+i], Ptr(X8, int64(128+8*i)))
+	}
+	for i := range 16 {
+		a.Ldr(X1, Ptr(FP, int64(16+8*i)))
+		a.Str(X1, Ptr(X8, int64(256+8*i)))
+	}
+	a.Ldr(FP, Ptr(SP, 0))
+	a.AddI(SP, SP, 160)
+	for _, r := range [6]Reg{X17, X12, X15, X6, X9, X0} {
+		a.Str(r, Ptr(X8, int64(r.Num())*8))
+	}
+	a.Epilogue(f)
+}

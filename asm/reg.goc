@@ -376,3 +376,113 @@ func (t Arr) size() uint32 { return uint32(t >> 1) }
 func bad(what string) {
 	panic("asm: " + what)
 }
+
+// The checks below keep the cost of emitting at a few instructions: one
+// combined test, the message only once it fails.
+
+func ck1(a Reg) {
+	if a&64 != 0 {
+		badReg()
+	}
+}
+
+func ck2(a, b Reg) {
+	if (a^b)&32|(a|b)&64 != 0 {
+		badReg()
+	}
+}
+
+func ck3(a, b, c Reg) {
+	if ((a^b)|(a^c))&32|(a|b|c)&64 != 0 {
+		badReg()
+	}
+}
+
+// ckX is ck1 for registers that are always 64-bit.
+func ckX(a Reg) {
+	if a&96 != 0 {
+		badReg()
+	}
+}
+
+// ckW is ck1 for registers that are always 32-bit.
+func ckW(a Reg) {
+	if a&96 != 32 {
+		badReg()
+	}
+}
+
+// ckSP checks an operand where 31 means the stack pointer.
+func ckSP(a Reg) {
+	if a&31 == 31 && a&64 == 0 {
+		badReg()
+	}
+}
+
+func badReg() { bad("wrong kind of register") }
+
+func zr(r Reg) Reg { return r&32 | XZR }
+
+func regBits(r Reg) uint {
+	if r.Is64() {
+		return 64
+	}
+	return 32
+}
+
+func shiftIn(amount, width uint) uint {
+	if amount >= width {
+		bad("shift out of range")
+	}
+	return amount
+}
+
+func ckBase(b Reg) {
+	ckSP(b)
+	if !b.Is64() {
+		badReg()
+	}
+}
+
+func ckFmov(f FReg, r Reg) {
+	if f.Size() != 1 && (f.Size() == 3) != r.Is64() {
+		badReg()
+	}
+}
+
+// ckArr panics unless bit t of allowed is set.
+func ckArr(t Arr, allowed uint32) {
+	if allowed>>t&1 == 0 {
+		bad("the instruction has no such arrangement")
+	}
+}
+
+const (
+	arrBytes = 0x03             // T8B, T16B
+	arrBHS   = 0x3f             // all but T1D, T2D
+	arrBHSD  = arrBHS | 1<<T2D
+	arrHS    = 0x3c             // T4H to T4S
+	arrF     = 1<<T2S | 1<<T4S | 1<<T2D
+)
+
+func byteMask(v uint64) (uint32, bool) {
+	r := uint32(0)
+	for i := range 8 {
+		b := v >> (8 * uint(i)) & 0xff
+		if b == 0xff {
+			r |= 1 << uint(i)
+		} else if b != 0 {
+			return 0, false
+		}
+	}
+	return r, true
+}
+
+func (t Arr) width() Width { return Width(t >> 1) }
+
+func ckLane(w Width, r Reg) {
+	ck1(r)
+	if (w == Dword) != r.Is64() {
+		badReg()
+	}
+}

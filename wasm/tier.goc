@@ -131,7 +131,7 @@ func (b *baseline) countDown(by int64) {
 	if !b.tiering {
 		return
 	}
-	b.a.Ldr(asm.X16, asm.Ptr(asm.X28, iCounters))
+	b.a.Ldr(asm.X16, asm.Ptr(RegInst, iCounters))
 	off := int64(b.index) * 4
 	if off > 16380 {
 		b.a.LoadConst(asm.X17, uint64(off))
@@ -262,10 +262,10 @@ func (m *const Module) likelyCallee(f, pos, which int) (int, uintptr) {
 		if at == 0 {
 			return -1, x.word
 		}
-		if at < jumps || at >= jumps+uintptr(len(m.funcs)-m.impFuncs)*4 {
+		if at < jumps || at >= jumps+uintptr(len(m.funcs)-m.impFuncs)*asm.SlotSize {
 			return -1, 0
 		}
-		return int(at-jumps)/4 + m.impFuncs, 0
+		return int(at-jumps)/asm.SlotSize + m.impFuncs, 0
 	}
 	return -1, 0
 }

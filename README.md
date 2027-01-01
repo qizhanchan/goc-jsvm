@@ -8,12 +8,12 @@
 A JavaScript engine written from scratch in [goc](https://github.com/qizhanchan/goc), a systems language with Go's syntax and no garbage collector. It can be embedded in goc programs and uses no third-party C or C++ library.
 
 - **Modern JavaScript**: 99.7% of the [test262](https://github.com/tc39/test262) tests pass, including modules, async generators, Intl and Temporal.
-- **Just-in-time compiler** for arm64: a baseline and an optimizing tier, with inlining, escape analysis and deoptimization.
+- **Just-in-time compiler** for arm64 and x86-64: a baseline and an optimizing tier, with inlining, escape analysis and deoptimization.
 - **Garbage collector** of its own: generational, with incremental and parallel marking and sweeping on another thread.
 - **WebAssembly** with SIMD, threads, GC, exception handling and tail calls, and two compilers of its own.
 - **For hosts such as a browser**: classes of host objects, contexts, structured clone, a debugger, heap snapshots and profiles.
 
-On JetStream 3 it reaches about [0.66 of V8's score](docs/performance.md) on an Apple M5.
+On JetStream 3 it reaches about [0.66 of V8's score](docs/performance.md) on an Apple M5, and 0.59 on an older x86-64 machine with Linux.
 
 > **Status: experimental.** The embedding interface may change. The engine has had no security audit: run untrusted code only in a sandboxed process.
 
@@ -21,8 +21,9 @@ On JetStream 3 it reaches about [0.66 of V8's score](docs/performance.md) on an 
 
 | | JavaScript | WebAssembly and regular expressions |
 |---|---|---|
-| macOS arm64, Linux arm64 | interpreter and JIT | interpreter and machine code |
-| Linux x86-64 | interpreter | interpreter |
+| macOS arm64, Linux arm64, Linux x86-64 | interpreter and JIT | interpreter and machine code |
+
+On x86-64 machine code needs a processor with AVX2, BMI2 and FMA (Intel since Haswell, AMD since Zen). On others everything runs in the interpreters.
 
 ## Building
 
@@ -97,7 +98,7 @@ Not supported:
 - ShadowRealm, tail calls in JavaScript, decorators
 - Functions with more than 64k registers
 - WebAssembly type reflection
-- A JIT for processors other than arm64; there, WebAssembly has no JavaScript Promise Integration (`WebAssembly.Suspending`) either
+- A JIT for processors other than arm64 and x86-64; there, WebAssembly has no JavaScript Promise Integration (`WebAssembly.Suspending`) either
 
 ## Documentation
 

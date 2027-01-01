@@ -14,6 +14,12 @@
 #endif
 
 #define MAX_RANGES 16384
+#define MEM_FAULT (UINT64_C(1) << 63)  // memFault in code.goc
+
+#if defined(__linux__) && defined(__x86_64__)
+// X17 is one of them: see asm/regfile_amd64.c.
+extern __attribute__((tls_model("initial-exec"), visibility("hidden"))) _Thread_local uint64_t gocjs_asm_words[100];
+#endif
 
 static struct {
   _Atomic uintptr_t lo, hi;
@@ -60,15 +66,22 @@ static void on_fault(int sig, siginfo_t* info, void* ctx) {
 #if defined(__APPLE__) && defined(__aarch64__)
   uintptr_t pc = uc->uc_mcontext->__ss.__pc;
   if (in_code(pc)) {
-    uc->uc_mcontext->__ss.__x[17] = pc | 1;
+    uc->uc_mcontext->__ss.__x[17] = pc | MEM_FAULT;
     uc->uc_mcontext->__ss.__pc = atomic_load(&fault_stub);
     return;
   }
 #elif defined(__linux__) && defined(__aarch64__)
   uintptr_t pc = uc->uc_mcontext.pc;
   if (in_code(pc)) {
-    uc->uc_mcontext.regs[17] = pc | 1;
+    uc->uc_mcontext.regs[17] = pc | MEM_FAULT;
     uc->uc_mcontext.pc = atomic_load(&fault_stub);
+    return;
+  }
+#elif defined(__linux__) && defined(__x86_64__)
+  uintptr_t pc = uc->uc_mcontext.gregs[REG_RIP];
+  if (in_code(pc)) {
+    gocjs_asm_words[17] = pc | MEM_FAULT;
+    uc->uc_mcontext.gregs[REG_RIP] = atomic_load(&fault_stub);
     return;
   }
 #else
@@ -86,7 +99,7 @@ static void on_fault(int sig, siginfo_t* info, void* ctx) {
 }
 
 int32_t gocjs_wasm_install(uintptr_t stub) {
-#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
+#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__)) || defined(__linux__) && defined(__x86_64__)
   atomic_store(&fault_stub, stub);
   struct sigaction sa = {0};
   sa.sa_sigaction = on_fault;

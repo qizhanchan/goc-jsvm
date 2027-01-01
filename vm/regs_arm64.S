@@ -1,6 +1,6 @@
 #include "goc_asm.h"
 // func saveRegs(buf uintptr) uintptr
-// Stores the callee-saved registers in buf[20] and returns sp.
+// Stores the callee-saved registers in buf[22] and returns sp.
 GOC_FUNC(saveRegs)
 	stp x19, x20, [x0]
 	stp x21, x22, [x0, #16]
@@ -19,7 +19,7 @@ GOC_END(saveRegs)
 // Saves the callee-saved registers on the stack and its sp in *save, and goes on
 // where the stack to was left.
 GOC_FUNC(wasmSwitch)
-	sub sp, sp, #160
+	sub sp, sp, #176
 	stp x19, x20, [sp]
 	stp x21, x22, [sp, #16]
 	stp x23, x24, [sp, #32]
@@ -29,7 +29,7 @@ GOC_FUNC(wasmSwitch)
 	stp d10, d11, [sp, #96]
 	stp d12, d13, [sp, #112]
 	stp d14, d15, [sp, #128]
-	stp x29, x30, [sp, #144]
+	stp x29, x30, [sp, #160]
 	mov x9, sp
 	str x9, [x0]
 	mov sp, x1
@@ -42,8 +42,8 @@ GOC_FUNC(wasmSwitch)
 	ldp d10, d11, [sp, #96]
 	ldp d12, d13, [sp, #112]
 	ldp d14, d15, [sp, #128]
-	ldp x29, x30, [sp, #144]
-	add sp, sp, #160
+	ldp x29, x30, [sp, #160]
+	add sp, sp, #176
 	ret
 GOC_END(wasmSwitch)
 

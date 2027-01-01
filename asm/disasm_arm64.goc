@@ -5,6 +5,18 @@ import (
 	"strings"
 )
 
+// DisasmAt lists size bytes of code at an address.
+func DisasmAt(p uintptr, size int) string {
+	var v Vec[uint32]
+	for i := range size/4 {
+		v = append(v, unsafe(unsafe.FromAddr[uint32](p).At(i)))
+	}
+	return Disasm(v[:], p)
+}
+
+// ListsWords says whether Disasm gives one line per 4 bytes.
+const ListsWords = true
+
 // Disasm lists code that runs at addr, one line per word: the address, the
 // word and the instruction, with branch targets as addresses. It knows the
 // instructions Asm emits and prints them as LLVM does; anything else, data

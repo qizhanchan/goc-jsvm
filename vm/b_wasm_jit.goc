@@ -83,6 +83,7 @@ func (vm VM) makeNativeStub(g *const wsig) {
 	a := asmAt(vm.j().as)
 	a.Reset()
 	slow := a.NewLabel()
+	a.EntryGo()
 	a.Stp(asm.FP, asm.LR, asm.PreIdx(asm.SP, -32))
 	a.Mov(asm.FP, asm.SP)
 	a.Stp(asm.X1, asm.X2, asm.Ptr(asm.FP, 16))
@@ -193,7 +194,7 @@ func (vm VM) makeNativeStub(g *const wsig) {
 	a.Ldp(asm.X1, asm.X2, asm.Ptr(asm.FP, 16))
 	a.Ldp(asm.FP, asm.LR, asm.PostIdx(asm.SP, 32))
 	a.MovImm(asm.X0, 0)
-	a.JumpAbs(rawFn(wasmNative))
+	a.TailGo(rawFn(wasmNative))
 }
 
 func wjBig(vm VM, v uint64) Value    { return vm.bigFromI64(int64(v)) }
@@ -284,7 +285,7 @@ func boxDouble(a *asm.Asm, x asm.Reg, d asm.FReg) {
 	dbl := a.NewLabel()
 	end := a.NewLabel()
 	v := asm.DReg(31)
-	a.Fcvtzs(asm.W9, d)
+	a.FcvtzsAny(asm.W9, d)
 	a.Scvtf(v, asm.W9)
 	a.Fcmp(v, d)
 	a.Bcond(asm.NE, dbl)
@@ -319,7 +320,7 @@ func (vm VM) wasmHostStub(p uintptr, sig uint32) uintptr {
 	return g.host
 }
 
-// Wasm code calls it with X28 the function object. Below X29:
+// Wasm code calls it with RegInst the function object. Below X29:
 const (
 	whFunc = -8
 	whBase = -16 // State.sp before
@@ -382,7 +383,7 @@ func (vm VM) wasmStrStub(callable Value, sig uint32) uintptr {
 		a.Bcond(asm.NE, slow)
 		a.Ret()
 		a.Bind(slow)
-		a.JumpAbs(generic)
+		a.TailAbs(generic)
 	case 2: // length(externref) -> i32
 		slow := a.NewLabel()
 		cell(a, asm.X0, slow)
@@ -392,7 +393,7 @@ func (vm VM) wasmStrStub(callable Value, sig uint32) uintptr {
 		a.Ldr(asm.W0, asm.Ptr(asm.X0, 8))
 		a.Ret()
 		a.Bind(slow)
-		a.JumpAbs(generic)
+		a.TailAbs(generic)
 	case 3: // charCodeAt(externref, i32) -> i32
 		slow, two := a.NewLabel(), a.NewLabel()
 		cell(a, asm.X0, slow)
@@ -413,7 +414,7 @@ func (vm VM) wasmStrStub(callable Value, sig uint32) uintptr {
 		a.Ldrh(asm.W0, asm.IdxExt(asm.X10, asm.W1, asm.UXTW, 1))
 		a.Ret()
 		a.Bind(slow)
-		a.JumpAbs(generic)
+		a.TailAbs(generic)
 	case 4: // equals(externref, externref) -> i32
 		slow, diff, one, zero, chk1 := a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel()
 		a.Cmp(asm.X0, asm.X1)
@@ -455,7 +456,7 @@ func (vm VM) wasmStrStub(callable Value, sig uint32) uintptr {
 		a.CmpI(asm.W9, int64(KStr))
 		a.Bcond(asm.EQ, zero)
 		a.Bind(slow)
-		a.JumpAbs(generic)
+		a.TailAbs(generic)
 	case 5: // fromCharCode(i32) -> (ref extern)
 		slow := a.NewLabel()
 		a.AndI(asm.W9, asm.W0, 0xffff)
@@ -465,7 +466,7 @@ func (vm VM) wasmStrStub(callable Value, sig uint32) uintptr {
 		a.Ldr(asm.X0, asm.Idx(asm.X10, asm.X9, 3))
 		a.Ret()
 		a.Bind(slow)
-		a.JumpAbs(generic)
+		a.TailAbs(generic)
 	case 6: // fromCodePoint(i32) -> (ref extern)
 		slow := a.NewLabel()
 		a.CmpI(asm.W0, 256)
@@ -474,7 +475,7 @@ func (vm VM) wasmStrStub(callable Value, sig uint32) uintptr {
 		a.Ldr(asm.X0, asm.Idx(asm.X10, asm.X0, 3))
 		a.Ret()
 		a.Bind(slow)
-		a.JumpAbs(generic)
+		a.TailAbs(generic)
 	}
 	p := vm.wjInstall()
 	if p == 1 {
@@ -493,7 +494,7 @@ func (vm VM) makeHostStub(g *const wsig, generic uintptr) {
 	for _, t := range g.params {
 		hasBig = hasBig || t == wasm.I64
 	}
-	a.Ldr(asm.X19, asm.Ptr(asm.X28, wasm.OffExtra+weVM))
+	a.Ldr(asm.X19, asm.Ptr(wasm.RegInst, wasm.OffExtra+weVM))
 	a.Ldr(asm.X9, asm.Ptr(xVM, osSP))
 	a.Ldr(asm.X10, asm.Ptr(xVM, osSPLim))
 	a.AddI(asm.X11, asm.X9, int64(16+n*8))
@@ -502,11 +503,11 @@ func (vm VM) makeHostStub(g *const wsig, generic uintptr) {
 	a.Stp(asm.FP, asm.LR, asm.PreIdx(asm.SP, -16))
 	a.Mov(asm.FP, asm.SP)
 	a.SubI(asm.SP, asm.SP, whSize)
-	a.Stp(asm.X9, asm.X28, asm.Ptr(asm.FP, whBase))
-	a.Ldr(asm.X10, asm.Ptr(asm.X28, wasm.OffStore))
+	a.Stp(asm.X9, wasm.RegInst, asm.Ptr(asm.FP, whBase))
+	a.Ldr(asm.X10, asm.Ptr(wasm.RegInst, wasm.OffStore))
 	a.Ldr(asm.X10, asm.Ptr(asm.X10, wasm.OffEntry))
 	a.Str(asm.FP, asm.Ptr(asm.X10, wasm.OffHostFrame))
-	a.Ldr(asm.X10, asm.Ptr(asm.X28, wasm.OffHostID))
+	a.Ldr(asm.X10, asm.Ptr(wasm.RegInst, wasm.OffHostID))
 	a.MovImm(asm.X12, uint64(Undefined))
 	a.Stp(asm.X10, asm.X12, asm.Ptr(asm.X9, 0))
 	a.Str(asm.X11, asm.Ptr(xVM, osSP))
@@ -576,7 +577,7 @@ func (vm VM) makeHostStub(g *const wsig, generic uintptr) {
 	a.MovImm(asm.W1, uint64(n))
 	a.CallAbs(vm.j().call)
 	raise, convert, done := a.NewLabel(), a.NewLabel(), a.NewLabel()
-	a.Ldp(asm.X9, asm.X28, asm.Ptr(asm.FP, whBase))
+	a.Ldp(asm.X9, wasm.RegInst, asm.Ptr(asm.FP, whBase))
 	a.Str(asm.X9, asm.Ptr(xVM, osSP))
 	a.CmpI(asm.X0, int64(Exc))
 	a.Bcond(asm.EQ, raise)
@@ -614,7 +615,7 @@ func (vm VM) makeHostStub(g *const wsig, generic uintptr) {
 		}
 	}
 	a.Bind(done)
-	a.Ldr(asm.X9, asm.Ptr(asm.X28, wasm.OffStore))
+	a.Ldr(asm.X9, asm.Ptr(wasm.RegInst, wasm.OffStore))
 	a.Ldr(asm.X9, asm.Ptr(asm.X9, wasm.OffEntry))
 	a.Str(asm.XZR, asm.Ptr(asm.X9, wasm.OffHostFrame))
 	a.Mov(asm.SP, asm.FP)
@@ -625,12 +626,12 @@ func (vm VM) makeHostStub(g *const wsig, generic uintptr) {
 	if len(g.results) == 1 {
 		a.Mov(asm.X1, xVM)
 		a.Mov(asm.X3, asm.X0)
-		a.Mov(asm.X2, asm.X28)
+		a.Mov(asm.X2, wasm.RegInst)
 		a.SubI(asm.X4, asm.FP, -whWord)
 		a.CallAbs(rawFn(wjResult))
 		thrown := a.NewLabel()
 		a.Cbnz(asm.X0, thrown)
-		a.Ldr(asm.X28, asm.Ptr(asm.FP, whFunc))
+		a.Ldr(wasm.RegInst, asm.Ptr(asm.FP, whFunc))
 		switch wjKind(g.results[0], true) {
 		case 2:
 			a.LdrF(asm.D0, asm.Ptr(asm.FP, whWord))
@@ -650,7 +651,7 @@ func (vm VM) makeHostStub(g *const wsig, generic uintptr) {
 	a.LoadConst(asm.X16, uint64(wasm.UnwindStub()))
 	a.Blr(asm.X16)
 	a.Bind(slow)
-	a.JumpAbs(generic)
+	a.TailAbs(generic)
 }
 
 func wjRaise(vm VM) uint64 { return uint64(vm.wasmRaise()) }

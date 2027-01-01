@@ -1,0 +1,18 @@
+package vm
+
+import "github.com/qizhanchan/goc-jsvm/asm"
+
+// xA, xT and xU are registers of the processor (asm.Real), which tests and field
+// accesses need. Measured: with one of them for values instead, or with one or two
+// that survive calls, most programs are slower. The others are memory; for operands
+// they stand for the operand's own place mostly, see asm.Lend.
+const (
+	xA = asm.X10
+	xB = asm.X12
+	xC = asm.X13
+	xD = asm.X14
+	xT = asm.X11
+	xU = asm.X9
+
+	gpFree uint64 = 0x1ff // X0 to X8 have values
+)

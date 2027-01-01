@@ -1,0 +1,11 @@
+package wasm
+
+import "github.com/qizhanchan/goc-jsvm/asm"
+
+// In compiled code RegInst is the instance and rBase the start of its memory 0.
+const (
+	rBase   = asm.X27
+	RegInst = asm.X28
+
+	gpMask uint64 = 0x07ffffff &^ (7 << 16) // what values may be in: x0-x15, x19-x26
+)

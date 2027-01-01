@@ -40,11 +40,11 @@ const (
 	fHostSize = fExtra + ExtraSize
 )
 
-// An instance; x28 in compiled code.
+// An instance; RegInst in compiled code.
 const (
 	iFlag      = 24 // address of the interrupt word
 	iLimit     = 32 // lowest stack pointer allowed
-	iMem0      = 40 // base of memory 0; x27 in compiled code
+	iMem0      = 40 // base of memory 0; rBase in compiled code
 	iJump      = 48 // jump table of the module
 	iRefs      = 56 // references of its own functions, fSize each
 	iModule    = 64 // *Module

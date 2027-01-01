@@ -15,16 +15,9 @@ type asmCase struct {
 }
 
 type gen struct {
+	rng
 	a     Asm
-	seed  uint64
 	cases Vec[asmCase]
-}
-
-func (g *gen) rnd(n int) int {
-	g.seed ^= g.seed << 13
-	g.seed ^= g.seed >> 7
-	g.seed ^= g.seed << 17
-	return int(g.seed >> 8 % uint64(n))
 }
 
 // add records the one instruction just emitted.
@@ -1225,7 +1218,7 @@ func (g *gen) vectors() {
 }
 
 func allCases() Vec[asmCase] {
-	g := gen{seed: 0x9e3779b97f4a7c15}
+	g := gen{rng: rng{seed: 0x9e3779b97f4a7c15}}
 	g.integer()
 	g.branches()
 	g.system()

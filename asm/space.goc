@@ -45,8 +45,8 @@ const releaseSize = 64 << 10
 
 var available sync.Lazy[bool]
 
-// Available reports whether generated code can run in this process: an arm64
-// CPU and a system that allows executable memory. It tries once.
+// Available reports whether generated code can run in this process: a CPU
+// the assembler knows and a system that allows executable memory. It tries once.
 func Available() bool {
 	return *available.Get(func() bool {
 		s := NewCodeSpace(1 << 16)
@@ -63,14 +63,14 @@ func Available() bool {
 
 // NewCodeSpace reserves a region of size bytes, rounded up to whole pages. It
 // takes memory only as code is written. It returns nil if the system refuses
-// or this is not arm64. Install and the like panic if a code object needs a
+// or there is no machine code for this processor. Install and the like panic if a code object needs a
 // direct branch further than 128 MB, which can only happen above DefaultSpace.
 func NewCodeSpace(size int) ?CodeSpace {
 	if size <= 0 || size > 1<<31 {
 		bad("code space size out of range")
 	}
 	page := pageSize()
-	if page == 0 {
+	if page == 0 || !usable() {
 		return nil
 	}
 	size = (size + page - 1) &^ (page - 1)
@@ -164,25 +164,6 @@ func (s *const CodeSpace) check(p uintptr, n int) {
 	}
 }
 
-// Write copies words to p and makes them ready to run. It must stay inside one
-// object that no thread is running.
-func (s *const CodeSpace) Write(p uintptr, words []const uint32) {
-	if len(words) == 0 {
-		return
-	}
-	if p&3 != 0 {
-		bad("code address not aligned")
-	}
-	s.check(p, len(words)*4)
-	s.writing(p, len(words)*4, func() {
-		dst := unsafe.FromAddr[uint32](p + s.alias)
-		for i, w := range words {
-			unsafe(dst.Add(i).Store(w))
-		}
-	})
-	flushCode(p, len(words)*4)
-}
-
 // Install finishes the code, places it at a multiple of Granule, applies its
 // relocations and writes it. It returns the address, 0 if there is no room.
 func (s *const CodeSpace) Install(a *Asm) uintptr { return s.InstallAt(a, Granule) }
@@ -217,32 +198,6 @@ func (s *const CodeSpace) writing(p uintptr, n int, f func()) {
 	}
 }
 
-// PatchWord replaces one instruction atomically. The architecture lets other
-// threads run it meanwhile, seeing the old or the new one, only if both are
-// B, BL, NOP, BRK or another exception instruction; a thread sees the new one
-// at the latest after its next context synchronization (ISB, or a system
-// call). Other instructions may be changed only while nobody runs them.
-func (s *const CodeSpace) PatchWord(p uintptr, w uint32) {
-	if p&3 != 0 {
-		bad("code address not aligned")
-	}
-	s.check(p, 4)
-	s.writing(p, 4, func() {
-		unsafe(unsafe.FromAddr[atomic.Uint32](p + s.alias).Raw()).Store(w)
-	})
-	flushCode(p, 4)
-}
-
-// PatchBranch turns the instruction at p into a branch to target, a BL if link
-// is set. It is false, and nothing changes, if target is out of reach.
-func (s *const CodeSpace) PatchBranch(p, target uintptr, link bool) bool {
-	w, ok := BranchWord(p, target, link)
-	if ok {
-		s.PatchWord(p, w)
-	}
-	return ok
-}
-
 // Patch64 replaces 8 aligned bytes of data atomically: a constant of
 // LoadPatchable, a jump table entry. Threads may be running the code.
 func (s *const CodeSpace) Patch64(p uintptr, v uint64) {
@@ -253,20 +208,4 @@ func (s *const CodeSpace) Patch64(p uintptr, v uint64) {
 	s.writing(p, 8, func() {
 		unsafe(unsafe.FromAddr[atomic.Uint64](p + s.alias).Raw()).Store(v)
 	})
-}
-
-// PatchMov changes the constant of the MovPatchable at p, while nobody runs it.
-func (s *const CodeSpace) PatchMov(p uintptr, v uint64) {
-	s.check(p, 16)
-	var words [4]uint32
-	for i := range 4 {
-		words[i] = movWord(unsafe(unsafe.FromAddr[uint32](p).At(i)), i, v)
-	}
-	s.Write(p, words[:])
-}
-
-// ReadWord returns the instruction at p.
-func (s *const CodeSpace) ReadWord(p uintptr) uint32 {
-	s.check(p, 4)
-	return unsafe(unsafe.FromAddr[uint32](p).Load())
 }

@@ -1,0 +1,10 @@
+package asm
+
+unsafe @extern("gocjs_asm_cpu")
+func cCPU() int32
+
+// usable reports whether the CPU has the instructions the assembler relies on.
+func usable() bool { return cCPU() != 0 }
+
+// HasLSE reports whether there are atomics other than loads and stores.
+func HasLSE() bool { return true }

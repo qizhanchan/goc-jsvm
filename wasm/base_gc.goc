@@ -137,13 +137,13 @@ func (b *baseline) newCell(d uint8, rt uintptr, size int) {
 	b.ools = append(b.ools, ool{kind: oolNewCell, label: l, back: back, pos: int32(b.pos), try: b.try, inl: b.inl, from: int32(size), to: int32(d)})
 	if classes := uintptr(heapClasses.Load()); classes != 0 && size <= int(heapSmall.Load()) {
 		list := asm.Ptr(asm.X16, int64(ld8(classes+uintptr((size+15)>>4)))*8)
-		b.a.Ldr(asm.X17, asm.Ptr(asm.X28, oStore))
+		b.a.Ldr(asm.X17, asm.Ptr(RegInst, oStore))
 		b.a.Ldr(asm.X16, asm.Ptr(asm.X17, sFree))
 		b.a.Ldr(r, list)
 		b.a.Cbz(r, l)
 		b.a.Ldr(asm.X17, asm.Ptr(r, 8))
 		b.a.Str(asm.X17, list)
-		b.a.Ldr(asm.X17, asm.Ptr(asm.X28, oStore))
+		b.a.Ldr(asm.X17, asm.Ptr(RegInst, oStore))
 		b.a.Ldp(asm.X16, asm.X17, asm.Ptr(asm.X17, sHeader))
 		b.a.Str(asm.X16, asm.Ptr(r, 0))
 		b.a.Str(asm.X17, asm.Ptr(r, goWord))
@@ -513,7 +513,7 @@ func (b *baseline) gcCall(m *const Module, op int) {
 	for range n {
 		_ = b.popSlot()
 	}
-	b.a.Mov(asm.X0, asm.X28)
+	b.a.Mov(asm.X0, RegInst)
 	b.a.MovImm(asm.W1, uint64(op))
 	b.a.LoadConst(asm.X2, uint64(8*words))
 	b.a.AddExt(asm.X2, asm.SP, asm.X2, asm.UXTX, 0)

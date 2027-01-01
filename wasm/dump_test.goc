@@ -12,14 +12,6 @@ func (c *const codeState) ptrs() Vec[uintptr] {
 	return r
 }
 
-func words(a, b uintptr) Vec[uint32] {
-	var r Vec[uint32]
-	for p := a; p < b; p += 4 {
-		r = append(r, ld32(p))
-	}
-	return r
-}
-
 // TestDump prints the code of a function: WASM_FILE=x.wasm WASM_FUNC=index.
 func TestDump(t *testing.T) {
 	if os.Getenv("WASM_FUNC") == "" {
@@ -44,5 +36,5 @@ func TestDump(t *testing.T) {
 	for _, x := range c.clauses {
 		t.Logf("clause tag %d at %x", x.tag, x.target)
 	}
-	t.Log(asm.Disasm(words(c.start, c.end), 0))
+	t.Log(asm.DisasmAt(c.start, int(c.end-c.start)))
 }

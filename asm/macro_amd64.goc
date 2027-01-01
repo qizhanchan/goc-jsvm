@@ -1,0 +1,371 @@
+package asm
+
+import "math"
+
+// LoadFloat loads a constant into an S or D register.
+func (a *Asm) LoadFloat(d FReg, v float64) {
+	if d.Size() == 2 {
+		a.LoadFloatBits(d, uint64(math.Float32bits(float32(v))))
+		return
+	}
+	a.LoadFloatBits(d, math.Float64bits(v))
+}
+
+// LoadFloatBits loads the bits of a constant into an S or D register.
+func (a *Asm) LoadFloatBits(d FReg, v uint64) {
+	switch d.Size() {
+	case 3:
+	case 2:
+		v &= 0xffffffff
+	default:
+		badReg()
+	}
+	a.LoadVec(d, v, 0)
+}
+
+// LoadVec loads a 128-bit constant.
+func (a *Asm) LoadVec(d FReg, lo, hi uint64) {
+	p := outF(d, xV)
+	switch {
+	case lo|hi == 0:
+		a.vx(vXor, p, p, rg(p))
+	case lo&hi == ^uint64(0):
+		a.vx(vCmpEqB, p, p, rg(p))
+	case hi == 0:
+		h1 := a.lit8(lo)
+		a.vx(vMovQ, p, 0, h1)
+	default:
+		h2 := a.lit16(lo, hi)
+		a.vx(vMovUps, p, 0, h2)
+	}
+	a.putF(d, p)
+}
+
+// LoadPatchable loads v from a constant of its own. CodeSpace.Patch64 at LitOffset
+// changes it.
+func (a *Asm) LoadPatchable(d Reg, v uint64) Lit {
+	ckX(d)
+	l := a.literal(v, 0, 8, false)
+	p := out(d, rax)
+	a.op(0x8b|oW, p, litOpd(l))
+	a.put(d, p)
+	return l
+}
+
+// Calls out of the code.
+
+func (a *Asm) absolute(target uintptr, link bool) int {
+	if a.atEntry || !a.begun || a.finished {
+		a.settle()
+	}
+	p := len(a.code)
+	for range 12 {
+		a.code = append(a.code, 0x90)
+	}
+	a.relocs = append(a.relocs, Reloc{Target: uint64(target), At: int32(p), Words: 12, Kind: RelocCall, Link: link})
+	if link {
+		a.called()
+	} else {
+		a.stop()
+	}
+	return p
+}
+
+// CallAbs calls code or a goc function anywhere, overwriting X16. It returns where
+// the sequence starts; RetPos is the return address afterwards.
+func (a *Asm) CallAbs(target uintptr) int {
+	p := a.absolute(target, true)
+	a.result0()
+	return p
+}
+
+// CallGo is CallAbs for a goc function whose result may be two words, in X0 and X1.
+func (a *Asm) CallGo(target uintptr) {
+	_ = a.absolute(target, true)
+	a.result0()
+	a.result1()
+}
+
+// JumpAbs jumps to the inside of code anywhere, TailAbs to its start and TailGo to
+// a goc function, which return to LR.
+func (a *Asm) JumpAbs(target uintptr) int { return a.absolute(target, false) }
+
+func (a *Asm) TailAbs(target uintptr) {
+	a.giveBack()
+	_ = a.absolute(target, false)
+}
+
+func (a *Asm) TailGo(target uintptr) {
+	// The result has to be moved.
+	a.giveBack()
+	a.push(5)
+	a.op(0x8b|oW, 5, rg(rsp))
+	_ = a.CallAbs(target)
+	a.pop(5)
+	a.code = append(a.code, 0xc3)
+	a.stop()
+}
+
+func (a *Asm) direct(target uintptr, o uint8, link bool) int {
+	if a.atEntry || !a.begun || a.finished {
+		a.settle()
+	}
+	p := len(a.code)
+	a.code = append(a.code, o)
+	a.put32(0)
+	a.relocs = append(a.relocs, Reloc{Target: uint64(target), At: int32(p), Words: 5, Kind: RelocBranch, Link: link})
+	if link {
+		a.called()
+	} else {
+		a.stop()
+	}
+	return p
+}
+
+// CallCode calls code of the same CodeSpace, JumpCode jumps inside of it and
+// TailCode to its start.
+func (a *Asm) CallCode(target uintptr) int { return a.direct(target, 0xe8, true) }
+func (a *Asm) JumpCode(target uintptr) int { return a.direct(target, 0xe9, false) }
+
+func (a *Asm) TailCode(target uintptr) {
+	a.giveBack()
+	_ = a.direct(target, 0xe9, false)
+}
+
+// Data.
+
+func (a *Asm) Data32(v uint32) int {
+	p := len(a.code)
+	a.put32(int32(v))
+	return p
+}
+
+func (a *Asm) Data64(v uint64) int {
+	p := a.Data32(uint32(v))
+	_ = a.Data32(uint32(v >> 32))
+	return p
+}
+
+// DataLabel is a 64-bit word holding the address of a label once linked.
+func (a *Asm) DataLabel(l Label) int {
+	p := a.Data64(0)
+	a.relocs = append(a.relocs, Reloc{Target: uint64(l), At: int32(p), Words: 8, Kind: RelocLabel})
+	return p
+}
+
+// DataOffset is a signed 32-bit word holding label - base in bytes.
+func (a *Asm) DataOffset(l, base Label) int {
+	p := a.Data32(0)
+	a.rels = append(a.rels, rel32{at: int32(p), label: l, base: base})
+	return p
+}
+
+// Switch jumps to targets[index]; the caller has checked that index, a register of
+// which the low 32 bits count, is in range. It overwrites X16 and tmp.
+func (a *Asm) Switch(index, tmp Reg, targets []const Label) {
+	if tmp.Same(index) {
+		bad("switch needs different registers")
+	}
+	table := a.NewLabel()
+	a.lea(rax, opd{disp: int32(table), kind: okLab}, oW)
+	a.op(0x8b, r11, a.home(index.W()))
+	a.op(0x63|oW, r11, idx(rax, r11, 2, 0))
+	a.alu(aluAdd, rax, rg(r11), oW)
+	a.op(0xff, 4, rg(rax))
+	for _, l := range targets {
+		a.flow(l)
+	}
+	a.stop()
+	a.Bind(table)
+	for _, l := range targets {
+		_ = a.DataOffset(l, table)
+	}
+	a.stop()
+}
+
+// Align pads to a multiple of bytes.
+func (a *Asm) Align(bytes int) {
+	for len(a.code)&(bytes-1) != 0 {
+		a.Nop()
+	}
+}
+
+// MovOffset loads the offset of a label from the start of the code, in units of
+// 1<<OffsetShift bytes.
+func (a *Asm) MovOffset(d Reg, l Label) {
+	p := out(d, rax)
+	a.mov32(p, 0)
+	a.refer(l, len(a.code)-4, true)
+	a.put(d, p)
+}
+
+const OffsetShift = 0
+
+// Real has a bit for every register that is one, X0 to X30 and from bit 32 on D0
+// to D31. The others are memory: no worse than a slot on the stack, but no better
+// to keep something over a call. See gpHome and fpHome.
+const Real uint64 = 0x20380e3f | 0xe00300ff<<32
+
+// CmpMem compares n with a word of memory, which may go to tmp first.
+func (a *Asm) CmpMem(n Reg, m Mem, tmp Reg) {
+	x := a.mem(m, r11, r11)
+	r := a.in(n, rax)
+	a.alu(aluCmp, r, x, wide(n))
+	a.fk = fkSub
+}
+
+// TstMem is TstI for a 32-bit word of memory, which may go to tmp first.
+func (a *Asm) TstMem(m Mem, v uint64, tmp Reg) {
+	x := a.mem(m, r11, r11)
+	if v < 0x80 {
+		a.opI(0xf6, 0, x, 1, int64(v))
+	} else {
+		a.opI(0xf7, 0, x, 4, int64(int32(uint32(v))))
+	}
+	a.fk = fkLogic
+}
+
+// CmpMemI compares w bytes of memory, zero-extended, with v; they and v may go to t1
+// and t2 first. For Byte only EQ, NE and the unsigned conditions may follow, and v is
+// less than 256; for Dword v has 31 bits at most.
+func (a *Asm) CmpMemI(w Width, m Mem, v uint64, t1, t2 Reg) {
+	x := a.mem(m, r11, r11)
+	switch w {
+	case Byte:
+		a.opI(0x80, 7, x, 1, int64(v))
+	case Half: // a 16-bit constant would be slow to decode
+		a.op(0xb7|m0F, rax, x)
+		a.aluI(aluCmp, rg(rax), int64(v), 0)
+	case Word:
+		a.aluI(aluCmp, x, int64(int32(uint32(v))), 0)
+	default:
+		a.aluI(aluCmp, x, int64(v), oW)
+	}
+	a.fk = fkSub
+}
+
+// LdrElem loads word i, 32 bits of a register, of those from off bytes behind base on;
+// tmp may be used for it. StrElem stores one.
+func (a *Asm) LdrElem(d, base Reg, off int64, i, tmp Reg) {
+	b := a.in(base, rax)
+	x := a.extended(i.W(), UXTW, r11)
+	p := out(d, rax)
+	a.op(0x8b|wide(d), p, idx(b, x.base, 3, int32(off)))
+	a.put(d, p)
+}
+
+func (a *Asm) StrElem(v, base Reg, off int64, i, tmp Reg) {
+	b := a.in(base, rax)
+	x := a.extended(i.W(), UXTW, r11)
+	m := idx(b, x.base, 3, int32(off))
+	if b == rax && !isZR(v) && !inPlace(v) {
+		a.lea(r11, m, oW)
+		m = at(r11, 0)
+	}
+	a.storeAt(v, widthOf(v), m)
+}
+
+// MulOv is d = n * m for 32-bit registers and jumps if that is more than an int32;
+// t may be used for it.
+func (a *Asm) MulOv(d, n, m, t Reg, over Label) {
+	a.load(rax, n)
+	y := a.src(m, r11)
+	a.op(0xaf|m0F, rax, y)
+	a.fk = fkSub // as far as the overflow goes
+	a.Bcond(VS, over)
+	a.clobber()
+	a.put(d, rax)
+}
+
+// FcvtzsAny is Fcvtzs for who finds out if the number fitted, by converting back: NaN
+// and numbers out of range give 0 or something with different bits at the top or the
+// least number, which is not equal to them, except for 2^63 as an int64.
+func (a *Asm) FcvtzsAny(d Reg, n FReg) {
+	ckF(n, n)
+	pp := uint32(pF3)
+	if n.Size() == 3 {
+		pp = pF2
+	}
+	x := a.inF(n, xV)
+	p := out(d, rax)
+	a.vx(0x2c|m0F|pp|wide(d), p, 0, rg(x))
+	a.put(d, p)
+}
+
+// AddK adds any constant, which may go to tmp first.
+func (a *Asm) AddK(d, n Reg, v int64, tmp Reg) {
+	ck2(d, n)
+	b := a.in(n, rax)
+	a.mov64(r11, uint64(v))
+	p := out(d, rax)
+	a.lea(p, idx(b, r11, 0, 0), wide(d))
+	a.put(d, p)
+}
+
+// AndK, OrrK and EorK take any 32-bit constant, which may go to tmp first.
+func (a *Asm) AndK(d, n Reg, v uint32, tmp Reg) { a.AndI(d, n, uint64(v)) }
+func (a *Asm) OrrK(d, n Reg, v uint32, tmp Reg) { a.OrrI(d, n, uint64(v)) }
+func (a *Asm) EorK(d, n Reg, v uint32, tmp Reg) { a.EorI(d, n, uint64(v)) }
+
+// CbnzMem jumps if a 32-bit word of memory, which may go to tmp first, is not 0.
+func (a *Asm) CbnzMem(m Mem, tmp Reg, l Label) {
+	x := a.mem(m, r11, r11)
+	a.opI(0x83, 7, x, 1, 0)
+	a.fk = fkSub
+	a.Bcond(NE, l)
+}
+
+// CopyPairs copies n > 0 words from src to dst, and one more if n is odd; all
+// its registers are changed.
+func (a *Asm) CopyPairs(dst, src, n, t0, t1, t2, t3 Reg) {
+	d := a.in(dst, rax)
+	s := a.in(src, r11)
+	top := a.Here()
+	a.vx(vMovUps, xV, 0, at(s, 0))
+	a.vx(vMovUpsTo, xV, 0, at(d, 0))
+	a.lea(s, at(s, 16), wide(src))
+	a.lea(d, at(d, 16), wide(dst))
+	a.aluI(aluSub, a.home(n), 2, wide(n))
+	a.fk = fkSub
+	a.Bcond(GT, top)
+}
+
+// ExactAccess says that every instruction is one: a memory access is where the
+// code was when it was asked for. Here it may be a little behind.
+const ExactAccess = false
+
+// FastCcmp says whether Ccmp is one instruction, better than another branch.
+const FastCcmp = false
+
+// BranchSlot is a branch that takes SlotSize bytes and that PatchBranch can send
+// elsewhere while other threads run it. The first one of a table needs an
+// address that is a multiple of SlotSize.
+func (a *Asm) BranchSlot(l Label) {
+	if len(a.code)&7 != 0 {
+		bad("a branch slot is not aligned")
+	}
+	a.begun = true
+	a.atEntry = false
+	a.code = append(a.code, 0xe9)
+	p := len(a.code)
+	a.put32(0)
+	a.refer(l, p, false)
+	a.raw(0x0f, 0x1f, 0x00)
+	a.stop()
+}
+
+const SlotSize = 8
+
+// FrameSP sets SP to so many bytes below FP, a multiple of 16 that SetFrameSP
+// gives later for the place that FrameSP returns.
+func (a *Asm) FrameSP() int {
+	a.op(0x8d|oW, rsp, at(5, -1<<20))
+	return len(a.code) - 4
+}
+
+func (a *Asm) SetFrameSP(p int, size int32) { a.set32(p, -size) }
+
+// IsAddImm and IsLogicalImm tell whether an immediate needs no register.
+func IsAddImm(v int64) bool { return fits32(v) }
+
+func IsLogicalImm(v uint64, is64 bool) bool { return !is64 || fits32(int64(v)) }

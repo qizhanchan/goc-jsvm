@@ -1,0 +1,1634 @@
+package asm
+
+// Integer instructions. For the operands of the methods see int_arm64.goc.
+
+func wide(r Reg) uint32 {
+	if r.Is64() {
+		return oW
+	}
+	return 0
+}
+
+// keep tells whether the flags may still be of use.
+func (a *const Asm) keep() bool { return a.fk > fkLost }
+
+// clobber notes that an instruction has changed the flags.
+func (a *Asm) clobber() {
+	if a.fk != fkNone {
+		a.fk = fkLost
+	}
+}
+
+// in returns a register with the value of r: its own, or s after a load.
+func (a *Asm) in(r Reg, s uint8) uint8 {
+	if isZR(r) {
+		a.mov32(s, 0)
+		return s
+	}
+	h := a.home(r)
+	if h.kind == okReg {
+		return h.base
+	}
+	a.op(0x8b|wide(r), s, h)
+	return s
+}
+
+// load copies r to s in any case.
+func (a *Asm) load(s uint8, r Reg) {
+	if isZR(r) {
+		a.mov32(s, 0)
+		return
+	}
+	a.movTo(s, a.home(r), wide(r))
+}
+
+// loadOp is load for an operation of the same width that follows: the upper half
+// of a register need not be cleared before.
+func (a *Asm) loadOp(s uint8, r Reg) {
+	if !isZR(r) {
+		if h := a.home(r); h.kind == okReg && h.base == s {
+			return
+		}
+	}
+	a.load(s, r)
+}
+
+func (a *Asm) movTo(s uint8, m opd, w uint32) {
+	if m.kind == okReg && m.base == s && w != 0 {
+		return
+	}
+	a.op(0x8b|w, s, m)
+}
+
+// src returns r as an operand; the zero register goes to s.
+func (a *Asm) src(r Reg, s uint8) opd {
+	if isZR(r) {
+		a.mov32(s, 0)
+		return rg(s)
+	}
+	return a.home(r)
+}
+
+// out returns the register to compute d in: its own, or s. put then stores it.
+func out(d Reg, s uint8) uint8 {
+	if isZR(d) {
+		return s
+	}
+	if h := fixedHome(d); h.kind == okReg {
+		return h.base
+	}
+	return s
+}
+
+func (a *Asm) put(d Reg, r uint8) {
+	if isZR(d) {
+		return
+	}
+	h := a.target(d)
+	if h.kind == okReg {
+		if h.base != r {
+			a.op(0x8b|oW, h.base, rg(r))
+		}
+		return
+	}
+	a.op(0x89|oW, r, h)
+}
+
+// mov32 leaves the flags alone, as xor would not.
+func (a *Asm) mov32(r uint8, v uint32) {
+	a.imm32At(r, v)
+}
+
+func (a *Asm) imm32At(r uint8, v uint32) {
+	if a.atEntry || !a.begun || a.finished {
+		a.settle()
+	}
+	from := len(a.code)
+	if r >= 8 {
+		a.code = append(a.code, 0x41)
+	}
+	a.code = append(a.code, 0xb8|r&7)
+	a.put32(int32(v))
+	a.still(from, r)
+}
+
+func (a *Asm) mov64(r uint8, v uint64) {
+	switch {
+	case v>>32 == 0:
+		a.mov32(r, uint32(v))
+	case int64(v) == int64(int32(v)):
+		a.opI(0xc7|oW, 0, rg(r), 4, int64(v))
+	default:
+		if a.atEntry || !a.begun || a.finished {
+			a.settle()
+		}
+		from := len(a.code)
+		a.code = append(a.code, 0x48|r>>3)
+		a.code = append(a.code, 0xb8|r&7)
+		a.put32(int32(uint32(v)))
+		a.put32(int32(uint32(v >> 32)))
+		a.still(from, r)
+	}
+}
+
+func fits32(v int64) bool { return v == int64(int32(v)) }
+
+// MovImm loads an immediate. It leaves the flags alone.
+func (a *Asm) MovImm(d Reg, v uint64) {
+	ck1(d)
+	if !d.Is64() {
+		v &= 0xffffffff
+	}
+	if isZR(d) {
+		return
+	}
+	h := a.target(d)
+	if h.kind == okReg {
+		a.mov64(h.base, v)
+	} else if fits32(int64(v)) {
+		a.opI(0xc7|oW, 0, h, 4, int64(v))
+	} else {
+		a.mov64(rax, v)
+		a.put(d, rax)
+	}
+}
+
+func (a *Asm) LoadConst(d Reg, v uint64) { a.MovImm(d, v) }
+
+// Mov copies a register, SP included. A W move clears the upper half.
+func (a *Asm) Mov(d, n Reg) {
+	if (d^n)&32 != 0 {
+		badReg()
+	}
+	if isZR(d) {
+		return
+	}
+	if isZR(n) {
+		a.MovImm(d, 0)
+		return
+	}
+	hn := a.home(n)
+	hd := a.target(d)
+	switch {
+	case hd.kind == okReg:
+		a.movTo(hd.base, hn, wide(d))
+	case hn.kind == okReg && d.Is64():
+		a.op(0x89|oW, hn.base, hd)
+	default:
+		a.op(0x8b|wide(d), rax, hn)
+		a.op(0x89|oW, rax, hd)
+	}
+}
+
+func (a *Asm) lea(d uint8, m opd, w uint32) { a.op(0x8d|w, d, m) }
+
+func idx(base, index, scale uint8, off int32) opd {
+	if index == rsp {
+		if scale != 0 {
+			bad("SP cannot be scaled")
+		}
+		base, index = index, base
+	}
+	return opd{base: base, index: index, scale: scale, disp: off, kind: okMem}
+}
+
+// Shifts of a scratch register or into one by a constant.
+
+const (
+	shL uint8 = 4 // the digits of the opcode
+	shR uint8 = 5
+	shA uint8 = 7
+)
+
+func shiftDigit(s Shift) uint8 {
+	return [4]uint8{shL, shR, shA, 1}[int(s)]
+}
+
+// shiftTo is d = m shifted. While the flags are needed it uses instructions that
+// leave them alone and tmp, which may be d but not in m.
+func (a *Asm) shiftTo(d uint8, m opd, s Shift, n uint, w uint32, tmp uint8) {
+	if n == 0 {
+		a.movTo(d, m, w)
+		return
+	}
+	if s == ROR {
+		a.vxI(0xf0|m3A|pF2|w, d, 0, m, uint8(n))
+		return
+	}
+	if m.kind == okReg && s == LSL && n <= 3 && (a.keep() || m.base != d) {
+		if n == 1 {
+			a.lea(d, idx(m.base, m.base, 0, 0), w)
+		} else {
+			a.lea(d, opd{base: 5, index: m.base, scale: uint8(n), kind: okScaled}, w)
+		}
+		return
+	}
+	if a.keep() {
+		a.mov32(tmp, uint32(n))
+		a.shiftX(d, m, s, tmp, w)
+		return
+	}
+	if m.kind != okReg || m.base != d {
+		a.movTo(d, m, w)
+	}
+	a.clobber()
+	if n == 1 {
+		a.op(0xd1|w, shiftDigit(s), rg(d))
+		return
+	}
+	a.opI(0xc1|w, shiftDigit(s), rg(d), 1, int64(n))
+}
+
+// shiftX is d = m shifted by a register; the flags stay.
+func (a *Asm) shiftX(d uint8, m opd, s Shift, count uint8, w uint32) {
+	o := [3]uint32{0xf7 | m38 | p66, 0xf7 | m38 | pF2, 0xf7 | m38 | pF3}[int(s)]
+	a.vx(o|w, d, count, m)
+}
+
+// shifted returns the operand m shifted; it may be in s then.
+func (a *Asm) shifted(m Reg, sh Shift, n uint, s uint8) opd {
+	if n == 0 || isZR(m) {
+		return a.src(m, s)
+	}
+	a.shiftTo(s, a.home(m), sh, n, wide(m), s)
+	return rg(s)
+}
+
+// extended returns the operand m extended to 64 bits (or 32, for the width of d)
+// in s, before any shift.
+func (a *Asm) extended(m Reg, e Extend, s uint8) opd {
+	if isZR(m) {
+		return a.src(m, s)
+	}
+	h := a.home(m)
+	switch e {
+	case UXTB:
+		a.op(0xb6|m0F|oRmB, s, h)
+	case UXTH:
+		a.op(0xb7|m0F, s, h)
+	case UXTW:
+		a.op(0x8b, s, h)
+	case SXTB:
+		a.op(0xbe|m0F|oW|oRmB, s, h)
+	case SXTH:
+		a.op(0xbf|m0F|oW, s, h)
+	case SXTW:
+		a.op(0x63|oW, s, h)
+	default:
+		return h
+	}
+	return rg(s)
+}
+
+// Additive.
+
+const (
+	aluAdd uint32 = 0x03
+	aluOr  uint32 = 0x0b
+	aluAnd uint32 = 0x23
+	aluSub uint32 = 0x2b
+	aluXor uint32 = 0x33
+	aluCmp uint32 = 0x3b
+)
+
+// alu is d op= m, or with a constant.
+func (a *Asm) alu(o uint32, d uint8, m opd, w uint32) { a.op(o|w, d, m) }
+
+func (a *Asm) aluI(o uint32, d opd, v int64, w uint32) {
+	digit := uint8(o >> 3 & 7)
+	if v >= -128 && v < 128 {
+		a.opI(0x83|w, digit, d, 1, v)
+		return
+	}
+	a.opI(0x81|w, digit, d, 4, v)
+}
+
+func uses(m opd, r uint8) bool {
+	switch m.kind {
+	case okReg:
+		return m.base == r
+	case okMem:
+		return m.base == r || m.index == r
+	}
+	return false
+}
+
+// two is d = n op m, setting the flags of x86. m may be r11, not rax.
+func (a *Asm) two(o uint32, d, n Reg, m opd, w uint32) {
+	p := out(d, rax)
+	if uses(m, p) && !(n.Same(d) && !isZR(n)) {
+		p = rax
+	}
+	a.loadOp(p, n)
+	a.alu(o, p, m, w)
+	a.put(d, p)
+}
+
+func (a *Asm) addsub(o uint32, flags bool, d, n Reg, m opd) {
+	w := wide(d)
+	k := fkAdd
+	if o == aluSub {
+		k = fkSub
+	}
+	if flags {
+		if isZR(d) {
+			if o == aluSub {
+				r := a.in(n, rax)
+				a.alu(aluCmp, r, m, w)
+			} else {
+				a.load(rax, n)
+				a.alu(o, rax, m, w)
+			}
+		} else {
+			a.two(o, d, n, m, w)
+		}
+		a.fk = k
+		return
+	}
+	if o == aluAdd {
+		p := out(d, rax)
+		if !a.keep() && d.Same(n) && p != rax {
+			a.clobber()
+			a.alu(o, p, m, w)
+			return
+		}
+		if m.kind != okReg && !a.keep() {
+			a.two(o, d, n, m, w)
+			a.clobber()
+			return
+		}
+		r := a.in(n, rax)
+		if m.kind != okReg {
+			a.op(0x8b|w, r11, m)
+			m = rg(r11)
+		}
+		a.lea(p, idx(r, m.base, 0, 0), w)
+		a.put(d, p)
+		return
+	}
+	if a.keep() {
+		if !(m.kind == okReg && m.base == r11) {
+			a.op(0x8b|w, r11, m)
+		}
+		a.op(0xf7|w, 2, rg(r11)) // not
+		p := out(d, rax)
+		r := a.in(n, rax)
+		a.lea(p, idx(r, r11, 0, 1), w)
+		a.put(d, p)
+		return
+	}
+	a.two(o, d, n, m, w)
+	a.clobber()
+}
+
+func (a *Asm) addsubReg(o uint32, flags bool, d, n, m Reg, s Shift, amount uint) {
+	if s == ROR || amount >= regBits(d) {
+		bad("shift out of range")
+	}
+	if (d^n)&32 != 0 || (d^m)&32 != 0 || isSP(m) {
+		badReg()
+	}
+	if flags {
+		a.fk = fkNone
+	}
+	if !flags && o == aluAdd && s == LSL && amount > 0 && amount <= 3 && !isZR(m) {
+		// One lea.
+		r := a.in(n, rax)
+		x := a.in(m, r11)
+		p := out(d, rax)
+		a.lea(p, opd{base: r, index: x, scale: uint8(amount), kind: okMem}, wide(d))
+		a.put(d, p)
+		return
+	}
+	x := a.shifted(m, s, amount, r11)
+	a.addsub(o, flags, d, n, x)
+}
+
+func isSP(r Reg) bool { return r&95 == SP }
+
+func (a *Asm) addsubExt(o uint32, flags bool, d, n, m Reg, e Extend, amount uint) {
+	if amount > 4 {
+		badReg()
+	}
+	if flags {
+		a.fk = fkNone
+	}
+	x := a.extended(m, e, r11)
+	if amount > 0 {
+		a.shiftTo(r11, x, LSL, amount, wide(d), rax)
+		x = rg(r11)
+	}
+	a.addsub(o, flags, d, n, x)
+}
+
+func (a *Asm) addsubImm(o uint32, flags bool, d, n Reg, v int64) {
+	if (d^n)&32 != 0 {
+		badReg()
+	}
+	w := wide(d)
+	if w == 0 {
+		v = int64(int32(v))
+	}
+	if !flags && o == aluSub && v != -v {
+		o, v = aluAdd, -v
+	}
+	if !fits32(v) {
+		a.mov64(r11, uint64(v))
+		a.addsub(o, flags, d, n, rg(r11))
+		return
+	}
+	if !flags {
+		if v == 0 {
+			a.Mov(d, n)
+			return
+		}
+		if o == aluSub { // the least number: adding it is the same
+			o = aluAdd
+		}
+		p := out(d, rax)
+		if !a.keep() && d.Same(n) && p != rax {
+			a.clobber()
+			a.aluI(o, rg(p), v, w)
+			return
+		}
+		r := a.in(n, rax)
+		a.lea(p, at(r, int32(v)), w)
+		a.put(d, p)
+		return
+	}
+	k := fkAdd
+	if o == aluSub {
+		k = fkSub
+	}
+	if isZR(d) && o == aluSub {
+		x := a.src(n, rax)
+		if v == 0 && x.kind == okReg {
+			a.op(0x85|w, x.base, x)
+		} else {
+			a.aluI(aluCmp, x, v, w)
+		}
+		a.fk = k
+		return
+	}
+	p := out(d, rax)
+	a.loadOp(p, n)
+	a.aluI(o, rg(p), v, w)
+	a.put(d, p)
+	a.fk = k
+}
+
+func (a *Asm) Add(d, n, m Reg)  { a.addsubReg(aluAdd, false, d, n, m, LSL, 0) }
+func (a *Asm) Adds(d, n, m Reg) { a.addsubReg(aluAdd, true, d, n, m, LSL, 0) }
+func (a *Asm) Sub(d, n, m Reg)  { a.addsubReg(aluSub, false, d, n, m, LSL, 0) }
+func (a *Asm) Subs(d, n, m Reg) { a.addsubReg(aluSub, true, d, n, m, LSL, 0) }
+
+func (a *Asm) AddSh(d, n, m Reg, s Shift, amount uint)  { a.addsubReg(aluAdd, false, d, n, m, s, amount) }
+func (a *Asm) AddsSh(d, n, m Reg, s Shift, amount uint) { a.addsubReg(aluAdd, true, d, n, m, s, amount) }
+func (a *Asm) SubSh(d, n, m Reg, s Shift, amount uint)  { a.addsubReg(aluSub, false, d, n, m, s, amount) }
+func (a *Asm) SubsSh(d, n, m Reg, s Shift, amount uint) { a.addsubReg(aluSub, true, d, n, m, s, amount) }
+
+func (a *Asm) AddExt(d, n, m Reg, e Extend, amount uint)  { a.addsubExt(aluAdd, false, d, n, m, e, amount) }
+func (a *Asm) SubExt(d, n, m Reg, e Extend, amount uint)  { a.addsubExt(aluSub, false, d, n, m, e, amount) }
+func (a *Asm) SubsExt(d, n, m Reg, e Extend, amount uint) { a.addsubExt(aluSub, true, d, n, m, e, amount) }
+
+func (a *Asm) AddI(d, n Reg, v int64)  { a.addsubImm(aluAdd, false, d, n, v) }
+func (a *Asm) AddsI(d, n Reg, v int64) { a.addsubImm(aluAdd, true, d, n, v) }
+func (a *Asm) SubI(d, n Reg, v int64)  { a.addsubImm(aluSub, false, d, n, v) }
+func (a *Asm) SubsI(d, n Reg, v int64) { a.addsubImm(aluSub, true, d, n, v) }
+
+func (a *Asm) Cmp(n, m Reg)                           { a.Subs(zr(n), n, m) }
+func (a *Asm) CmpI(n Reg, v int64)                    { a.SubsI(zr(n), n, v) }
+func (a *Asm) CmpSh(n, m Reg, s Shift, amount uint)   { a.SubsSh(zr(n), n, m, s, amount) }
+func (a *Asm) CmpExt(n, m Reg, e Extend, amount uint) { a.SubsExt(zr(n), n, m, e, amount) }
+func (a *Asm) Cmn(n, m Reg)                           { a.Adds(zr(n), n, m) }
+func (a *Asm) CmnI(n Reg, v int64)                    { a.AddsI(zr(n), n, v) }
+
+func (a *Asm) Neg(d, m Reg) { a.Sub(d, zr(d), m) }
+
+// Logical.
+
+func (a *Asm) logic(o uint32, flags, not bool, d, n, m Reg, s Shift, amount uint) {
+	ck3(d, n, m)
+	w := wide(d)
+	if flags {
+		a.fk = fkNone
+	}
+	x := a.shifted(m, s, amount, r11)
+	if not {
+		a.movTo(r11, x, w)
+		a.op(0xf7|w, 2, rg(r11))
+		x = rg(r11)
+	}
+	if isZR(n) && !flags && (o == aluOr || o == aluXor) {
+		p := out(d, rax)
+		a.movTo(p, x, w)
+		if w == 0 && x.kind == okReg && x.base == p {
+			a.op(0x8b, p, rg(p))
+		}
+		a.put(d, p)
+		return
+	}
+	if flags && isZR(d) {
+		r := a.in(n, rax)
+		a.op(0x85|w, r, x)
+		a.fk = fkLogic
+		return
+	}
+	p := out(d, rax)
+	if x.kind == okReg && x.base == p && p != rax {
+		// d = m, the order does not matter.
+		y := a.src(n, rax)
+		a.alu(o, p, y, w)
+	} else {
+		a.two(o, d, n, x, w)
+	}
+	if flags {
+		a.fk = fkLogic
+	} else {
+		a.clobber()
+	}
+}
+
+func (a *Asm) And(d, n, m Reg)  { a.logic(aluAnd, false, false, d, n, m, LSL, 0) }
+func (a *Asm) Orr(d, n, m Reg)  { a.logic(aluOr, false, false, d, n, m, LSL, 0) }
+func (a *Asm) Eor(d, n, m Reg)  { a.logic(aluXor, false, false, d, n, m, LSL, 0) }
+func (a *Asm) Ands(d, n, m Reg) { a.logic(aluAnd, true, false, d, n, m, LSL, 0) }
+func (a *Asm) Bic(d, n, m Reg)  { a.logic(aluAnd, false, true, d, n, m, LSL, 0) }
+func (a *Asm) Orn(d, n, m Reg)  { a.logic(aluOr, false, true, d, n, m, LSL, 0) }
+
+func (a *Asm) AndSh(d, n, m Reg, s Shift, amount uint) { a.logic(aluAnd, false, false, d, n, m, s, amount) }
+func (a *Asm) OrrSh(d, n, m Reg, s Shift, amount uint) { a.logic(aluOr, false, false, d, n, m, s, amount) }
+func (a *Asm) EorSh(d, n, m Reg, s Shift, amount uint) { a.logic(aluXor, false, false, d, n, m, s, amount) }
+func (a *Asm) TstSh(n, m Reg, s Shift, amount uint)    { a.logic(aluAnd, true, false, zr(n), n, m, s, amount) }
+
+func (a *Asm) Tst(n, m Reg) { a.Ands(zr(n), n, m) }
+func (a *Asm) Mvn(d, m Reg) { a.Orn(d, zr(d), m) }
+
+// oneBit returns the number of the only bit of v, or -1.
+func oneBit(v uint64) int {
+	if v == 0 || v&(v-1) != 0 {
+		return -1
+	}
+	n := 0
+	for v&1 == 0 {
+		v >>= 1
+		n++
+	}
+	return n
+}
+
+func (a *Asm) logicImm(o uint32, d, n Reg, v uint64) {
+	if (d^n)&32 != 0 {
+		badReg()
+	}
+	w := wide(d)
+	if w == 0 {
+		v &= 0xffffffff
+	}
+	p := out(d, rax)
+	if o == aluAnd {
+		// Without the flags where that is possible.
+		switch v {
+		case 0xff:
+			h1 := a.src(n, rax)
+			a.op(0xb6|m0F|oRmB, p, h1)
+			a.put(d, p)
+			return
+		case 0xffff:
+			h2 := a.src(n, rax)
+			a.op(0xb7|m0F, p, h2)
+			a.put(d, p)
+			return
+		case 0xffffffff:
+			h3 := a.src(n, rax)
+			a.op(0x8b, p, h3)
+			a.put(d, p)
+			return
+		}
+		if v>>32 == 0 {
+			w = 0
+		}
+	}
+	a.loadOp(p, n)
+	b := -1
+	if o != aluAnd {
+		b = oneBit(v)
+	} else {
+		b = oneBit(^v)
+	}
+	switch {
+	case w == 0:
+		a.aluI(o, rg(p), int64(int32(uint32(v))), 0)
+	case fits32(int64(v)):
+		a.aluI(o, rg(p), int64(v), w)
+	case b >= 0:
+		digit := uint8(5) // bts, btr, btc
+		if o == aluAnd {
+			digit = 6
+		} else if o == aluXor {
+			digit = 7
+		}
+		a.opI(0xba|m0F|w, digit, rg(p), 1, int64(b))
+	default:
+		h4 := a.lit8(v)
+		a.alu(o, p, h4, w)
+	}
+	a.put(d, p)
+	a.clobber()
+}
+
+func (a *Asm) AndI(d, n Reg, v uint64) { a.logicImm(aluAnd, d, n, v) }
+func (a *Asm) OrrI(d, n Reg, v uint64) { a.logicImm(aluOr, d, n, v) }
+func (a *Asm) EorI(d, n Reg, v uint64) { a.logicImm(aluXor, d, n, v) }
+
+func (a *Asm) TstI(n Reg, v uint64) {
+	w := wide(n)
+	if w == 0 {
+		v &= 0xffffffff
+	}
+	switch {
+	case v < 1<<31 || w == 0:
+		m := a.src(n, rax)
+		if v < 0x80 && (m.kind != okReg || m.base < 4) {
+			a.opI(0xf6|oRmB, 0, m, 1, int64(v))
+		} else {
+			a.opI(0xf7, 0, m, 4, int64(int32(uint32(v))))
+		}
+	case fits32(int64(v)):
+		h1 := a.src(n, rax)
+		a.opI(0xf7|w, 0, h1, 4, int64(v))
+	default:
+		r := a.in(n, rax)
+		h2 := a.lit8(v)
+		a.op(0x85|w, r, h2)
+	}
+	a.fk = fkLogic
+}
+
+// Movz and Movk take a 16-bit immediate and a shift of 0, 16, 32 or 48.
+func (a *Asm) Movz(d Reg, v uint32, shift uint) { a.MovImm(d, uint64(v)<<shift) }
+
+func (a *Asm) Movk(d Reg, v uint32, shift uint) {
+	ck1(d)
+	if v > 0xffff || shift&15 != 0 || shift >= regBits(d) {
+		bad("move immediate out of range")
+	}
+	w := wide(d)
+	p := out(d, rax)
+	a.load(p, d)
+	if shift != 0 {
+		a.vxI(0xf0|m3A|pF2|w, p, 0, rg(p), uint8(shift))
+	}
+	// mov r16, imm16
+	a.opI(0xc7|p66, 0, rg(p), 2, int64(v))
+	if shift != 0 {
+		a.vxI(0xf0|m3A|pF2|w, p, 0, rg(p), uint8(regBits(d)-shift))
+	}
+	a.put(d, p)
+}
+
+// Multiply and divide.
+
+func (a *Asm) Mul(d, n, m Reg) {
+	ck3(d, n, m)
+	w := wide(d)
+	if out(d, rax) == rax || !uses(a.src(m, r11), out(d, rax)) {
+		h1 := a.src(m, r11)
+		a.two(0xaf|m0F, d, n, h1, w)
+	} else {
+		// d = m
+		h2 := a.src(n, r11)
+		a.two(0xaf|m0F, d, m, h2, w)
+	}
+	a.clobber()
+}
+
+// product leaves n*m in rax.
+func (a *Asm) product(n, m Reg, w uint32) {
+	a.load(rax, n)
+	h1 := a.src(m, r11)
+	a.op(0xaf|m0F|w, rax, h1)
+	a.clobber()
+}
+
+func (a *Asm) Madd(d, n, m, ra Reg) {
+	ck3(d, n, m)
+	w := wide(d)
+	a.product(n, m, w)
+	h1 := a.src(ra, r11)
+	a.alu(aluAdd, rax, h1, w)
+	a.put(d, rax)
+}
+
+func (a *Asm) Msub(d, n, m, ra Reg) {
+	ck3(d, n, m)
+	w := wide(d)
+	a.product(n, m, w)
+	a.op(0xf7|w, 3, rg(rax)) // neg
+	h1 := a.src(ra, r11)
+	a.alu(aluAdd, rax, h1, w)
+	a.put(d, rax)
+}
+
+func (a *Asm) Smull(d, n, m Reg) {
+	ckX(d)
+	ckW(n)
+	ckW(m)
+	h1 := a.src(n, rax)
+	a.op(0x63|oW, rax, h1)
+	h2 := a.src(m, r11)
+	a.op(0x63|oW, r11, h2)
+	a.op(0xaf|m0F|oW, rax, rg(r11))
+	a.clobber()
+	a.put(d, rax)
+}
+
+func (a *Asm) Umull(d, n, m Reg) {
+	ckX(d)
+	h1 := a.src(n, rax)
+	a.op(0x8b, rax, h1)
+	h2 := a.src(m, r11)
+	a.op(0x8b, r11, h2)
+	a.op(0xaf|m0F|oW, rax, rg(r11))
+	a.clobber()
+	a.put(d, rax)
+}
+
+func (a *Asm) mulHigh(digit uint8, d, n, m Reg) {
+	ckX(d)
+	ck3(d, n, m)
+	x := a.src(m, r11)
+	if x.kind == okReg && x.base == rdx {
+		x = rg(r11)
+	}
+	if x.kind == okReg && x.base == r11 {
+		a.load(r11, m)
+		a.op(0x89|oW, rdx, word(fileTemp))
+	} else {
+		a.op(0x89|oW, rdx, word(fileTemp))
+	}
+	a.load(rax, n)
+	a.op(0xf7|oW, digit, x)
+	a.op(0x8b|oW, rax, rg(rdx))
+	a.op(0x8b|oW, rdx, word(fileTemp))
+	a.clobber()
+	a.put(d, rax)
+}
+
+func (a *Asm) Smulh(d, n, m Reg) { a.mulHigh(5, d, n, m) }
+func (a *Asm) Umulh(d, n, m Reg) { a.mulHigh(4, d, n, m) }
+
+func (a *Asm) divide(signed bool, d, n, m Reg) {
+	ck3(d, n, m)
+	w := wide(d)
+	a.load(r11, m)
+	a.load(rax, n)
+	a.op(0x89|oW, rdx, word(fileTemp))
+	a.op(0x85|w, r11, rg(r11))
+	zero := a.skip(ccE)
+	done := -1
+	if signed {
+		a.aluI(aluCmp, rg(r11), -1, w)
+		plain := a.skip(ccNE)
+		a.op(0xf7|w, 3, rg(rax)) // neg
+		done = a.skip(always)
+		a.land(plain)
+		a.sign(w)
+		a.op(0xf7|w, 7, rg(r11))
+	} else {
+		a.alu(aluXor, rdx, rg(rdx), 0)
+		a.op(0xf7|w, 6, rg(r11))
+	}
+	end := a.skip(always)
+	a.land(zero)
+	a.alu(aluXor, rax, rg(rax), 0)
+	a.land(end)
+	if done >= 0 {
+		a.land(done)
+	}
+	a.op(0x8b|oW, rdx, word(fileTemp))
+	a.clobber()
+	a.put(d, rax)
+}
+
+// sign is cdq or cqo.
+func (a *Asm) sign(w uint32) {
+	if w != 0 {
+		a.code = append(a.code, 0x48)
+	}
+	a.code = append(a.code, 0x99)
+}
+
+func (a *Asm) Sdiv(d, n, m Reg) { a.divide(true, d, n, m) }
+func (a *Asm) Udiv(d, n, m Reg) { a.divide(false, d, n, m) }
+
+// Shifts. By register they use the amount modulo the width.
+
+func (a *Asm) shiftReg(s Shift, d, n, m Reg) {
+	ck3(d, n, m)
+	c := a.in(m, r11)
+	p := out(d, rax)
+	h1 := a.src(n, rax)
+	a.shiftX(p, h1, s, c, wide(d))
+	a.put(d, p)
+}
+
+func (a *Asm) Lsl(d, n, m Reg) { a.shiftReg(LSL, d, n, m) }
+func (a *Asm) Lsr(d, n, m Reg) { a.shiftReg(LSR, d, n, m) }
+func (a *Asm) Asr(d, n, m Reg) { a.shiftReg(ASR, d, n, m) }
+
+func (a *Asm) Ror(d, n, m Reg) {
+	ck3(d, n, m)
+	a.load(rax, n)
+	a.load(r11, m)
+	a.op(0x87|oW, rcx, rg(r11)) // xchg
+	a.op(0xd3|wide(d), 1, rg(rax))
+	a.op(0x8b|oW, rcx, rg(r11))
+	a.clobber()
+	a.put(d, rax)
+}
+
+func (a *Asm) shiftI(s Shift, d, n Reg, amount uint) {
+	ck2(d, n)
+	amount = shiftIn(amount, regBits(d))
+	p := out(d, rax)
+	m := a.src(n, rax)
+	a.shiftTo(p, m, s, amount, wide(d), r11)
+	a.put(d, p)
+}
+
+func (a *Asm) LslI(d, n Reg, amount uint) { a.shiftI(LSL, d, n, amount) }
+func (a *Asm) LsrI(d, n Reg, amount uint) { a.shiftI(LSR, d, n, amount) }
+func (a *Asm) AsrI(d, n Reg, amount uint) { a.shiftI(ASR, d, n, amount) }
+func (a *Asm) RorI(d, n Reg, amount uint) { a.shiftI(ROR, d, n, amount) }
+
+// Bit fields.
+
+func ones(n uint) uint64 {
+	if n >= 64 {
+		return ^uint64(0)
+	}
+	return 1<<n - 1
+}
+
+func ckField(d, n Reg, lsb, width uint) {
+	ck2(d, n)
+	w := regBits(d)
+	if lsb >= w || width == 0 || width > w-lsb {
+		bad("bit field out of range")
+	}
+}
+
+func (a *Asm) Ubfx(d, n Reg, lsb, width uint) {
+	ckField(d, n, lsb, width)
+	if lsb+width == regBits(d) {
+		a.LsrI(d, n, lsb)
+		return
+	}
+	if lsb > 0 {
+		p := out(d, rax)
+		h1 := a.src(n, rax)
+		a.shiftTo(p, h1, LSR, lsb, wide(d), r11)
+		if width <= 32 {
+			a.low(p, rg(p), width)
+		} else {
+			h2 := a.lit8(ones(width))
+			a.alu(aluAnd, p, h2, oW)
+			a.clobber()
+		}
+		a.put(d, p)
+		return
+	}
+	a.AndI(d, n, ones(width))
+}
+
+// low is d = the low width bits of m, at most 32.
+func (a *Asm) low(d uint8, m opd, width uint) {
+	switch width {
+	case 8:
+		a.op(0xb6|m0F|oRmB, d, m)
+	case 16:
+		a.op(0xb7|m0F, d, m)
+	case 32:
+		a.op(0x8b, d, m)
+	default:
+		a.movTo(d, m, oW)
+		a.aluI(aluAnd, rg(d), int64(ones(width)), 0)
+		a.clobber()
+	}
+}
+
+func (a *Asm) Sbfx(d, n Reg, lsb, width uint) {
+	ckField(d, n, lsb, width)
+	w := wide(d)
+	p := out(d, rax)
+	m := a.src(n, rax)
+	if lsb == 0 && (width == 8 || width == 16 || width == 32) {
+		switch {
+		case width == 8:
+			a.op(0xbe|m0F|oRmB|w, p, m)
+		case width == 16:
+			a.op(0xbf|m0F|w, p, m)
+		case w == 0:
+			a.op(0x8b, p, m)
+		default:
+			a.op(0x63|w, p, m)
+		}
+		a.put(d, p)
+		return
+	}
+	b := regBits(d)
+	a.shiftTo(p, m, LSL, b-lsb-width, w, r11)
+	a.shiftTo(p, rg(p), ASR, b-width, w, r11)
+	a.put(d, p)
+}
+
+// Ubfiz takes the low width bits of n shifted left by lsb.
+func (a *Asm) Ubfiz(d, n Reg, lsb, width uint) {
+	ckField(d, n, lsb, width)
+	if lsb+width == regBits(d) {
+		a.LslI(d, n, lsb)
+		return
+	}
+	p := out(d, rax)
+	m := a.src(n, rax)
+	if width <= 32 {
+		a.low(p, m, width)
+	} else {
+		a.movTo(p, m, oW)
+		h1 := a.lit8(ones(width))
+		a.alu(aluAnd, p, h1, oW)
+		a.clobber()
+	}
+	a.shiftTo(p, rg(p), LSL, lsb, wide(d), r11)
+	a.put(d, p)
+}
+
+// Bfxil replaces the low bits of d by width bits of n from lsb up.
+func (a *Asm) Bfxil(d, n Reg, lsb, width uint) {
+	ckField(d, n, lsb, width)
+	w := wide(d)
+	b := regBits(d)
+	h1 := a.src(n, rax)
+	a.shiftTo(rax, h1, LSL, b-lsb-width, w, r11)
+	a.shiftTo(rax, rg(rax), LSR, b-width, w, r11)
+	a.load(r11, d)
+	h2 := a.lit8(^ones(width))
+	a.alu(aluAnd, r11, h2, w)
+	a.alu(aluOr, rax, rg(r11), w)
+	a.clobber()
+	a.put(d, rax)
+}
+
+func (a *Asm) Uxtb(d, n Reg) { a.AndI(d.W(), n.W(), 0xff) }
+func (a *Asm) Uxth(d, n Reg) { a.AndI(d.W(), n.W(), 0xffff) }
+func (a *Asm) Uxtw(d, n Reg) { a.Mov(d.W(), n.W()) }
+func (a *Asm) Sxtb(d, n Reg) { a.Sbfx(d, n&^32|d&32, 0, 8) }
+func (a *Asm) Sxth(d, n Reg) { a.Sbfx(d, n&^32|d&32, 0, 16) }
+func (a *Asm) Sxtw(d, n Reg) { ckX(d); a.Sbfx(d, n&^32, 0, 32) }
+
+// bswap reverses the bytes of a register.
+func (a *Asm) bswap(r uint8, w uint32) {
+	x := uint8(0x40) | uint8(w>>14<<3) | r>>3
+	if x != 0x40 {
+		a.code = append(a.code, x)
+	}
+	a.code = append(a.code, 0x0f)
+	a.code = append(a.code, 0xc8|r&7)
+}
+
+func (a *Asm) Rev(d, n Reg) {
+	ck2(d, n)
+	p := out(d, rax)
+	a.load(p, n)
+	a.bswap(p, wide(d))
+	a.put(d, p)
+}
+
+func (a *Asm) Rev16(d, n Reg) {
+	ck2(d, n)
+	if d.Is64() {
+		bad("rev16 of an X register is not there")
+	}
+	a.load(rax, n)
+	a.bswap(rax, 0)
+	a.vxI(0xf0|m3A|pF2, rax, 0, rg(rax), 16)
+	a.put(d, rax)
+}
+
+func (a *Asm) Rbit(d, n Reg) {
+	ck2(d, n)
+	if a.atEntry || !a.begun {
+		a.settle()
+	}
+	start := len(a.code)
+	w := wide(d)
+	a.load(rax, n)
+	a.bswap(rax, w)
+	masks := [3]uint64{0x0f0f0f0f0f0f0f0f, 0x3333333333333333, 0x5555555555555555}
+	for i := range 3 {
+		s := 4 >> uint(i)
+		a.shiftTo(r11, rg(rax), LSR, uint(s), w, r11)
+		m := a.lit8(masks[i])
+		a.alu(aluAnd, r11, m, w)
+		a.alu(aluAnd, rax, m, w)
+		if s == 4 {
+			a.opI(0xc1|w, shL, rg(rax), 1, 4)
+			a.alu(aluOr, rax, rg(r11), w)
+		} else {
+			a.lea(rax, opd{base: r11, index: rax, scale: uint8(s), kind: okMem}, w)
+		}
+	}
+	a.clobber()
+	a.put(d, rax)
+	a.bitAt, a.bitEnd = int32(start), int32(len(a.code))
+	a.bitD, a.bitN = d, n
+}
+
+func (a *Asm) Clz(d, n Reg) {
+	ck2(d, n)
+	w := wide(d)
+	o := 0xbd | m0F | pF3 | w // lzcnt
+	if a.bitEnd > 0 && int(a.bitEnd) == len(a.code) && a.bitD == n && d == n {
+		// The number of zeros at the end.
+		a.drop(int(a.bitAt))
+		n = a.bitN
+		o = 0xbc | m0F | pF3 | w
+	}
+	p := out(d, rax)
+	h1 := a.src(n, rax)
+	a.op(o, p, h1)
+	a.clobber()
+	a.put(d, p)
+}
+
+// drop takes back the code from at on, in which there are no labels.
+func (a *Asm) drop(at int) {
+	a.code.Truncate(at)
+	a.heldEnd = -1
+	for len(a.litUse) > 0 && int(a.litUse[len(a.litUse)-1].at) >= at {
+		a.litUse.Truncate(len(a.litUse) - 1)
+	}
+}
+
+// Conditions.
+
+const (
+	ccO  uint8 = 0
+	ccNO uint8 = 1
+	ccB  uint8 = 2
+	ccAE uint8 = 3
+	ccE  uint8 = 4
+	ccNE uint8 = 5
+	ccBE uint8 = 6
+	ccA  uint8 = 7
+	ccS  uint8 = 8
+	ccNS uint8 = 9
+	ccP  uint8 = 10
+	ccNP uint8 = 11
+	ccL  uint8 = 12
+	ccGE uint8 = 13
+	ccLE uint8 = 14
+	ccG  uint8 = 15
+	always uint8 = 16
+)
+
+// test is one condition of x86, or two of which both or either has to hold.
+type test struct {
+	x, y uint8
+	n    int8 // 1; 2: both, 3: either
+}
+
+func one(c uint8) test       { return test{x: c, n: 1} }
+func both(c, d uint8) test   { return test{x: c, y: d, n: 2} }
+func either(c, d uint8) test { return test{x: c, y: d, n: 3} }
+
+// holds translates a condition for the flags as they are now.
+func (a *Asm) holds(c Cond) test {
+	switch a.fk {
+	case fkSub, fkLogic:
+		if a.fk == fkLogic && (c == HS || c == LO || c == HI || c == LS) {
+			bad("there is no carry after a logical instruction")
+		}
+		return one([14]uint8{ccE, ccNE, ccAE, ccB, ccS, ccNS, ccO, ccNO, ccA, ccBE, ccGE, ccL, ccG, ccLE}[int(c)])
+	case fkAdd:
+		if c == HI || c == LS {
+			bad("no such condition after an addition")
+		}
+		return one([14]uint8{ccE, ccNE, ccB, ccAE, ccS, ccNS, ccO, ccNO, 0, 0, ccGE, ccL, ccG, ccLE}[int(c)])
+	case fkFcmp, fkFcmpR:
+	case fkEq:
+		if c == EQ {
+			return one(ccE)
+		}
+		if c == NE {
+			return one(ccNE)
+		}
+		bad("only EQ and NE are known")
+	case fkLost:
+		bad("the flags are gone")
+	default:
+		bad("nothing has set the flags")
+	}
+	// Unordered sets carry, zero and parity.
+	switch c {
+	case EQ:
+		return both(ccE, ccNP)
+	case NE:
+		return either(ccNE, ccP)
+	case VS:
+		return one(ccP)
+	case VC:
+		return one(ccNP)
+	}
+	if a.fk == fkFcmp {
+		if (c == MI || c == LO || c == LS || c == PL || c == HS || c == HI) && a.cmpEnd > 0 && int(a.cmpEnd) == len(a.code) {
+			// The other way round one test is enough.
+			n, m := a.cmpN, a.cmpM
+			a.drop(int(a.cmpAt))
+			a.compare(m, n)
+			a.fk = fkFcmpR
+		} else {
+			switch c {
+			case MI, LO:
+				return both(ccB, ccNP)
+			case PL, HS:
+				return either(ccAE, ccP)
+			case HI:
+				return either(ccA, ccP)
+			case LS:
+				return both(ccBE, ccNP)
+			case GE:
+				return one(ccAE)
+			case LT:
+				return one(ccB)
+			case GT:
+				return one(ccA)
+			}
+			return one(ccBE)
+		}
+	}
+	switch c {
+	case MI, LO:
+		return one(ccA)
+	case PL, HS:
+		return one(ccBE)
+	case HI:
+		return one(ccB)
+	case LS:
+		return one(ccAE)
+	case GT:
+		return both(ccB, ccNP)
+	case GE:
+		return both(ccBE, ccNP)
+	case LT:
+		return either(ccAE, ccP)
+	}
+	return either(ccA, ccP)
+}
+
+// skip emits a short forward jump and returns what land needs. Between them must
+// be less than 128 bytes and nothing that matters to labels.
+func (a *Asm) skip(cc uint8) int {
+	if a.atEntry || !a.begun || a.finished {
+		a.settle()
+	}
+	from := len(a.code)
+	if cc == always {
+		a.code = append(a.code, 0xeb)
+	} else {
+		a.code = append(a.code, 0x70|cc)
+	}
+	a.code = append(a.code, 0)
+	a.still(from, none)
+	return len(a.code)
+}
+
+func (a *Asm) land(at int) {
+	d := len(a.code) - at
+	if d > 127 {
+		bad("a short jump is too long")
+	}
+	a.code[at-1] = uint8(d)
+	a.heldEnd = -1
+	a.cmpEnd = -1
+	a.bitEnd = -1
+}
+
+// jcc emits a conditional jump to a label, or an unconditional one.
+func (a *Asm) jcc(cc uint8, l Label) {
+	if a.atEntry || !a.begun || a.finished {
+		a.settle()
+	}
+	from := len(a.code)
+	if p := a.labels[int(l)].pos; p >= 0 && len(a.code)+2-int(p) <= 128 {
+		o := 0x70 | cc
+		if cc == always {
+			o = 0xeb
+		}
+		a.code = append(a.code, o)
+		a.code = append(a.code, uint8(int(p)-len(a.code)-1))
+		a.still(from, none)
+		return
+	}
+	if cc == always {
+		a.code = append(a.code, 0xe9)
+	} else {
+		a.code = append(a.code, 0x0f)
+		a.code = append(a.code, 0x80|cc)
+	}
+	at := len(a.code)
+	a.put32(0)
+	a.refer(l, at, false)
+	a.still(from, none)
+}
+
+// csel is d = c ? n : m, where m is in p already and n is no register that was
+// changed. It leaves the flags.
+func (a *Asm) cmov(t test, p uint8, n opd, w uint32) {
+	a.op(0x40|m0F|uint32(t.x)|w, p, n)
+	if t.n == 3 {
+		a.op(0x40|m0F|uint32(t.y)|w, p, n)
+	}
+}
+
+func (a *Asm) sel(d, n Reg, m opd, c Cond, after uint8) {
+	t := a.holds(c)
+	w := wide(d)
+	// The value for no goes to rax, or to d if n is not there.
+	p := out(d, rax)
+	x := a.src(n, r11)
+	if uses(x, p) {
+		p = rax
+	}
+	if t.n == 2 {
+		// Both must hold: start with yes and replace it if either does not.
+		if after != 0 || m.kind != okReg {
+			a.movTo(rax, m, w)
+			a.change(rax, after, w)
+			m = rg(rax)
+			p = out(d, r11)
+			if uses(m, p) || uses(x, p) && p != r11 {
+				p = r11
+			}
+		} else if uses(m, p) {
+			p = rax
+			if uses(m, rax) {
+				p = r11
+			}
+		}
+		a.movTo(p, x, w)
+		a.op(0x40|m0F|uint32(t.x^1)|w, p, m)
+		a.op(0x40|m0F|uint32(t.y^1)|w, p, m)
+		a.put(d, p)
+		return
+	}
+	a.movTo(p, m, w)
+	a.change(p, after, w)
+	a.cmov(t, p, x, w)
+	a.put(d, p)
+}
+
+// change is +1, ^ or - for the other conditional selects.
+func (a *Asm) change(p uint8, after uint8, w uint32) {
+	switch after {
+	case 1:
+		a.lea(p, at(p, 1), w)
+	case 2:
+		a.op(0xf7|w, 2, rg(p))
+	case 3:
+		a.op(0xf7|w, 2, rg(p))
+		a.lea(p, at(p, 1), w)
+	}
+}
+
+func (a *Asm) Csel(d, n, m Reg, c Cond) {
+	ck3(d, n, m)
+	h1 := a.src(m, rax)
+	a.sel(d, n, h1, c, 0)
+}
+
+func (a *Asm) Csinc(d, n, m Reg, c Cond) {
+	ck3(d, n, m)
+	h1 := a.src(m, rax)
+	a.sel(d, n, h1, c, 1)
+}
+func (a *Asm) Csinv(d, n, m Reg, c Cond) {
+	ck3(d, n, m)
+	h1 := a.src(m, rax)
+	a.sel(d, n, h1, c, 2)
+}
+func (a *Asm) Csneg(d, n, m Reg, c Cond) {
+	ck3(d, n, m)
+	h1 := a.src(m, rax)
+	a.sel(d, n, h1, c, 3)
+}
+func (a *Asm) Cneg(d, n Reg, c Cond)     { a.Csneg(d, n, n, c.Not()) }
+
+func (a *Asm) Cset(d Reg, c Cond) {
+	t := a.holds(c)
+	if t.n != 1 {
+		// By moves, since the flags may be used again.
+		x, y := t.x, t.y
+		if t.n == 2 {
+			x, y = x^1, y^1
+		}
+		a.mov32(rax, uint32(3-t.n)) // what it is if neither x nor y
+		a.mov32(r11, uint32(t.n-2))
+		a.op(0x40|m0F|uint32(x), rax, rg(r11))
+		a.op(0x40|m0F|uint32(y), rax, rg(r11))
+		a.put(d, rax)
+		return
+	}
+	a.op(0x90|m0F|oRmB|uint32(t.x), 0, rg(rax))
+	p := out(d, rax)
+	a.op(0xb6|m0F|oRmB, p, rg(rax))
+	a.put(d, p)
+}
+
+// setFlags makes the flags of a comparison nzcv.
+func (a *Asm) setFlags(nzcv uint32) {
+	v := uint32(0)
+	if nzcv&FlagV != 0 {
+		// 0x7f + 1 overflows.
+		a.mov32(rax, 0x7f)
+		a.code = append(a.code, 0x04) // add al, 1
+		a.code = append(a.code, 0x01)
+	} else {
+		a.alu(aluXor, rax, rg(rax), 0)
+	}
+	if nzcv&FlagN != 0 {
+		v |= 0x80
+	}
+	if nzcv&FlagZ != 0 {
+		v |= 0x40
+	}
+	if nzcv&FlagC == 0 {
+		v |= 1 // no carry is a borrow
+	}
+	a.mov32(rax, v<<8)
+	a.code = append(a.code, 0x9e) // sahf
+}
+
+func (a *Asm) ccmp(n Reg, m opd, v int64, imm bool, nzcv uint32, c Cond) {
+	if nzcv > 15 {
+		bad("flags out of range")
+	}
+	t := a.holds(c)
+	w := wide(n)
+	x := a.src(n, rax)
+	if !imm && x.kind != okReg {
+		a.movTo(rax, x, w)
+		x = rg(rax)
+	}
+	// To the comparison if c holds.
+	no, no2, yes := -1, -1, -1
+	switch t.n {
+	case 1:
+		no = a.skip(t.x ^ 1)
+	case 2:
+		no = a.skip(t.x ^ 1)
+		no2 = a.skip(t.y ^ 1)
+	default:
+		yes = a.skip(t.x)
+		no = a.skip(t.y ^ 1)
+		a.land(yes)
+	}
+	if imm {
+		a.aluI(aluCmp, x, v, w)
+	} else {
+		a.alu(aluCmp, x.base, m, w)
+	}
+	end := a.skip(always)
+	a.land(no)
+	if no2 >= 0 {
+		a.land(no2)
+	}
+	a.setFlags(nzcv)
+	a.land(end)
+	a.fk = fkSub
+}
+
+func (a *Asm) Ccmp(n, m Reg, nzcv uint32, c Cond) {
+	ck2(n, m)
+	h1 := a.src(m, r11)
+	a.ccmp(n, h1, 0, false, nzcv, c)
+}
+
+// CcmpEQ is Cmp if the flags say EQ and leaves NE otherwise; only EQ and NE may be
+// asked for then.
+func (a *Asm) CcmpEQ(n, m Reg) {
+	ck2(n, m)
+	t := a.holds(EQ)
+	if t.n != 1 {
+		a.Ccmp(n, m, 0, EQ)
+		return
+	}
+	no := a.skip(ccNE)
+	y := a.src(m, r11)
+	x := a.src(n, rax)
+	if x.kind != okReg {
+		a.movTo(rax, x, wide(n))
+		x = rg(rax)
+	}
+	a.alu(aluCmp, x.base, y, wide(n))
+	a.land(no)
+	a.fk = fkEq
+}
+
+func (a *Asm) CcmpI(n Reg, v uint32, nzcv uint32, c Cond) {
+	ck1(n)
+	if v > 31 {
+		bad("immediate out of range")
+	}
+	a.ccmp(n, rg(rax), int64(v), true, nzcv, c)
+}
+
+// Branches.
+
+func (a *Asm) B(l Label) {
+	a.flow(l)
+	a.jcc(always, l)
+	a.stop()
+}
+
+// stop notes that code does not run on.
+func (a *Asm) stop() {
+	a.dead = true
+	a.fk = fkNone
+}
+
+func (a *Asm) Bcond(c Cond, l Label) {
+	if c >= AL {
+		a.B(l)
+		return
+	}
+	t := a.holds(c)
+	a.flow(l)
+	switch t.n {
+	case 1:
+		a.jcc(t.x, l)
+	case 2:
+		no := a.skip(t.x ^ 1)
+		a.jcc(t.y, l)
+		a.land(no)
+	default:
+		a.jcc(t.x, l)
+		a.jcc(t.y, l)
+	}
+}
+
+func (a *Asm) zeroTest(r Reg) {
+	ck1(r)
+	x := a.src(r, rax)
+	if x.kind == okReg {
+		a.op(0x85|wide(r), x.base, x)
+	} else {
+		a.aluI(aluCmp, x, 0, wide(r))
+	}
+	a.clobber()
+}
+
+func (a *Asm) Cbz(r Reg, l Label) {
+	a.zeroTest(r)
+	a.flow(l)
+	a.jcc(ccE, l)
+}
+
+func (a *Asm) Cbnz(r Reg, l Label) {
+	a.zeroTest(r)
+	a.flow(l)
+	a.jcc(ccNE, l)
+}
+
+func (a *Asm) bitTest(r Reg, bit uint, l Label, set bool) {
+	ck1(r)
+	if bit >= regBits(r) {
+		bad("bit number out of range")
+	}
+	x := a.src(r, rax)
+	c := ccE
+	if bit < 32 {
+		if bit < 7 && (x.kind != okReg || x.base < 4) {
+			a.opI(0xf6|oRmB, 0, x, 1, 1<<bit)
+		} else {
+			a.opI(0xf7, 0, x, 4, int64(int32(uint32(1)<<bit)))
+		}
+	} else {
+		a.opI(0xba|m0F|oW, 4, x, 1, int64(bit)) // bt
+		c = ccAE
+	}
+	if set {
+		c ^= 1
+	}
+	a.clobber()
+	a.flow(l)
+	a.jcc(c, l)
+}
+
+func (a *Asm) Tbz(r Reg, bit uint, l Label)  { a.bitTest(r, bit, l, false) }
+func (a *Asm) Tbnz(r Reg, bit uint, l Label) { a.bitTest(r, bit, l, true) }
+
+// Br jumps to the inside of code, TailReg to its start.
+func (a *Asm) Br(r Reg) {
+	ckX(r)
+	a.op(0xff, 4, a.home(r))
+	a.stop()
+}
+
+func (a *Asm) TailReg(r Reg) {
+	ckX(r)
+	a.giveBack()
+	a.op(0xff, 4, a.home(r))
+	a.stop()
+}
+
+// giveBack puts the return address back on the stack.
+func (a *Asm) giveBack() {
+	if a.entry() {
+		return
+	}
+	a.op(0xff, 6, a.home(LR))
+}
+
+// called ends a call.
+func (a *Asm) called() {
+	a.heldEnd = -1
+	a.retPos = int32(len(a.code))
+	a.fk = fkNone
+}
+
+// result0 and result1 take the results of a C function. Code returns X0 in both
+// places, see Ret.
+func (a *Asm) result0() { a.op(0x8b|oW, 7, rg(rax)) }
+func (a *Asm) result1() { a.op(0x8b|oW, 6, rg(rdx)) }
+
+func (a *Asm) Blr(r Reg) {
+	ckX(r)
+	a.op(0xff, 2, a.home(r))
+	a.called()
+}
+
+// BlrGo calls the goc function at an address in a register.
+func (a *Asm) BlrGo(r Reg) {
+	a.Blr(r)
+	a.result0()
+	a.result1()
+}
+
+func (a *Asm) Bl(l Label) {
+	if a.atEntry || !a.begun || a.finished {
+		a.settle()
+	}
+	a.code = append(a.code, 0xe8)
+	at := len(a.code)
+	a.put32(0)
+	a.refer(l, at, false)
+	a.called()
+}
+
+func (a *Asm) Ret() {
+	e := a.entry()
+	a.begun = true
+	a.op(0x8b|oW, rax, rg(7))
+	if !e {
+		a.op(0xff, 6, a.home(LR))
+	}
+	a.code = append(a.code, 0xc3)
+	a.stop()
+}
+
+// Adr puts the address of a label into d.
+func (a *Asm) Adr(d Reg, l Label) {
+	ckX(d)
+	p := out(d, rax)
+	a.lea(p, opd{disp: int32(l), kind: okLab}, oW)
+	a.put(d, p)
+}
+
+func (a *Asm) Brk(v uint32) { a.trap() }
+func (a *Asm) Udf(v uint32) { a.trap() }
+
+// trap is ud2.
+func (a *Asm) trap() {
+	if a.atEntry || !a.begun || a.finished {
+		a.settle()
+	}
+	a.code = append(a.code, 0x0f)
+	a.code = append(a.code, 0x0b)
+	a.stop()
+}
+
+func (a *Asm) Nop() {
+	if a.atEntry || !a.begun || a.finished {
+		a.settle()
+	}
+	a.code = append(a.code, 0x90)
+}
+
+// Dmb is only needed where a load must not pass an earlier store.
+func (a *Asm) Dmb(b Barrier) {
+	if b == ISH || b == SY {
+		a.op(0xae|m0F, 6, rg(0)) // mfence
+	}
+}

@@ -1,0 +1,14 @@
+package vm
+
+import "github.com/qizhanchan/goc-jsvm/asm"
+
+const (
+	xA = asm.X12
+	xB = asm.X13
+	xC = asm.X14
+	xD = asm.X15
+	xT = asm.X11
+	xU = asm.X17
+
+	gpFree uint64 = 0x7ff // X0 to X10 have values
+)

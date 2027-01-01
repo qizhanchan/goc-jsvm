@@ -207,8 +207,8 @@ func (b *baseline) beforeCall(n int) {
 }
 
 func (b *baseline) reload() {
-	b.a.Ldr(asm.X28, asm.Ptr(asm.X29, -8))
-	b.a.Ldr(asm.X27, asm.Ptr(asm.X28, iMem0))
+	b.a.Ldr(RegInst, asm.Ptr(asm.X29, -8))
+	b.a.Ldr(rBase, asm.Ptr(RegInst, iMem0))
 }
 
 type callKind uint8
@@ -234,7 +234,7 @@ func (b *baseline) tableRef(m *const Module) uint8 {
 	x := gr(b.inReg(v), tI64)
 	d := b.allocIn(refMask)
 	r := gr(d, tI64)
-	b.a.Ldr(r, asm.Ptr(asm.X28, int64(m.layout.tables+8*tab)))
+	b.a.Ldr(r, asm.Ptr(RegInst, int64(m.layout.tables+8*tab)))
 	b.a.Ldr(asm.X17, asm.Ptr(r, tLen))
 	b.a.Cmp(asm.X17, x)
 	l := b.trapLabel(TrapTable)
@@ -330,9 +330,9 @@ func (b *baseline) call(m *const Module, sig *const FuncType, kind callKind, tar
 // target emits the call or jump itself.
 func (b *baseline) target(m *const Module, kind callKind, target int, ref uint8, tail bool) {
 	if kind == callDirect {
-		at := b.jumps + uintptr(target-m.impFuncs)*4
+		at := m.codeSpace().slot(m, target)
 		if tail {
-			b.a.JumpCode(at)
+			b.a.TailCode(at)
 		} else {
 			b.a.CallCode(at)
 		}
@@ -340,17 +340,17 @@ func (b *baseline) target(m *const Module, kind callKind, target int, ref uint8,
 	}
 	r := asm.X17
 	if kind == callImport {
-		b.a.Ldr(r, asm.Ptr(asm.X28, int64(m.layout.imports+8*target)))
+		b.a.Ldr(r, asm.Ptr(RegInst, int64(m.layout.imports+8*target)))
 	} else {
 		r = gr(ref, tI64)
 	}
-	b.a.Ldr(asm.X28, asm.Ptr(r, fCtx))
+	b.a.Ldr(RegInst, asm.Ptr(r, fCtx))
 	b.a.Ldr(asm.X17, asm.Ptr(r, fEntry))
 	// The callee expects base and instance to go together. A host function has
 	// no use for the former, but something readable at its place.
-	b.a.Ldr(asm.X27, asm.Ptr(asm.X28, iMem0))
+	b.a.Ldr(rBase, asm.Ptr(RegInst, iMem0))
 	if tail {
-		b.a.Br(asm.X17)
+		b.a.TailReg(asm.X17)
 	} else {
 		b.a.Blr(asm.X17)
 	}
@@ -441,7 +441,7 @@ func (b *baseline) catchOp(m *const Module, op int) {
 	}
 	b.try = b.ctl[k].outer
 	b.restore(k)
-	at := int32(b.a.Pos() * 4)
+	at := int32(b.a.Size())
 	b.pad()
 	b.addClause(int(b.ctl[k].try), iclause{tag: int32(tag), target: at})
 	b.ctl[k].hidden = int32(len(b.s))
@@ -497,7 +497,7 @@ func (b *baseline) endTryTable(m *const Module) {
 		at := int(b.tries[id].first) + i
 		c := b.clauses[at]
 		b.restore(k)
-		b.clauses[at].target = int32(b.a.Pos() * 4)
+		b.clauses[at].target = int32(b.a.Size())
 		b.pad()
 		if c.tag >= 0 {
 			b.payload(m, int(c.tag))
@@ -530,7 +530,7 @@ func (b *baseline) throwOp(m *const Module) {
 		off += slotSize(codeOf(t))
 	}
 	b.place(n, asm.SP, 0)
-	b.a.Mov(asm.X0, asm.X28)
+	b.a.Mov(asm.X0, RegInst)
 	b.a.MovImm(asm.W1, uint64(tag))
 	b.a.Mov(asm.X2, asm.SP)
 	b.helper(asm.FuncAddr(unsafe.FuncOf(rtThrow)))
@@ -544,7 +544,7 @@ func (b *baseline) throwOp(m *const Module) {
 func (b *baseline) throwRef(m *const Module, r uint8) {
 	b.beforeCall(0)
 	b.a.Mov(asm.X1, gr(r, tI64))
-	b.a.Mov(asm.X0, asm.X28)
+	b.a.Mov(asm.X0, RegInst)
 	l := b.trapLabel(TrapNullExn)
 	b.a.Cbz(asm.X1, l)
 	b.helper(asm.FuncAddr(unsafe.FuncOf(rtThrowRef)))
@@ -668,8 +668,7 @@ func (b *baseline) loopOp(m *const Module) {
 	b.ctl[k].set = true
 	l := b.ctl[k].label
 	b.a.Bind(l)
-	b.a.Ldr(asm.X17, asm.Ptr(asm.X28, iFlag))
-	b.a.Ldr(asm.W17, asm.Ptr(asm.X17, 0))
+	b.a.Ldr(asm.X17, asm.Ptr(RegInst, iFlag))
 	poll := b.a.NewLabel()
 	back := b.a.NewLabel()
 	first := int32(len(b.polls))
@@ -681,7 +680,7 @@ func (b *baseline) loopOp(m *const Module) {
 		}
 	}
 	b.ools = append(b.ools, ool{kind: oolPoll, label: poll, back: back, pos: int32(b.pos), try: b.try, inl: b.inl, from: first, to: int32(len(b.polls))})
-	b.a.Cbnz(asm.W17, poll)
+	b.a.CbnzMem(asm.Ptr(asm.X17, 0), asm.X17, poll)
 	b.a.Bind(back)
 	b.countDown(tierLoop)
 	b.osrCheck()

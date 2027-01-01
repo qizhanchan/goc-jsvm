@@ -25,7 +25,12 @@ func (g *graph) emit(m *const Module, osr ?*const osrLoop) {
 	g.b.frame = g.ra.frame
 	g.self = g.b.a.NewLabel()
 	self := g.self
-	g.b.a.Bind(self)
+	if osr != nil {
+		g.b.a.Inside()
+		g.b.a.Bind(self)
+	} else {
+		g.b.a.BindEntry(self)
+	}
 	g.bare = g.frameless(m)
 	g.loopOnly = osr != nil
 	if osr != nil {
@@ -36,13 +41,12 @@ func (g *graph) emit(m *const Module, osr ?*const osrLoop) {
 	} else if !g.bare {
 		g.b.a.Stp(asm.X29, asm.X30, asm.PreIdx(asm.SP, -16))
 		g.b.a.Mov(asm.X29, asm.SP)
-		g.b.a.Str(asm.X28, asm.Ptr(asm.X29, -8))
+		g.b.a.Str(RegInst, asm.Ptr(asm.X29, -8))
 		g.b.frameSP()
 	}
 	if len(g.ra.clob) > 0 || g.ra.frame > 4096 || g.tails {
 		// The limit leaves room for functions that call nothing.
-		g.b.a.Ldr(asm.X17, asm.Ptr(asm.X28, iLimit))
-		g.b.a.Cmp(asm.SP, asm.X17)
+		g.b.a.CmpMem(asm.SP, asm.Ptr(RegInst, iLimit), asm.X17)
 		l := g.b.trapLabel(TrapStackOverflow)
 		g.b.a.Bcond(asm.LO, l)
 	}
@@ -83,7 +87,7 @@ func (g *graph) emit(m *const Module, osr ?*const osrLoop) {
 	size := (g.b.frame + 16 + 15) &^ 15
 	for k := range len(g.b.frames) {
 		at := g.b.frames[k]
-		g.b.setFrame(int(at), size)
+		g.b.a.SetFrameSP(int(at), size)
 	}
 	g.b.a.Finish()
 }
@@ -406,12 +410,11 @@ func (g *graph) instr(m *const Module, b int, i int32) {
 		return
 	case nPoll:
 		x := g.reg(n.a, tI64)
-		g.b.a.Ldr(asm.W17, asm.Ptr(x, 0))
 		poll := g.b.a.NewLabel()
 		back := g.b.a.NewLabel()
 		o := ool{kind: oolPollAll, label: poll, back: back, pos: int32(g.b.pos), try: -1, inl: g.b.inl}
 		g.b.ools = append(g.b.ools, o)
-		g.b.a.Cbnz(asm.W17, poll)
+		g.b.a.CbnzMem(asm.Ptr(x, 0), asm.X17, poll)
 		g.b.a.Bind(back)
 		return
 	case nNull:
@@ -504,11 +507,11 @@ func (g *graph) jumpIf(m *const Module, c int32, want bool, l asm.Label) {
 	}
 	if n.op == nIs {
 		x := g.reg(n.a, tI64)
-		g.b.a.LoadConst(asm.X16, uint64(m.codeSpace().jumps+uintptr(int(n.imm)-m.impFuncs)*4))
+		g.b.a.LoadConst(asm.X16, uint64(m.codeSpace().slot(m, int(n.imm))))
 		g.b.a.Ldr(asm.X17, asm.Ptr(x, fEntry))
 		g.b.a.Cmp(asm.X17, asm.X16)
 		g.b.a.Ldr(asm.X17, asm.Ptr(x, fCtx))
-		g.b.a.Ccmp(asm.X17, asm.X28, 0, asm.EQ)
+		g.b.a.CcmpEQ(asm.X17, RegInst)
 		if want {
 			g.b.a.Bcond(asm.EQ, l)
 		} else {
@@ -783,7 +786,7 @@ func (g *graph) note(word uintptr, saved, wide uint64) {
 	g.b.feedWord(word, 8)
 	g.b.a.Cbnz(asm.X17, known)
 	g.b.a.Mov(asm.X3, asm.X16)
-	g.b.a.Mov(asm.X0, asm.X28)
+	g.b.a.Mov(asm.X0, RegInst)
 	g.b.a.MovImm(asm.W1, uint64(g.root))
 	g.b.a.LoadConst(asm.X2, uint64(word))
 	g.b.a.Str(asm.X16, asm.PreIdx(asm.SP, -16))
@@ -821,7 +824,7 @@ func (g *graph) tryOf(b int, i int32) int32 {
 func (g *graph) pads(m *const Module) {
 	for i := range len(g.b.clauses) {
 		e := g.b.clauses[i].target
-		g.b.clauses[i].target = int32(g.b.a.Pos() * 4)
+		g.b.clauses[i].target = int32(g.b.a.Size())
 		g.b.frameSP()
 		g.b.reload()
 		if g.edge(e) {
@@ -836,7 +839,7 @@ func (g *graph) throwNode(m *const Module, i int32, n node) {
 	if n.op == nThrowRef {
 		x := g.reg(n.a, tI64)
 		g.b.a.Mov(asm.X1, x)
-		g.b.a.Mov(asm.X0, asm.X28)
+		g.b.a.Mov(asm.X0, RegInst)
 		l := g.b.trapLabel(TrapNullExn)
 		g.b.a.Cbz(asm.X1, l)
 		g.b.helper(asm.FuncAddr(unsafe.FuncOf(rtThrowRef)))
@@ -855,7 +858,7 @@ func (g *graph) throwNode(m *const Module, i int32, n node) {
 			off += slotSize(codeOf(t))
 		}
 		g.b.place(int(n.b), asm.SP, 0)
-		g.b.a.Mov(asm.X0, asm.X28)
+		g.b.a.Mov(asm.X0, RegInst)
 		g.b.a.MovImm(asm.W1, n.imm)
 		g.b.a.Mov(asm.X2, asm.SP)
 		g.b.helper(asm.FuncAddr(unsafe.FuncOf(rtThrow)))
@@ -961,7 +964,7 @@ func (g *graph) compute(m *const Module, i int32, n node) {
 		return // see place1
 	case nAddr:
 		d, x := gr(g.dest(i), tI64), g.reg(n.a, tI64)
-		g.b.a.Add(d, asm.X27, x)
+		g.b.a.Add(d, rBase, x)
 		return
 	case nPayload:
 		x := g.reg(n.a, tI64)
@@ -975,17 +978,17 @@ func (g *graph) compute(m *const Module, i int32, n node) {
 		return
 	case nIs:
 		x := g.reg(n.a, tI64)
-		g.b.a.LoadConst(asm.X16, uint64(m.codeSpace().jumps+uintptr(int(n.imm)-m.impFuncs)*4))
+		g.b.a.LoadConst(asm.X16, uint64(m.codeSpace().slot(m, int(n.imm))))
 		g.b.a.Ldr(asm.X17, asm.Ptr(x, fEntry))
 		g.b.a.Cmp(asm.X17, asm.X16)
 		g.b.a.Ldr(asm.X17, asm.Ptr(x, fCtx))
-		g.b.a.Ccmp(asm.X17, asm.X28, 0, asm.EQ)
+		g.b.a.CcmpEQ(asm.X17, RegInst)
 		d := gr(g.dest(i), tI32)
 		g.b.a.Cset(d, asm.EQ)
 		return
 	case nFlag:
 		d := gr(g.dest(i), tI64)
-		g.b.a.Ldr(d, asm.Ptr(asm.X28, iFlag))
+		g.b.a.Ldr(d, asm.Ptr(RegInst, iFlag))
 		return
 	case nUmulh:
 		d, x, y := gr(g.dest(i), tI64), g.reg(n.a, tI64), g.reg(n.b, tI64)
@@ -1059,11 +1062,11 @@ func (g *graph) selectNode(i int32, n node) {
 }
 
 func (g *graph) memory(i int32, n node, t opMeta) {
-	at := asm.Ptr(asm.X27, int64(n.imm))
+	at := asm.Ptr(rBase, int64(n.imm))
 	if n.flag&fAddrMod != 0 {
 		at = asm.Ptr(g.reg(n.a, tI64), int64(n.imm))
 	} else if n.a >= 0 {
-		at = asm.Idx(asm.X27, g.reg(n.a, tI64), 0)
+		at = asm.Idx(rBase, g.reg(n.a, tI64), 0)
 	}
 	op := int(n.op)
 	if t.cls == clsStore {
@@ -1381,7 +1384,7 @@ func (g *graph) indirect(m *const Module, i int32, n node) {
 		r = asm.X26 // kept by the call
 	}
 	// The result may be in the register of the index.
-	g.b.a.Ldr(asm.X16, asm.Ptr(asm.X28, int64(m.layout.tables+8*tab)))
+	g.b.a.Ldr(asm.X16, asm.Ptr(RegInst, int64(m.layout.tables+8*tab)))
 	g.b.a.Ldr(asm.X17, asm.Ptr(asm.X16, tLen))
 	g.b.a.Cmp(asm.X17, x)
 	l := g.b.trapLabel(TrapTable)

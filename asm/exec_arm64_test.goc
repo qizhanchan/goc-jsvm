@@ -148,7 +148,7 @@ unsafe func callKeep19(p uintptr) uint64 {
 }
 
 func TestImmediates(t *testing.T) {
-	g := gen{seed: 77}
+	g := rng{seed: 77}
 	var a Asm
 	var want Vec[uint64]
 	// Every constant three ways, added up in a checksum.
@@ -226,8 +226,6 @@ func TestImmediates(t *testing.T) {
 	})
 }
 
-func (g *gen) rnd64() uint64 { return uint64(g.rnd(1<<32))<<32 | uint64(g.rnd(1<<32)) }
-
 // The encoder accepts exactly the 5334 bitmask immediates of 64 bits, and the
 // 1302 of 32, and the decoder gives them back.
 func TestLogicalImm(t *testing.T) {
@@ -257,7 +255,7 @@ func TestLogicalImm(t *testing.T) {
 		if len(seen) != want {
 			t.Errorf("%d immediates, want %d", len(seen), want)
 		}
-		g := gen{seed: 3}
+		g := rng{seed: 3}
 		hits := 0
 		for range 100000 {
 			v := g.rnd64() & g.rnd64()
@@ -304,7 +302,7 @@ type step struct {
 // directions, between constants from the pool, against a simulation.
 func TestFarBranches(t *testing.T) {
 	for round := range 12 {
-		g := gen{seed: uint64(round + 1)}
+		g := rng{seed: uint64(round + 1)}
 		blocks := 40 + g.rnd(400)
 		fill := [4]int{4, 200, 3000, 20000}[round%4]
 		if fill == 20000 {
@@ -416,7 +414,7 @@ func (a *Asm) UbfxTest(r Reg, bit uint) { a.TstI(r, 1<<bit) }
 
 // Nothing may get into a Contig run, however close the limits are.
 func TestContig(t *testing.T) {
-	g := gen{seed: 5}
+	g := rng{seed: 5}
 	var a Asm
 	var open Vec[Label]
 	var branches Vec[int]
@@ -599,7 +597,7 @@ func TestMemoryForms(t *testing.T) {
 	for i := range len(buf) {
 		buf[i] = byte(i*7 + i>>8)
 	}
-	g := gen{seed: 9}
+	g := rng{seed: 9}
 	f := a.Prologue(Frame{GP: 1})
 	a.AddI(X19, X0, 1<<19)
 	a.MovImm(X0, 0)

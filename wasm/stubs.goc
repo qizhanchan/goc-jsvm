@@ -10,7 +10,7 @@ import (
 //
 // Entry. enter(ctx, entry, args, results) uint32 has the C calling convention
 // and is made per signature: it loads the arguments from words, as Func.Call
-// has them, calls entry with x28 = ctx and stores the results. Its frame, from
+// has them, calls entry with RegInst = ctx and stores the results. Its frame, from
 // x29 down: the saved x19-x28 and d8-d15, the frame of the entry stub that was
 // innermost before, the address of the results, and the frame of the import that
 // is running, for LiveTrace.
@@ -27,7 +27,10 @@ const (
 	enFrame   = 176
 )
 
-// saveAll makes the frame of an entry below x29 and links it; ctx goes to x28.
+// Where d8 to d15 are memory nobody keeps anything there over a call.
+const keepsFP = asm.Real>>40&1 != 0
+
+// saveAll makes the frame of an entry below x29 and links it; ctx goes to RegInst.
 // Only x21 and x17 are used besides.
 func saveAll(a *asm.Asm, ctx asm.Reg) {
 	a.SubI(asm.SP, asm.SP, enFrame)
@@ -36,13 +39,15 @@ func saveAll(a *asm.Asm, ctx asm.Reg) {
 	a.Stp(asm.X23, asm.X24, asm.Ptr(asm.X29, -64))
 	a.Stp(asm.X25, asm.X26, asm.Ptr(asm.X29, -48))
 	a.Stp(asm.X27, asm.X28, asm.Ptr(asm.X29, -32))
-	a.StpF(asm.DReg(8), asm.DReg(9), asm.Ptr(asm.X29, -112))
-	a.StpF(asm.DReg(10), asm.DReg(11), asm.Ptr(asm.X29, -128))
-	a.StpF(asm.DReg(12), asm.DReg(13), asm.Ptr(asm.X29, -144))
-	a.StpF(asm.DReg(14), asm.DReg(15), asm.Ptr(asm.X29, -176))
-	a.Mov(asm.X28, ctx)
-	a.Str(asm.X28, asm.Ptr(asm.X29, enCtx))
-	a.Ldr(asm.X21, asm.Ptr(asm.X28, oStore))
+	if keepsFP {
+		a.StpF(asm.DReg(8), asm.DReg(9), asm.Ptr(asm.X29, -112))
+		a.StpF(asm.DReg(10), asm.DReg(11), asm.Ptr(asm.X29, -128))
+		a.StpF(asm.DReg(12), asm.DReg(13), asm.Ptr(asm.X29, -144))
+		a.StpF(asm.DReg(14), asm.DReg(15), asm.Ptr(asm.X29, -176))
+	}
+	a.Mov(RegInst, ctx)
+	a.Str(RegInst, asm.Ptr(asm.X29, enCtx))
+	a.Ldr(asm.X21, asm.Ptr(RegInst, oStore))
 	a.Ldr(asm.X17, asm.Ptr(asm.X21, sEntry))
 	a.Str(asm.X17, asm.Ptr(asm.X29, enPrev))
 	a.Str(asm.X29, asm.Ptr(asm.X21, sEntry))
@@ -55,10 +60,12 @@ func restoreAll(a *asm.Asm) {
 	a.Ldp(asm.X23, asm.X24, asm.Ptr(asm.X29, -64))
 	a.Ldp(asm.X25, asm.X26, asm.Ptr(asm.X29, -48))
 	a.Ldp(asm.X27, asm.X28, asm.Ptr(asm.X29, -32))
-	a.LdpF(asm.DReg(8), asm.DReg(9), asm.Ptr(asm.X29, -112))
-	a.LdpF(asm.DReg(10), asm.DReg(11), asm.Ptr(asm.X29, -128))
-	a.LdpF(asm.DReg(12), asm.DReg(13), asm.Ptr(asm.X29, -144))
-	a.LdpF(asm.DReg(14), asm.DReg(15), asm.Ptr(asm.X29, -176))
+	if keepsFP {
+		a.LdpF(asm.DReg(8), asm.DReg(9), asm.Ptr(asm.X29, -112))
+		a.LdpF(asm.DReg(10), asm.DReg(11), asm.Ptr(asm.X29, -128))
+		a.LdpF(asm.DReg(12), asm.DReg(13), asm.Ptr(asm.X29, -144))
+		a.LdpF(asm.DReg(14), asm.DReg(15), asm.Ptr(asm.X29, -176))
+	}
 }
 
 // For embedders that make machine code of their own: the pieces that calls
@@ -77,7 +84,7 @@ func EnterRegs() uintptr {
 
 // HostStub is the code that wasm calls for a function of the embedder with a type
 // if there is none of its own. Code for Func.SetEntry has to make a frame with
-// x28 at x29-8, to note x29 at OffHostFrame from the word at OffEntry of the
+// RegInst at x29-8, to note x29 at OffHostFrame from the word at OffEntry of the
 // store while it runs, and to call UnwindStub, by a BLR in this frame, with the
 // status in w0 if that is not OK. It need not preserve registers.
 func HostStub(sig uint32) uintptr { return hostEntry(sig) }
@@ -105,7 +112,7 @@ type stubSet struct {
 	addrs stubAddrs
 	exit  uintptr // x29 = entry frame, w0 = status; returns it in w9 too
 	regs  uintptr
-	fault uintptr // memory fault, x17 = pc | 1
+	fault uintptr // memory fault, x17 = pc | memFault
 	lazy  uintptr // w17 = function index
 	tier  uintptr // rtTierUp with all registers preserved but x16 and x17; w17 = function index
 	poll  uintptr // rtPoll with all registers preserved but x16 and x17; w17 = status
@@ -143,7 +150,7 @@ func keepAll(a *asm.Asm, call func(a *asm.Asm)) {
 	for i := 0; i < 32; i += 2 {
 		a.StpF(fr(uint8(32+i), tV128), fr(uint8(33+i), tV128), asm.Ptr(asm.SP, int64(208+i*16)))
 	}
-	a.Mov(asm.X0, asm.X28)
+	a.Mov(asm.X0, RegInst)
 	call(a)
 	a.Mov(asm.X17, asm.X0)
 	for i := 0; i < 32; i += 2 {
@@ -168,6 +175,7 @@ func makeStubs() stubSet {
 	s := stubSet{space: leaked.Addr()}
 
 	var a asm.Asm
+	a.Inside()
 	a.Ldr(asm.X17, asm.Ptr(asm.X29, enPrev))
 	a.Str(asm.X17, asm.Ptr(asm.X21, sEntry))
 	restoreAll(&a)
@@ -183,7 +191,7 @@ func makeStubs() stubSet {
 	a.Stp(asm.X29, asm.X30, asm.PreIdx(asm.SP, -16))
 	a.Mov(asm.X29, asm.SP)
 	saveAll(&a, asm.X9)
-	a.Ldr(asm.X27, asm.Ptr(asm.X28, iMem0))
+	a.Ldr(rBase, asm.Ptr(RegInst, iMem0))
 	a.Blr(asm.X10)
 	a.Ldr(asm.X9, asm.Ptr(asm.X29, enCtx))
 	a.Ldr(asm.X9, asm.Ptr(asm.X9, oStore))
@@ -230,11 +238,14 @@ func makeStubs() stubSet {
 	// Traps: x30 or x17 tells where, w17 which. The stack pointer may be
 	// too low to be used.
 	a.Reset()
+	a.Inside()
 	a.Mov(asm.X2, asm.X17)
 	a.MovImm(asm.W3, uint64(TrapMemory))
 	common := a.NewLabel()
 	a.B(common)
-	trap := a.Pos() * 4
+	called := a.NewLabel()
+	a.BindEntry(called)
+	trap := a.Size()
 	a.Mov(asm.X2, asm.X30)
 	a.Mov(asm.W3, asm.W17)
 	a.Bind(common)
@@ -276,12 +287,12 @@ func makeStubs() stubSet {
 	a.Stp(asm.X29, asm.X30, asm.PreIdx(asm.SP, -16))
 	a.Mov(asm.X29, asm.SP)
 	a.SubI(asm.SP, asm.SP, 16+64+128)
-	a.Str(asm.X28, asm.Ptr(asm.X29, -8))
+	a.Str(RegInst, asm.Ptr(asm.X29, -8))
 	for i := range 4 {
 		a.Stp(asm.XReg(2*i), asm.XReg(2*i+1), asm.Ptr(asm.SP, int64(16*i)))
 		a.StpF(asm.DReg(2*i).Q(), asm.DReg(2*i+1).Q(), asm.Ptr(asm.SP, int64(64+32*i)))
 	}
-	a.Mov(asm.X0, asm.X28)
+	a.Mov(asm.X0, RegInst)
 	a.Mov(asm.W1, asm.W17)
 	a.CallAbs(asm.FuncAddr(unsafe.FuncOf(rtCompile)))
 	a.Mov(asm.X17, asm.X0)
@@ -291,7 +302,7 @@ func makeStubs() stubSet {
 	}
 	a.Mov(asm.SP, asm.X29)
 	a.Ldp(asm.X29, asm.X30, asm.PostIdx(asm.SP, 16))
-	a.Br(asm.X17)
+	a.TailReg(asm.X17)
 	a.Finish()
 	s.lazy = install(sp, &a)
 	return s
@@ -309,22 +320,23 @@ func loadWord(a *asm.Asm, l argLoc, reg uint8, at asm.Mem) {
 func makeEnter(t *const FuncType) asm.Asm {
 	s := theStubs()
 	var a asm.Asm
+	a.EntryGo()
 	a.Stp(asm.X29, asm.X30, asm.PreIdx(asm.SP, -16))
 	a.Mov(asm.X29, asm.SP)
 	var locs Vec[argLoc]
 	area := assignLocs(t.Results[:], &locs)
 	area = max(area, assignLocs(t.Params[:], &locs))
 	saveAll(&a, asm.X0)
-	a.Mov(asm.X19, asm.X1)
-	a.Mov(asm.X20, asm.X2)
+	a.Mov(asm.X9, asm.X1)
+	a.Mov(asm.X10, asm.X2)
 	a.Str(asm.X3, asm.Ptr(asm.X29, enResults))
-	a.Ldr(asm.X27, asm.Ptr(asm.X28, iMem0))
+	a.Ldr(rBase, asm.Ptr(RegInst, iMem0))
 	if area > 0 {
 		a.SubI(asm.SP, asm.SP, int64(area))
 	}
 	off := int64(0)
 	for _, l := range locs {
-		at := asm.Ptr(asm.X20, off)
+		at := asm.Ptr(asm.X10, off)
 		if l.reg != regNone {
 			loadWord(&a, l, l.reg, at)
 		} else if l.kind == tV128 {
@@ -336,12 +348,12 @@ func makeEnter(t *const FuncType) asm.Asm {
 		}
 		off += int64(slotSize(l.kind))
 	}
-	a.Blr(asm.X19)
-	a.Ldr(asm.X20, asm.Ptr(asm.X29, enResults))
+	a.Blr(asm.X9)
+	a.Ldr(asm.X10, asm.Ptr(asm.X29, enResults))
 	_ = assignLocs(t.Results[:], &locs)
 	off = 0
 	for _, l := range locs {
-		at := asm.Ptr(asm.X20, off)
+		at := asm.Ptr(asm.X10, off)
 		r := l.reg
 		if r == regNone {
 			r = rScratch
@@ -362,15 +374,15 @@ func makeEnter(t *const FuncType) asm.Asm {
 		off += int64(slotSize(l.kind))
 	}
 	// Nothing keeps registers across the call.
-	a.Ldr(asm.X28, asm.Ptr(asm.X29, enCtx))
-	a.Ldr(asm.X21, asm.Ptr(asm.X28, oStore))
+	a.Ldr(RegInst, asm.Ptr(asm.X29, enCtx))
+	a.Ldr(asm.X21, asm.Ptr(RegInst, oStore))
 	a.MovImm(asm.W0, 0)
 	a.JumpAbs(s.exit)
 	a.Finish()
 	return move a
 }
 
-// makeHost makes the code that wasm calls for a host function: x28 is the
+// makeHost makes the code that wasm calls for a host function: RegInst is the
 // function object.
 func makeHost(t *const FuncType) asm.Asm {
 	s := theStubs()
@@ -379,7 +391,7 @@ func makeHost(t *const FuncType) asm.Asm {
 	a.Stp(asm.X29, asm.X30, asm.PreIdx(asm.SP, -16))
 	a.Mov(asm.X29, asm.SP)
 	a.SubI(asm.SP, asm.SP, int64((pw+rw)*8+16+15)&^15)
-	a.Str(asm.X28, asm.Ptr(asm.X29, -8))
+	a.Str(RegInst, asm.Ptr(asm.X29, -8))
 	var locs Vec[argLoc]
 	_ = assignLocs(t.Params[:], &locs)
 	off := int64(0)
@@ -400,10 +412,10 @@ func makeHost(t *const FuncType) asm.Asm {
 		}
 		off += int64(slotSize(l.kind))
 	}
-	a.Mov(asm.X0, asm.X28)
+	a.Mov(asm.X0, RegInst)
 	a.Mov(asm.X1, asm.SP)
 	a.AddI(asm.X2, asm.SP, int64(pw*8))
-	a.Ldr(asm.X9, asm.Ptr(asm.X28, oStore))
+	a.Ldr(asm.X9, asm.Ptr(RegInst, oStore))
 	a.Ldr(asm.X9, asm.Ptr(asm.X9, sEntry))
 	a.Str(asm.X29, asm.Ptr(asm.X9, enHost))
 	a.CallAbs(asm.FuncAddr(unsafe.FuncOf(rtHost)))
@@ -519,7 +531,7 @@ func placeOf(obj, pc uintptr) (int, site, uintptr) {
 
 func rtTrap(obj, fp, pc uintptr, trap uint32) uint32 {
 	s := storeOf(obj)
-	if pc&1 != 0 {
+	if pc&memFault != 0 {
 		if f, x, _ := placeOf(ldp(fp-8), pc); f >= 0 && x.null {
 			trap = uint32(TrapNullRef)
 		}
@@ -532,7 +544,7 @@ func rtTrap(obj, fp, pc uintptr, trap uint32) uint32 {
 	for fp != entry && len(d.trace) < 100 {
 		if f, x, code := placeOf(ldp(fp-8), pc); f >= 0 {
 			_ = addFrames(&d.trace, Instance(ldp(fp-8)), f, x, code)
-		} else if len(d.trace) == 0 && pc&1 != 0 {
+		} else if len(d.trace) == 0 && pc&memFault != 0 {
 			panic("wasm: memory fault outside of a memory access")
 		}
 		pc = ldp(fp + 8)

@@ -29,7 +29,25 @@ The tests furthest behind V8:
 
 Garbage collection: the longest pause in a test that allocates heavily was 13 ms, with 12 to 39 ms in V8.
 
-There are no such numbers for Linux. On x86-64, where JavaScript runs in the interpreter, expect it to be many times slower than V8.
+### Linux x86-64
+
+For orientation only, on an old processor (AMD Ryzen 7 1700, 2017) with Ubuntu 24.04 in a container:
+
+| | Score | First | Worst | Average |
+|---|---|---|---|---|
+| goc-jsvm | 0.59 | 0.66 | 0.56 | 0.55 |
+
+Measured on 2027-01-01 against V8's own build of `d8` 16.0.141, the best of three runs of each test, two processes at a time. WebAssembly reaches 0.68 and JavaScript 0.57. A build of the same day, measured on a busy Mac, had 0.64, so x86-64 is about a tenth further behind V8 than arm64. Most of that is in optimized JavaScript that calls a lot or computes with doubles, probably because x86-64 has fewer registers and none that survive a call:
+
+| Test | arm64 | x86-64 |
+|---|---|---|
+| richards | 1.08 | 0.68 |
+| raytrace | 0.81 | 0.53 |
+| crypto | 1.02 | 0.77 |
+| stanford-crypto-aes | 0.79 | 0.59 |
+| ML | 0.49 | 0.37 |
+
+Compared with the interpreter on the same machine, the JIT makes 16 of the tests 8 times as fast in the geometric mean, by the average iteration: 40 times for delta-blue, 2.2 times for regexp-octane, nothing for json-parse-inspector.
 
 ## Where the difference comes from
 

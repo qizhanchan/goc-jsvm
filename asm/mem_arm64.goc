@@ -1,61 +1,9 @@
 package asm
 
-// Mem is the memory operand of a load or store. Make one with Ptr, PreIdx,
-// PostIdx, Idx or IdxExt.
-type Mem struct {
-	off   int64
-	base  Reg
-	index Reg
-	ext   Extend
-	shift uint8
-	mode  memMode
-}
-
-type memMode uint8
-
-const (
-	memOff memMode = iota
-	memPre
-	memPost
-	memIdx
-)
-
-// Ptr is [base, #off]. Any offset works: one without an encoding for the
-// access goes through IP0. IsMemOffset tells which are direct.
-func Ptr(base Reg, off int64) Mem { return Mem{base: base, off: off} }
-
-// PreIdx is [base, #off]!: base is changed first. off is -256 to 255, for a
-// pair -64 to 63 times the size.
-func PreIdx(base Reg, off int64) Mem { return Mem{base: base, off: off, mode: memPre} }
-
-// PostIdx is [base], #off: base is changed afterwards. Limits as for PreIdx.
-func PostIdx(base Reg, off int64) Mem { return Mem{base: base, off: off, mode: memPost} }
-
-// Idx is [base, index, lsl #shift] with a 64-bit index. shift is 0 or the log2
-// of the access size.
-func Idx(base, index Reg, shift uint) Mem { return IdxExt(base, index, UXTX, shift) }
-
-// IdxExt is [base, index, ext #shift]: UXTW or SXTW with a W index, UXTX (the
-// same as LSL) or SXTX with an X index.
-func IdxExt(base, index Reg, e Extend, shift uint) Mem {
-	if e&2 == 0 || index.Is64() != (e&1 != 0) {
-		bad("the extend does not match the index register")
-	}
-	ck1(index)
-	return Mem{base: base, index: index, ext: e, shift: uint8(shift), mode: memIdx}
-}
-
 // IsMemOffset reports whether Ptr(_, off) is direct for an access of size
 // bytes (1, 2, 4, 8, 16).
 func IsMemOffset(off int64, size int) bool {
 	return off >= -256 && off < 256 || off >= 0 && off&int64(size-1) == 0 && off < int64(size)<<12
-}
-
-func ckBase(b Reg) {
-	ckSP(b)
-	if !b.Is64() {
-		badReg()
-	}
 }
 
 // ls emits a load or store. op holds the size, V and opc fields; scale is the
@@ -256,16 +204,6 @@ func (a *Asm) Stlxp(st, t, t2, n Reg) { ckSt(st, t, n); a.atomPair(0x88208000, s
 func (a *Asm) Ldar(w Width, t, n Reg)  { a.atom(0x08c0fc00, w, XZR, t, n) }
 func (a *Asm) Stlr(w Width, t, n Reg)  { a.atom(0x0880fc00, w, XZR, t, n) }
 func (a *Asm) Ldapr(w Width, t, n Reg) { a.atom(0x38a0c000, w, XZR, t, n) }
-
-// Order is the memory ordering of a read-modify-write.
-type Order uint8
-
-const (
-	Relaxed Order = iota
-	Release
-	Acquire
-	AcqRel // sequentially consistent
-)
 
 func (a *Asm) lse(op uint32, o Order, w Width, s, t, n Reg) {
 	a.atom(0x38200000|op<<12|uint32(o)<<22, w, s, t, n)

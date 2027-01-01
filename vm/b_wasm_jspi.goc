@@ -302,13 +302,13 @@ func (vm VM) newCo(words int) uintptr {
 	hi := lo + callStack
 	args := (hi - uintptr(words)*8) &^ 15
 	zeroMem(args, words*8)
-	sp := args - 160
-	zeroMem(sp, 160)
+	sp := args - 176
+	zeroMem(sp, 176) // as wasmSwitch leaves it
 	co := wasmCo{lo: lo, hi: hi, sp: sp, args: args}
 	c := unsafe.Leak(Box(co)).Addr()
 	stp(sp, c)
 	stp(sp+8, rawFn(wasmCoMain))
-	stp(sp+152, unsafe(wasmStackStart()))
+	stp(sp+168, unsafe(wasmStackStart()))
 	w.calls = append(w.calls, c)
 	w.store.KeepExns(true)
 	return c

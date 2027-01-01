@@ -1,6 +1,10 @@
 package wasm
 
-import "slices"
+import (
+	"slices"
+
+	"github.com/qizhanchan/goc-jsvm/asm"
+)
 
 // Register allocation by linear scan, after Wimmer and Franz, "Linear Scan
 // Register Allocation on SSA Form".
@@ -81,7 +85,9 @@ func (g *graph) allocate(m *const Module) bool {
 	if !g.intervals(m) {
 		return false
 	}
-	g.ra.mask = (gpMask | fpMask) &^ (3 << 60) // v28, v29: for the baseline compiler's use
+	// Not v28 and v29, for the baseline compiler's use, and a slot is as good as a
+	// register that is none.
+	g.ra.mask = (gpMask | fpMask) & asm.Real &^ (3 << 60)
 	if g.temps {
 		g.ra.mask &^= 0xf000
 	}

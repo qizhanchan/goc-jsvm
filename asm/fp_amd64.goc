@@ -1,0 +1,417 @@
+package asm
+
+// Scalar floating-point instructions. For the operands see fp_arm64.goc.
+
+func ckF(d, n FReg) {
+	if (d^n)&^31 != 0 || d.Size() != 2 && d.Size() != 3 {
+		badReg()
+	}
+}
+
+// sd returns the prefix that picks the size of a scalar instruction, and pd that
+// of a packed one.
+func sd(r FReg) uint32 {
+	if r.Size() == 3 {
+		return pF2
+	}
+	return pF3
+}
+
+func pd(double bool) uint32 {
+	if double {
+		return p66
+	}
+	return 0
+}
+
+// inF returns a register with the value of r, s after a load; outF the register to
+// compute d in, putF stores it.
+func (a *Asm) inF(r FReg, s uint8) uint8 {
+	h := homeF(r)
+	if h.kind == okReg {
+		return h.base
+	}
+	a.vx(vMovUps, s, 0, h)
+	return s
+}
+
+func outF(d FReg, s uint8) uint8 {
+	if h := homeF(d); h.kind == okReg {
+		return h.base
+	}
+	return s
+}
+
+func (a *Asm) putF(d FReg, r uint8) {
+	h := homeF(d)
+	if h.kind == okReg {
+		a.copyF(h.base, r)
+		return
+	}
+	a.vx(vMovUpsTo, r, 0, h)
+}
+
+// copyF moves a whole register.
+func (a *Asm) copyF(d, n uint8) {
+	if d != n {
+		a.vx(0x28|m0F, d, 0, rg(n))
+	}
+}
+
+func (a *Asm) f3(o uint32, d, n, m FReg) {
+	ckF(d, n)
+	ckF(d, m)
+	x := a.inF(n, xU)
+	p := outF(d, xV)
+	a.vx(o|m0F|sd(d), p, x, homeF(m))
+	a.putF(d, p)
+}
+
+func (a *Asm) Fadd(d, n, m FReg) { a.f3(0x58, d, n, m) }
+func (a *Asm) Fmul(d, n, m FReg) { a.f3(0x59, d, n, m) }
+func (a *Asm) Fsub(d, n, m FReg) { a.f3(0x5c, d, n, m) }
+func (a *Asm) Fdiv(d, n, m FReg) { a.f3(0x5e, d, n, m) }
+
+func (a *Asm) Fmax(d, n, m FReg) { ckF(d, n); ckF(d, m); a.minmax(true, d.Size() == 3, d, n, m) }
+func (a *Asm) Fmin(d, n, m FReg) { ckF(d, n); ckF(d, m); a.minmax(false, d.Size() == 3, d, n, m) }
+
+// minmax works on whole registers: NaN if either operand is one, and -0 is less
+// than 0. x86 gives the second operand in both cases, so it is asked both ways.
+func (a *Asm) minmax(greater, double bool, d, n, m FReg) {
+	pp := pd(double) | m0F
+	x := a.inF(n, xT)
+	y := a.inF(m, xU)
+	if greater {
+		a.vx(0x5f|pp, xV, x, rg(y))
+		a.vx(0x5f|pp, xU, y, rg(x))
+		a.vx(0x57|pp, xU, xU, rg(xV)) // where they differ
+		a.vx(0x56|pp, xV, xV, rg(xU))
+		a.vx(0x5c|pp, xV, xV, rg(xU)) // clears the sign of 0, makes NaN quiet
+	} else {
+		a.vx(0x5d|pp, xV, x, rg(y))
+		a.vx(0x5d|pp, xU, y, rg(x))
+		a.vx(0x56|pp, xV, xV, rg(xU))
+	}
+	a.vxI(0xc2|pp, xU, xV, rg(xV), 3) // all ones where NaN
+	if !greater {
+		a.vx(0x56|pp, xV, xV, rg(xU))
+	}
+	// A NaN keeps no payload.
+	if double {
+		a.vxI(0x73|m0F|p66, 2, xU, rg(xU), 13)
+	} else {
+		a.vxI(0x72|m0F|p66, 2, xU, rg(xU), 10)
+	}
+	p := outF(d, xV)
+	a.vx(0x55|pp, p, xU, rg(xV)) // andn
+	a.putF(d, p)
+}
+
+// Fmadd is ra + n*m, Fmsub ra - n*m.
+func (a *Asm) fused(o uint32, d, n, m, ra FReg) {
+	ckF(d, n)
+	ckF(d, m)
+	ckF(d, ra)
+	w := uint32(0)
+	if d.Size() == 3 {
+		w = oW
+	}
+	x := a.inF(n, xU)
+	a.vx(vMovUps, xV, 0, homeF(ra))
+	a.vx(o|m38|p66|w, xV, x, homeF(m))
+	a.putF(d, xV)
+}
+
+func (a *Asm) Fmadd(d, n, m, ra FReg) { a.fused(0xb9, d, n, m, ra) }
+func (a *Asm) Fmsub(d, n, m, ra FReg) { a.fused(0xbd, d, n, m, ra) }
+
+func (a *Asm) Fmov(d, n FReg) {
+	ckF(d, n)
+	h := homeF(d)
+	if h.kind == okReg {
+		if m := homeF(n); m.kind == okReg {
+			a.copyF(h.base, m.base)
+		} else {
+			a.vx(vMovUps, h.base, 0, m)
+		}
+		return
+	}
+	r := a.inF(n, xV)
+	a.putF(d, r)
+}
+
+func (a *Asm) signs(o uint32, d FReg, n FReg, mask uint64) {
+	ckF(d, n)
+	if d.Size() == 2 {
+		mask = mask >> 32 | mask&^0xffffffff
+	}
+	x := a.inF(n, xV)
+	p := outF(d, xV)
+	h1 := a.twice(mask)
+	a.vx(o|m0F, p, x, h1)
+	a.putF(d, p)
+}
+
+func (a *Asm) Fabs(d, n FReg) { a.signs(0x54, d, n, 1<<63-1|0x7fffffff<<32) }
+func (a *Asm) Fneg(d, n FReg) { a.signs(0x57, d, n, 1<<63) }
+
+func (a *Asm) Fsqrt(d, n FReg) {
+	ckF(d, n)
+	x := a.inF(n, xV)
+	p := outF(d, xV)
+	a.vx(0x51|m0F|sd(d), p, x, rg(x))
+	a.putF(d, p)
+}
+
+func (a *Asm) round(d, n FReg, mode uint8) {
+	ckF(d, n)
+	x := a.inF(n, xV)
+	p := outF(d, xV)
+	o := uint32(0x0a | m3A | p66)
+	if d.Size() == 3 {
+		o++
+	}
+	a.vxI(o, p, x, rg(x), 8|mode)
+	a.putF(d, p)
+}
+
+func (a *Asm) Frintn(d, n FReg) { a.round(d, n, 0) }
+func (a *Asm) Frintm(d, n FReg) { a.round(d, n, 1) }
+func (a *Asm) Frintp(d, n FReg) { a.round(d, n, 2) }
+func (a *Asm) Frintz(d, n FReg) { a.round(d, n, 3) }
+
+func (a *Asm) Fcvt(d, n FReg) {
+	if d.Size() == n.Size() || d.Size()|n.Size() != 3 {
+		bad("fcvt between these sizes is not there")
+	}
+	x := a.inF(n, xV)
+	p := outF(d, xV)
+	a.vx(0x5a|m0F|sd(n), p, x, rg(x))
+	a.putF(d, p)
+}
+
+// compare is vucomis.
+func (a *Asm) compare(n, m FReg) {
+	x := a.inF(n, xU)
+	a.vx(0x2e|m0F|pd(n.Size() == 3), x, 0, homeF(m))
+}
+
+func (a *Asm) Fcmp(n, m FReg) {
+	ckF(n, m)
+	if a.atEntry || !a.begun || a.finished {
+		a.settle()
+	}
+	a.cmpAt = int32(len(a.code))
+	a.compare(n, m)
+	a.cmpEnd = int32(len(a.code))
+	a.cmpN, a.cmpM = n, m
+	a.fk = fkFcmp
+}
+
+func (a *Asm) Fcmp0(n FReg) {
+	ckF(n, n)
+	x := a.inF(n, xU)
+	a.vx(vXor, xV, xV, rg(xV))
+	a.vx(0x2e|m0F|pd(n.Size() == 3), x, 0, rg(xV))
+	a.cmpEnd = -1
+	a.fk = fkFcmp
+}
+
+// Fcsel is d = c ? n : m.
+func (a *Asm) Fcsel(d, n, m FReg, c Cond) {
+	ckF(d, n)
+	ckF(d, m)
+	t := a.holds(c)
+	x := a.inF(n, xU)
+	a.vx(vMovUps, xV, 0, homeF(m))
+	no, no2, yes := -1, -1, -1
+	switch t.n {
+	case 1:
+		no = a.skip(t.x ^ 1)
+	case 2:
+		no = a.skip(t.x ^ 1)
+		no2 = a.skip(t.y ^ 1)
+	default:
+		yes = a.skip(t.x)
+		no = a.skip(t.y ^ 1)
+		a.land(yes)
+	}
+	a.copyF(xV, x)
+	a.land(no)
+	if no2 >= 0 {
+		a.land(no2)
+	}
+	a.putF(d, xV)
+}
+
+// Scvtf and Ucvtf convert a signed or unsigned integer.
+func (a *Asm) Scvtf(d FReg, n Reg) {
+	ck1(n)
+	ckF(d, d)
+	p := outF(d, xV)
+	m := a.src(n, rax)
+	a.vx(vXor, p, p, rg(p)) // no wait for the old value
+	a.vx(0x2a|m0F|sd(d)|wide(n), p, p, m)
+	a.putF(d, p)
+}
+
+func (a *Asm) Ucvtf(d FReg, n Reg) {
+	ck1(n)
+	ckF(d, d)
+	p := outF(d, xV)
+	if !n.Is64() {
+		h1 := a.src(n, rax)
+		a.op(0x8b, rax, h1)
+		a.vx(vXor, p, p, rg(p))
+		a.vx(0x2a|m0F|sd(d)|oW, p, p, rg(rax))
+		a.putF(d, p)
+		return
+	}
+	a.load(rax, n)
+	a.vx(vXor, p, p, rg(p))
+	a.op(0x85|oW, rax, rg(rax))
+	big := a.skip(ccS)
+	a.vx(0x2a|m0F|sd(d)|oW, p, p, rg(rax))
+	end := a.skip(always)
+	a.land(big)
+	// Half of it, with the bit lost noted in the last one, and twice the result.
+	a.op(0x8b|oW, r11, rg(rax))
+	a.op(0xd1|oW, shR, rg(r11))
+	a.aluI(aluAnd, rg(rax), 1, 0)
+	a.alu(aluOr, r11, rg(rax), oW)
+	a.vx(0x2a|m0F|sd(d)|oW, p, p, rg(r11))
+	a.vx(0x58|m0F|sd(d), p, p, rg(p))
+	a.land(end)
+	a.clobber()
+	a.putF(d, p)
+}
+
+// Fcvtzx is Fcvtzs where only values that fit matter: for others the result may
+// be anything that is not the value when it is converted back.
+func (a *Asm) Fcvtzx(d Reg, n FReg) {
+	ck1(d)
+	ckF(n, n)
+	p := out(d, rax)
+	h1 := a.scalar(n)
+	a.vx(0x2c|m0F|sd(n)|wide(d), p, 0, h1)
+	a.put(d, p)
+}
+
+// scalar returns n as an operand of which only the scalar is read.
+func (a *Asm) scalar(n FReg) opd { return homeF(n) }
+
+// toInt leaves in rax the value in x, converted by an instruction, or the nearest
+// there is, or 0 for NaN.
+func (a *Asm) toInt(o uint32, x uint8, double bool, w uint32) {
+	pp := uint32(pF3)
+	if double {
+		pp = pF2
+	}
+	a.vx(o|m0F|pp|w, rax, 0, rg(x))
+	a.aluI(aluCmp, rg(rax), 1, w)
+	ok := a.skip(ccNO) // it is not the least number, which stands for everything else
+	u := 0x2e | m0F | pd(double)
+	a.vx(u, x, 0, rg(x))
+	number := a.skip(ccNP)
+	a.alu(aluXor, rax, rg(rax), 0)
+	done := a.skip(always)
+	a.land(number)
+	a.vx(vXor, xV, xV, rg(xV))
+	a.vx(u, x, 0, rg(xV))
+	low := a.skip(ccBE)
+	a.op(0xf7|w, 2, rg(rax)) // the most
+	a.land(low)
+	a.land(done)
+	a.land(ok)
+	a.clobber()
+}
+
+func (a *Asm) toSigned(o uint32, d Reg, n FReg) {
+	ck1(d)
+	ckF(n, n)
+	x := a.inF(n, xU)
+	a.toInt(o, x, n.Size() == 3, wide(d))
+	a.put(d, rax)
+}
+
+func (a *Asm) Fcvtzs(d Reg, n FReg) { a.toSigned(0x2c, d, n) }
+func (a *Asm) Fcvtns(d Reg, n FReg) { a.toSigned(0x2d, d, n) }
+
+// toUnsigned is toInt for unsigned numbers, rounding to zero; x is not xV.
+func (a *Asm) toUnsigned(x uint8, double bool, w uint32) {
+	pp := uint32(pF3)
+	limit := uint64(0x5f000000) // 2^63
+	if double {
+		pp = pF2
+		limit = 0x43e0000000000000
+	}
+	u := 0x2e | m0F | pd(double)
+	// Below 0 and NaN: 0.
+	a.alu(aluXor, rax, rg(rax), 0)
+	a.vx(vXor, xV, xV, rg(xV))
+	a.vx(u, x, 0, rg(xV))
+	zero := a.skip(ccBE)
+	h1 := a.lit8(limit)
+	a.vx(u, x, 0, h1)
+	if w == 0 {
+		big := a.skip(ccAE)
+		a.vx(0x2c|m0F|pp|oW, rax, 0, rg(x))
+		a.op(0x8b|oW, r11, rg(rax))
+		a.opI(0xc1|oW, shR, rg(r11), 1, 32)
+		fits := a.skip(ccE)
+		a.land(big)
+		a.mov32(rax, 0xffffffff)
+		a.land(fits)
+	} else {
+		big := a.skip(ccAE)
+		a.vx(0x2c|m0F|pp|oW, rax, 0, rg(x))
+		small := a.skip(always)
+		a.land(big)
+		h2 := a.lit8(limit)
+		a.vx(0x5c|m0F|pp, xV, x, h2)
+		a.vx(0x2c|m0F|pp|oW, rax, 0, rg(xV))
+		a.opI(0xba|m0F|oW, 7, rg(rax), 1, 63) // btc: the least number becomes 0…
+		h3 := a.lit8(limit)
+		a.vx(u, xV, 0, h3)
+		fits := a.skip(ccB)
+		a.opI(0xc7|oW, 0, rg(rax), 4, -1)
+		a.land(fits)
+		a.land(small)
+	}
+	a.land(zero)
+	a.clobber()
+}
+
+func (a *Asm) Fcvtzu(d Reg, n FReg) {
+	ck1(d)
+	ckF(n, n)
+	x := a.inF(n, xU)
+	a.toUnsigned(x, n.Size() == 3, wide(d))
+	a.put(d, rax)
+}
+
+// FmovFromGP and FmovToGP move the bits: W with S, X with D (or W with H).
+func (a *Asm) FmovFromGP(d FReg, n Reg) {
+	ckFmov(d, n)
+	p := outF(d, xV)
+	h1 := a.src(n, rax)
+	a.vx(vMovD|wide(n), p, 0, h1)
+	a.putF(d, p)
+}
+
+func (a *Asm) FmovToGP(d Reg, n FReg) {
+	ckFmov(n, d)
+	m := homeF(n)
+	p := out(d, rax)
+	if m.kind != okReg {
+		a.op(0x8b|wide(d), p, m)
+	} else {
+		if !isZR(d) && d.Is64() && !inPlace(d) {
+			to := a.target(d)
+			a.vx(vMovDTo|oW, m.base, 0, to)
+			return
+		}
+		a.vx(vMovDTo|wide(d), m.base, 0, rg(p))
+	}
+	a.put(d, p)
+}

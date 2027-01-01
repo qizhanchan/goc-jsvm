@@ -32,10 +32,9 @@ func (b *baseline) function(m *const Module, f int) {
 
 	b.a.Stp(asm.X29, asm.X30, asm.PreIdx(asm.SP, -16))
 	b.a.Mov(asm.X29, asm.SP)
-	b.a.Str(asm.X28, asm.Ptr(asm.X29, -8))
+	b.a.Str(RegInst, asm.Ptr(asm.X29, -8))
 	b.frameSP()
-	b.a.Ldr(asm.X17, asm.Ptr(asm.X28, iLimit))
-	b.a.Cmp(asm.SP, asm.X17)
+	b.a.CmpMem(asm.SP, asm.Ptr(RegInst, iLimit), asm.X17)
 	l := b.trapLabel(TrapStackOverflow)
 	b.a.Bcond(asm.LO, l)
 	b.countDown(tierCall)
@@ -79,7 +78,7 @@ func (b *baseline) function(m *const Module, f int) {
 	size := (b.frame + 16 + 15) &^ 15
 	for k := range len(b.frames) {
 		at := b.frames[k]
-		b.setFrame(int(at), size)
+		b.a.SetFrameSP(int(at), size)
 	}
 	b.a.Finish()
 	for i := range len(b.osr) {
@@ -89,21 +88,7 @@ func (b *baseline) function(m *const Module, f int) {
 
 // frameSP sets sp to the bottom of the frame, whose size is known at the end.
 func (b *baseline) frameSP() {
-	b.a.Contig(2)
-	b.frames = append(b.frames, int32(b.a.Pos()))
-	b.a.Emit(0)
-	b.a.Emit(0)
-}
-
-func (b *baseline) setFrame(at int, size int32) {
-	if size < 4096 {
-		b.a.Set(at, 0xd10003bf|uint32(size)<<10) // sub sp, x29, #size
-		b.a.Set(at+1, 0xd503201f)               // nop
-		return
-	}
-	// sub sp, x29, #hi, lsl 12; sub sp, sp, #lo
-	b.a.Set(at, 0xd14003bf|uint32(size>>12)<<10)
-	b.a.Set(at+1, 0xd10003ff|uint32(size&4095)<<10)
+	b.frames = append(b.frames, int32(b.a.FrameSP()))
 }
 
 func (b *baseline) outOfLine() {
@@ -117,6 +102,9 @@ func (b *baseline) outOfLine() {
 				b.a.MovImm(asm.W17, uint64(o.trap))
 			} else {
 				b.a.Mov(asm.W17, asm.W0)
+			}
+			if o.trap == TrapStackOverflow {
+				b.a.SubI(asm.SP, asm.X29, 16) // it may be too low for a call
 			}
 			b.a.CallCode(b.stubs.trap)
 			b.callSite()
@@ -139,8 +127,13 @@ func (b *baseline) outOfLine() {
 			if o.from != int32(regNone) {
 				v := gr(uint8(o.from), tI64)
 				b.a.TstI(v, uint64(0xffff)<<48|3)
-				b.a.CcmpI(v, 0, 4, asm.EQ)
-				b.a.Bcond(asm.EQ, o.back)
+				if asm.FastCcmp {
+					b.a.CcmpI(v, 0, 4, asm.EQ)
+					b.a.Bcond(asm.EQ, o.back)
+				} else {
+					b.a.Bcond(asm.NE, o.back)
+					b.a.Cbz(v, o.back)
+				}
 			}
 			b.a.Mov(asm.X17, gr(uint8(o.to), tI64))
 			b.a.CallCode(b.stubs.barrier)
@@ -189,7 +182,7 @@ func (b *baseline) outOfLine() {
 				v := b.polls[k]
 				b.storeReg(v.reg, v.kind, v.off)
 			}
-			b.a.Mov(asm.X0, asm.X28)
+			b.a.Mov(asm.X0, RegInst)
 			b.a.CallAbs(asm.FuncAddr(unsafe.FuncOf(rtPoll)))
 			ok := o.back
 			if o.from < o.to {
@@ -346,9 +339,9 @@ func (b *baseline) step(m *const Module) {
 		d := b.alloc(tRef)
 		r := gr(d, tRef)
 		if f < m.impFuncs {
-			b.a.Ldr(r, asm.Ptr(asm.X28, int64(m.layout.imports+8*f)))
+			b.a.Ldr(r, asm.Ptr(RegInst, int64(m.layout.imports+8*f)))
 		} else {
-			b.a.Ldr(r, asm.Ptr(asm.X28, iRefs))
+			b.a.Ldr(r, asm.Ptr(RegInst, iRefs))
 			b.a.AddI(r, r, int64(int(m.refs[f])*fSize))
 		}
 		b.pushReg(tRef, d)
@@ -392,7 +385,7 @@ func (b *baseline) step(m *const Module) {
 		kind := codeOf(addrType(m.mems[i].lim.is64))
 		d := b.alloc(kind)
 		r := gr(d, tI64)
-		b.a.Ldr(r, asm.Ptr(asm.X28, int64(b.memsAt+i*imSize+imData)))
+		b.a.Ldr(r, asm.Ptr(RegInst, int64(b.memsAt+i*imSize+imData)))
 		if m.mems[i].lim.shared {
 			b.a.AddI(r, r, bLen)
 			b.a.Ldar(asm.Dword, r, r)
@@ -529,7 +522,7 @@ func (b *baseline) global(m *const Module, i int, set bool) {
 	} else {
 		r = b.alloc(kind)
 	}
-	at := asm.Ptr(asm.X28, int64(g.off))
+	at := asm.Ptr(RegInst, int64(g.off))
 	if g.boxed {
 		b.a.Ldr(asm.X17, at)
 		at = asm.Ptr(asm.X17, 0)
@@ -581,7 +574,7 @@ func (b *baseline) bulk(m *const Module, op int) {
 	for range n {
 		_ = b.popSlot()
 	}
-	b.a.Mov(asm.X0, asm.X28)
+	b.a.Mov(asm.X0, RegInst)
 	b.a.MovImm(asm.W1, uint64(op))
 	b.a.AddI(asm.X2, asm.SP, int64(8*n))
 	b.a.MovImm(asm.W3, uint64(x))
@@ -628,7 +621,7 @@ func (b *baseline) waitOp(op int, im memImm, is64 bool) {
 	f := asm.FuncAddr(unsafe.FuncOf(rtNotify))
 	if wait {
 		b.a.FmovToGP(asm.X1, asm.DReg(31))
-		b.a.Mov(asm.X0, asm.X28)
+		b.a.Mov(asm.X0, RegInst)
 		b.a.MovImm(asm.W4, uint64(op))
 		b.a.MovImm(asm.W5, uint64(im.mem))
 		f = asm.FuncAddr(unsafe.FuncOf(rtWait))

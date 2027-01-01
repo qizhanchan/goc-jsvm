@@ -1,0 +1,14 @@
+package asm
+
+unsafe @extern("getauxval")
+func cAuxval(kind uint64) uint64
+
+func hwcap(bit uint) bool { return cAuxval(16)>>bit&1 != 0 }
+
+// HasLSE, HasJSCVT and HasDotProd report optional instructions: the atomics
+// Ldadd to Casp, Fjcvtzs, and VSdot.
+func HasLSE() bool     { return hwcap(8) }
+func HasJSCVT() bool   { return hwcap(13) }
+func HasDotProd() bool { return hwcap(20) }
+
+func usable() bool { return true }

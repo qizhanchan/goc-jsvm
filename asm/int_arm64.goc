@@ -3,50 +3,6 @@ package asm
 // sf is the bit that selects the 64-bit form.
 func (r Reg) sf() uint32 { return uint32(r&32^32) << 26 }
 
-// The checks below keep the cost of emitting at a few instructions: one
-// combined test, the message only once it fails.
-
-func ck1(a Reg) {
-	if a&64 != 0 {
-		badReg()
-	}
-}
-
-func ck2(a, b Reg) {
-	if (a^b)&32|(a|b)&64 != 0 {
-		badReg()
-	}
-}
-
-func ck3(a, b, c Reg) {
-	if ((a^b)|(a^c))&32|(a|b|c)&64 != 0 {
-		badReg()
-	}
-}
-
-// ckX is ck1 for registers that are always 64-bit.
-func ckX(a Reg) {
-	if a&96 != 0 {
-		badReg()
-	}
-}
-
-// ckW is ck1 for registers that are always 32-bit.
-func ckW(a Reg) {
-	if a&96 != 32 {
-		badReg()
-	}
-}
-
-// ckSP checks an operand where 31 means the stack pointer.
-func ckSP(a Reg) {
-	if a&31 == 31 && a&64 == 0 {
-		badReg()
-	}
-}
-
-func badReg() { bad("wrong kind of register") }
-
 func dnm(d, n, m Reg) uint32 { return d.Num() | n.Num()<<5 | m.Num()<<16 }
 
 // Additive.
@@ -138,13 +94,6 @@ func (a *Asm) scratch(d, n Reg) Reg {
 	return IP0.W()
 }
 
-func regBits(r Reg) uint {
-	if r.Is64() {
-		return 64
-	}
-	return 32
-}
-
 // Add and Sub take SP as d or n too. The S forms (Adds, Subs, Cmp, Cmn) set
 // the flags.
 func (a *Asm) Add(d, n, m Reg)  { a.addsub(opAdd, d, n, m, LSL, 0) }
@@ -170,8 +119,6 @@ func (a *Asm) AddI(d, n Reg, v int64)  { a.addsubImm(opAdd, d, n, v) }
 func (a *Asm) AddsI(d, n Reg, v int64) { a.addsubImm(opAdds, d, n, v) }
 func (a *Asm) SubI(d, n Reg, v int64)  { a.addsubImm(opSub, d, n, v) }
 func (a *Asm) SubsI(d, n Reg, v int64) { a.addsubImm(opSubs, d, n, v) }
-
-func zr(r Reg) Reg { return r&32 | XZR }
 
 func (a *Asm) Cmp(n, m Reg)                              { a.Subs(zr(n), n, m) }
 func (a *Asm) CmpI(n Reg, v int64)                       { a.SubsI(zr(n), n, v) }
@@ -403,13 +350,6 @@ func (a *Asm) AsrI(d, n Reg, amount uint) {
 
 func (a *Asm) RorI(d, n Reg, amount uint) { a.Extr(d, n, n, amount) }
 
-func shiftIn(amount, width uint) uint {
-	if amount >= width {
-		bad("shift out of range")
-	}
-	return amount
-}
-
 // Bit fields.
 
 func (a *Asm) bitfield(op uint32, d, n Reg, immr, imms uint) {
@@ -508,14 +448,6 @@ func (a *Asm) Csetm(d Reg, c Cond) { a.Csinv(d, zr(d), zr(d), c.Not()) }
 func (a *Asm) Cinc(d, n Reg, c Cond) { a.Csinc(d, n, n, c.Not()) }
 func (a *Asm) Cinv(d, n Reg, c Cond) { a.Csinv(d, n, n, c.Not()) }
 func (a *Asm) Cneg(d, n Reg, c Cond) { a.Csneg(d, n, n, c.Not()) }
-
-// Flags for the else case of Ccmp and Fccmp.
-const (
-	FlagV = 1
-	FlagC = 2
-	FlagZ = 4
-	FlagN = 8
-)
 
 func (a *Asm) ccmp(op uint32, n Reg, m uint32, nzcv uint32, c Cond) {
 	if nzcv > 15 {
@@ -682,18 +614,6 @@ func (a *Asm) Bti()   { a.hint(32) }
 func (a *Asm) BtiC()  { a.hint(34) }
 func (a *Asm) BtiJ()  { a.hint(36) }
 func (a *Asm) BtiJC() { a.hint(38) }
-
-// Barrier is the scope of a Dmb or Dsb.
-type Barrier uint8
-
-const (
-	ISHLD Barrier = 9 // loads before, everything after
-	ISHST Barrier = 10
-	ISH   Barrier = 11
-	LD    Barrier = 13
-	ST    Barrier = 14
-	SY    Barrier = 15
-)
 
 func (a *Asm) Dmb(b Barrier) { a.Emit(0xd50330bf | uint32(b)<<8) }
 func (a *Asm) Dsb(b Barrier) { a.Emit(0xd503309f | uint32(b)<<8) }

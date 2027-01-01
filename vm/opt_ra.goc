@@ -1,10 +1,14 @@
 package vm
 
-import "slices"
+import (
+	"slices"
+
+	"github.com/qizhanchan/goc-jsvm/asm"
+)
 
 // Registers: a linear scan over live intervals without holes. A value has one
-// place for its whole life. X0 to X10 and D0 to D7, D16 to D28 are free
-// between calls, X23 to X28 and D8 to D15 stay over calls; the others are
+// place for its whole life. Those of gpFree and D0 to D7, D16 to D28 are
+// free between calls, X23 to X28 and D8 to D15 stay over calls; the others are
 // scratch registers of opt_gen.goc or fixed (jit.goc).
 
 const (
@@ -14,11 +18,13 @@ const (
 )
 
 const (
-	gpFree  uint64 = 1<<11 - 1
 	gpKept  uint64 = 0x3f << 23
 	fpFree  uint64 = 0x1fff00ff << 32
 	fpKept  uint64 = 0xff00 << 32
 	fpBit   uint64 = 0xffffffff << 32
+	// Where registers are memory, keeping one of those over a call is no gain, and
+	// a value goes there only if nobody who is worth less has a better one.
+	keptReal = (gpKept | fpKept) & asm.Real
 )
 
 func isConst(op uint8) bool { return op == oInt || op == oDbl || op == oVal }
@@ -79,8 +85,38 @@ type scan struct {
 	free  Vec[int32] // spill slots by the position they are free again
 }
 
+// sink moves the condition of a block's branch right before it, if nothing else
+// uses it: flags will do then, see cg.fused. Not over a call, which the operands
+// would have to survive.
+func (o og) sink() {
+	g := o.g()
+	for i := 0; i < len(g.order); i++ {
+		l := &g.b[int(g.order[i])].n
+		end := len(l) - 1
+		if end < 2 || o.at(l[end]).op != oBr {
+			continue
+		}
+		id := o.at(l[end]).a
+		if n := o.at(id); !fusible(n.op) || n.uses != 1 {
+			continue
+		}
+		at := end - 1
+		for at >= 0 && l[at] != id && !clobbers(o.at(l[at]).op) {
+			at--
+		}
+		if at < 0 || l[at] != id {
+			continue
+		}
+		for z := at; z < end-1; z++ {
+			l[z] = l[z+1]
+		}
+		l[end-1] = id
+	}
+}
+
 func (o og) allocate() {
 	g := o.g()
+	o.sink()
 	// Constants used in a deeper loop than they are made in get a register.
 	for i := 0; i < len(g.order); i++ {
 		k := int(g.order[i])
@@ -381,6 +417,24 @@ func (s *scan) spillOne(n *onode) {
 	n.loc = locSpill + int32(len(s.free)-1)
 }
 
+// least returns the allowed register whose owner is worth less than n and than all
+// others, or -1.
+func (s *const scan) least(n *const onode, owner *const [64]int32, allowed uint64) int {
+	pick := -1
+	low := n.wt / float32(n.end-n.pos+4)
+	for r := 0; r < 64; r++ {
+		if allowed>>uint(r)&1 == 0 || owner[r] < 0 {
+			continue
+		}
+		v := s.o.at(owner[r])
+		if w := v.wt / float32(v.end-v.pos+4); w < low {
+			low = w
+			pick = r
+		}
+	}
+	return pick
+}
+
 func (s *scan) assign(list []const int32) {
 	o := s.o
 	g := o.g()
@@ -407,9 +461,9 @@ func (s *scan) assign(list []const int32) {
 			}
 		}
 		n.call = s.crosses(n.pos, n.end)
-		allowed := gpKept
+		allowed := gpKept & keptReal
 		if n.rep == repDbl {
-			allowed = fpKept
+			allowed = fpKept & keptReal
 			if !n.call {
 				allowed |= fpFree
 			}
@@ -434,26 +488,26 @@ func (s *scan) assign(list []const int32) {
 					h = int(l)
 				}
 			}
-			if h >= 0 {
+			if h >= 0 && asm.Real>>uint(h)&1 != 0 {
 				pick = h
-			} else if x := can &^ (gpKept | fpKept); x != 0 {
+			} else if x := can & asm.Real &^ keptReal; x != 0 {
 				pick = ctz64(x)
-			} else {
+			} else if y := can & asm.Real; y == 0 {
+				// Only memory is left: change places with the least of those before.
 				pick = ctz64(can)
+				if h >= 0 {
+					pick = h
+				}
+				if r := s.least(n, &owner, allowed&asm.Real); r >= 0 {
+					s.spill(o.at(owner[r]))
+					pick = r
+				}
+			} else {
+				pick = ctz64(y) // one to be saved, but memory would be worse
 			}
 		} else {
 			// Whoever is worth least goes to the stack.
-			low := n.wt / float32(n.end-n.pos+4)
-			for r := 0; r < 64; r++ {
-				if allowed>>uint(r)&1 == 0 || owner[r] < 0 {
-					continue
-				}
-				v := o.at(owner[r])
-				if w := v.wt / float32(v.end-v.pos+4); w < low {
-					low = w
-					pick = r
-				}
-			}
+			pick = s.least(n, &owner, allowed)
 			if pick < 0 {
 				s.spill(n)
 				continue

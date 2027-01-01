@@ -29,6 +29,7 @@ What to run after a change:
 | Allocation, collection, caches | also with `GOCJS_STRESS=1` and `3`, each with `GOCJS_VERIFY=1` |
 | Marking, sweeping | also `GOCJS_MARK=wait` and `GOCJS_SWEEP=wait` with the above |
 | The JIT, calls, coroutines | also `GOCJS_JIT=opt scripts/test262.sh -check` and the same with `bg` |
+| `asm`, code generators | the above on arm64 and on x86-64 |
 
 `shell/testdata/tiers` has scripts that must print the same in every tier; `goc test ./shell` runs them in all modes. A bug in the JIT gets a script there.
 
@@ -100,6 +101,7 @@ The first lines of each file say how to call it. Read [the advice on measuring](
 | `crmath/tables.goc` | `tools/gencrmath/gen.py` | computed |
 | `vm/pow10_gen.goc` | `tools/genpow10/gen.py` | computed |
 | `asm/testdata/arm64.txt` | `asm/gen_table.sh` | LLVM's assembler |
+| `asm/testdata/semantics.txt` | `GOCJS_ASM_RECORD=1 goc test ./asm` on arm64 | what the processor does; x86-64 must do the same |
 | `regex/testdata/golden.txt`, `unicodex/testdata/v8.txt` | `regex/testdata/gen.js`, `tools/genunicode/golden.js` | V8, with `d8` |
 
 ## Pull requests

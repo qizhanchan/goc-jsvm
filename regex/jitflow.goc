@@ -132,7 +132,6 @@ type gen struct {
 	labels  Vec[asm.Label]
 	stubs   Vec[stub]
 	done    int // stubs emitted
-	offs    Vec[offRef]
 	classes Vec[[4]uint64]
 	classAt Vec[asm.Label]
 	pages   Vec[pageRef]

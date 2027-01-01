@@ -426,8 +426,7 @@ func (c *jitc) op() {
 		a := asmAt(c.j.as)
 		back := a.NewLabel()
 		s := c.later(jslow{kind: jkLoop, back: back})
-		a.Ldr(asm.W9, asm.Ptr(xVM, osIntr))
-		a.Cbnz(asm.W9, s)
+		a.CbnzMem(asm.Ptr(xVM, osIntr), asm.X9, s)
 		a.Bind(back)
 		c.count(1, c.i)
 	case opJT, opJF:
@@ -673,8 +672,7 @@ func (c *jitc) ret() {
 		return
 	}
 	long := a.NewLabel()
-	a.Ldr(asm.W9, asm.Ptr(xFrame, ofFlags))
-	a.TstI(asm.W9, uint64(frNew|frRealm))
+	a.TstMem(asm.Ptr(xFrame, ofFlags), uint64(frNew|frRealm), asm.X9)
 	a.Bcond(asm.NE, long)
 	a.SubI(xFrame, xFrame, frameSize)
 	a.Str(xFrame, asm.Ptr(xVM, osFrame))
@@ -1407,7 +1405,7 @@ func (c *jitc) slowPath(s *const jslow) {
 		c.goCall(rawFn(jTierOpt), 1)
 		a.Cbz(asm.X0, s.back)
 		a.Ldp(asm.FP, asm.LR, asm.PostIdx(asm.SP, 16))
-		a.Br(asm.X0)
+		a.TailReg(asm.X0)
 		return
 	case jkLoop:
 		a.LoadConst(asm.X9, pc)
@@ -1417,7 +1415,7 @@ func (c *jitc) slowPath(s *const jslow) {
 		a.CmpI(asm.X0, 2)
 		a.Bcond(asm.NE, s.back)
 		a.Ldp(asm.FP, asm.LR, asm.PostIdx(asm.SP, 16))
-		a.JumpCode(c.j.interp)
+		a.TailCode(c.j.interp)
 		return
 	case jkStr:
 		a.LoadConst(asm.X9, pc)

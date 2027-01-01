@@ -1,0 +1,568 @@
+package asm
+
+import "mem"
+
+// Asm assembles one code object. The zero value is ready to use; Reset makes
+// it ready again and keeps the buffers.
+//
+// Two kinds of data may be put between any two instructions, jumped over: the
+// constants of LoadConst, and veneers for branches whose label turns out to be
+// far away. Code that must stay in one piece says so with Contig.
+type Asm struct {
+	code   Vec[uint32]
+	labels Vec[labelInfo]
+	fixups Vec[fixup]
+	short  Vec[int32] // fixups of limited range, still unresolved
+	lits   Vec[literal]
+	litUse Vec[litUse]
+	litPos Vec[int32] // by Lit: the code index, -1 before it is placed
+	rels   Vec[rel32]
+	relocs Vec[Reloc]
+	offs   Vec[offUse]
+
+	hot      int // code index at which Emit has to look at the pools; 0 at the start
+	near     due // tbz
+	mid      due // the other fixups of limited range, and the constants
+	noVeneer int // >0 while the pools themselves are being written
+	finished bool
+}
+
+// due sums up unresolved references of similar range.
+type due struct {
+	reach int // the last code index that all of them can still reach
+	cost  int // at most how many words it takes to serve them all
+}
+
+type labelInfo struct {
+	pos  int32 // code index, -1 if unbound
+	head int32 // its unresolved fixups, linked by next; -1 at the end
+}
+
+type fixKind uint8
+
+const (
+	fix26  fixKind = iota // b, bl
+	fix19                 // b.cond, cbz
+	fix14                 // tbz
+	fixAdr                // adr
+	fixLit                // ldr (literal) of a label
+	fixFarAdr             // the three instructions of a veneer for the last two
+)
+
+type fixup struct {
+	at   int32
+	next int32
+	kind fixKind
+	done bool
+}
+
+type literal struct {
+	lo, hi uint64
+	size   int32 // bytes: 4, 8 or 16
+	id     Lit
+	shared bool // equal constants may use this entry
+}
+
+type litUse struct {
+	at int32 // the ldr
+	id Lit
+}
+
+type rel32 struct {
+	at          int32
+	label, base Label
+}
+
+// Range in words, forwards.
+func (k fixKind) limit() int {
+	switch k {
+	case fix26:
+		return 1<<25 - 1
+	case fix14:
+		return 1<<13 - 1
+	case fix19, fixAdr, fixLit:
+		return 1<<18 - 1
+	}
+	return 1<<22 - 1
+}
+
+// words returns the size of a veneer for the fixup.
+func (k fixKind) words() int {
+	if k == fixAdr || k == fixLit {
+		return 5
+	}
+	return 1
+}
+
+const (
+	never = 1 << 40
+
+	// Whatever is this close to its limit is served along with what is due.
+	early = 1024
+
+	// The jump over a pool, alignment, and instructions that expand.
+	poolMargin = 24
+)
+
+// Reset forgets the code and keeps the memory.
+func (a *Asm) Reset() {
+	a.code.Clear()
+	a.labels.Clear()
+	a.fixups.Clear()
+	a.short.Clear()
+	a.lits.Clear()
+	a.litUse.Clear()
+	a.litPos.Clear()
+	a.rels.Clear()
+	a.relocs.Clear()
+	a.offs.Clear()
+	a.hot = 0
+	a.near = due{}
+	a.mid = due{}
+	a.noVeneer = 0
+	a.finished = false
+}
+
+// Pos returns the index of the next instruction, in words. A pool may still
+// come in between; see Contig.
+func (a *const Asm) Pos() int { return len(a.code) }
+
+// Code returns the words so far.
+func (a *const Asm) Code() []const uint32 { return a.code[:] }
+
+// Size returns the size of the code so far, in bytes.
+func (a *const Asm) Size() int { return len(a.code) * 4 }
+
+// Emit adds an instruction, or data, given as a word. It returns its index.
+func (a *Asm) Emit(w uint32) int {
+	if len(a.code) >= a.hot {
+		a.service(0)
+	}
+	a.code = append(a.code, w)
+	return len(a.code) - 1
+}
+
+// Contig guarantees that the next n words are emitted without a pool or a
+// veneer between them. Instructions that themselves expand (far backward
+// branches, large immediates) are still longer than one word.
+func (a *Asm) Contig(n int) {
+	// Twice n: the words may themselves add as many references.
+	if len(a.code)+2*n >= a.hot {
+		a.service(2 * n)
+	}
+}
+
+// service runs when the code reaches a.hot: it writes the pools if something
+// is about to go out of reach of n more words, and sets a.hot again.
+func (a *Asm) service(n int) {
+	if a.finished {
+		bad("the code is finished")
+	}
+	if a.noVeneer > 0 {
+		return
+	}
+	a.measure()
+	if len(a.code)+n >= a.hot {
+		a.flush(true, n, false)
+	}
+}
+
+// measure recomputes near, mid and hot from what is still unresolved.
+func (a *Asm) measure() {
+	k := 0
+	a.near = due{reach: never}
+	a.mid = due{reach: never}
+	for i := range len(a.short) {
+		id := a.short[i]
+		f := a.fixups[int(id)]
+		if !f.done {
+			a.short[k] = id
+			k++
+			a.pending(f.kind, int(f.at))
+		}
+	}
+	a.short.Truncate(k)
+	for _, u := range a.litUse {
+		a.mid.reach = min(a.mid.reach, int(u.at)+fixLit.limit())
+	}
+	a.mid.cost += len(a.lits) * 4
+	a.heat()
+}
+
+// heat sets hot so that everything pending could still be served there: near
+// first, then mid.
+func (a *Asm) heat() {
+	a.hot = min(a.near.reach, a.mid.reach-a.mid.cost) - a.near.cost - poolMargin
+}
+
+// pending notes an unresolved reference at a code index.
+func (a *Asm) pending(k fixKind, at int) {
+	d := &a.mid
+	if k == fix14 {
+		d = &a.near
+	}
+	d.reach = min(d.reach, at+k.limit())
+	d.cost += k.words()
+}
+
+// flush writes a pool here: a veneer for each fixup that n more words would
+// bring too close to its limit, and the constants if they are due or all is
+// set. If over is set, code runs into this place and jumps over it.
+func (a *Asm) flush(over bool, n int, all bool) {
+	a.noVeneer++
+	jump := -1
+	if over {
+		jump = a.Emit(0)
+	}
+	pos := len(a.code)
+	line := pos + n + early + a.near.cost
+	mid := all || a.mid.reach <= line+a.mid.cost
+	if mid {
+		line += a.mid.cost
+	}
+	a.veneers(true, line)
+	if mid {
+		a.flushLiterals()
+		a.veneers(false, line)
+	}
+	if over {
+		a.code[jump] = 0x14000000 | uint32(len(a.code)-jump)
+	}
+	a.measure()
+	a.noVeneer--
+}
+
+// veneers serves the short fixups, near or not, that reach no further than line.
+func (a *Asm) veneers(near bool, line int) {
+	k := 0
+	for i := range len(a.short) {
+		id := a.short[i]
+		f := a.fixups[int(id)]
+		if f.done {
+			continue
+		}
+		if (f.kind == fix14) == near && int(f.at)+f.kind.limit() <= line {
+			a.veneer(int(id))
+			continue
+		}
+		a.short[k] = id
+		k++
+	}
+	a.short.Truncate(k)
+}
+
+// veneer sends the fixup through code placed here, which has a longer reach.
+// The fixup stays in its label's list, now for that code.
+func (a *Asm) veneer(id int) {
+	f := a.fixups[id]
+	at := int(f.at)
+	pos := len(a.code)
+	w := a.code[at]
+	switch f.kind {
+	case fix19, fix14:
+		a.patch(f.kind, at, pos-at)
+		a.fixups[id] = fixup{at: int32(a.Emit(0x14000000)), next: f.next, kind: fix26}
+	case fixAdr, fixLit:
+		// at:  b veneer
+		// veneer: adr rd, L in three instructions; ldr rt, [rd]; b at+1
+		a.code[at] = 0x14000000 | uint32(pos-at)
+		rd := w & 31
+		if f.kind == fixLit {
+			rd = IP0.Num()
+		}
+		a.Emit(0x10000000 | rd) // adr rd, .
+		// The two adds are filled in when the label is bound.
+		a.Emit(0x91000000 | rd<<5 | rd)
+		a.Emit(0x91400000 | rd<<5 | rd)
+		if f.kind == fixLit {
+			a.Emit(literalToLoad(w) | rd<<5)
+		}
+		back := a.Emit(0)
+		a.code[back] = 0x14000000 | uint32(at+1-back)&0x3ffffff
+		a.fixups[id] = fixup{at: int32(pos), next: f.next, kind: fixFarAdr}
+	default:
+		bad("a branch cannot reach its label")
+	}
+}
+
+// literalToLoad turns ldr rt, <literal> into ldr rt, [x0].
+func literalToLoad(w uint32) uint32 {
+	rt := w & 31
+	op := w >> 30
+	if w>>26&1 != 0 {
+		return [3]uint32{0xbd400000, 0xfd400000, 0x3dc00000}[int(op)] | rt
+	}
+	return [3]uint32{0xb9400000, 0xf9400000, 0xb9800000}[int(op)] | rt
+}
+
+func fits(v int, bits uint) bool { return v >= -1<<(bits-1) && v < 1<<(bits-1) }
+
+// patch writes the distance d, in words, into the instruction at index at.
+func (a *Asm) patch(k fixKind, at, d int) {
+	w := a.code[at]
+	switch k {
+	case fix26:
+		if !fits(d, 26) {
+			bad("branch out of range")
+		}
+		w = w&0xfc000000 | uint32(d)&0x3ffffff
+	case fix19, fixLit:
+		if !fits(d, 19) {
+			bad("branch or literal out of range")
+		}
+		w = w&0xff00001f | uint32(d)&0x7ffff<<5
+	case fix14:
+		if !fits(d, 14) {
+			bad("branch out of range")
+		}
+		w = w&0xfff8001f | uint32(d)&0x3fff<<5
+	case fixAdr:
+		if !fits(d, 19) {
+			bad("adr out of range")
+		}
+		w = w&0x9f00001f | uint32(d)&0x7ffff<<5
+	case fixFarAdr:
+		// d counts from the adr of the veneer.
+		b := uint32(d) * 4
+		if d < 0 || b >= 1<<24 {
+			bad("adr out of range")
+		}
+		a.code[at+1] |= b & 0xfff << 10
+		a.code[at+2] |= b >> 12 << 10
+		return
+	}
+	a.code[at] = w
+}
+
+// NewLabel returns a label to be bound later.
+func (a *Asm) NewLabel() Label {
+	a.labels = append(a.labels, labelInfo{pos: -1, head: -1})
+	return Label(len(a.labels) - 1)
+}
+
+// Start returns a new label for the start of the code, from where MovOffset counts.
+func (a *Asm) Start() Label {
+	a.labels = append(a.labels, labelInfo{pos: 0, head: -1})
+	return Label(len(a.labels) - 1)
+}
+
+// Here returns a new label bound to the current position.
+func (a *Asm) Here() Label {
+	l := a.NewLabel()
+	a.Bind(l)
+	return l
+}
+
+// Bind puts the label at the current position. A label is bound once.
+func (a *Asm) Bind(l Label) {
+	p := &a.labels[int(l)]
+	if p.pos >= 0 {
+		bad("label bound twice")
+	}
+	// A pool due now goes before the label, not after it.
+	if len(a.code) >= a.hot {
+		a.service(0)
+	}
+	pos := len(a.code)
+	i := a.labels[int(l)].head
+	a.labels[int(l)] = labelInfo{pos: int32(pos), head: -1}
+	for i >= 0 {
+		f := a.fixups[int(i)]
+		a.fixups[int(i)].done = true
+		a.patch(f.kind, int(f.at), pos-int(f.at))
+		i = f.next
+	}
+}
+
+// Bound reports whether the label has a position.
+func (a *const Asm) Bound(l Label) bool { return a.labels[int(l)].pos >= 0 }
+
+// Offset returns the position of a bound label, in bytes from the start.
+func (a *const Asm) Offset(l Label) int {
+	p := a.labels[int(l)].pos
+	if p < 0 {
+		bad("the label is not bound")
+	}
+	return int(p) * 4
+}
+
+// refer makes the instruction at index at refer to the label.
+func (a *Asm) refer(l Label, at int, k fixKind) {
+	li := a.labels[int(l)]
+	if li.pos >= 0 {
+		a.patch(k, at, int(li.pos)-at)
+		return
+	}
+	a.fixups = append(a.fixups, fixup{at: int32(at), next: li.head, kind: k})
+	id := int32(len(a.fixups) - 1)
+	a.labels[int(l)].head = id
+	if k != fix26 {
+		a.short = append(a.short, id)
+		a.pending(k, at)
+		a.heat()
+	}
+}
+
+// far reports whether the label is bound and more than the given number of
+// words back, after making room for the longer form.
+func (a *Asm) far(l Label, bits uint) bool {
+	a.Contig(8)
+	p := a.labels[int(l)].pos
+	return p >= 0 && len(a.code)-int(p) >= 1<<(bits-1)-8
+}
+
+// FlushPool writes the pending constants here. The caller promises that code
+// does not run into this place: it follows an unconditional branch.
+func (a *Asm) FlushPool() {
+	a.measure()
+	a.flush(false, 0, true)
+}
+
+// literal returns the pool entry for a constant of 4, 8 or 16 bytes.
+func (a *Asm) literal(lo, hi uint64, size int32, shared bool) Lit {
+	if shared {
+		// The latest ones only: large functions would make this quadratic.
+		n := len(a.lits)
+		for i := n - 1; i >= 0 && i >= n-64; i-- {
+			l := a.lits[i]
+			if l.shared && l.lo == lo && l.hi == hi && l.size == size {
+				return l.id
+			}
+		}
+	}
+	id := Lit(len(a.litPos))
+	a.litPos = append(a.litPos, -1)
+	a.lits = append(a.lits, literal{lo: lo, hi: hi, size: size, id: id, shared: shared})
+	return id
+}
+
+// useLiteral emits a load of the constant: w is an ldr (literal) without its
+// distance.
+func (a *Asm) useLiteral(w uint32, id Lit) {
+	at := a.Emit(w)
+	a.litUse = append(a.litUse, litUse{at: int32(at), id: id})
+	a.mid.reach = min(a.mid.reach, at+fixLit.limit())
+	a.mid.cost += 4
+	a.heat()
+}
+
+func (a *Asm) flushLiterals() {
+	if len(a.lits) == 0 {
+		return
+	}
+	for size := int32(16); size >= 4; size /= 2 {
+		for i := range len(a.lits) {
+			l := a.lits[i]
+			if l.size != size {
+				continue
+			}
+			for len(a.code)*4%int(size) != 0 {
+				a.Emit(0)
+			}
+			a.litPos[int(l.id)] = int32(len(a.code))
+			a.Emit(uint32(l.lo))
+			if size >= 8 {
+				a.Emit(uint32(l.lo >> 32))
+			}
+			if size == 16 {
+				a.Emit(uint32(l.hi))
+				a.Emit(uint32(l.hi >> 32))
+			}
+		}
+	}
+	for i := range len(a.litUse) {
+		u := a.litUse[i]
+		a.patch(fixLit, int(u.at), int(a.litPos[int(u.id)]-u.at))
+	}
+	a.lits.Clear()
+	a.litUse.Clear()
+}
+
+// LitOffset returns where a constant is, in bytes from the start of the code.
+// It is known once the pool was written, at the latest after Finish.
+func (a *const Asm) LitOffset(l Lit) int {
+	p := a.litPos[int(l)]
+	if p < 0 {
+		bad("the constant has no place yet")
+	}
+	return int(p) * 4
+}
+
+// Relocs returns the relocation records so far.
+func (a *const Asm) Relocs() []const Reloc { return a.relocs[:] }
+
+// Finish writes the last pool and checks that every label used is bound. No
+// code can be added after it; only the patch methods and Link work.
+func (a *Asm) Finish() {
+	if a.finished {
+		return
+	}
+	a.FlushPool()
+	for _, l := range a.labels {
+		if l.head >= 0 {
+			bad("a label is used but not bound")
+		}
+	}
+	for _, r := range a.rels {
+		a.code[int(r.at)] = uint32(int32(a.Offset(r.label) - a.Offset(r.base)))
+	}
+	for _, o := range a.offs {
+		v := a.Offset(o.label) >> OffsetShift
+		if v > 0xffff {
+			bad("the offset of a label is too large")
+		}
+		a.code[int(o.at)] |= uint32(v) << 5
+	}
+	for i := range len(a.relocs) {
+		if a.relocs[i].Kind == RelocLabel {
+			a.relocs[i].Target = uint64(a.Offset(Label(a.relocs[i].Target)))
+		}
+	}
+	a.finished = true
+	a.hot = 0
+}
+
+// Link finishes the code and applies the relocations for the address the code
+// will run at. It can be called again with another address.
+func (a *Asm) Link(base uintptr) {
+	a.Finish()
+	for _, r := range a.relocs {
+		at := int(r.At)
+		if r.Kind == RelocLabel {
+			v := uint64(base) + r.Target
+			a.code[at] = uint32(v)
+			a.code[at+1] = uint32(v >> 32)
+			continue
+		}
+		op := uint32(0x14000000)
+		if r.Link {
+			op = 0x94000000
+		}
+		d := int64(r.Target-uint64(base)) - int64(at)*4
+		near := d >= -1<<27 && d < 1<<27
+		if r.Kind == RelocBranch {
+			if !near {
+				bad("the target of a direct branch is out of range")
+			}
+			a.code[at] = op | uint32(d>>2)&0x3ffffff
+			continue
+		}
+		n := int(r.Words)
+		if near {
+			a.code[at] = op | uint32(d>>2)&0x3ffffff
+			for i := 1; i < n; i++ {
+				a.code[at+i] = 0xd503201f // nop
+			}
+			continue
+		}
+		var seq [4]uint32
+		k := movSeq(&seq, IP0, r.Target)
+		for i := range k {
+			a.code[at+i] = seq[i]
+		}
+		a.code[at+k] = 0xd61f0000 | IP0.Num()<<5
+		if r.Link {
+			a.code[at+k] |= 1 << 21
+		}
+	}
+}

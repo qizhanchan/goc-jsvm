@@ -32,6 +32,11 @@ type codeSpace struct {
 	near  stubAddrs // jumps to the stubs, in reach of a BL
 }
 
+// slot is the branch of a function.
+func (c *const codeSpace) slot(m *const Module, f int) uintptr {
+	return c.jumps + uintptr(f-m.impFuncs)*asm.SlotSize
+}
+
 // fcode is the compiled code of a function.
 type fcode struct {
 	start, end uintptr
@@ -171,8 +176,9 @@ func (m *const Module) newSpace() ?Box[codeSpace] {
 	for range n {
 		l := a.NewLabel()
 		labels = append(labels, l)
-		a.B(l)
+		a.BranchSlot(l)
 	}
+	// What follows is on the way to a stub: the return address stays where it is.
 	common := a.NewLabel()
 	for i := range n {
 		a.Bind(labels[i])
@@ -184,7 +190,7 @@ func (m *const Module) newSpace() ?Box[codeSpace] {
 	a.Bind(common)
 	a.JumpAbs(lazy)
 	jump := func(a *asm.Asm, to uintptr) uintptr {
-		at := uintptr(a.Pos() * 4)
+		at := uintptr(a.Size())
 		_ = a.JumpAbs(to)
 		return at
 	}
@@ -233,7 +239,7 @@ func (c *const codeState) entry(m *const Module, f int) uintptr {
 	if !compiles() {
 		return 0
 	}
-	return m.codeSpace().jumps + uintptr(f-m.impFuncs)*4
+	return m.codeSpace().slot(m, f)
 }
 
 func hostEntry(sig uint32) uintptr {
@@ -246,7 +252,7 @@ func hostEntry(sig uint32) uintptr {
 func (m *const Module) newBaseline() baseline {
 	sp := m.codeSpace()
 	var b baseline
-	b.jumps = sp.jumps
+
 	b.stubs = sp.near
 	b.guard = guards()
 	b.tiering = tier() == tierUp
@@ -275,7 +281,7 @@ func (m *const Module) optimize(f int) bool {
 // optimizeWith makes the code for calls, or for a loop of the function that is
 // running.
 func (m *const Module) optimizeWith(g *graph, f int, osr ?*const osrLoop) bool {
-	g.b.jumps = m.codeSpace().jumps
+
 	g.b.stubs = m.codeSpace().near
 	g.b.guard = guards()
 	if !g.build(m, f, guards(), osr) {
@@ -304,7 +310,7 @@ func (m *const Module) optimizeWith(g *graph, f int, osr ?*const osrLoop) bool {
 			return
 		}
 		atom64(m.code.codes + uintptr(f)*8).Store(uint64(r))
-		if !sp.code.PatchBranch(sp.jumps+uintptr(f-m.impFuncs)*4, r, false) {
+		if !sp.code.PatchBranch(sp.slot(m, f), r, false) {
 			panic("wasm: code out of reach")
 		}
 	})
@@ -356,7 +362,7 @@ func (m *const Module) compileWith(b *baseline, f int) uintptr {
 		v.Insert(lowerCode((*v)[:], r), p)
 		atom64(m.code.bases + uintptr(f)*8).Store(uint64(p))
 		at.Store(uint64(r))
-		if !sp.code.PatchBranch(sp.jumps+uintptr(f-m.impFuncs)*4, r, false) {
+		if !sp.code.PatchBranch(sp.slot(m, f), r, false) {
 			panic("wasm: code out of reach")
 		}
 	})
@@ -419,10 +425,17 @@ func lowerCode(v []const uintptr, pc uintptr) int {
 
 func fcodeAt(p uintptr) *const fcode { return unsafe(unsafe.FromAddr[fcode](p).Raw()) }
 
-// find returns the function that has a site at an address (with bit 0 set for
-// a memory access), the site, and the address of the fcode; -1 if there is
-// none.
-func (c *const codeState) find(pc uintptr) (int, site, uintptr) {
+// memFault marks an address that is of a memory access and not a return address.
+const memFault = 1 << 63
+
+// siteAt is an address in a function as sites have it: a return address may be
+// where a memory access is.
+func siteAt(off int, mem bool) uint32 { return uint32(off)<<1 | uint32(b2i(mem)) }
+
+// find returns the function that has a site at an address (with memFault for a
+// memory access), the site, and the address of the fcode; -1 if there is none.
+func (c *const codeState) find(at uintptr) (int, site, uintptr) {
+	mem, pc := at&memFault != 0, at&^memFault
 	p := uintptr(0)
 	c.done.With(func(v *Vec[uintptr]) {
 		if k := lowerCode((*v)[:], pc); k > 0 {
@@ -436,7 +449,7 @@ func (c *const codeState) find(pc uintptr) (int, site, uintptr) {
 	if pc >= f.end {
 		return -1, site{inl: -1}, 0
 	}
-	off := uint32(pc - f.start)
+	off := siteAt(int(pc-f.start), mem)
 	lo, hi := 0, len(f.sites)
 	for lo < hi {
 		k := (lo + hi) / 2
@@ -447,7 +460,10 @@ func (c *const codeState) find(pc uintptr) (int, site, uintptr) {
 		}
 	}
 	if lo == len(f.sites) || f.sites[lo].off != off {
-		return -1, site{inl: -1}, 0
+		if asm.ExactAccess || !mem || lo == 0 || f.sites[lo-1].off&1 == 0 {
+			return -1, site{inl: -1}, 0
+		}
+		lo-- // the access was not the first of its instructions
 	}
 	return f.index, f.sites[lo], p
 }

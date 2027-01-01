@@ -64,3 +64,5 @@ func flushCode(p uintptr, n int) { unsafe(cIcache(p, uint(n))) }
 func HasLSE() bool     { return true }
 func HasJSCVT() bool   { return true }
 func HasDotProd() bool { return true }
+
+func usable() bool { return true }

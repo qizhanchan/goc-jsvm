@@ -11,10 +11,10 @@ import "github.com/qizhanchan/goc-jsvm/asm"
 
 func (b *baseline) memBase(mem uint32) asm.Reg {
 	if mem == 0 {
-		return asm.X27
+		return rBase
 	}
 	r := gr(b.alloc(tI64), tI64)
-	b.a.Ldr(r, asm.Ptr(asm.X28, int64(b.memsAt+int(mem)*imSize+imBase)))
+	b.a.Ldr(r, asm.Ptr(RegInst, int64(b.memsAt+int(mem)*imSize+imBase)))
 	return r
 }
 
@@ -63,7 +63,7 @@ func (b *baseline) address(im memImm, is64 bool, size uint8, align, plain bool) 
 		t := gr(b.alloc(tI64), tI64)
 		u := gr(b.alloc(tI64), tI64)
 		l := b.trapLabel(TrapMemory)
-		b.a.Ldr(t, asm.Ptr(asm.X28, int64(b.memsAt+int(im.mem)*imSize+imData)))
+		b.a.Ldr(t, asm.Ptr(RegInst, int64(b.memsAt+int(im.mem)*imSize+imData)))
 		b.a.Ldr(t, asm.Ptr(t, bLen))
 		b.a.Subs(u, t, ea)
 		b.a.Bcond(asm.LO, l)

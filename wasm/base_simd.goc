@@ -268,9 +268,7 @@ func (b *baseline) binaryLong(op int, d, x, y asm.FReg) bool {
 		b.a.VSqxtun(asm.T4H, d, x)
 		b.a.VSqxtun(asm.T8H, d, y)
 	case opI32x4DotI16x8S:
-		b.a.VSmull(asm.T4H, t, x, y)
-		b.a.VSmull(asm.T8H, u, x, y)
-		b.a.VAddp(asm.T4S, d, t, u)
+		b.a.VDot16(d, x, y, t)
 	case opI16x8DotI8x16I7x16S:
 		b.a.VSmull(asm.T8B, t, x, y)
 		b.a.VSmull(asm.T16B, u, x, y)
@@ -577,11 +575,7 @@ func (b *baseline) shuffle() {
 	if run && first < 16 {
 		b.a.VExt(asm.T16B, q(d), q(x), q(y), first)
 	} else {
-		t := asm.DReg(30).Q()
-		b.a.VMov(t, q(x))
-		b.a.VMov(asm.DReg(31).Q(), q(y))
-		b.a.LoadVec(q(d), lo, hi)
-		b.a.VTbl(asm.T16B, q(d), t, 2, q(d))
+		b.a.VShuffle(q(d), q(x), q(y), lo, hi)
 	}
 	b.pushReg(tV128, d)
 }
@@ -649,20 +643,7 @@ func (b *baseline) shiftV(size, kind uint8) {
 	x := b.popReg()
 	d := b.into(tV128, x)
 	b.a.AndI(asm.W17, gr(y, tI32), uint64(bits-1))
-	if kind != 0 {
-		b.a.Neg(asm.X17, asm.X17)
-	}
-	v := asm.DReg(31).Q()
-	if size == 3 {
-		b.a.VDupGP(t, v, asm.X17)
-	} else {
-		b.a.VDupGP(t, v, asm.W17)
-	}
-	if kind == 2 {
-		b.a.VUshl(t, q(d), q(x), v)
-	} else {
-		b.a.VSshl(t, q(d), q(x), v)
-	}
+	b.a.VShiftBy(t, q(d), q(x), [3]asm.Shift{asm.LSL, asm.ASR, asm.LSR}[int(kind)], asm.X17)
 	b.pushReg(tV128, d)
 }
 
