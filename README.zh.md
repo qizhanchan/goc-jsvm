@@ -27,7 +27,7 @@ x86-64 上的机器码要求处理器有 AVX2、BMI2 和 FMA（Intel 从 Haswell
 
 ## 构建
 
-需要 [goc](https://github.com/qizhanchan/goc) 0.1.6 以上。在 macOS 15 以上、Apple 芯片的机器上：
+需要 [goc](https://github.com/qizhanchan/goc) 0.1.7 以上。在 macOS 15 以上、Apple 芯片的机器上：
 
 ```bash
 brew install qizhanchan/tap/goc

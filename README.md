@@ -27,7 +27,7 @@ On x86-64 machine code needs a processor with AVX2, BMI2 and FMA (Intel since Ha
 
 ## Building
 
-Needs [goc](https://github.com/qizhanchan/goc) 0.1.6 or later. On macOS 15 or later with Apple silicon:
+Needs [goc](https://github.com/qizhanchan/goc) 0.1.7 or later. On macOS 15 or later with Apple silicon:
 
 ```bash
 brew install qizhanchan/tap/goc

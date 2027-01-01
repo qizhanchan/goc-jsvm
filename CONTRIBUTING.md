@@ -6,7 +6,7 @@ Issues and pull requests are welcome, in English or Chinese. For a larger change
 
 ## Building and testing
 
-You need goc 0.1.6 or later (see the [README](README.md#building)) and Python 3. The scripts run the `goc` on your `PATH`, or `../goc/bin/goc`; set `GOC` to use another.
+You need goc 0.1.7 or later (see the [README](README.md#building)) and Python 3. The scripts run the `goc` on your `PATH`, or `../goc/bin/goc`; set `GOC` to use another.
 
 ```bash
 scripts/check.sh                     # documents, formatting, vet and all unit tests
